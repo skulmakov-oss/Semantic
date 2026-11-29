@@ -26,7 +26,10 @@ fn repo_root() -> PathBuf {
 enum ProbeOutcome {
     /// The process started and exited successfully.
     Available,
-    /// The program does not exist (`io::ErrorKind::NotFound`).
+    /// Starting the program failed with an OS-reported `io::ErrorKind::NotFound`
+    /// (ENOENT / ERROR_FILE_NOT_FOUND). Usually pwsh is absent, but the OS can
+    /// report the same for a missing interpreter or dynamic loader, so this is
+    /// not proof that the executable itself is missing.
     NotFound(String),
     /// The process started but exited unsuccessfully or was terminated (crash,
     /// signal, startup exception). Status and bounded output are preserved.
@@ -99,7 +102,9 @@ fn pwsh_available() -> bool {
     match probe_decision(&outcome, std::env::var_os("CI").is_some()) {
         ProbeDecision::Run => true,
         ProbeDecision::Skip => {
-            eprintln!("skipping admission guard script regression: pwsh not found");
+            eprintln!(
+                "skipping admission guard script regression: pwsh not found (OS-reported NotFound)"
+            );
             false
         }
         ProbeDecision::Fail(message) => panic!("{message}"),
@@ -577,10 +582,16 @@ fn release_asset_output_fails_before_deleting_when_assets_directory_is_missing()
 const PROBE_CHILD_MODE: &str = "SEMANTIC_ADMISSION_PROBE_CHILD_MODE";
 const PROBE_CHILD_MARKER: &str = "probe-child-stderr-marker";
 
-/// Fixture entry point. Without the mode variable this is a no-op test; with it,
-/// the re-executed test binary behaves as a probe child and exits on its own.
+/// Fixture entry point, active only in a child that `run_probe_child` selected
+/// explicitly (`--ignored --exact probe_child_fixture`). It is ignored in
+/// ordinary runs, and an inherited mode variable alone never activates it, so
+/// it cannot end an ordinary test process early.
 #[test]
+#[ignore = "probe child fixture; runs only when run_probe_child selects it explicitly"]
 fn probe_child_fixture() {
+    if !probe_child_selected() {
+        return;
+    }
     match std::env::var(PROBE_CHILD_MODE).as_deref() {
         Ok("ok") => std::process::exit(0),
         Ok("fail") => {
@@ -595,9 +606,18 @@ fn probe_child_fixture() {
     }
 }
 
+/// True only for the exact child invocation built by `run_probe_child`.
+fn probe_child_selected() -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    ["--ignored", "--exact", "probe_child_fixture"]
+        .iter()
+        .all(|wanted| args.iter().any(|arg| arg == wanted))
+}
+
 fn run_probe_child(mode: &str) -> std::io::Result<Output> {
     Command::new(std::env::current_exe().expect("current test executable"))
         .args([
+            "--ignored",
             "--exact",
             "probe_child_fixture",
             "--test-threads=1",
@@ -612,27 +632,38 @@ fn inherited_probe_child_mode_cannot_truncate_ordinary_tests() {
     // An inherited fixture mode must not let the fixture exit the ordinary
     // suite early (exit 0 would report a truncated run as success). Runs one
     // ordinary test plus the fixture name, without selecting ignored tests.
+    // --include-ignored runs the fixture too: the argument guard keeps it inert.
+    let cases: [(&[&str], &str); 2] = [
+        (&[], "test result: ok. 1 passed; 0 failed; 1 ignored"),
+        (
+            &["--include-ignored"],
+            "test result: ok. 2 passed; 0 failed; 0 ignored",
+        ),
+    ];
     for mode in ["ok", "fail", "abort"] {
-        let output = Command::new(std::env::current_exe().expect("current test executable"))
-            .args([
-                "--exact",
-                "probe_output_capture_is_bounded",
-                "probe_child_fixture",
-                "--test-threads=1",
-            ])
-            .env(PROBE_CHILD_MODE, mode)
-            .output()
-            .expect("run test executable");
-        let out = text(&output);
-        assert!(
-            output.status.success(),
-            "mode={mode}: {}\n{out}",
-            output.status
-        );
-        assert!(
-            out.contains("test result: ok. 1 passed; 0 failed; 1 ignored"),
-            "mode={mode}: ordinary run was truncated or the fixture ran\n{out}"
-        );
+        for (extra, expected) in cases {
+            let output = Command::new(std::env::current_exe().expect("current test executable"))
+                .args(extra.iter().copied())
+                .args([
+                    "--exact",
+                    "probe_output_capture_is_bounded",
+                    "probe_child_fixture",
+                    "--test-threads=1",
+                ])
+                .env(PROBE_CHILD_MODE, mode)
+                .output()
+                .expect("run test executable");
+            let out = text(&output);
+            assert!(
+                output.status.success(),
+                "mode={mode} {extra:?}: {}\n{out}",
+                output.status
+            );
+            assert!(
+                out.contains(expected),
+                "mode={mode} {extra:?}: ordinary run was truncated or the fixture acted\n{out}"
+            );
+        }
     }
 }
 
