@@ -608,6 +608,35 @@ fn run_probe_child(mode: &str) -> std::io::Result<Output> {
 }
 
 #[test]
+fn inherited_probe_child_mode_cannot_truncate_ordinary_tests() {
+    // An inherited fixture mode must not let the fixture exit the ordinary
+    // suite early (exit 0 would report a truncated run as success). Runs one
+    // ordinary test plus the fixture name, without selecting ignored tests.
+    for mode in ["ok", "fail", "abort"] {
+        let output = Command::new(std::env::current_exe().expect("current test executable"))
+            .args([
+                "--exact",
+                "probe_output_capture_is_bounded",
+                "probe_child_fixture",
+                "--test-threads=1",
+            ])
+            .env(PROBE_CHILD_MODE, mode)
+            .output()
+            .expect("run test executable");
+        let out = text(&output);
+        assert!(
+            output.status.success(),
+            "mode={mode}: {}\n{out}",
+            output.status
+        );
+        assert!(
+            out.contains("test result: ok. 1 passed; 0 failed; 1 ignored"),
+            "mode={mode}: ordinary run was truncated or the fixture ran\n{out}"
+        );
+    }
+}
+
+#[test]
 fn probe_classifies_successful_start_as_available() {
     let outcome = classify_probe(run_probe_child("ok"));
     assert!(matches!(outcome, ProbeOutcome::Available), "{outcome:?}");
