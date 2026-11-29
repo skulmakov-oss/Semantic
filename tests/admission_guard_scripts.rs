@@ -21,20 +21,89 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn pwsh_available() -> bool {
-    let available = Command::new("pwsh")
-        .args(["-NoLogo", "-NoProfile", "-Command", "exit 0"])
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false);
-    if !available {
-        assert!(
-            std::env::var_os("CI").is_none(),
-            "pwsh is required for admission guard script regressions under CI"
-        );
-        eprintln!("skipping admission guard script regression: pwsh not found");
+/// Result of starting the pwsh availability probe.
+#[derive(Debug)]
+enum ProbeOutcome {
+    /// The process started and exited successfully.
+    Available,
+    /// The program does not exist (`io::ErrorKind::NotFound`).
+    NotFound(String),
+    /// The process started but exited unsuccessfully or was terminated (crash,
+    /// signal, startup exception). Status and bounded output are preserved.
+    StartedFailed {
+        status: String,
+        stdout: String,
+        stderr: String,
+    },
+    /// The program exists but could not be started for another reason.
+    SpawnFailed(String),
+}
+
+#[derive(Debug, PartialEq)]
+enum ProbeDecision {
+    Run,
+    Skip,
+    Fail(String),
+}
+
+const PROBE_OUTPUT_LIMIT: usize = 8 * 1024;
+
+/// Lossy UTF-8 of at most `PROBE_OUTPUT_LIMIT` leading bytes, marking any cut.
+fn bounded_lossy(bytes: &[u8]) -> String {
+    if bytes.len() <= PROBE_OUTPUT_LIMIT {
+        return String::from_utf8_lossy(bytes).into_owned();
     }
-    available
+    format!(
+        "{}\n[... {} bytes truncated]",
+        String::from_utf8_lossy(&bytes[..PROBE_OUTPUT_LIMIT]),
+        bytes.len() - PROBE_OUTPUT_LIMIT
+    )
+}
+
+fn classify_probe(result: std::io::Result<Output>) -> ProbeOutcome {
+    match result {
+        Ok(output) if output.status.success() => ProbeOutcome::Available,
+        Ok(output) => ProbeOutcome::StartedFailed {
+            status: output.status.to_string(),
+            stdout: bounded_lossy(&output.stdout),
+            stderr: bounded_lossy(&output.stderr),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ProbeOutcome::NotFound(err.to_string())
+        }
+        Err(err) => ProbeOutcome::SpawnFailed(format!("{err} (kind: {:?})", err.kind())),
+    }
+}
+
+/// Only a genuinely absent runtime may be skipped, and only outside CI.
+fn probe_decision(outcome: &ProbeOutcome, ci: bool) -> ProbeDecision {
+    match outcome {
+        ProbeOutcome::Available => ProbeDecision::Run,
+        ProbeOutcome::NotFound(_) if !ci => ProbeDecision::Skip,
+        ProbeOutcome::NotFound(err) => ProbeDecision::Fail(format!(
+            "pwsh is required for admission guard script regressions under CI (not found: {err})"
+        )),
+        ProbeOutcome::StartedFailed { status, stdout, stderr } => ProbeDecision::Fail(format!(
+            "pwsh started but the availability probe failed: {status}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        )),
+        ProbeOutcome::SpawnFailed(err) => ProbeDecision::Fail(format!("pwsh could not be started: {err}")),
+    }
+}
+
+fn pwsh_available() -> bool {
+    let outcome = classify_probe(
+        Command::new("pwsh")
+            .args(["-NoLogo", "-NoProfile", "-Command", "exit 0"])
+            .output(),
+    );
+    match probe_decision(&outcome, std::env::var_os("CI").is_some()) {
+        ProbeDecision::Run => true,
+        ProbeDecision::Skip => {
+            eprintln!("skipping admission guard script regression: pwsh not found");
+            false
+        }
+        ProbeDecision::Fail(message) => panic!("{message}"),
+    }
 }
 
 struct TempDir(PathBuf);
@@ -249,7 +318,11 @@ fn local_ci_step_fails_when_its_native_command_fails() {
         &[("FAKE_SMC", &fake), ("FAKE_SMC_LOG", &log)],
     );
     assert!(!output.status.success(), "{}", text(&output));
-    assert!(text(&output).contains("local_ci step failed: child"));
+    assert!(
+        text(&output).contains("local_ci step failed: child"),
+        "{}",
+        text(&output)
+    );
     assert!(!text(&output).contains("STEP PASSED"));
 }
 
@@ -356,7 +429,11 @@ fn merge_preflight_rejects_an_unresolvable_base_ref() {
         &[],
     );
     assert!(!output.status.success(), "{}", text(&output));
-    assert!(text(&output).contains("does not resolve to a commit"));
+    assert!(
+        text(&output).contains("does not resolve to a commit"),
+        "{}",
+        text(&output)
+    );
     assert!(!text(&output).contains("RESOLVED"));
 }
 
@@ -487,7 +564,6 @@ fn release_asset_output_fails_before_deleting_when_assets_directory_is_missing()
     assert!(tag_dir.join("logs").join("keep.txt").exists());
 }
 
-
 // ---------------------------------------------------------------------------
 // pwsh availability probe classification (post-merge ARM64 incident diagnosis).
 //
@@ -521,7 +597,12 @@ fn probe_child_fixture() {
 
 fn run_probe_child(mode: &str) -> std::io::Result<Output> {
     Command::new(std::env::current_exe().expect("current test executable"))
-        .args(["--exact", "probe_child_fixture", "--test-threads=1", "--nocapture"])
+        .args([
+            "--exact",
+            "probe_child_fixture",
+            "--test-threads=1",
+            "--nocapture",
+        ])
         .env(PROBE_CHILD_MODE, mode)
         .output()
 }
@@ -564,7 +645,10 @@ fn probe_started_failure_is_never_skipped_locally_or_under_ci() {
     for ci in [false, true] {
         match probe_decision(&outcome, ci) {
             ProbeDecision::Fail(message) => {
-                assert!(message.contains("started but the availability probe failed"), "{message}");
+                assert!(
+                    message.contains("started but the availability probe failed"),
+                    "{message}"
+                );
                 assert!(message.contains(PROBE_CHILD_MARKER), "{message}");
             }
             other => panic!("ci={ci}: expected Fail, got {other:?}"),
@@ -574,7 +658,11 @@ fn probe_started_failure_is_never_skipped_locally_or_under_ci() {
 
 #[test]
 fn probe_classifies_absent_program_as_not_found() {
-    let missing = format!("semantic-admission-probe-absent-{}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::SeqCst));
+    let missing = format!(
+        "semantic-admission-probe-absent-{}-{}",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::SeqCst)
+    );
     let outcome = classify_probe(Command::new(missing).output());
     assert!(matches!(outcome, ProbeOutcome::NotFound(_)), "{outcome:?}");
 }
@@ -600,9 +688,15 @@ fn probe_classifies_other_spawn_failure_and_fails_closed() {
     let not_a_program = temp.path().join("not_a_program.txt");
     fs::write(&not_a_program, "this is not an executable\n").unwrap();
     let outcome = classify_probe(Command::new(&not_a_program).output());
-    assert!(matches!(outcome, ProbeOutcome::SpawnFailed(_)), "{outcome:?}");
+    assert!(
+        matches!(outcome, ProbeOutcome::SpawnFailed(_)),
+        "{outcome:?}"
+    );
     for ci in [false, true] {
-        assert!(matches!(probe_decision(&outcome, ci), ProbeDecision::Fail(_)));
+        assert!(matches!(
+            probe_decision(&outcome, ci),
+            ProbeDecision::Fail(_)
+        ));
     }
 }
 
