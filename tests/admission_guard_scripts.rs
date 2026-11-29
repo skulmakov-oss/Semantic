@@ -486,3 +486,130 @@ fn release_asset_output_fails_before_deleting_when_assets_directory_is_missing()
     assert!(!output.status.success(), "{}", text(&output));
     assert!(tag_dir.join("logs").join("keep.txt").exists());
 }
+
+
+// ---------------------------------------------------------------------------
+// pwsh availability probe classification (post-merge ARM64 incident diagnosis).
+//
+// The probe must distinguish a runtime that is genuinely absent (skip locally,
+// fail under CI) from one that starts and fails or crashes (always a failure,
+// with its exit status and output preserved). These tests drive the
+// classification with real child processes: this test binary re-executed in a
+// fixture mode, a program name that cannot exist, and a non-executable file.
+// No global PATH/environment mutation; the child environment is set per command.
+
+const PROBE_CHILD_MODE: &str = "SEMANTIC_ADMISSION_PROBE_CHILD_MODE";
+const PROBE_CHILD_MARKER: &str = "probe-child-stderr-marker";
+
+/// Fixture entry point. Without the mode variable this is a no-op test; with it,
+/// the re-executed test binary behaves as a probe child and exits on its own.
+#[test]
+fn probe_child_fixture() {
+    match std::env::var(PROBE_CHILD_MODE).as_deref() {
+        Ok("ok") => std::process::exit(0),
+        Ok("fail") => {
+            eprintln!("{PROBE_CHILD_MARKER}");
+            std::process::exit(3);
+        }
+        Ok("abort") => {
+            eprintln!("{PROBE_CHILD_MARKER}");
+            std::process::abort();
+        }
+        _ => {}
+    }
+}
+
+fn run_probe_child(mode: &str) -> std::io::Result<Output> {
+    Command::new(std::env::current_exe().expect("current test executable"))
+        .args(["--exact", "probe_child_fixture", "--test-threads=1", "--nocapture"])
+        .env(PROBE_CHILD_MODE, mode)
+        .output()
+}
+
+#[test]
+fn probe_classifies_successful_start_as_available() {
+    let outcome = classify_probe(run_probe_child("ok"));
+    assert!(matches!(outcome, ProbeOutcome::Available), "{outcome:?}");
+    assert_eq!(probe_decision(&outcome, true), ProbeDecision::Run);
+    assert_eq!(probe_decision(&outcome, false), ProbeDecision::Run);
+}
+
+#[test]
+fn probe_classifies_started_nonzero_exit_with_status_and_stderr() {
+    let outcome = classify_probe(run_probe_child("fail"));
+    match &outcome {
+        ProbeOutcome::StartedFailed { status, stderr, .. } => {
+            assert!(status.contains('3'), "status: {status}");
+            assert!(stderr.contains(PROBE_CHILD_MARKER), "stderr: {stderr}");
+        }
+        other => panic!("expected StartedFailed, got {other:?}"),
+    }
+}
+
+#[test]
+fn probe_classifies_crash_without_clean_exit_as_started_failure() {
+    // abort(): a signal on Unix (no numeric exit code), an abnormal exit code on Windows.
+    let outcome = classify_probe(run_probe_child("abort"));
+    match &outcome {
+        ProbeOutcome::StartedFailed { stderr, .. } => {
+            assert!(stderr.contains(PROBE_CHILD_MARKER), "stderr: {stderr}")
+        }
+        other => panic!("expected StartedFailed, got {other:?}"),
+    }
+}
+
+#[test]
+fn probe_started_failure_is_never_skipped_locally_or_under_ci() {
+    let outcome = classify_probe(run_probe_child("fail"));
+    for ci in [false, true] {
+        match probe_decision(&outcome, ci) {
+            ProbeDecision::Fail(message) => {
+                assert!(message.contains("started but the availability probe failed"), "{message}");
+                assert!(message.contains(PROBE_CHILD_MARKER), "{message}");
+            }
+            other => panic!("ci={ci}: expected Fail, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn probe_classifies_absent_program_as_not_found() {
+    let missing = format!("semantic-admission-probe-absent-{}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::SeqCst));
+    let outcome = classify_probe(Command::new(missing).output());
+    assert!(matches!(outcome, ProbeOutcome::NotFound(_)), "{outcome:?}");
+}
+
+#[test]
+fn probe_not_found_skips_locally_and_fails_under_ci() {
+    let outcome = ProbeOutcome::NotFound("program not found".to_string());
+    assert_eq!(probe_decision(&outcome, false), ProbeDecision::Skip);
+    match probe_decision(&outcome, true) {
+        ProbeDecision::Fail(message) => assert!(
+            message.contains("pwsh is required for admission guard script regressions under CI"),
+            "{message}"
+        ),
+        other => panic!("expected Fail under CI, got {other:?}"),
+    }
+}
+
+#[test]
+fn probe_classifies_other_spawn_failure_and_fails_closed() {
+    // A regular, non-executable file: PermissionDenied on Unix, an invalid-image
+    // error on Windows. Either way it exists, so it must not read as NotFound.
+    let temp = TempDir::new("probe_noexec");
+    let not_a_program = temp.path().join("not_a_program.txt");
+    fs::write(&not_a_program, "this is not an executable\n").unwrap();
+    let outcome = classify_probe(Command::new(&not_a_program).output());
+    assert!(matches!(outcome, ProbeOutcome::SpawnFailed(_)), "{outcome:?}");
+    for ci in [false, true] {
+        assert!(matches!(probe_decision(&outcome, ci), ProbeDecision::Fail(_)));
+    }
+}
+
+#[test]
+fn probe_output_capture_is_bounded() {
+    let long = "x".repeat(64 * 1024);
+    let captured = bounded_lossy(long.as_bytes());
+    assert!(captured.len() < 9 * 1024, "{}", captured.len());
+    assert!(captured.contains("bytes truncated"));
+}
