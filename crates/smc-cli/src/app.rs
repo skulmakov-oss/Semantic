@@ -40,7 +40,7 @@ use sm_sema::{
     check_file_with_provider_and_profile, check_rustlike_program, check_source_with_profile,
     DiagLevel, ModuleProvider, SemanticDiagnostic, SemanticError,
 };
-use sm_verify::{verify_semcode, verify_semcode_token_with_quotas};
+use sm_verify::{verify_semcode, verify_semcode_token_with_quotas, VerificationCode};
 use sm_vm::{
     disasm_semcode, run_semcode_collecting_hello_observations_with_config,
     run_verified_entry_semcode_with_application_host_and_capabilities_and_config,
@@ -722,6 +722,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let bytes =
         compile_program_to_semcode_with_options_debug(&src, actual_profile, opt, debug_symbols)
             .map_err(|e| e.to_string())?;
+    reject_register_budget_overflow(&bytes)?;
     let t_compile = Instant::now();
     let provenance =
         crate::artifact_identity::generate_companion_provenance(&bytes, &root, None, None)
@@ -782,6 +783,40 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// #2120: `smc compile` must not report success for an artifact that every
+/// CLI consumer rejects. `smc verify`, `smc run-smc` and `smc run` all admit at
+/// `ExecutionContext::VerifiedLocal`, whose per-function register budget is
+/// `RuntimeQuotas::verified_local().max_registers`; the authoritative check is
+/// the verifier's own `InvalidRegisterReference` budget rejection, so it is
+/// reused here instead of re-deriving the limit. Any such rejection fails the
+/// compile before the artifact and its provenance are written. Other verifier
+/// outcomes are unchanged by this check.
+fn reject_register_budget_overflow(bytes: &[u8]) -> Result<(), String> {
+    let Err(report) = verify_semcode(bytes) else {
+        return Ok(());
+    };
+    let overflows: Vec<String> = report
+        .diagnostics
+        .iter()
+        .filter(|diag| diag.code == VerificationCode::InvalidRegisterReference)
+        .map(|diag| {
+            format!(
+                "function '{}': {}",
+                diag.function.as_deref().unwrap_or("<unknown>"),
+                diag.message
+            )
+        })
+        .collect();
+    if overflows.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "compiled artifact exceeds the verified-local register budget of {} registers per function that `smc verify` and `smc run-smc` enforce; no artifact was written\n  {}\nhelp: reduce how many values one function keeps live at once, for example by splitting a very large aggregate or moving work into helper functions",
+        sm_runtime_core::RuntimeQuotas::verified_local().max_registers,
+        overflows.join("\n  ")
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

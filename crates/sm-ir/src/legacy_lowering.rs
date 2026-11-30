@@ -836,6 +836,7 @@ pub fn lower_expr_to_ir(
         parent_fn_name: "__expr".to_string(),
         next_closure_id: 0,
         lifted_funcs: Vec::new(),
+        reclaim_literal_aggregate_registers: false,
     };
     let empty_records = RecordTable::new();
     let empty_adts = AdtTable::new();
@@ -960,6 +961,18 @@ fn canonicalize_record_field_types(
     Ok(canonical)
 }
 
+/// #2120: the per-function register budget every CLI consumer admits SemCode
+/// at (`sm_runtime_core::RuntimeQuotas::verified_local().max_registers`, which
+/// `smc verify`, `smc run` and `smc run-smc` all use). sm-ir does not depend on
+/// sm-runtime-core; the root `issue_2120_aggregate_register_budget` tests pin
+/// the two together at the exact last-legal / first-illegal boundary.
+const VERIFIED_LOCAL_REGISTER_BUDGET: u16 = 4096;
+
+/// #2120: lowers a function exactly as before; only if that lowering allocated
+/// more registers than `VERIFIED_LOCAL_REGISTER_BUDGET` (so the emitted
+/// artifact could not verify) is the function lowered once more with
+/// literal-only aggregate operand registers reclaimed. Every function whose
+/// first lowering fits the budget is returned byte-for-byte unchanged.
 fn lower_function_to_ir_with_tables(
     func: &Function,
     arena: &AstArena,
@@ -968,6 +981,41 @@ fn lower_function_to_ir_with_tables(
     adt_table: &AdtTable,
     impl_list: &[sm_front::ImplDecl],
 ) -> Result<LoweredFunctionBundle, CompilePipelineError> {
+    let (bundle, allocated) = lower_function_to_ir_with_tables_mode(
+        func,
+        arena,
+        fn_table,
+        record_table,
+        adt_table,
+        impl_list,
+        false,
+    )?;
+    if allocated <= VERIFIED_LOCAL_REGISTER_BUDGET {
+        return Ok(bundle);
+    }
+    lower_function_to_ir_with_tables_mode(
+        func,
+        arena,
+        fn_table,
+        record_table,
+        adt_table,
+        impl_list,
+        true,
+    )
+    .map(|(bundle, _)| bundle)
+}
+
+/// Returns the lowered bundle and the number of registers the primary
+/// function's allocator handed out (its `next_reg` high-water mark).
+fn lower_function_to_ir_with_tables_mode(
+    func: &Function,
+    arena: &AstArena,
+    fn_table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    impl_list: &[sm_front::ImplDecl],
+    reclaim_literal_aggregate_registers: bool,
+) -> Result<(LoweredFunctionBundle, u16), CompilePipelineError> {
     ensure_function_is_ir_concrete(func, arena)?;
     let parent_fn_name = resolve_symbol_name(arena, func.name)?.to_string();
     let ensures_result_symbol = find_contract_result_symbol(&func.ensures, arena)?;
@@ -980,6 +1028,7 @@ fn lower_function_to_ir_with_tables(
         invariants_result_symbol,
         impl_list,
     );
+    ctx.closure_state.reclaim_literal_aggregate_registers = reclaim_literal_aggregate_registers;
     let canonical_params = func
         .params
         .iter()
@@ -1135,15 +1184,19 @@ fn lower_function_to_ir_with_tables(
         });
     }
 
-    Ok(LoweredFunctionBundle {
-        primary: IrFunction {
-            name: parent_fn_name,
-            instrs: ctx.instrs,
-            ownership_events: ctx.ownership_events,
-            params: signature_params,
+    let allocated = ctx.next_reg;
+    Ok((
+        LoweredFunctionBundle {
+            primary: IrFunction {
+                name: parent_fn_name,
+                instrs: ctx.instrs,
+                ownership_events: ctx.ownership_events,
+                params: signature_params,
+            },
+            lifted,
         },
-        lifted,
-    })
+        allocated,
+    ))
 }
 
 fn impl_method_function_name(
@@ -3311,6 +3364,33 @@ fn is_numeric_literal_like_expr(expr_id: ExprId, arena: &AstArena) -> bool {
     }
 }
 
+/// #2120: `true` iff `expr_id` is a literal-only aggregate operand - a quad,
+/// bool, text or numeric literal (optionally under unary `+`/`-`), or a
+/// record/sequence literal whose operands are all literal-only themselves.
+///
+/// Lowering such an operand emits only constant loads (plus the constant unary
+/// fold of a signed numeric literal) and nested `MakeRecord`/`MakeSequence`:
+/// no call, effect, control flow, local binding, closure or ownership event.
+/// Every register it allocates is therefore read only by instructions inside
+/// the operand itself and, for the operand's own result register, by the
+/// enclosing aggregate instruction. That is the precondition under which
+/// `lower_expr_with_expected` reclaims those registers once the enclosing
+/// aggregate has been formed (see the `RecordLiteral`/`SequenceLiteral` arms).
+fn is_literal_only_aggregate_operand(expr_id: ExprId, arena: &AstArena) -> bool {
+    match arena.expr(expr_id) {
+        Expr::QuadLiteral(_) | Expr::BoolLiteral(_) | Expr::TextLiteral(_) => true,
+        Expr::RecordLiteral(record_literal) => record_literal
+            .fields
+            .iter()
+            .all(|field| is_literal_only_aggregate_operand(field.value, arena)),
+        Expr::SequenceLiteral(sequence) => sequence
+            .items
+            .iter()
+            .all(|item| is_literal_only_aggregate_operand(*item, arena)),
+        _ => is_numeric_literal_like_expr(expr_id, arena),
+    }
+}
+
 fn erased_expected(expected: Option<&Type>) -> Option<Type> {
     expected.map(Type::erase_units)
 }
@@ -3857,6 +3937,23 @@ fn lower_expr_with_expected(
                             .to_string(),
                 });
             }
+            // #2120: only when re-lowering a function that exceeded
+            // `VERIFIED_LOCAL_REGISTER_BUDGET`: for a literal-only sequence the
+            // destination is reserved before the items and every register above
+            // it is reclaimed once `MakeSequence` has consumed the items (see
+            // `is_literal_only_aggregate_operand`). The emitted instructions and
+            // their order are unchanged; only register identities differ.
+            let reserved_dst = if closure_state.reclaim_literal_aggregate_registers
+                && sequence
+                    .items
+                    .iter()
+                    .all(|item| is_literal_only_aggregate_operand(*item, arena))
+            {
+                Some(alloc(next)?)
+            } else {
+                None
+            };
+            let reclaim_from = *next;
             let mut item_regs = Vec::with_capacity(sequence.items.len());
             let mut item_ty = expected_item_ty;
             for item in &sequence.items {
@@ -3897,11 +3994,17 @@ fn lower_expr_with_expected(
                 pos: 0,
                 message: "ordered sequence literal lowering requires at least one item or contextual Sequence(type)".to_string(),
             })?;
-            let dst = alloc(next)?;
+            let dst = match reserved_dst {
+                Some(dst) => dst,
+                None => alloc(next)?,
+            };
             out.push(IrInstr::MakeSequence {
                 dst,
                 items: item_regs,
             });
+            if reserved_dst.is_some() {
+                *next = reclaim_from;
+            }
             Ok((
                 dst,
                 Type::Sequence(SequenceType {
@@ -4044,6 +4147,19 @@ fn lower_expr_with_expected(
                         resolve_symbol_name(arena, record_literal.name)?
                     ),
                 })?;
+            // #2120: same reservation and reclamation as the literal-only
+            // `SequenceLiteral` arm above.
+            let reserved_dst = if closure_state.reclaim_literal_aggregate_registers
+                && record_literal
+                    .fields
+                    .iter()
+                    .all(|field| is_literal_only_aggregate_operand(field.value, arena))
+            {
+                Some(alloc(next)?)
+            } else {
+                None
+            };
+            let reclaim_from = *next;
             let mut lowered_fields = HashMap::new();
             for field in &record_literal.fields {
                 let expected_field_ty = record
@@ -4094,13 +4210,19 @@ fn lower_expr_with_expected(
                     })?;
                 ordered_regs.push(reg);
             }
-            let dst = alloc(next)?;
+            let dst = match reserved_dst {
+                Some(dst) => dst,
+                None => alloc(next)?,
+            };
             out.push(IrInstr::MakeRecord {
                 dst,
                 name: resolve_symbol_name(arena, record_literal.name)?.to_string(),
                 items: ordered_regs,
                 write_site: None,
             });
+            if reserved_dst.is_some() {
+                *next = reclaim_from;
+            }
             Ok((dst, Type::Record(record_literal.name)))
         }
         Expr::RecordField(field_expr) => {
@@ -12256,6 +12378,12 @@ struct ClosureLoweringState {
     parent_fn_name: String,
     next_closure_id: u32,
     lifted_funcs: Vec<PendingLiftedFunc>,
+    /// #2120: `true` only while `lower_function_to_ir_with_tables` re-lowers a
+    /// function whose first lowering allocated more registers than
+    /// `VERIFIED_LOCAL_REGISTER_BUDGET`. Lives here because this is the one
+    /// per-function mutable state threaded through every expression-lowering
+    /// call (and moved, never recreated, by the nested statement path).
+    reclaim_literal_aggregate_registers: bool,
 }
 
 #[derive(Debug, Default)]
@@ -12307,6 +12435,7 @@ impl LoweringCtx {
                 parent_fn_name,
                 next_closure_id: 0,
                 lifted_funcs: Vec::new(),
+                reclaim_literal_aggregate_registers: false,
             },
             ensures,
             ensures_result_symbol,
@@ -20064,6 +20193,217 @@ mod opt_tests {
         );
     }
 
+    fn issue_2120_literal_records(n: usize) -> String {
+        let items: Vec<String> = (0..n)
+            .map(|i| format!("R {{ a: {i}, b: {}, c: {}, d: {} }}", i + 1, i + 2, i + 3))
+            .collect();
+        format!(
+            "record R {{\n a: i32,\n b: i32,\n c: i32,\n d: i32,\n}}\n\
+             fn data() -> Sequence(R) {{\n let xs: Sequence(R) = [{}];\n return xs;\n}}\n\
+             fn main() {{\n return;\n}}\n",
+            items.join(", ")
+        )
+    }
+
+    fn issue_2120_data_instrs(src: &str) -> Vec<IrInstr> {
+        compile_program_to_ir(src)
+            .expect("literal aggregate lowers")
+            .into_iter()
+            .find(|f| f.name == "data")
+            .expect("data fn")
+            .instrs
+    }
+
+    /// #2120: a function whose first lowering fits the verified-local
+    /// register budget is lowered exactly as before - here the pre-#2120
+    /// numbering (four loads into r0-r3, `MakeRecord` r4, loads r5-r8,
+    /// `MakeRecord` r9, `MakeSequence` r10).
+    #[test]
+    fn issue_2120_within_budget_literal_aggregate_lowering_is_unchanged() {
+        let load = |dst: u16, val: i32| IrInstr::LoadI32 { dst, val };
+        let record = |dst: u16, items: Vec<u16>| IrInstr::MakeRecord {
+            dst,
+            name: "R".to_string(),
+            items,
+            write_site: None,
+        };
+        let expected = vec![
+            load(0, 0),
+            load(1, 1),
+            load(2, 2),
+            load(3, 3),
+            record(4, vec![0, 1, 2, 3]),
+            load(5, 1),
+            load(6, 2),
+            load(7, 3),
+            load(8, 4),
+            record(9, vec![5, 6, 7, 8]),
+            IrInstr::MakeSequence {
+                dst: 10,
+                items: vec![4, 9],
+            },
+            IrInstr::StoreVar {
+                name: "__sm_local_0_xs".to_string(),
+                src: 10,
+                activation_site: None,
+                write_site: None,
+            },
+            IrInstr::LoadVar {
+                dst: 11,
+                name: "__sm_local_0_xs".to_string(),
+            },
+            IrInstr::Ret { src: Some(11) },
+        ];
+        assert_eq!(
+            issue_2120_data_instrs(&issue_2120_literal_records(2)),
+            expected
+        );
+    }
+
+    /// #2120: the re-lowering threshold is exactly the verified-local budget.
+    /// 818 records allocate 4092 registers (r0..=r4091) and keep the original
+    /// lowering; 819 records would need r4096, so the function is re-lowered:
+    /// each aggregate's destination is reserved before its operands and the
+    /// operand registers are reused once it is formed. Instruction kinds,
+    /// values and order are identical in both lowerings.
+    #[test]
+    fn issue_2120_over_budget_literal_aggregate_is_relowered_with_reclaimed_registers() {
+        let within = issue_2120_data_instrs(&issue_2120_literal_records(818));
+        match within.iter().rev().nth(3) {
+            Some(IrInstr::MakeSequence { dst, items }) => {
+                assert_eq!(*dst, 4090);
+                assert!(items.iter().all(|item| item < dst));
+            }
+            other => panic!("expected MakeSequence, got {other:?}"),
+        }
+
+        let over = issue_2120_data_instrs(&issue_2120_literal_records(819));
+        let load = |dst: u16, val: i32| IrInstr::LoadI32 { dst, val };
+        assert_eq!(
+            over[..10].to_vec(),
+            vec![
+                load(2, 0),
+                load(3, 1),
+                load(4, 2),
+                load(5, 3),
+                IrInstr::MakeRecord {
+                    dst: 1,
+                    name: "R".to_string(),
+                    items: vec![2, 3, 4, 5],
+                    write_site: None,
+                },
+                load(3, 1),
+                load(4, 2),
+                load(5, 3),
+                load(6, 4),
+                IrInstr::MakeRecord {
+                    dst: 2,
+                    name: "R".to_string(),
+                    items: vec![3, 4, 5, 6],
+                    write_site: None,
+                },
+            ]
+        );
+        match over.iter().rev().nth(3) {
+            Some(IrInstr::MakeSequence { dst, items }) => {
+                assert_eq!(*dst, 0);
+                assert_eq!(items, &(1..=819).collect::<Vec<u16>>());
+            }
+            other => panic!("expected MakeSequence, got {other:?}"),
+        }
+        // Same instruction kinds and constants, register identities aside.
+        let shape = |instrs: &[IrInstr]| -> Vec<String> {
+            instrs
+                .iter()
+                .map(|instr| match instr {
+                    IrInstr::LoadI32 { val, .. } => format!("LoadI32 {val}"),
+                    IrInstr::MakeRecord { name, items, .. } => {
+                        format!("MakeRecord {name} {}", items.len())
+                    }
+                    IrInstr::MakeSequence { items, .. } => format!("MakeSequence {}", items.len()),
+                    other => format!("{:?}", core::mem::discriminant(other)),
+                })
+                .collect()
+        };
+        let mut reference = shape(&within);
+        let over_shape = shape(&over);
+        // The 819-record function is the 818-record one plus one more record.
+        reference.truncate(818 * 5);
+        assert_eq!(over_shape[..818 * 5].to_vec(), reference);
+    }
+
+    /// #2120: register identities used by a literal-only aggregate grow with
+    /// the number of simultaneously live items (each item stays live until
+    /// `MakeSequence`), not with the total number of constants loaded. 2000
+    /// four-field records needed 10,001 registers before #2120.
+    #[test]
+    fn issue_2120_literal_aggregate_registers_track_live_items_not_constants() {
+        let items: Vec<String> = (0..2000)
+            .map(|i| format!("R {{ a: {i}, b: 1, c: 2, d: 3 }}"))
+            .collect();
+        let src = format!(
+            "record R {{\n a: i32,\n b: i32,\n c: i32,\n d: i32,\n}}\n\
+             fn data() -> Sequence(R) {{\n let xs: Sequence(R) = [{}];\n return xs;\n}}\n\
+             fn main() {{\n return;\n}}\n",
+            items.join(", ")
+        );
+        let ir = compile_program_to_ir(&src).expect("large literal aggregate lowers");
+        let data = ir.iter().find(|f| f.name == "data").expect("data fn");
+        let mut max_reg = 0u16;
+        for instr in &data.instrs {
+            let regs: Vec<u16> = match instr {
+                IrInstr::LoadI32 { dst, .. } => vec![*dst],
+                IrInstr::MakeRecord { dst, items, .. } | IrInstr::MakeSequence { dst, items } => {
+                    let mut regs = items.clone();
+                    regs.push(*dst);
+                    regs
+                }
+                IrInstr::StoreVar { src, .. } => vec![*src],
+                IrInstr::LoadVar { dst, .. } => vec![*dst],
+                IrInstr::Ret { src } => src.iter().copied().collect(),
+                other => panic!("unexpected instruction in literal-only function: {other:?}"),
+            };
+            max_reg = max_reg.max(regs.into_iter().max().unwrap_or(0));
+        }
+        // r0 sequence destination, r1..=r2000 live item results, and the last
+        // item's four field loads in r2001..=r2004.
+        assert_eq!(max_reg, 2004);
+    }
+
+    /// #2120: an aggregate with any operand that is not a literal keeps the
+    /// pre-#2120 lowering - operands first, destination allocated last, and
+    /// no register reclaimed.
+    #[test]
+    fn issue_2120_non_literal_aggregate_lowering_is_unchanged() {
+        let src = r#"
+            record R {
+                a: i32,
+                b: i32,
+            }
+            fn data(x: i32) -> R {
+                let r: R = R { a: x, b: 1 };
+                return r;
+            }
+            fn main() {
+                return;
+            }
+        "#;
+        let ir = compile_program_to_ir(src).expect("non-literal record lowers");
+        let data = ir.iter().find(|f| f.name == "data").expect("data fn");
+        let (dst, items) = data
+            .instrs
+            .iter()
+            .find_map(|instr| match instr {
+                IrInstr::MakeRecord { dst, items, .. } => Some((*dst, items.clone())),
+                _ => None,
+            })
+            .expect("MakeRecord");
+        assert!(
+            items.iter().all(|item| *item < dst),
+            "destination must still follow its operands: dst={dst} items={items:?}"
+        );
+    }
+
     #[test]
     fn fnd_022_contract_result_in_sequence_index_lowers_successfully() {
         let src = r#"
@@ -20167,6 +20507,7 @@ mod pb05_ir_safety_tests {
                 parent_fn_name: parent.to_string(),
                 next_closure_id: 0,
                 lifted_funcs: Vec::new(),
+                reclaim_literal_aggregate_registers: false,
             };
             next_closure_function_name(&mut state)
         };
