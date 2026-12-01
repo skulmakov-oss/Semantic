@@ -3641,66 +3641,67 @@ where
                 let argc = read_u16_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
                 let callee = lookup_str(f, callee_sid)?.to_string();
                 let internal = functions.contains_key(&callee);
-                if !internal {
-                    if let Some(expected) = map_builtin_arity(f.capabilities, &callee) {
-                        if argc != expected {
-                            return Err(RuntimeError::TypeMismatchRuntime(format!(
-                                "builtin '{callee}' requires {expected} argument(s)"
-                            )));
-                        }
-                        // Validate key families and sizes on borrowed values
-                        // before cloning any application-controlled argument.
-                        let mut registers = [0; 3];
-                        for reg in &mut registers[..argc] {
-                            *reg = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
-                        }
-                        let result = eval_map_builtin(vm, frame_idx, &callee, &registers[..argc])?;
-                        if has_dst {
-                            set_reg(vm, frame_idx, dst, result)?;
-                        }
-                        vm.callstack[frame_idx].pc = cur - f.instr_start;
-                        continue;
+                let map_arity = (!internal)
+                    .then(|| map_builtin_arity(f.capabilities, &callee))
+                    .flatten();
+                if let Some(expected) = map_arity {
+                    if argc != expected {
+                        return Err(RuntimeError::TypeMismatchRuntime(format!(
+                            "builtin '{callee}' requires {expected} argument(s)"
+                        )));
                     }
-                }
-                let mut args = Vec::with_capacity(argc);
-                for _ in 0..argc {
-                    let r = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
-                    args.push(get_reg(vm, frame_idx, r)?);
-                }
-                if internal {
-                    // Argument validation happens inside `push_frame` itself
-                    // (#1773 / FA-09-005) - see `validate_call_arguments`'s
-                    // doc comment.
-                    vm.callstack[frame_idx].pc = cur - f.instr_start;
-                    push_frame_in(
-                        vm,
-                        functions,
-                        &callee,
-                        args,
-                        if has_dst { Some(dst) } else { None },
-                    )?;
-                    continue;
-                } else if let Some(result) =
-                    try_eval_builtin_call(host, observation, &callee, &args)?
-                {
+                    // Validate key families and sizes on borrowed values
+                    // before cloning any application-controlled argument.
+                    let mut registers = [0; 3];
+                    for reg in &mut registers[..argc] {
+                        *reg = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
+                    }
+                    let result = eval_map_builtin(vm, frame_idx, &callee, &registers[..argc])?;
                     if has_dst {
                         set_reg(vm, frame_idx, dst, result)?;
                     }
                     next_pc = cur - f.instr_start;
                 } else {
-                    // Truly unknown callee: neither an internal function nor
-                    // a builtin. Route through push_frame so the error
-                    // (RuntimeError::UnknownFunction) is unchanged from
-                    // pre-fix behavior.
-                    vm.callstack[frame_idx].pc = cur - f.instr_start;
-                    push_frame_in(
-                        vm,
-                        functions,
-                        &callee,
-                        args,
-                        if has_dst { Some(dst) } else { None },
-                    )?;
-                    continue;
+                    let mut args = Vec::with_capacity(argc);
+                    for _ in 0..argc {
+                        let r = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
+                        args.push(get_reg(vm, frame_idx, r)?);
+                    }
+                    if internal {
+                        // Argument validation happens inside `push_frame` itself
+                        // (#1773 / FA-09-005) - see `validate_call_arguments`'s
+                        // doc comment.
+                        vm.callstack[frame_idx].pc = cur - f.instr_start;
+                        push_frame_in(
+                            vm,
+                            functions,
+                            &callee,
+                            args,
+                            if has_dst { Some(dst) } else { None },
+                        )?;
+                        continue;
+                    } else if let Some(result) =
+                        try_eval_builtin_call(host, observation, &callee, &args)?
+                    {
+                        if has_dst {
+                            set_reg(vm, frame_idx, dst, result)?;
+                        }
+                        next_pc = cur - f.instr_start;
+                    } else {
+                        // Truly unknown callee: neither an internal function nor
+                        // a builtin. Route through push_frame so the error
+                        // (RuntimeError::UnknownFunction) is unchanged from
+                        // pre-fix behavior.
+                        vm.callstack[frame_idx].pc = cur - f.instr_start;
+                        push_frame_in(
+                            vm,
+                            functions,
+                            &callee,
+                            args,
+                            if has_dst { Some(dst) } else { None },
+                        )?;
+                        continue;
+                    }
                 }
             }
             Opcode::ClosureCall => {

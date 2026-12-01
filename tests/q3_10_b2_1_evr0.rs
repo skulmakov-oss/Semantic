@@ -69,7 +69,7 @@ fn missing_truncated_and_unsupported_revisions_are_rejected() {
     truncated.pop();
     invalid(&truncated);
     let mut unknown = valid();
-    unknown[0..8].copy_from_slice(b"SEMCOD27");
+    unknown[0..8].copy_from_slice(b"SEMCOD99");
     assert!(matches!(
         decode_semcode(&unknown),
         Err(DecodeError::UnsupportedVersion { .. })

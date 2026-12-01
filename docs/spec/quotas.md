@@ -168,7 +168,8 @@ omitted Calls and a Steps budget below 16384.
 
 Quota values bound counts, not cost:
 
-- `Steps` counts decoded opcodes. A single step may clone a composite value
+- `Steps` charges each decoded opcode. Versioned Map operations also charge
+  their bounded key work. A single dispatch may clone a composite value
   (`Sequence`, `Tuple`, `Record`, `Map`, `Text`) whose size is unbounded,
   because register and variable reads copy values. CPU time and allocation
   traffic are therefore not bounded by `max_steps`.
@@ -273,7 +274,7 @@ statically.
 
 Current enforced areas include:
 
-- opcode-dispatch count (`Steps`)
+- opcode dispatch and versioned Map operation work (`Steps`)
 - admitted non-root call count (`Calls`)
 - frame count
 - effective stack depth
@@ -299,6 +300,10 @@ current split is:
 `Steps`/`Calls` semantics (charge point, root-frame exemption, exhaustion
 timing, and `usize::MAX` overflow discipline) are frozen in
 `docs/roadmap/stable_foundation/ssf08_1759_steps_calls_contract_decision.md`.
+The later Map extensions charge additional deterministic work before copying
+or comparing keys. See [Map observation](compiler_map_observation_v0.md) and
+[nominal keys](compiler_structural_map_keys_v0.md) for admission, charges, and
+bounds. The limits and legacy dispatch costs are unchanged.
 `Steps` / `Calls` / `EffectCalls` execution counters use overflow-safe
 fail-closed charging (a shared `checked_add`-based primitive): ordinary
 usage reports the exact attempted value, and the single unrepresentable
