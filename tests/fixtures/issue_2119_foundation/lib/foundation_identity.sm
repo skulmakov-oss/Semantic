@@ -1,0 +1,47 @@
+Import "foundation_text.sm"
+
+record KeyV1 { scope: text, subject: text, predicate: text, epoch: i32 }
+
+fn fl_key_equal(a: KeyV1, b: KeyV1) -> bool = a == b;
+
+fn fl_key_less(a: KeyV1, b: KeyV1) -> bool {
+    if a.scope != b.scope { return fl_text_less(a.scope, b.scope); }
+    if a.subject != b.subject { return fl_text_less(a.subject, b.subject); }
+    if a.predicate != b.predicate { return fl_text_less(a.predicate, b.predicate); }
+    return a.epoch < b.epoch;
+}
+
+fn fl_key_find(keys: Sequence(KeyV1), key: KeyV1) -> Option(i32) {
+    for i in 0..len(keys) {
+        if fl_key_equal(keys[i], key) { return Option::Some(i); }
+    }
+    return Option::None;
+}
+
+fn fl_keys_unique(keys: Sequence(KeyV1)) -> bool {
+    for i in 0..len(keys) {
+        match fl_key_find(keys, keys[i]) {
+            Option::Some(first) => { if first != i { return false; } }
+            Option::None => { return false; }
+        }
+    }
+    return true;
+}
+
+fn fl_key_items(keys: Sequence(KeyV1)) -> Sequence(KeyV1) {
+    let mut ordered: Sequence(KeyV1) = [];
+    for key in keys {
+        let mut next: Sequence(KeyV1) = [];
+        let mut inserted = false;
+        for item in ordered {
+            if !inserted && fl_key_less(key, item) {
+                next = push(next, key);
+                inserted = true;
+            }
+            next = push(next, item);
+        }
+        if !inserted { next = push(next, key); }
+        ordered = next;
+    }
+    return ordered;
+}

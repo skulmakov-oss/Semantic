@@ -1,0 +1,7 @@
+# #2119 P2 candidate: persistent Sequence replacement and Map adapters
+
+Source-level library modules (no compiler, runtime, verifier or std change), consumed through the admitted executable bare local import, `Import "p2_seq_replace.sm"` / `Import "p2_map_adapters.sm"`. The harness envelope allows `.sm` sources only under `tests/`, so this directory is the library's actual supported placement on current `main`; binding it as a product library needs a separately authorized placement (see the candidate handoff).
+
+* `lib/p2_seq_replace.sm`: `p2_replace_{i32,u32,bool,text,quad}`, `p2_replace_i32_seq` (nested Sequence) and `p2_replace_planes` (nested record `P2Planes`). Returns `None` for a negative or past-the-end index; otherwise `Some` of a new Sequence with only that position changed. The input is never modified.
+* `lib/p2_map_adapters.sm`: `P2IntIntMap`, `P2IntTextMap`, `P2IntQuadMap`, `P2QuadIntMap` with `_empty/_put/_get_present/_keys/_size/_well_formed/_equal`. Inventory is canonical (i32 ascending, quad N<F<T<S), each stored key exactly once. `get_present` answers presence with `map_contains`, never from a fallback value. Equality is extensional; a malformed adapter equals nothing (fail closed). A stored key missing from the inventory cannot be detected without native Map enumeration. Text keys wait for the P3 byte comparator.
+* `programs/`: contract programs and model-based interpreters exercised by `tests/issue_2119_p2_sequence_replace_map_adapters.rs`.

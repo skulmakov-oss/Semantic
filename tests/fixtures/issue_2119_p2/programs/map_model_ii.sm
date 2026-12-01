@@ -1,0 +1,53 @@
+// #2119 P2.2 model-based interpreter: replays an operation tape against the
+// i32 -> i32 adapter. Tape triples [op, a, b]:
+// 0 put(a, b) | 1 get_present(a) | 2 snapshot | 3 get_present(snapshot a, key b)
+// 4 equal(current, snapshot a) | 5 keys and size of current | 6 equal(snapshot a, snapshot b)
+Import "p2_map_adapters.sm"
+Import "p2_tape.sm"
+
+fn show(v: Option(i32)) -> text {
+    match v {
+        Option::Some(x) => {
+            return to_text(x);
+        }
+        Option::None => {
+            return "-";
+        }
+    }
+    return "-";
+}
+
+fn main() {
+    let label: text = args_read(0u32);
+    let tape: Sequence(i32) = p2_tape();
+    let mut m: P2IntIntMap = p2_ii_empty();
+    let mut snaps: Sequence(P2IntIntMap) = [];
+    let mut out: text = label;
+    let mut i: i32 = 0;
+    while i < len(tape) {
+        let op: i32 = tape[i];
+        let a: i32 = tape[i + 1];
+        let b: i32 = tape[i + 2];
+        i = i + 3;
+        if op == 0 {
+            m = p2_ii_put(m, a, b);
+        } else if op == 1 {
+            out = out + " g" + show(p2_ii_get_present(m, a));
+        } else if op == 2 {
+            snaps = push(snaps, m);
+        } else if op == 3 {
+            out = out + " s" + show(p2_ii_get_present(snaps[a], b));
+        } else if op == 4 {
+            out = out + " e" + to_text(p2_ii_equal(m, snaps[a]));
+        } else if op == 5 {
+            out = out + " k" + to_text(p2_ii_size(m));
+            for key in p2_ii_keys(m) {
+                out = out + "," + to_text(key);
+            }
+        } else {
+            out = out + " q" + to_text(p2_ii_equal(snaps[a], snaps[b]));
+        }
+    }
+    stdout_write(out);
+    return;
+}

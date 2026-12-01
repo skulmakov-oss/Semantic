@@ -1,0 +1,6 @@
+Import "../lib/foundation_sets.sm"
+
+fn main() {
+    let s = fl_i32_empty();
+    let _ = fl_i32_insert(s, "wrong type");
+}

@@ -1,0 +1,193 @@
+// #2119 P2.1 contract program: checked persistent replacement.
+Import "p2_seq_replace.sm"
+
+fn render_i32(s: Sequence(i32)) -> text {
+    let mut out: text = "[";
+    for i in 0..len(s) {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + to_text(s[i]);
+    }
+    return out + "]";
+}
+
+fn opt_i32(v: Option(Sequence(i32))) -> text {
+    match v {
+        Option::Some(s) => {
+            return render_i32(s);
+        }
+        Option::None => {
+            return "none";
+        }
+    }
+    return "none";
+}
+
+fn opt_u32(v: Option(Sequence(u32))) -> text {
+    match v {
+        Option::Some(s) => {
+            let mut out: text = "[";
+            for i in 0..len(s) {
+                if i > 0 {
+                    out = out + ",";
+                }
+                out = out + to_text(s[i]);
+            }
+            return out + "]";
+        }
+        Option::None => {
+            return "none";
+        }
+    }
+    return "none";
+}
+
+fn opt_bool(v: Option(Sequence(bool))) -> text {
+    match v {
+        Option::Some(s) => {
+            let mut out: text = "[";
+            for i in 0..len(s) {
+                if i > 0 {
+                    out = out + ",";
+                }
+                out = out + to_text(s[i]);
+            }
+            return out + "]";
+        }
+        Option::None => {
+            return "none";
+        }
+    }
+    return "none";
+}
+
+fn opt_text(v: Option(Sequence(text))) -> text {
+    match v {
+        Option::Some(s) => {
+            let mut out: text = "[";
+            for i in 0..len(s) {
+                if i > 0 {
+                    out = out + ",";
+                }
+                out = out + "'" + s[i] + "'";
+            }
+            return out + "]";
+        }
+        Option::None => {
+            return "none";
+        }
+    }
+    return "none";
+}
+
+fn opt_quad(v: Option(Sequence(quad))) -> text {
+    match v {
+        Option::Some(s) => {
+            let mut out: text = "[";
+            for q in s {
+                out = out + to_text(q);
+            }
+            return out + "]";
+        }
+        Option::None => {
+            return "none";
+        }
+    }
+    return "none";
+}
+
+fn render_nested(s: Sequence(Sequence(i32))) -> text {
+    let mut out: text = "[";
+    for i in 0..len(s) {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + render_i32(s[i]);
+    }
+    return out + "]";
+}
+
+fn render_planes(s: Sequence(P2Planes)) -> text {
+    let mut out: text = "[";
+    for i in 0..len(s) {
+        if i > 0 {
+            out = out + ",";
+        }
+        let p: P2Planes = s[i];
+        out = out + "{" + render_i32(p.truth) + "|" + render_i32(p.falsity) + "}";
+    }
+    return out + "]";
+}
+
+fn main() {
+    let label: text = args_read(0u32);
+    let empty: Sequence(i32) = [];
+    let s: Sequence(i32) = [3, 4, 5];
+    let mut out: text = label;
+    out = out + " " + opt_i32(p2_replace_i32(empty, 0, 7));
+    out = out + " " + opt_i32(p2_replace_i32(s, -1, 7));
+    out = out + " " + opt_i32(p2_replace_i32(s, -2147483647 - 1, 7));
+    out = out + " " + opt_i32(p2_replace_i32(s, 3, 7));
+    out = out + " " + opt_i32(p2_replace_i32(s, 0, 7));
+    out = out + " " + opt_i32(p2_replace_i32(s, 2, 9));
+    out = out + " " + opt_i32(p2_replace_i32(s, 1, 4));
+    match p2_replace_i32(s, 1, 4) {
+        Option::Some(t) => {
+            out = out + " same=" + to_text(t == s);
+        }
+        Option::None => {
+            out = out + " same=none";
+        }
+    }
+    match p2_replace_i32(s, 0, 7) {
+        Option::Some(t) => {
+            out = out + " " + opt_i32(p2_replace_i32(t, 0, 8)) + " " + render_i32(t);
+        }
+        Option::None => {
+            out = out + " none";
+        }
+    }
+    out = out + " old=" + render_i32(s);
+    let u: Sequence(u32) = [1u32, 2u32];
+    out = out + " " + opt_u32(p2_replace_u32(u, 1, 9u32)) + " " + opt_u32(p2_replace_u32(u, 2, 9u32));
+    let b: Sequence(bool) = [true, false];
+    out = out + " " + opt_bool(p2_replace_bool(b, 0, false)) + " " + opt_bool(p2_replace_bool(b, -1, false));
+    let t: Sequence(text) = ["a", "", "c"];
+    out = out + " " + opt_text(p2_replace_text(t, 1, "z")) + " " + opt_text(p2_replace_text(t, 2, ""));
+    let q: Sequence(quad) = [N, F, T, S];
+    out = out + " " + opt_quad(p2_replace_quad(q, 3, N)) + " " + opt_quad(p2_replace_quad(q, 4, N)) + " " + opt_quad(Option::Some(q));
+    let inner_a: Sequence(i32) = [1];
+    let inner_b: Sequence(i32) = [2, 3];
+    let nested: Sequence(Sequence(i32)) = [inner_a, inner_b];
+    match p2_replace_i32_seq(nested, 1, empty) {
+        Option::Some(n) => {
+            out = out + " " + render_nested(n) + " " + render_nested(nested);
+        }
+        Option::None => {
+            out = out + " none";
+        }
+    }
+    let c0: P2Planes = P2Planes { truth: [1], falsity: empty };
+    let c1: P2Planes = P2Planes { truth: empty, falsity: [2] };
+    let cells: Sequence(P2Planes) = [c0, c1];
+    let changed: P2Planes = P2Planes { truth: [7], falsity: [8] };
+    match p2_replace_planes(cells, 0, changed) {
+        Option::Some(n) => {
+            out = out + " " + render_planes(n) + " " + render_planes(cells) + " kept=" + to_text(n[1] == cells[1]);
+        }
+        Option::None => {
+            out = out + " none";
+        }
+    }
+    match p2_replace_planes(cells, 2, changed) {
+        Option::Some(n) => {
+            out = out + " " + render_planes(n);
+        }
+        Option::None => {
+            out = out + " none";
+        }
+    }
+    stdout_write(out);
+    return;
+}

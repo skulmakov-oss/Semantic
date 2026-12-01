@@ -1,0 +1,103 @@
+// #2119 P2.2 contract program: Map adapters with explicit canonical inventory.
+Import "p2_map_adapters.sm"
+
+fn keys_i32(s: Sequence(i32)) -> text {
+    let mut out: text = "[";
+    for i in 0..len(s) {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + to_text(s[i]);
+    }
+    return out + "]";
+}
+
+fn keys_quad(s: Sequence(quad)) -> text {
+    let mut out: text = "[";
+    for q in s {
+        out = out + to_text(q);
+    }
+    return out + "]";
+}
+
+fn got_i32(v: Option(i32)) -> text {
+    match v {
+        Option::Some(x) => {
+            return "some(" + to_text(x) + ")";
+        }
+        Option::None => {
+            return "none";
+        }
+    }
+    return "none";
+}
+
+fn got_text(v: Option(text)) -> text {
+    match v {
+        Option::Some(x) => {
+            return "some('" + x + "')";
+        }
+        Option::None => {
+            return "none";
+        }
+    }
+    return "none";
+}
+
+fn got_quad(v: Option(quad)) -> text {
+    match v {
+        Option::Some(x) => {
+            return "some(" + to_text(x) + ")";
+        }
+        Option::None => {
+            return "none";
+        }
+    }
+    return "none";
+}
+
+fn main() {
+    let label: text = args_read(0u32);
+    let mut out: text = label;
+    let e: P2IntIntMap = p2_ii_empty();
+    out = out + " ii:" + to_text(p2_ii_size(e)) + keys_i32(p2_ii_keys(e)) + got_i32(p2_ii_get_present(e, 0));
+    let m1: P2IntIntMap = p2_ii_put(e, 9, 0);
+    out = out + " " + got_i32(p2_ii_get_present(m1, 9)) + " " + got_i32(p2_ii_get_present(m1, 3))
+        + " fallback=" + to_text(map_get(m1.values, 3, 0) == map_get(m1.values, 9, 0));
+    let m2: P2IntIntMap = p2_ii_put(m1, -2, 4);
+    let m3: P2IntIntMap = p2_ii_put(m2, 9, 7);
+    out = out + " " + keys_i32(p2_ii_keys(m3)) + got_i32(p2_ii_get_present(m3, 9)) + " old=" + keys_i32(p2_ii_keys(m1))
+        + got_i32(p2_ii_get_present(m1, 9)) + got_i32(p2_ii_get_present(m1, -2));
+    let r: P2IntIntMap = p2_ii_put(p2_ii_put(e, 9, 7), -2, 4);
+    out = out + " eq=" + to_text(p2_ii_equal(m3, r)) + to_text(p2_ii_equal(r, m3)) + to_text(p2_ii_equal(m2, m3))
+        + to_text(p2_ii_equal(m1, m2)) + to_text(p2_ii_equal(e, p2_ii_empty())) + to_text(p2_ii_equal(e, m1));
+    let same: P2IntIntMap = p2_ii_put(m3, 9, 7);
+    let again: P2IntIntMap = p2_ii_put(p2_ii_put(p2_ii_put(m3, -2, 1), -2, 2), -2, 4);
+    out = out + " same=" + to_text(p2_ii_equal(same, m3)) + to_text(p2_ii_size(same)) + " again=" + to_text(p2_ii_equal(again, m3))
+        + to_text(p2_ii_size(again)) + " wf=" + to_text(p2_ii_well_formed(m3));
+    let reordered: P2IntIntMap = P2IntIntMap { values: m3.values, inventory: [9, -2] };
+    let bad_dup: P2IntIntMap = P2IntIntMap { values: m3.values, inventory: [9, -2, 9] };
+    let bad_missing: P2IntIntMap = P2IntIntMap { values: e.values, inventory: [1] };
+    let hidden: P2IntIntMap = P2IntIntMap { values: m3.values, inventory: [-2] };
+    out = out + " order=" + to_text(p2_ii_well_formed(reordered)) + to_text(p2_ii_equal(reordered, m3)) + keys_i32(p2_ii_keys(reordered))
+        + " bad=" + to_text(p2_ii_well_formed(bad_dup)) + to_text(p2_ii_equal(bad_dup, bad_dup))
+        + to_text(p2_ii_well_formed(bad_missing)) + to_text(p2_ii_equal(bad_missing, e))
+        + " hidden=" + to_text(p2_ii_well_formed(hidden)) + to_text(p2_ii_equal(hidden, p2_ii_put(e, -2, 4)));
+    let te: P2IntTextMap = p2_it_empty();
+    let t1: P2IntTextMap = p2_it_put(te, 1, "");
+    let t2: P2IntTextMap = p2_it_put(p2_it_put(t1, 1, "x"), -5, "y");
+    out = out + " it:" + got_text(p2_it_get_present(t1, 1)) + got_text(p2_it_get_present(t1, 2)) + keys_i32(p2_it_keys(t2))
+        + got_text(p2_it_get_present(t2, 1)) + got_text(p2_it_get_present(t1, 1)) + to_text(p2_it_equal(t1, t2))
+        + to_text(p2_it_equal(t2, p2_it_put(p2_it_put(te, -5, "y"), 1, "x")));
+    let qe: P2IntQuadMap = p2_iq_empty();
+    let q1: P2IntQuadMap = p2_iq_put(p2_iq_put(qe, 5, N), 2, S);
+    out = out + " iq:" + got_quad(p2_iq_get_present(q1, 5)) + got_quad(p2_iq_get_present(q1, 6)) + got_quad(p2_iq_get_present(q1, 2))
+        + keys_i32(p2_iq_keys(q1)) + to_text(p2_iq_equal(q1, p2_iq_put(q1, 5, F)));
+    let ke: P2QuadIntMap = p2_qi_empty();
+    let k1: P2QuadIntMap = p2_qi_put(p2_qi_put(p2_qi_put(p2_qi_put(ke, S, 3), N, 0), T, 2), F, 1);
+    let k2: P2QuadIntMap = p2_qi_put(p2_qi_put(p2_qi_put(p2_qi_put(ke, F, 1), T, 2), N, 0), S, 3);
+    out = out + " qi:" + keys_quad(p2_qi_keys(k1)) + got_i32(p2_qi_get_present(k1, N)) + got_i32(p2_qi_get_present(p2_qi_put(ke, S, 3), T))
+        + to_text(p2_qi_equal(k1, k2)) + to_text(p2_qi_equal(k1, p2_qi_put(k1, T, 9))) + to_text(p2_qi_size(k2));
+    stdout_write(out);
+    return;
+}

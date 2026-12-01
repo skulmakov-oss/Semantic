@@ -1,0 +1,109 @@
+Import "foundation_text.sm"
+
+// Each Set is a concrete, sorted and distinct Sequence built through this API.
+fn fl_i32_empty() -> Sequence(i32) {
+    let out: Sequence(i32) = [];
+    return out;
+}
+
+fn fl_i32_contains(s: Sequence(i32), x: i32) -> bool = contains(s, x);
+fn fl_i32_equal(a: Sequence(i32), b: Sequence(i32)) -> bool = a == b;
+fn fl_i32_len(s: Sequence(i32)) -> i32 = len(s);
+fn fl_i32_items(s: Sequence(i32)) -> Sequence(i32) = s;
+
+fn fl_i32_insert(s: Sequence(i32), x: i32) -> Sequence(i32) {
+    if fl_i32_contains(s, x) { return s; }
+    let mut out = fl_i32_empty();
+    let mut inserted = false;
+    for item in s {
+        if !inserted && x < item {
+            out = push(out, x);
+            inserted = true;
+        }
+        out = push(out, item);
+    }
+    if !inserted { out = push(out, x); }
+    return out;
+}
+
+fn fl_i32_union(a: Sequence(i32), b: Sequence(i32)) -> Sequence(i32) {
+    if is_empty(a) { return b; }
+    if is_empty(b) { return a; }
+    let na = len(a);
+    let nb = len(b);
+    let mut i = 0;
+    let mut j = 0;
+    let mut out = fl_i32_empty();
+    while i < na && j < nb {
+        let x = a[i];
+        let y = b[j];
+        if x < y {
+            out = push(out, x);
+            i = i + 1;
+        } else if y < x {
+            out = push(out, y);
+            j = j + 1;
+        } else {
+            out = push(out, x);
+            i = i + 1;
+            j = j + 1;
+        }
+    }
+    for k in i..na { out = push(out, a[k]); }
+    for k in j..nb { out = push(out, b[k]); }
+    return out;
+}
+
+fn fl_text_empty() -> Sequence(text) {
+    let out: Sequence(text) = [];
+    return out;
+}
+
+fn fl_text_contains(s: Sequence(text), x: text) -> bool = contains(s, x);
+fn fl_text_equal(a: Sequence(text), b: Sequence(text)) -> bool = a == b;
+fn fl_text_len(s: Sequence(text)) -> i32 = len(s);
+fn fl_text_items(s: Sequence(text)) -> Sequence(text) = s;
+
+fn fl_text_insert(s: Sequence(text), x: text) -> Sequence(text) {
+    if fl_text_contains(s, x) { return s; }
+    let mut out = fl_text_empty();
+    let mut inserted = false;
+    for item in s {
+        if !inserted && fl_text_less(x, item) {
+            out = push(out, x);
+            inserted = true;
+        }
+        out = push(out, item);
+    }
+    if !inserted { out = push(out, x); }
+    return out;
+}
+
+fn fl_text_union(a: Sequence(text), b: Sequence(text)) -> Sequence(text) {
+    let mut out = a;
+    for item in b { out = fl_text_insert(out, item); }
+    return out;
+}
+
+fn fl_quad_empty() -> Sequence(quad) {
+    let out: Sequence(quad) = [];
+    return out;
+}
+
+fn fl_quad_contains(s: Sequence(quad), x: quad) -> bool = contains(s, x);
+fn fl_quad_equal(a: Sequence(quad), b: Sequence(quad)) -> bool = a == b;
+fn fl_quad_len(s: Sequence(quad)) -> i32 = len(s);
+fn fl_quad_items(s: Sequence(quad)) -> Sequence(quad) = s;
+
+fn fl_quad_union(a: Sequence(quad), b: Sequence(quad)) -> Sequence(quad) {
+    let mut out = fl_quad_empty();
+    for q in [N, F, T, S] {
+        if fl_quad_contains(a, q) || fl_quad_contains(b, q) { out = push(out, q); }
+    }
+    return out;
+}
+
+fn fl_quad_insert(s: Sequence(quad), x: quad) -> Sequence(quad) {
+    if fl_quad_contains(s, x) { return s; }
+    return fl_quad_union(s, [x]);
+}
