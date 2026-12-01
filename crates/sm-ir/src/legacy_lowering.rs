@@ -837,6 +837,7 @@ pub fn lower_expr_to_ir(
         next_closure_id: 0,
         lifted_funcs: Vec::new(),
         reclaim_literal_aggregate_registers: false,
+        reclaim_lifted: BTreeSet::new(),
     };
     let empty_records = RecordTable::new();
     let empty_adts = AdtTable::new();
@@ -981,7 +982,7 @@ fn lower_function_to_ir_with_tables(
     adt_table: &AdtTable,
     impl_list: &[sm_front::ImplDecl],
 ) -> Result<LoweredFunctionBundle, CompilePipelineError> {
-    let (bundle, allocated) = lower_function_to_ir_with_tables_mode(
+    let (bundle, allocated, lifted_over_budget) = lower_function_to_ir_with_tables_mode(
         func,
         arena,
         fn_table,
@@ -989,8 +990,9 @@ fn lower_function_to_ir_with_tables(
         adt_table,
         impl_list,
         false,
+        BTreeSet::new(),
     )?;
-    if allocated <= VERIFIED_LOCAL_REGISTER_BUDGET {
+    if allocated <= VERIFIED_LOCAL_REGISTER_BUDGET && lifted_over_budget.is_empty() {
         return Ok(bundle);
     }
     lower_function_to_ir_with_tables_mode(
@@ -1000,13 +1002,14 @@ fn lower_function_to_ir_with_tables(
         record_table,
         adt_table,
         impl_list,
-        true,
+        allocated > VERIFIED_LOCAL_REGISTER_BUDGET,
+        lifted_over_budget,
     )
-    .map(|(bundle, _)| bundle)
+    .map(|(bundle, _, _)| bundle)
 }
 
-/// Returns the lowered bundle and the number of registers the primary
-/// function's allocator handed out (its `next_reg` high-water mark).
+/// Returns the lowered bundle, the primary allocation count, and the lifted
+/// function names that exceeded their own allocation budgets.
 fn lower_function_to_ir_with_tables_mode(
     func: &Function,
     arena: &AstArena,
@@ -1015,7 +1018,8 @@ fn lower_function_to_ir_with_tables_mode(
     adt_table: &AdtTable,
     impl_list: &[sm_front::ImplDecl],
     reclaim_literal_aggregate_registers: bool,
-) -> Result<(LoweredFunctionBundle, u16), CompilePipelineError> {
+    reclaim_lifted: BTreeSet<String>,
+) -> Result<(LoweredFunctionBundle, u16, BTreeSet<String>), CompilePipelineError> {
     ensure_function_is_ir_concrete(func, arena)?;
     let parent_fn_name = resolve_symbol_name(arena, func.name)?.to_string();
     let ensures_result_symbol = find_contract_result_symbol(&func.ensures, arena)?;
@@ -1029,6 +1033,7 @@ fn lower_function_to_ir_with_tables_mode(
         impl_list,
     );
     ctx.closure_state.reclaim_literal_aggregate_registers = reclaim_literal_aggregate_registers;
+    ctx.closure_state.reclaim_lifted = reclaim_lifted;
     let canonical_params = func
         .params
         .iter()
@@ -1170,7 +1175,11 @@ fn lower_function_to_ir_with_tables_mode(
     }
 
     let mut lifted = Vec::with_capacity(ctx.closure_state.lifted_funcs.len());
+    let mut lifted_over_budget = BTreeSet::new();
     for pending in ctx.closure_state.lifted_funcs {
+        if pending.allocated > VERIFIED_LOCAL_REGISTER_BUDGET {
+            lifted_over_budget.insert(pending.name.clone());
+        }
         let params = pending
             .param_types
             .iter()
@@ -1196,6 +1205,7 @@ fn lower_function_to_ir_with_tables_mode(
             lifted,
         },
         allocated,
+        lifted_over_budget,
     ))
 }
 
@@ -2368,7 +2378,8 @@ fn emit_semcode_function(
         if f.params.len() > MAX_SIGNATURE_PARAMETERS_PER_FUNCTION {
             return Err(IrError {
                 message: format!(
-                    "too many callable-signature parameters: {} (max {})",
+                    "function '{}': too many callable-signature parameters: {} (max {})",
+                    f.name,
                     f.params.len(),
                     MAX_SIGNATURE_PARAMETERS_PER_FUNCTION
                 ),
@@ -3628,7 +3639,14 @@ fn lower_closure_literal_expr(
         &mut lifted_ownership_events,
         &lifted_lowered_locals,
     )?;
-    let (body_reg, body_ty) = lower_expr_with_expected(
+    // Each lifted body owns its allocator. Synthetic names are stable across
+    // both passes because reclaiming literal operands does not visit closures.
+    let reclaim_helper = closure_state.reclaim_lifted.contains(&helper_name);
+    let reclaim_parent = std::mem::replace(
+        &mut closure_state.reclaim_literal_aggregate_registers,
+        reclaim_helper,
+    );
+    let body = lower_expr_with_expected(
         closure.body,
         arena,
         &mut local_next,
@@ -3643,7 +3661,9 @@ fn lower_closure_literal_expr(
         closure_state,
         &mut lifted_ownership_events,
         &mut lifted_lowered_locals,
-    )?;
+    );
+    closure_state.reclaim_literal_aggregate_registers = reclaim_parent;
+    let (body_reg, body_ty) = body?;
     if body_ty != expected_closure.ret.as_ref().clone() {
         return Err(FrontendError {
             detail: None,
@@ -3659,6 +3679,7 @@ fn lower_closure_literal_expr(
     });
     closure_state.lifted_funcs.push(PendingLiftedFunc {
         name: helper_name.clone(),
+        allocated: local_next,
         instrs: lifted_instrs,
         ownership_events: lifted_ownership_events,
         param_types: lifted_signature_param_types,
@@ -12368,6 +12389,7 @@ impl LoweredLocalEnv {
 #[derive(Debug, Default)]
 struct PendingLiftedFunc {
     name: String,
+    allocated: u16,
     instrs: Vec<IrInstr>,
     ownership_events: Vec<OwnershipPathEvent>,
     param_types: Vec<Type>,
@@ -12384,6 +12406,7 @@ struct ClosureLoweringState {
     /// per-function mutable state threaded through every expression-lowering
     /// call (and moved, never recreated, by the nested statement path).
     reclaim_literal_aggregate_registers: bool,
+    reclaim_lifted: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -12436,6 +12459,7 @@ impl LoweringCtx {
                 next_closure_id: 0,
                 lifted_funcs: Vec::new(),
                 reclaim_literal_aggregate_registers: false,
+                reclaim_lifted: BTreeSet::new(),
             },
             ensures,
             ensures_result_symbol,
@@ -20508,6 +20532,7 @@ mod pb05_ir_safety_tests {
                 next_closure_id: 0,
                 lifted_funcs: Vec::new(),
                 reclaim_literal_aggregate_registers: false,
+                reclaim_lifted: BTreeSet::new(),
             };
             next_closure_function_name(&mut state)
         };

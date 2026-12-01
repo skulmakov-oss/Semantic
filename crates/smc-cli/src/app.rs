@@ -663,6 +663,28 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let out = out.ok_or_else(|| "missing -o <out.smc>".to_string())?;
+    let output = Path::new(out);
+    compile_and_publish(input, out, profile, opt, debug_symbols, metrics).map_err(|error| {
+        if output.is_file() {
+            format!(
+                "{error}\nno artifact was written by this build; existing output '{}' was retained",
+                output.display()
+            )
+        } else {
+            format!("{error}\nno artifact was written to '{}'", output.display())
+        }
+    })
+}
+
+fn compile_and_publish(
+    input: &str,
+    out: &str,
+    profile: CompileProfile,
+    opt: OptLevel,
+    debug_symbols: bool,
+    metrics: bool,
+) -> Result<(), String> {
+    let output = Path::new(out);
     let t0 = Instant::now();
     let input_path = Path::new(input);
     let root = if input_path.is_dir() {
@@ -670,67 +692,34 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     } else {
         input_path.to_path_buf()
     };
+    admit_package_entry_module(&root).map_err(|e| e.to_string())?;
+    let source_before = crate::artifact_identity::capture_source_identity(&root, None, None);
     let parser_profile = cli_profile();
-    // #1933: `effective_source`/`actual_profile` are what genuinely gets
-    // compiled below - for Auto, `LogosOwned(Ok)`/`RustLikeOwned(Ok)`
-    // resolve to the same explicit profile the frozen authority already
-    // selected (never re-derived), and executable bundling only ever
-    // runs for `RustLikeOwned(Ok)`. The three terminal outcomes are safe
-    // to pass through to sm-ir's own Auto path on the (guaranteed
-    // unbundled) raw source - the same accepted-cost re-derivation
-    // Decision F already established.
-    let (src, actual_profile) = match profile {
-        CompileProfile::Logos | CompileProfile::RustLike => {
-            let raw_source = read_raw_source(&root)?;
-            if profile == CompileProfile::RustLike {
-                let program = parse_program_with_profile(&raw_source, &parser_profile)
-                    .map_err(|e| e.to_string())?;
-                let effective = compose_executable_bundle(
-                    &root,
-                    &raw_source,
-                    &program,
-                    &parser_profile,
-                    &DiskSources,
-                )?;
-                (effective, CompileProfile::RustLike)
-            } else {
-                (raw_source, CompileProfile::Logos)
-            }
-        }
-        CompileProfile::Auto => {
-            let (raw_source, prepared) = prepare_source(&root)?;
-            match prepared {
-                PreparedSource::LogosOwned(Ok(_)) => (raw_source, CompileProfile::Logos),
-                PreparedSource::LogosOwned(Err(e)) => return Err(e.to_string()),
-                PreparedSource::RustLikeOwned(Ok(program)) => {
-                    let effective = compose_executable_bundle(
-                        &root,
-                        &raw_source,
-                        &program,
-                        &parser_profile,
-                        &DiskSources,
-                    )?;
-                    (effective, CompileProfile::RustLike)
-                }
-                PreparedSource::RustLikeOwned(Err(_))
-                | PreparedSource::Ambiguous { .. }
-                | PreparedSource::NoSurfaceClaim => (raw_source, CompileProfile::Auto),
-            }
-        }
-    };
+    let (src, actual_profile) = prepare_compile_source(&root, profile, &parser_profile)?;
     let t_read = Instant::now();
     let bytes =
         compile_program_to_semcode_with_options_debug(&src, actual_profile, opt, debug_symbols)
-            .map_err(|e| e.to_string())?;
-    reject_register_budget_overflow(&bytes)?;
+            .map_err(|e| format!("source entry '{}': {e}", root.display()))?;
+    reject_register_budget_overflow(&bytes, &root, &src)?;
     let t_compile = Instant::now();
-    let provenance =
+    let mut provenance =
         crate::artifact_identity::generate_companion_provenance(&bytes, &root, None, None)
             .map_err(|e| format!("failed to record artifact provenance: {}", e))?;
 
-    let out_path = Path::new(out);
+    if provenance.source != source_before? {
+        return Err("source changed during compilation; retry with stable inputs".to_string());
+    }
+    provenance.source.compile_input = Some(crate::artifact_identity::CompileInputIdentity {
+        profile: match profile {
+            CompileProfile::Auto => "auto",
+            CompileProfile::Logos => "logos",
+            CompileProfile::RustLike => "rust",
+        }
+        .to_string(),
+        effective_source_hash: sm_format::sha256::sha256_prefixed_hex(src.as_bytes()),
+    });
     crate::artifact_identity::save_artifact_and_companion_provenance_atomic(
-        out_path,
+        output,
         &bytes,
         &provenance,
     )
@@ -766,57 +755,193 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             ir_instr_count = ir.iter().map(|f| f.instrs.len()).sum();
         }
         println!(
-            "metrics: read={}ms compile={}ms write={}ms total={}ms tokens={} fns={} exprs={} stmts={} symbols={} ir_funcs={} ir_instrs={} exb_bytes={} hash={:016x}",
-            (t_read - t0).as_millis(),
-            (t_compile - t_read).as_millis(),
-            (t_write - t_compile).as_millis(),
-            (t_write - t0).as_millis(),
-            token_count,
-            fn_count,
-            expr_count,
-            stmt_count,
-            symbol_count,
-            ir_func_count,
-            ir_instr_count,
-            bytes.len(),
-            fnv1a64(&bytes)
-        );
+        "metrics: read={}ms compile={}ms write={}ms total={}ms tokens={} fns={} exprs={} stmts={} symbols={} ir_funcs={} ir_instrs={} exb_bytes={} hash={:016x}",
+        (t_read - t0).as_millis(),
+        (t_compile - t_read).as_millis(),
+        (t_write - t_compile).as_millis(),
+        (t_write - t0).as_millis(),
+        token_count,
+        fn_count,
+        expr_count,
+        stmt_count,
+        symbol_count,
+        ir_func_count,
+        ir_instr_count,
+        bytes.len(),
+        fnv1a64(&bytes)
+    );
     }
     Ok(())
 }
 
-/// #2120: `smc compile` must not report success for an artifact that every
-/// CLI consumer rejects. `smc verify`, `smc run-smc` and `smc run` all admit at
-/// `ExecutionContext::VerifiedLocal`, whose per-function register budget is
-/// `RuntimeQuotas::verified_local().max_registers`; the authoritative check is
-/// the verifier's own `InvalidRegisterReference` budget rejection, so it is
-/// reused here instead of re-deriving the limit. Any such rejection fails the
-/// compile before the artifact and its provenance are written. Other verifier
-/// outcomes are unchanged by this check.
-fn reject_register_budget_overflow(bytes: &[u8]) -> Result<(), String> {
-    let Err(report) = verify_semcode(bytes) else {
+fn prepare_compile_source(
+    root: &Path,
+    profile: CompileProfile,
+    parser_profile: &ParserProfile,
+) -> Result<(String, CompileProfile), String> {
+    // #1933: `effective_source`/`actual_profile` are what genuinely gets
+    // compiled below - for Auto, `LogosOwned(Ok)`/`RustLikeOwned(Ok)`
+    // resolve to the same explicit profile the frozen authority already
+    // selected (never re-derived), and executable bundling only ever
+    // runs for `RustLikeOwned(Ok)`. The three terminal outcomes are safe
+    // to pass through to sm-ir's own Auto path on the (guaranteed
+    // unbundled) raw source - the same accepted-cost re-derivation
+    // Decision F already established.
+    let source = match profile {
+        CompileProfile::Logos | CompileProfile::RustLike => {
+            let raw_source = read_raw_source(root)?;
+            if profile == CompileProfile::RustLike {
+                let program = parse_program_with_profile(&raw_source, parser_profile)
+                    .map_err(|e| e.to_string())?;
+                let effective = compose_executable_bundle(
+                    root,
+                    &raw_source,
+                    &program,
+                    parser_profile,
+                    &DiskSources,
+                )?;
+                (effective, CompileProfile::RustLike)
+            } else {
+                (raw_source, CompileProfile::Logos)
+            }
+        }
+        CompileProfile::Auto => {
+            let (raw_source, prepared) = prepare_source(root)?;
+            match prepared {
+                PreparedSource::LogosOwned(Ok(_)) => (raw_source, CompileProfile::Logos),
+                PreparedSource::LogosOwned(Err(e)) => return Err(e.to_string()),
+                PreparedSource::RustLikeOwned(Ok(program)) => {
+                    let effective = compose_executable_bundle(
+                        root,
+                        &raw_source,
+                        &program,
+                        parser_profile,
+                        &DiskSources,
+                    )?;
+                    (effective, CompileProfile::RustLike)
+                }
+                PreparedSource::RustLikeOwned(Err(_))
+                | PreparedSource::Ambiguous { .. }
+                | PreparedSource::NoSurfaceClaim => (raw_source, CompileProfile::Auto),
+            }
+        }
+    };
+    Ok(source)
+}
+
+/// Observe the verifier's bounded register checks without requiring unrelated
+/// post-budget verifier checks to pass at compile time.
+fn reject_register_budget_overflow(bytes: &[u8], root: &Path, source: &str) -> Result<(), String> {
+    let Err(report) = sm_verify::verify_semcode_token(bytes) else {
         return Ok(());
     };
-    let overflows: Vec<String> = report
-        .diagnostics
-        .iter()
-        .filter(|diag| diag.code == VerificationCode::InvalidRegisterReference)
-        .map(|diag| {
-            format!(
-                "function '{}': {}",
-                diag.function.as_deref().unwrap_or("<unknown>"),
-                diag.message
-            )
-        })
-        .collect();
-    if overflows.is_empty() {
-        return Ok(());
+    interpret_register_budget_report(&report, bytes, root, source)
+}
+
+fn interpret_register_budget_report(
+    report: &sm_verify::RejectReport,
+    bytes: &[u8],
+    root: &Path,
+    source: &str,
+) -> Result<(), String> {
+    let budget = sm_runtime_core::RuntimeQuotas::verified_local().max_registers;
+    let mut overflows = Vec::new();
+    let mut incomplete = Vec::new();
+    let declared_functions = std::cell::OnceCell::new();
+    for diag in &report.diagnostics {
+        match diag.code {
+            VerificationCode::InvalidRegisterReference => {
+                let name = diag.function.as_deref().unwrap_or("<unknown>");
+                let parent = lifted_parent_name(name)
+                    .filter(|_| {
+                        let program = declared_functions.get_or_init(|| {
+                            parse_program_with_profile(source, &cli_profile()).ok()
+                        });
+                        !program.as_ref().is_some_and(|program| {
+                            program.functions.iter().any(|function| {
+                                sm_front::resolve_symbol_name(&program.arena, function.name)
+                                    .is_ok_and(|declared| declared == name)
+                            })
+                        })
+                    })
+                    .map(|parent| format!(" (lifted from parent function '{parent}')"))
+                    .unwrap_or_default();
+                // For instruction-range errors the verifier reports the
+                // register index as its offset. A signature-only overflow
+                // instead gives the parameter count directly in its message.
+                let required = diag
+                    .offset
+                    .filter(|&highest| highest >= budget)
+                    .map(|highest| format!("; requires {} register slots", highest + 1))
+                    .unwrap_or_default();
+                overflows.push(format!(
+                    "function '{name}'{parent}: {}{required}",
+                    diag.message
+                ));
+            }
+            // Definite assignment runs after both register range checks.
+            // State exhaustion is local to that function. Call target and
+            // arity checks run after the entire per-function loop.
+            VerificationCode::UndefinedRegisterRead
+            | VerificationCode::AnalysisStateLimitExceeded
+            | VerificationCode::UnknownCallTarget
+            | VerificationCode::CallArgumentCountMismatch => {}
+            VerificationCode::ResourceLimitExceeded | VerificationCode::InvalidOwnershipSection
+                if diag.function.is_none() && diag.offset.is_none() => {}
+            VerificationCode::CapabilityViolation
+                if diag.message.starts_with("builtin call target '") => {}
+            VerificationCode::AnalysisWorkLimitExceeded
+                if register_checks_reached_last_function(bytes, diag.function.as_deref()) => {}
+            // Structural errors can skip the checks in one function, and
+            // aggregate work exhaustion can skip every later function.
+            _ => incomplete.push(&diag.message),
+        }
     }
-    Err(format!(
-        "compiled artifact exceeds the verified-local register budget of {} registers per function that `smc verify` and `smc run-smc` enforce; no artifact was written\n  {}\nhelp: reduce how many values one function keeps live at once, for example by splitting a very large aggregate or moving work into helper functions",
-        sm_runtime_core::RuntimeQuotas::verified_local().max_registers,
-        overflows.join("\n  ")
-    ))
+    if !overflows.is_empty() {
+        return Err(format!(
+            "compiled artifact exceeds the verified-local register budget of {budget} registers per function (source entry '{}')\n  {}\nhelp: split a large aggregate or move independent work into helper functions to reduce register allocation; the highest register index does not measure peak live values",
+            root.display(),
+            overflows.join("\n  ")
+        ));
+    }
+    if let Some(reason) = incomplete.first() {
+        return Err(format!(
+            "could not establish the verified-local register budget for every function (source entry '{}'): {reason}",
+            root.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Definite assignment starts after checking the function's register operands
+/// and signature. Exhaustion in the final envelope skips no later checks.
+fn register_checks_reached_last_function(bytes: &[u8], function: Option<&str>) -> bool {
+    let Some(function) = function else {
+        return false;
+    };
+    let Ok(decoded) = sm_format::semcode_decode::decode_semcode(bytes) else {
+        return false;
+    };
+    decoded
+        .functions
+        .split_last()
+        .is_some_and(|(last, earlier)| {
+            last.name == function && earlier.iter().all(|entry| entry.name != function)
+        })
+}
+
+/// Decode the injective parent segment used by sm-ir closure naming.
+fn lifted_parent_name(name: &str) -> Option<String> {
+    let (mut encoded, index) = name.strip_prefix("__closure_")?.rsplit_once('_')?;
+    index.parse::<u32>().ok()?;
+    let mut segments = Vec::new();
+    while !encoded.is_empty() {
+        let (length, tail) = encoded.split_once('s')?;
+        let length = length.parse::<usize>().ok()?;
+        segments.push(tail.get(..length)?);
+        encoded = tail.get(length..)?;
+    }
+    (!segments.is_empty()).then(|| segments.join("::"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2999,6 +3124,99 @@ mod tests {
     }
 
     #[test]
+    fn register_budget_gate_fails_closed_when_bounded_verification_skips_later_function() {
+        use sm_ir::{emit_ir_to_semcode, IrFunction, IrInstr};
+        use sm_runtime_core::RuntimeQuotas;
+        use sm_verify::{verify_semcode_token_with_quotas_and_limits, VerificationLimits};
+
+        let make_function = |name: &str, dst| IrFunction {
+            name: name.to_string(),
+            instrs: vec![
+                IrInstr::LoadI32 { dst, val: 1 },
+                IrInstr::Ret { src: Some(dst) },
+            ],
+            ownership_events: Vec::new(),
+            params: Vec::new(),
+        };
+        let bytes = emit_ir_to_semcode(
+            &[make_function("main", 1), make_function("unreachable", 4096)],
+            false,
+        )
+        .unwrap();
+        let root = Path::new("input.sm");
+        let overflow = reject_register_budget_overflow(&bytes, root, "").unwrap_err();
+        assert!(overflow.contains("function 'unreachable'"));
+        assert!(overflow.contains("requires 4097 register slots"));
+        let Err(report) = verify_semcode_token_with_quotas_and_limits(
+            &bytes,
+            RuntimeQuotas::verified_local(),
+            VerificationLimits {
+                max_work_units: 0,
+                ..VerificationLimits::default()
+            },
+        ) else {
+            panic!("bounded verification must stop");
+        };
+        assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(
+            report.diagnostics[0].code,
+            VerificationCode::AnalysisWorkLimitExceeded
+        );
+        let incomplete = interpret_register_budget_report(&report, &bytes, root, "").unwrap_err();
+        assert!(incomplete.contains("could not establish the verified-local register budget"));
+
+        let final_only = emit_ir_to_semcode(&[make_function("main", 1)], false).unwrap();
+        let Err(report) = verify_semcode_token_with_quotas_and_limits(
+            &final_only,
+            RuntimeQuotas::verified_local(),
+            VerificationLimits {
+                max_work_units: 0,
+                ..VerificationLimits::default()
+            },
+        ) else {
+            panic!("definite assignment can exhaust work in the final function");
+        };
+        assert_eq!(
+            report.diagnostics[0].code,
+            VerificationCode::AnalysisWorkLimitExceeded
+        );
+        assert!(interpret_register_budget_report(&report, &final_only, root, "").is_ok());
+    }
+
+    #[test]
+    fn register_budget_gate_distinguishes_incomplete_and_post_budget_rejections() {
+        use sm_ir::{emit_ir_to_semcode, IrFunction, IrInstr};
+
+        let root = Path::new("input.sm");
+        let bytes = emit_ir_to_semcode(
+            &[IrFunction {
+                name: "main".to_string(),
+                instrs: vec![
+                    IrInstr::Call {
+                        dst: None,
+                        name: "unresolved".to_string(),
+                        args: Vec::new(),
+                    },
+                    IrInstr::Ret { src: None },
+                ],
+                ownership_events: Vec::new(),
+                params: Vec::new(),
+            }],
+            false,
+        )
+        .unwrap();
+        let report = verify_semcode(&bytes).unwrap_err();
+        assert_eq!(
+            report.diagnostics[0].code,
+            VerificationCode::UnknownCallTarget
+        );
+        assert!(reject_register_budget_overflow(&bytes, root, "").is_ok());
+
+        let error = reject_register_budget_overflow(&bytes[..4], root, "").unwrap_err();
+        assert!(error.contains("could not establish the verified-local register budget"));
+    }
+
+    #[test]
     fn prepare_source_keeps_lex_failure_structured_outside_authority() {
         let dir = mk_temp_dir("prepare_source_lex_failure");
         let root = dir.join("root.sm");
@@ -3815,7 +4033,7 @@ mod tests {
         const SOURCE: &str = include_str!("app.rs");
         const KNOWN_AUTO_CAPABLE: &[&str] = &[
             "fn cmd_work_prove(",
-            "fn cmd_compile(",
+            "fn prepare_compile_source(",
             "fn cmd_check(",
             "fn cmd_watch(",
             "fn cmd_lint(",
@@ -5676,19 +5894,59 @@ fn cmd_artifact(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "inspect" => {
+            const USAGE: &str =
+                "usage: smc artifact inspect <path.smc> [--json] [--expect-source <path>]";
             if args.len() < 2 {
-                return Err("usage: smc artifact inspect <path.smc> [--json]".to_string());
+                return Err(USAGE.to_string());
             }
             reject_leading_unknown_flag(&args[1])?;
             let path = Path::new(&args[1]);
             let mut json = false;
-            for flag in &args[2..] {
+            let mut expected_source = None;
+            let mut flags = args[2..].iter();
+            while let Some(flag) = flags.next() {
                 match flag.as_str() {
                     "--json" => json = true,
-                    other => return Err(format!("unknown flag '{}'\nusage: smc artifact inspect <path.smc> [--json]", other)),
+                    "--expect-source" if expected_source.is_none() => {
+                        let source = flags.next().ok_or_else(|| USAGE.to_string())?;
+                        reject_leading_unknown_flag(source)?;
+                        expected_source = Some(Path::new(source));
+                    }
+                    other => return Err(format!("unexpected argument '{other}'\n{USAGE}")),
                 }
             }
             let identity = crate::artifact_identity::ArtifactIdentity::from_file(path)?;
+            if let Some(source) = expected_source {
+                let provenance = identity.producer_provenance.as_ref().ok_or_else(|| {
+                    "cannot check source freshness without matching companion provenance".to_string()
+                })?;
+                let entry = if source.is_dir() {
+                    resolve_project_root_check_entry(source)?
+                } else {
+                    source.to_path_buf()
+                };
+                let recorded = provenance.source.compile_input.as_ref().ok_or_else(|| {
+                    "cannot check source freshness: companion did not record the effective compile input".to_string()
+                })?;
+                let (effective_source, _) = prepare_compile_source(
+                    &entry,
+                    parse_compile_profile(&recorded.profile)?,
+                    &cli_profile(),
+                )?;
+                let current_hash = sm_format::sha256::sha256_prefixed_hex(effective_source.as_bytes());
+                let current = crate::artifact_identity::capture_source_identity(&entry, None, None)?;
+                if current.source_hash != provenance.source.source_hash
+                    || current.manifest_hash != provenance.source.manifest_hash
+                    || current.entry_file != provenance.source.entry_file
+                    || current_hash != recorded.effective_source_hash
+                {
+                    return Err(format!(
+                        "source identity mismatch for artifact '{}' and source entry '{}'",
+                        path.display(),
+                        entry.display()
+                    ));
+                }
+            }
             if json {
                 println!("{}", identity.render_json());
             } else {
@@ -5697,7 +5955,9 @@ fn cmd_artifact(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "--help" | "-h" | "help" => {
-            println!("usage: smc artifact <hash|inspect> <path.smc> [--json]");
+            println!(
+                "usage: smc artifact hash <path.smc> [--json]\n       smc artifact inspect <path.smc> [--json] [--expect-source <path>]"
+            );
             Ok(())
         }
         other => Err(format!(
@@ -5784,7 +6044,7 @@ fn usage() -> String {
         "Semantic Language toolchain v0",
         "  smc version [--json]",
         "  smc artifact hash <path.smc> [--json]",
-        "  smc artifact inspect <path.smc> [--json]",
+        "  smc artifact inspect <path.smc> [--json] [--expect-source <path>]",
         "  smc migrate <check|preview> <path> [--json] [--dry-run]",
         "  smc compile <input.sm|project-root> -o <out.smc> [--profile auto|rust] [--opt-level O0|O1] [--debug-symbols] [--metrics]",
         "  smc check <input.sm|project-root> [--no-cache] [--trace-cache] [--metrics] [--deny warnings|<CODE>] [--color auto|always|never]",

@@ -34,6 +34,7 @@ The admitted `smc` command surface is currently:
 - `explain`
 - `repl`
 - `verify`
+- `artifact`
 - `test`
 - `run`
 - `run-smc`
@@ -72,6 +73,8 @@ Current accepted usage forms are:
 - `smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--metrics json] [-- <application-args...>]`
 - `smc run-smc <input.smc>`
 - `smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--metrics json] [-- <application-args...>]`
+- `smc artifact hash <path.smc> [--json]`
+- `smc artifact inspect <path.smc> [--json] [--expect-source <input.sm|project-root>]`
 - `smc disasm <input.smc>`
 - `smc 7hell <input.sm> [--json]`
 - `smc look ui frame --from <snapshot> [--frame <n>] [--format text|draw-json] [--out <path>]`
@@ -83,6 +86,31 @@ Current accepted usage forms are:
 - `smc hub audit --request <request-id>`
 
 This draft does not claim that every command is permanently frozen, but it defines the current public CLI surface that tooling may rely on.
+
+## Compiled Artifact Publication
+
+`smc compile` checks the verified-local register budget of the emitted
+artifact before publication. Compilation can still succeed when a subsequent
+Verifier check rejects the artifact for a reason that leaves the register
+checks complete. Run `smc verify` for admission and `smc run-smc --expect-sha256`
+to execute the selected artifact bytes.
+
+A failed compile retains any previous output and reports its path. The CLI
+stages the artifact and companion provenance as sibling files and rolls back the
+provisional companion if artifact replacement fails. An operating-system file
+lock serializes cooperating compile writers in each output directory. The
+hidden lock file remains in that directory. Artifact output names reserve the
+lock filename and the companion suffix `.provenance.json`. Abrupt interruption can leave a
+companion whose artifact hash differs from the stored bytes. Inspection detects
+this condition.
+
+`smc artifact inspect --expect-source` requires a matching companion with an
+effective compile input receipt. It compares the recorded entry, source and
+manifest identity and recomputes the effective input using the recorded compile
+profile, including executable imports. A missing, mismatched or older companion
+without that receipt fails the explicit freshness check. Standalone
+`smc verify` continues to check artifact bytes independently of the source
+and companion.
 
 ## Rust-like / Logos Profile Boundary
 
