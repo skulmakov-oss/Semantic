@@ -1,5 +1,6 @@
 use super::*;
-use crate::semcode_decode::MAX_SIGNATURE_PARAMETERS_PER_FUNCTION;
+use crate::generics::{plan_instances, GenericContext, MAX_INSTANCE_INSTRUCTIONS};
+use crate::semcode_decode::{MAX_FUNCTIONS, MAX_SIGNATURE_PARAMETERS_PER_FUNCTION};
 use crate::semcode_format::{
     header_spec_from_magic, structural_map_builtin_arity, write_f64_le, write_i32_le, write_u16_le,
     write_u32_le, AdtDescriptorTable, CallableValueFamily, Opcode, ACTIVATION_MODE_FRAME_ENTRY,
@@ -17,7 +18,10 @@ use sm_front::types::{
     MatchExprArm, MatchPattern, NumericLiteral, RecordPatternItem, RecordPatternTarget,
     SequenceCollectionFamily, SequenceType,
 };
-use sm_front::{CallArg, LoopExpr, TuplePatternItem};
+use sm_front::{
+    substitute_type_variables, type_check_program_with_generic_calls, CallArg, LoopExpr,
+    TuplePatternItem,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -833,6 +837,7 @@ pub fn lower_expr_to_ir(
     let mut env = ScopeEnv::new();
     let mut loop_stack = Vec::new();
     let mut closure_state = ClosureLoweringState {
+        generics: GenericContext::default(),
         parent_fn_name: "__expr".to_string(),
         next_closure_id: 0,
         lifted_funcs: Vec::new(),
@@ -882,46 +887,16 @@ pub fn lower_expr_to_ir(
     Ok(out)
 }
 
-/// FA-04-011 / #1717: sm-front's #1634/#1648/#1649 frontend generic-function
-/// contract (arity <= 1 per definition site, recursive call-site type
-/// inference/substitution, canonical `FnSig` authority) has no counterpart
-/// at the IR/SemCode executable boundary -- `crates/sm-ir/src/passes/`
-/// contains only `StructuralCleanup`/`CrystalFold`, no specialization or
-/// monomorphisation pass. Before this check, whether a generic function's
-/// declaration reached IR lowering at all depended entirely on incidental
-/// structure: `canonicalize_declared_type` (the non-generic canonicalizer
-/// used below, unaware of `func.type_params`) recursively rejects a
-/// `TypeVar` wherever one appears directly or nested in `params`/`ret`, so
-/// `fn id<T>(x: T) -> T` and `fn keep<T>(x: Option(T)) -> Option(T)`
-/// happened to fail -- with a stale, misleading "deferred to M9.1 Wave 2"
-/// diagnostic that falsely implies future support is coming, not that the
-/// current architecture has decided against runtime generic dispatch. A
-/// function whose declared type parameter never appears in its own
-/// signature (e.g. `fn marker<T>(x: i32) -> i32`) had no `TypeVar`
-/// anywhere for that incidental path to catch, and lowered as an ordinary
-/// `IrFunction` with `type_params` silently discarded -- genuine type
-/// erasure, not partial monomorphisation support, and strictly worse than
-/// the direct/nested cases' accidental rejection because it is
-/// *inconsistent*: whether a generic declaration survives to execute
-/// depended on where its own type parameter happened to be written, not on
-/// whether the declaration is generic at all.
-///
-/// This is the single, deliberate generic-execution admission boundary --
-/// every declared type parameter is rejected here, used or not, before any
-/// canonicalization or lowering work begins. `callable_family_for_type`'s
-/// own `TypeVar` arm remains a late, defense-in-depth safety net for a
-/// resolved parameter type that should be structurally impossible by the
-/// time it is reached (see its doc comment); it is not weakened or relied
-/// upon as the primary admission authority.
+/// Direct function lowering and impl-method lowering require concrete
+/// signatures. The whole-program pipeline specializes top-level templates.
 fn ensure_function_is_ir_concrete(func: &Function, arena: &AstArena) -> Result<(), FrontendError> {
     if !func.type_params.is_empty() {
         return Err(FrontendError {
             detail: None,
             pos: 0,
             message: format!(
-                "generic function '{}' is admitted by the frontend but is not \
-                 executable in the current IR contract because concrete IR \
-                 monomorphisation is not implemented",
+                "generic function '{}' requires a top-level declaration and whole-program \
+                 executable specialization",
                 resolve_symbol_name(arena, func.name)?
             ),
         });
@@ -981,6 +956,7 @@ fn lower_function_to_ir_with_tables(
     record_table: &RecordTable,
     adt_table: &AdtTable,
     impl_list: &[sm_front::ImplDecl],
+    generics: GenericContext<'_>,
 ) -> Result<LoweredFunctionBundle, CompilePipelineError> {
     let (bundle, allocated, lifted_over_budget) = lower_function_to_ir_with_tables_mode(
         func,
@@ -991,6 +967,7 @@ fn lower_function_to_ir_with_tables(
         impl_list,
         false,
         BTreeSet::new(),
+        generics,
     )?;
     if allocated <= VERIFIED_LOCAL_REGISTER_BUDGET && lifted_over_budget.is_empty() {
         return Ok(bundle);
@@ -1004,6 +981,7 @@ fn lower_function_to_ir_with_tables(
         impl_list,
         allocated > VERIFIED_LOCAL_REGISTER_BUDGET,
         lifted_over_budget,
+        generics,
     )
     .map(|(bundle, _, _)| bundle)
 }
@@ -1019,6 +997,7 @@ fn lower_function_to_ir_with_tables_mode(
     impl_list: &[sm_front::ImplDecl],
     reclaim_literal_aggregate_registers: bool,
     reclaim_lifted: BTreeSet<String>,
+    generics: GenericContext<'_>,
 ) -> Result<(LoweredFunctionBundle, u16, BTreeSet<String>), CompilePipelineError> {
     ensure_function_is_ir_concrete(func, arena)?;
     let parent_fn_name = resolve_symbol_name(arena, func.name)?.to_string();
@@ -1032,6 +1011,7 @@ fn lower_function_to_ir_with_tables_mode(
         invariants_result_symbol,
         impl_list,
     );
+    ctx.closure_state.generics = generics;
     ctx.closure_state.reclaim_literal_aggregate_registers = reclaim_literal_aggregate_registers;
     ctx.closure_state.reclaim_lifted = reclaim_lifted;
     let canonical_params = func
@@ -1278,8 +1258,15 @@ pub fn lower_function_to_ir(
     type_check_function_with_table(func, arena, fn_table)?;
     let empty_records = RecordTable::new();
     let empty_adts = AdtTable::new();
-    let lowered =
-        lower_function_to_ir_with_tables(func, arena, fn_table, &empty_records, &empty_adts, &[])?;
+    let lowered = lower_function_to_ir_with_tables(
+        func,
+        arena,
+        fn_table,
+        &empty_records,
+        &empty_adts,
+        &[],
+        GenericContext::default(),
+    )?;
     if !lowered.lifted.is_empty() {
         return Err(CompilePipelineError::InternalIr(IrError {
             message: "lower_function_to_ir does not emit lifted closure helpers; use compile_program_to_ir for first-class closures".to_string(),
@@ -1480,16 +1467,9 @@ fn lower_rustlike_program_to_ir(
     let fn_table = build_fn_table(&program)?;
     let record_table = build_record_table(&program)?;
     let adt_table = build_adt_table(&program)?;
-    type_check_program(&program)?;
+    let calls = type_check_program_with_generic_calls(&program)?;
     let record_table = canonicalize_record_field_types(&record_table, &adt_table, &program.arena)?;
-    // P1A0-R1F: generic admission is a program-level fact. Check every
-    // function this program would lower, in the same order as the loops
-    // below, before lowering any body, so a caller's incidental TypeVar
-    // re-check can never pre-empt E0280. The per-function guard inside
-    // lower_function_to_ir_with_tables stays as the fail-closed backstop.
-    for f in &program.functions {
-        ensure_function_is_ir_concrete(f, &program.arena)?;
-    }
+    // The impl dispatch route has no executable method specialization.
     for imp in &program.impls.clone() {
         for method in &imp.methods {
             if !method.type_params.is_empty() {
@@ -1500,8 +1480,17 @@ fn lower_rustlike_program_to_ir(
             }
         }
     }
+    let instances = plan_instances(&program, &fn_table, &calls)?;
+    let generics = GenericContext {
+        calls: Some(&calls),
+        substitution: None,
+    };
     let mut out = Vec::new();
-    for f in &program.functions {
+    for f in program
+        .functions
+        .iter()
+        .filter(|f| f.type_params.is_empty())
+    {
         let lowered = lower_function_to_ir_with_tables(
             f,
             &program.arena,
@@ -1509,6 +1498,7 @@ fn lower_rustlike_program_to_ir(
             &record_table,
             &adt_table,
             &program.impls,
+            generics,
         )?;
         out.push(lowered.primary);
         out.extend(lowered.lifted);
@@ -1526,10 +1516,55 @@ fn lower_rustlike_program_to_ir(
                 &record_table,
                 &adt_table,
                 &program.impls,
+                generics,
             )?;
             out.push(lowered.primary);
             out.extend(lowered.lifted);
         }
+    }
+    let mut remaining = MAX_INSTANCE_INSTRUCTIONS;
+    for instance in instances {
+        let mut function = program
+            .functions
+            .iter()
+            .find(|f| f.name == instance.function)
+            .expect("instance comes from the checked function table")
+            .clone();
+        function.name = program.arena.intern_symbol(&instance.symbol);
+        function.type_params.clear();
+        function.trait_bounds.clear();
+        for (_, ty) in &mut function.params {
+            *ty = substitute_type_variables(ty, &instance.substitution);
+        }
+        function.ret = substitute_type_variables(&function.ret, &instance.substitution);
+        let lowered = lower_function_to_ir_with_tables(
+            &function,
+            &program.arena,
+            &fn_table,
+            &record_table,
+            &adt_table,
+            &program.impls,
+            GenericContext {
+                substitution: Some(&instance.substitution),
+                ..generics
+            },
+        )?;
+        let count = lowered.primary.instrs.len()
+            + lowered.lifted.iter().map(|f| f.instrs.len()).sum::<usize>();
+        remaining = remaining.checked_sub(count).ok_or_else(|| FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!("executable generic specialization exceeds {MAX_INSTANCE_INSTRUCTIONS} generated IR instructions"),
+        })?;
+        if out.len() + 1 + lowered.lifted.len() > MAX_FUNCTIONS {
+            return Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!("executable generic specialization exceeds the SemCode limit of {MAX_FUNCTIONS} functions"),
+            }.into());
+        }
+        out.push(lowered.primary);
+        out.extend(lowered.lifted);
     }
     if matches!(opt, OptLevel::O1) {
         run_pipeline_opt_passes(&mut out)?;
@@ -5649,6 +5684,9 @@ fn lower_expr_with_expected(
                     message: format!("unknown function '{}'", resolve_symbol_name(arena, *name)?),
                 });
             };
+            let (callee, sig) = closure_state
+                .generics
+                .call_signature(expr_id, *name, sig, arena)?;
             let ordered_args = reorder_call_args(*name, args, &sig, arena)?;
             // Evaluate argument expressions in source order (eval_order), but
             // place each resulting register into its declared parameter slot
@@ -5698,7 +5736,7 @@ fn lower_expr_with_expected(
             let r = alloc(next)?;
             out.push(IrInstr::Call {
                 dst: Some(r),
-                name: resolve_symbol_name(arena, *name)?.to_string(),
+                name: callee,
                 args: regs,
             });
             Ok((r, sig.ret.clone()))
@@ -12323,6 +12361,9 @@ fn lower_expr_stmt_with_parts(
                 message: format!("unknown function '{}'", resolve_symbol_name(arena, *name)?),
             });
         };
+        let (callee, sig) = closure_state
+            .generics
+            .call_signature(expr_id, *name, sig, arena)?;
         let ordered_args = reorder_call_args(*name, args, &sig, arena)?;
         // See the call-expression path above (FA-04-016 / #1722): evaluate in
         // source order, assign into declared parameter slots.
@@ -12366,7 +12407,7 @@ fn lower_expr_stmt_with_parts(
         };
         out.push(IrInstr::Call {
             dst,
-            name: resolve_symbol_name(arena, *name)?.to_string(),
+            name: callee,
             args: regs,
         });
         return Ok(());
@@ -12540,7 +12581,8 @@ struct PendingLiftedFunc {
 }
 
 #[derive(Debug, Default)]
-struct ClosureLoweringState {
+struct ClosureLoweringState<'a> {
+    generics: GenericContext<'a>,
     parent_fn_name: String,
     next_closure_id: u32,
     lifted_funcs: Vec<PendingLiftedFunc>,
@@ -12554,11 +12596,11 @@ struct ClosureLoweringState {
 }
 
 #[derive(Debug, Default)]
-struct LoweringCtx {
+struct LoweringCtx<'a> {
     next_reg: u16,
     next_label_id: u32,
     loop_stack: Vec<LoopLoweringFrame>,
-    closure_state: ClosureLoweringState,
+    closure_state: ClosureLoweringState<'a>,
     ensures: Vec<ExprId>,
     ensures_result_symbol: Option<SymbolId>,
     invariants: Vec<ExprId>,
@@ -12585,7 +12627,7 @@ enum LoopLoweringFrameKind {
     Control,
 }
 
-impl LoweringCtx {
+impl<'a> LoweringCtx<'a> {
     fn new(
         parent_fn_name: String,
         ensures: Vec<ExprId>,
@@ -12599,6 +12641,7 @@ impl LoweringCtx {
             next_label_id: 0,
             loop_stack: Vec::new(),
             closure_state: ClosureLoweringState {
+                generics: GenericContext::default(),
                 parent_fn_name,
                 next_closure_id: 0,
                 lifted_funcs: Vec::new(),
@@ -13207,42 +13250,19 @@ mod opt_tests {
         );
     }
 
-    // FA-04-011 / #1717: sm-ir's executable boundary has no monomorphisation
-    // pass, so a generic function's declaration (Function.type_params
-    // non-empty) is rejected deterministically at IR lowering -- used or
-    // unused, called or uncalled, direct or nested, single or multiply
-    // instantiated at call sites. Frontend generic-function type semantics
-    // (#1634/#1648/#1649) remain fully admitted; only IR/SemCode execution
-    // is gated. See ensure_function_is_ir_concrete's doc comment for the
-    // full architecture rationale.
-
-    fn expect_ir_generic_rejection(
+    fn assert_uninferrable_template(
         result: Result<Vec<IrFunction>, CompilePipelineError>,
-        fn_name: &str,
+        name: &str,
     ) {
-        let err = match result.expect_err(&format!(
-            "a generic function ('{fn_name}') must be rejected at IR compilation"
-        )) {
-            CompilePipelineError::Frontend(err) => err,
-            other => panic!("expected CompilePipelineError::Frontend, got {:?}", other),
-        };
-        assert!(
-            err.message.contains(fn_name)
-                && err
-                    .message
-                    .contains("not executable in the current IR contract")
-                && err
-                    .message
-                    .contains("concrete IR monomorphisation is not implemented"),
-            "unexpected error: {}",
-            err.message
+        let err = r1f_frontend_error(result);
+        assert_eq!(
+            err.message,
+            format!("generic function '{name}' cannot be specialized because no parameter type constrains its type parameter")
         );
-        assert!(
-            !err.message.contains("deferred to M9.1 Wave 2"),
-            "rejection must come from the deliberate IR generic-execution boundary, not the \
-             old accidental, misleading construction-time TypeVar-canonicalization failure: {}",
-            err.message
-        );
+    }
+
+    fn assert_instance(ir: &[IrFunction], name: &str) {
+        assert!(ir.iter().any(|function| function.name == name), "{name}");
     }
 
     #[test]
@@ -13260,11 +13280,11 @@ mod opt_tests {
                 return;
             }
         "#;
-        expect_ir_generic_rejection(compile_program_to_ir(src), "marker");
+        assert_uninferrable_template(compile_program_to_ir(src), "marker");
     }
 
     #[test]
-    fn compile_program_to_ir_rejects_direct_generic_type_param() {
+    fn compile_program_to_ir_specializes_direct_generic_type_param() {
         let src = r#"
             fn id<T>(x: T) -> T {
                 return x;
@@ -13275,58 +13295,52 @@ mod opt_tests {
                 return;
             }
         "#;
-        expect_ir_generic_rejection(compile_program_to_ir(src), "id");
+        assert_instance(&compile_program_to_ir(src).unwrap(), "__generic::id::i32");
     }
 
     #[test]
-    fn compile_program_to_ir_rejects_nested_generic_type_param() {
+    fn compile_program_to_ir_specializes_nested_generic_type_param() {
         let src = r#"
             fn keep<T>(x: Option(T)) -> Option(T) {
                 return x;
             }
             fn main() {
+                let _ = keep(Option::Some(1));
                 return;
             }
         "#;
-        expect_ir_generic_rejection(compile_program_to_ir(src), "keep");
+        assert_instance(&compile_program_to_ir(src).unwrap(), "__generic::keep::i32");
     }
 
     #[test]
-    fn compile_program_to_ir_rejects_generic_regardless_of_instantiation_count() {
-        // No per-call-site specialization identity exists: the same
-        // function-level rejection fires whether id() is called zero, one,
-        // or many times with different concrete types -- proving there is
-        // no monomorphisation model that could ever distinguish id<i32>
-        // from id<text>.
-        let called_multiple = r#"
+    fn compile_program_to_ir_emits_only_distinct_requested_instances() {
+        let source = r#"
             fn id<T>(x: T) -> T {
                 return x;
             }
             fn main() {
-                let a: i32 = id(1);
-                let b: text = id("x");
-                let _ = a;
-                let _ = b;
+                let _ = id(1);
+                let _ = id("x");
+                let _ = id(2);
                 return;
             }
         "#;
-        expect_ir_generic_rejection(compile_program_to_ir(called_multiple), "id");
-
-        let never_called = r#"
-            fn id<T>(x: T) -> T {
-                return x;
-            }
-            fn main() {
-                return;
-            }
+        let ir = compile_program_to_ir(source).unwrap();
+        assert_eq!(
+            ir.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            ["main", "__generic::id::i32", "__generic::id::text"]
+        );
+        let uncalled = r#"
+            fn id<T>(x: T) -> T { return x; }
+            fn main() { return; }
         "#;
-        expect_ir_generic_rejection(compile_program_to_ir(never_called), "id");
+        let plain = "fn main() { return; }";
+        assert_eq!(
+            compile_program_to_semcode(uncalled).unwrap(),
+            compile_program_to_semcode(plain).unwrap()
+        );
     }
 
-    // P1A0-R1F: the generic-admission rejection (E0280) is a program-level fact
-    // and must not depend on declaration order. Before the program-wide
-    // preflight, a caller declared before its generic callee was body-lowered
-    // first and failed with an incidental TypeVar re-check instead.
     const R1F_CALLER_FIRST: &str = r#"
         fn main() {
             let y: i32 = id(1);
@@ -13349,32 +13363,38 @@ mod opt_tests {
     "#;
 
     fn r1f_frontend_error(result: Result<Vec<IrFunction>, CompilePipelineError>) -> FrontendError {
-        match result.expect_err("a program containing a generic function must be rejected") {
+        match result.expect_err("this program must be rejected at frontend-owned admission") {
             CompilePipelineError::Frontend(err) => err,
             other => panic!("expected CompilePipelineError::Frontend, got {:?}", other),
         }
     }
 
     #[test]
-    fn r1f_a_generic_declared_after_caller_is_rejected_by_generic_admission() {
-        expect_ir_generic_rejection(compile_program_to_ir(R1F_CALLER_FIRST), "id");
+    fn r1f_a_generic_declared_after_caller_specializes() {
+        assert_instance(
+            &compile_program_to_ir(R1F_CALLER_FIRST).unwrap(),
+            "__generic::id::i32",
+        );
     }
 
     #[test]
-    fn r1f_b_generic_declared_before_caller_is_rejected_by_generic_admission() {
-        expect_ir_generic_rejection(compile_program_to_ir(R1F_GENERIC_FIRST), "id");
+    fn r1f_b_generic_declared_before_caller_specializes() {
+        assert_instance(
+            &compile_program_to_ir(R1F_GENERIC_FIRST).unwrap(),
+            "__generic::id::i32",
+        );
     }
 
     #[test]
-    fn r1f_c_declaration_order_does_not_change_the_diagnostic() {
-        let a = r1f_frontend_error(compile_program_to_ir(R1F_CALLER_FIRST));
-        let b = r1f_frontend_error(compile_program_to_ir(R1F_GENERIC_FIRST));
-        assert_eq!(a, b, "declaration order changed the diagnostic");
-        assert_eq!(a.kind(), b.kind());
+    fn r1f_c_declaration_order_does_not_change_the_artifact() {
+        assert_eq!(
+            compile_program_to_semcode(R1F_CALLER_FIRST).unwrap(),
+            compile_program_to_semcode(R1F_GENERIC_FIRST).unwrap()
+        );
     }
 
     #[test]
-    fn r1f_d_no_caller_body_lowering_preempts_generic_admission() {
+    fn r1f_d_expression_and_statement_calls_specialize() {
         // Each caller form previously reached a lowering TypeVar re-check
         // (`arg 0 for 'id' has type ..., expected TypeVar(..)` in expression
         // position, `arg 0 for 'sink' type mismatch` in statement position).
@@ -13390,7 +13410,9 @@ mod opt_tests {
                 return x;
             }
         "#;
-        expect_ir_generic_rejection(compile_program_to_ir(expression_calls), "first");
+        let expressions = compile_program_to_ir(expression_calls).unwrap();
+        assert_instance(&expressions, "__generic::first::i32");
+        assert_instance(&expressions, "__generic::first::bool");
         let statement_call = r#"
             fn main() {
                 sink(1);
@@ -13400,25 +13422,20 @@ mod opt_tests {
                 return;
             }
         "#;
-        expect_ir_generic_rejection(compile_program_to_ir(statement_call), "sink");
-        // Same fact through the SemCode and Auto-profile program entrypoints.
-        match compile_program_to_semcode(R1F_CALLER_FIRST).expect_err("SemCode must reject") {
-            CompilePipelineError::Frontend(err) => {
-                assert!(
-                    err.message.contains("generic function 'id'"),
-                    "{}",
-                    err.message
-                )
-            }
-            other => panic!("expected CompilePipelineError::Frontend, got {:?}", other),
-        }
-        expect_ir_generic_rejection(
-            compile_program_to_ir_with_options(
+        let statements = compile_program_to_ir(statement_call).unwrap();
+        assert_instance(&statements, "__generic::sink::i32");
+        assert!(statements[0].instrs.iter().any(|instr| {
+            matches!(instr, IrInstr::Call { dst: None, name, .. } if name == "__generic::sink::i32")
+        }));
+        assert!(compile_program_to_semcode(R1F_CALLER_FIRST).is_ok());
+        assert_instance(
+            &compile_program_to_ir_with_options(
                 R1F_CALLER_FIRST,
                 CompileProfile::Auto,
                 OptLevel::O0,
-            ),
-            "id",
+            )
+            .unwrap(),
+            "__generic::id::i32",
         );
     }
 
@@ -13454,7 +13471,7 @@ mod opt_tests {
                 return x;
             }
         "#;
-        expect_ir_generic_rejection(compile_program_to_ir(src), "marker");
+        assert_uninferrable_template(compile_program_to_ir(src), "marker");
     }
 
     #[test]
@@ -13516,9 +13533,7 @@ mod opt_tests {
                 detail: None,
                 pos: 0,
                 message:
-                    "generic function '__impl::Show::P::show' is admitted by the frontend but is \
-                          not executable in the current IR contract because concrete IR \
-                          monomorphisation is not implemented"
+                    "generic function '__impl::Show::P::show' requires a top-level declaration and whole-program executable specialization"
                         .to_string(),
             }
         );
@@ -13862,16 +13877,7 @@ mod opt_tests {
     }
 
     #[test]
-    fn compile_program_to_ir_rejects_generic_to_generic_delegation() {
-        // Preserves #1648's legitimate frontend behavior (asserted below)
-        // while proving IR compilation rejects the delegating wrapper
-        // itself, not only the innermost primitive it calls. `outer` is
-        // declared first so its own rejection is what surfaces (the
-        // compile loop fails on the first generic declaration it
-        // encounters; `id` would reject independently too, but ordering
-        // it second here specifically proves `outer`'s own type_params
-        // triggers admission failure rather than something specific to
-        // calling `id`).
+    fn compile_program_to_ir_specializes_generic_to_generic_delegation() {
         let src = r#"
             fn outer<T>(x: T) -> T {
                 return id(x);
@@ -13888,11 +13894,13 @@ mod opt_tests {
         let program = parse_program(src).expect("parse");
         sm_front::type_check_program(&program)
             .expect("frontend generic-to-generic delegation must remain admitted (#1648)");
-        expect_ir_generic_rejection(compile_program_to_ir(src), "outer");
+        let ir = compile_program_to_ir(src).unwrap();
+        assert_instance(&ir, "__generic::outer::i32");
+        assert_instance(&ir, "__generic::id::i32");
     }
 
     #[test]
-    fn compile_program_to_ir_rejects_generic_with_satisfied_trait_bound() {
+    fn compile_program_to_ir_specializes_generic_with_satisfied_trait_bound() {
         let src = r#"
             trait Zeroable {
                 fn zero(v: ZeroInt) -> i32;
@@ -13914,7 +13922,10 @@ mod opt_tests {
         let program = parse_program(src).expect("parse");
         sm_front::type_check_program(&program)
             .expect("frontend must admit a bound-satisfied generic call (#1649)");
-        expect_ir_generic_rejection(compile_program_to_ir(src), "wrap");
+        assert_instance(
+            &compile_program_to_ir(src).unwrap(),
+            "__generic::wrap::record(ZeroInt)",
+        );
     }
 
     #[test]
@@ -13937,46 +13948,26 @@ mod opt_tests {
         };
         assert!(
             err.message.contains("id")
-                && err
-                    .message
-                    .contains("not executable in the current IR contract"),
+                && err.message.contains(
+                    "requires a top-level declaration and whole-program executable specialization"
+                ),
             "unexpected error: {}",
             err.message
         );
     }
 
     #[test]
-    fn compile_program_to_semcode_rejects_generic_function_before_any_emission() {
-        // compile_program_to_semcode_with_options_debug calls
-        // compile_program_to_immutable_ir, which calls the same central
-        // compile_program_to_ir_with_options_and_profile this PR gates --
-        // proving no partial/malformed SemCode artifact can ever be
-        // produced for a generic function; the rejection propagates before
-        // emit_semcode is ever reached.
+    fn compile_program_to_semcode_rejects_unsupported_instance_before_emission() {
         let src = r#"
-            fn id<T>(x: T) -> T {
-                return x;
-            }
+            fn id<T>(x: T) -> T { return x; }
             fn main() {
-                let y: i32 = id(1);
-                let _ = y;
+                let _ = id(1.0);
                 return;
             }
         "#;
-        let err = match compile_program_to_semcode(src)
-            .expect_err("SemCode compilation of a generic function must reject deterministically")
-        {
-            CompilePipelineError::Frontend(err) => err,
-            other => panic!("expected CompilePipelineError::Frontend, got {:?}", other),
-        };
-        assert!(
-            err.message.contains("id")
-                && err
-                    .message
-                    .contains("not executable in the current IR contract"),
-            "unexpected error: {}",
-            err.message
-        );
+        let err = compile_program_to_semcode(src).unwrap_err();
+        assert!(matches!(err, CompilePipelineError::Frontend(err)
+            if err.message.contains("invalid executable type argument for generic function 'id'")));
     }
 
     #[test]
@@ -14166,7 +14157,7 @@ mod opt_tests {
         let fn_table = build_fn_table(&program).expect("function table should build");
         let record_table = build_record_table(&program).expect("record table should build");
         let adt_table = build_adt_table(&program).expect("adt table should build");
-        type_check_program(&program).expect("program should type-check");
+        sm_front::type_check_program(&program).expect("program should type-check");
         let func = program
             .functions
             .iter()
@@ -14179,6 +14170,7 @@ mod opt_tests {
             &record_table,
             &adt_table,
             &program.impls,
+            GenericContext::default(),
         )
         .expect("function should lower");
         (program, lowered.primary)
@@ -19159,7 +19151,7 @@ mod opt_tests {
         let fn_table = build_fn_table(&program).expect("function table should build");
         let record_table = build_record_table(&program).expect("record table should build");
         let adt_table = build_adt_table(&program).expect("adt table should build");
-        type_check_program(&program).expect("program should type-check");
+        sm_front::type_check_program(&program).expect("program should type-check");
         let main_fn = program
             .functions
             .iter()
@@ -19172,6 +19164,7 @@ mod opt_tests {
             &record_table,
             &adt_table,
             &program.impls,
+            GenericContext::default(),
         )
         .expect("main should lower");
 
@@ -19415,7 +19408,7 @@ mod opt_tests {
         let fn_table = build_fn_table(&program).expect("function table should build");
         let record_table = build_record_table(&program).expect("record table should build");
         let adt_table = build_adt_table(&program).expect("adt table should build");
-        type_check_program(&program).expect("program should type-check");
+        sm_front::type_check_program(&program).expect("program should type-check");
         let main_fn = program
             .functions
             .iter()
@@ -19428,6 +19421,7 @@ mod opt_tests {
             &record_table,
             &adt_table,
             &program.impls,
+            GenericContext::default(),
         )
         .expect("main should lower");
 
@@ -20672,6 +20666,7 @@ mod pb05_ir_safety_tests {
     fn closure_helper_names_are_injective() {
         let name = |parent: &str| {
             let mut state = ClosureLoweringState {
+                generics: GenericContext::default(),
                 parent_fn_name: parent.to_string(),
                 next_closure_id: 0,
                 lifted_funcs: Vec::new(),

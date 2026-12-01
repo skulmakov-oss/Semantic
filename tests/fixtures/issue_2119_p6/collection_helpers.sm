@@ -1,0 +1,63 @@
+fn empty_like<T>(items: Sequence(T)) -> Sequence(T) {
+    return [];
+}
+
+fn member_by<T>(items: Sequence(T), value: T, equal: Closure((T, T) -> bool)) -> bool {
+    for item in items {
+        if equal((item, value)) { return true; }
+    }
+    return false;
+}
+
+fn set_equal_by<T>(left: Sequence(T), right: Sequence(T), equal: Closure((T, T) -> bool)) -> bool {
+    if len(left) != len(right) { return false; }
+    let mut i: i32 = 0;
+    for item in left {
+        if !equal((item, right[i])) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn insert_by<T>(items: Sequence(T), value: T, before: Closure((T, T) -> bool)) -> Sequence(T) {
+    let mut out = empty_like(items);
+    let mut placed: bool = false;
+    for item in items {
+        if !placed {
+            if before((value, item)) {
+                out = push(out, value);
+                placed = true;
+            } else {
+                if !before((item, value)) { placed = true; }
+            }
+        }
+        out = push(out, item);
+    }
+    if !placed { out = push(out, value); }
+    return out;
+}
+
+fn union_by<T>(left: Sequence(T), right: Sequence(T), before: Closure((T, T) -> bool)) -> Sequence(T) {
+    let mut out = left;
+    for item in right { out = insert_by(out, item, before); }
+    return out;
+}
+
+fn checked_replace<T>(items: Sequence(T), index: i32, value: T) -> Option(Sequence(T)) {
+    if index < 0 || index >= len(items) { return Option::None; }
+    let mut out = empty_like(items);
+    let mut i: i32 = 0;
+    for item in items {
+        if i == index {
+            out = push(out, value);
+        } else {
+            out = push(out, item);
+        }
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+
+fn put<T>(map: Map(i32, T), key: i32, value: T) -> Map(i32, T) {
+    return map_set(map, key, value);
+}

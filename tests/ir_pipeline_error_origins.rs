@@ -148,14 +148,14 @@ fn test_e_ir_error_envelopes_as_internal_ir() {
 
 #[test]
 fn test_f_frozen_frontend_lowering_class() {
-    let src = "fn foo<T>(x: T) -> T {\n    return x;\n}\nfn main() {\n    return;\n}\n";
+    let src = "fn foo<T>(x: i32) -> i32 {\n    return x;\n}\nfn main() {\n    return;\n}\n";
     let err = compile_program_to_semcode(src)
-        .expect_err("uninstantiated generic must reject at lowering");
+        .expect_err("a template with an unconstrained type parameter must reject at lowering");
     match err {
         CompilePipelineError::Frontend(fe) => {
             assert!(
                 fe.message.contains(
-                    "generic function 'foo' is admitted by the frontend but is not executable in the current IR contract because concrete IR monomorphisation is not implemented"
+                    "generic function 'foo' cannot be specialized because no parameter type constrains its type parameter"
                 ),
                 "expected generic rejection message, got: {}",
                 fe.message

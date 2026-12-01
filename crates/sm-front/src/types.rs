@@ -30,8 +30,8 @@ pub enum Type {
     Unit,
     /// Type variable introduced by a generic parameter list.
     ///
-    /// Admitted at the owner layer (Wave 1). Executable use of TypeVar in
-    /// type-check and lowering is deferred to Wave 2 (monomorphisation pass).
+    /// A template body sees the parameter as opaque. Executable instances
+    /// substitute an admitted concrete type before lowering.
     TypeVar(SymbolId),
 }
 
@@ -693,8 +693,8 @@ pub struct Function {
     pub name: SymbolId,
     /// Generic type parameter names declared on this function.
     ///
-    /// Admitted at the owner layer (Wave 1). Executable use (monomorphisation,
-    /// instantiation) is deferred to Wave 2.
+    /// The whole-program compiler instantiates admitted top-level templates
+    /// at checked concrete calls.
     pub type_params: Vec<SymbolId>,
     /// Trait bounds on the type parameters: `<T: TraitName>` constraints.
     ///

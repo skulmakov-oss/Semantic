@@ -1,0 +1,40 @@
+record Sample {
+    value: i32,
+}
+
+fn first<T>(items: Sequence(T)) -> T {
+    return items[0];
+}
+
+fn remember<T>(item: T) -> Closure(i32 -> T) {
+    return (unused => first([item]));
+}
+
+fn main() {
+    assert(first([3, 5]) == 3);
+    assert(first([7, 9]) == 7);
+    assert(first([S, F]) == S);
+    assert(first(["é", "z"]) == "é");
+    let sample: Sample = first([Sample { value: 11 }]);
+    assert(sample.value == 11);
+    let nested: Sequence(i32) = first([[13], [17]]);
+    assert(nested[0] == 13);
+    let pair: (i32, bool) = first([(17, true)]);
+    let (number, flag) = pair;
+    assert(number == 17 && flag);
+    let option: Option(i32) = first([Option::Some(19)]);
+    assert(match option {
+        Option::Some(value) => { value == 19 }
+        Option::None => { false }
+    });
+    let ok: Result(i32, bool) = Result::Ok(23);
+    let result: Result(i32, bool) = first([ok]);
+    assert(match result {
+        Result::Ok(value) => { value == 23 }
+        Result::Err(_) => { false }
+    });
+
+    let recall: Closure(i32 -> text) = remember("saved");
+    assert(recall(0) == "saved");
+    return;
+}

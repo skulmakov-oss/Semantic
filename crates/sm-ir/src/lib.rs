@@ -17,10 +17,10 @@ mod frontend {
         admit_logos_program_with_profile, admit_program_with_profile, build_adt_table,
         build_fn_table, build_record_table, builtin_sig, canonicalize_declared_type, lex,
         parse_program_with_profile, reorder_call_args, resolve_surface_authority,
-        resolve_symbol_name, type_check_function_with_table, type_check_program, AdtTable,
-        AstArena, BinaryOp, BlockExpr, CompileProfile, Expr, ExprId, FnTable, FrontendError,
-        Function, GrammarAdmission, LogosProgram, MatchExpr, OptLevel, Program, QuadVal,
-        RecordTable, ScopeEnv, Stmt, StmtId, SurfaceAuthority, SymbolId, Token, Type, UnaryOp,
+        resolve_symbol_name, type_check_function_with_table, AdtTable, AstArena, BinaryOp,
+        BlockExpr, CompileProfile, Expr, ExprId, FnTable, FrontendError, Function,
+        GrammarAdmission, LogosProgram, MatchExpr, OptLevel, Program, QuadVal, RecordTable,
+        ScopeEnv, Stmt, StmtId, SurfaceAuthority, SymbolId, Token, Type, UnaryOp,
     };
     pub use sm_profile::ParserProfile;
 }
@@ -47,6 +47,8 @@ use frontend::*;
 
 #[cfg(feature = "std")]
 mod adt_descriptors;
+#[cfg(feature = "std")]
+mod generics;
 #[cfg(feature = "std")]
 mod legacy_lowering;
 #[cfg(feature = "std")]
