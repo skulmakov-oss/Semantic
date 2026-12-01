@@ -366,7 +366,12 @@ fn cli_compile_project_root_err_no_overwrite(
 
     std::fs::write(artifact.path(), "sentinel").expect("write sentinel");
     let overwrite_err = cli_err(
-        vec!["compile".to_string(), input, "-o".to_string(), out_arg],
+        vec![
+            "compile".to_string(),
+            input,
+            "-o".to_string(),
+            out_arg.clone(),
+        ],
         context,
     );
     let content = std::fs::read_to_string(artifact.path()).expect("read out file");
@@ -374,9 +379,21 @@ fn cli_compile_project_root_err_no_overwrite(
         content, "sentinel",
         "{context} overwrote existing file on compilation failure"
     );
+    let (reason, publication) = err.rsplit_once('\n').expect("publication diagnostic");
+    let (overwrite_reason, overwrite_publication) = overwrite_err
+        .rsplit_once('\n')
+        .expect("retained-output diagnostic");
     assert_eq!(
-        err, overwrite_err,
-        "{context} failure changed by output state"
+        reason, overwrite_reason,
+        "{context} admission reason changed"
+    );
+    assert_eq!(
+        publication,
+        format!("no artifact was written to '{out_arg}'")
+    );
+    assert_eq!(
+        overwrite_publication,
+        format!("no artifact was written by this build; existing output '{out_arg}' was retained")
     );
     err
 }

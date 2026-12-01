@@ -79,6 +79,15 @@ pub struct ProvenanceSourceIdentity {
     pub entry_file: String,
     pub source_hash: String,
     pub manifest_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_input: Option<CompileInputIdentity>,
+}
+
+/// Exact effective source consumed by compile, including executable imports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompileInputIdentity {
+    pub profile: String,
+    pub effective_source_hash: String,
 }
 
 /// Contract and compatibility dimensions bound into artifact provenance.
@@ -809,6 +818,35 @@ pub fn save_artifact_and_companion_provenance_atomic(
 
     let art_dir = artifact_path.parent().unwrap_or_else(|| Path::new("."));
     let prov_dir = prov_path.parent().unwrap_or_else(|| Path::new("."));
+    // Keep a stable lock file across invocations. Unlinking it after unlock
+    // would allow a queued writer and a new writer to lock different files.
+    const LOCK_NAME: &str = ".smc-artifact-publication.lock";
+    if let Some(name) = artifact_path.file_name().and_then(|name| name.to_str()) {
+        let name = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+        if name == LOCK_NAME || name.ends_with(".provenance.json") {
+            return Err("artifact path uses a name reserved for publication metadata".to_string());
+        }
+    }
+    let lock_path = art_dir.join(LOCK_NAME);
+    let publication_lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            format!(
+                "failed to open publication lock '{}': {e}",
+                lock_path.display()
+            )
+        })?;
+    publication_lock.lock().map_err(|e| {
+        format!(
+            "failed to lock artifact publication '{}': {e}",
+            lock_path.display()
+        )
+    })?;
+
     let suffix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -893,10 +931,8 @@ pub fn save_artifact_and_companion_provenance_atomic(
     if let Err(e) = fs::rename(&tmp_art, artifact_path) {
         let _ = fs::remove_file(&tmp_art);
         if had_existing_prov {
-            // Restore pre-existing sidecar
-            let _ = fs::remove_file(&prov_path);
-            let restore_res = fs::rename(&tmp_backup_prov, &prov_path)
-                .or_else(|_| fs::copy(&tmp_backup_prov, &prov_path).map(|_| ()));
+            // Replace the provisional sidecar with the original in one rename.
+            let restore_res = fs::rename(&tmp_backup_prov, &prov_path);
             match restore_res {
                 Ok(()) => {
                     let _ = fs::remove_file(&tmp_backup_prov);
@@ -953,8 +989,24 @@ pub fn generate_companion_provenance(
     package_name: Option<String>,
     package_version: Option<String>,
 ) -> Result<ArtifactProvenance, String> {
-    let artifact_hash = sha256_prefixed_hex(artifact_bytes);
+    Ok(ArtifactProvenance {
+        schema_version: ARTIFACT_PROVENANCE_SCHEMA_VERSION,
+        artifact_hash: sha256_prefixed_hex(artifact_bytes),
+        artifact_size_bytes: artifact_bytes.len(),
+        producer: ProducerToolchainIdentity::default(),
+        source: capture_source_identity(source_path, package_name, package_version)?,
+        contract: ProvenanceContractIdentity::default(),
+    })
+}
 
+pub(crate) fn capture_source_identity(
+    source_path: &Path,
+    package_name: Option<String>,
+    package_version: Option<String>,
+) -> Result<ProvenanceSourceIdentity, String> {
+    let canonical_source = fs::canonicalize(source_path)
+        .map_err(|e| format!("failed to resolve source '{}': {e}", source_path.display()))?;
+    let source_path = canonical_source.as_path();
     let project_root = if source_path.is_dir() {
         Some(source_path.to_path_buf())
     } else {
@@ -1023,28 +1075,18 @@ pub fn generate_companion_provenance(
             }
         };
 
-    let source_hash = sha256_prefixed_hex(&source_bytes);
-
-    let provenance = ArtifactProvenance {
-        schema_version: ARTIFACT_PROVENANCE_SCHEMA_VERSION,
-        artifact_hash,
-        artifact_size_bytes: artifact_bytes.len(),
-        producer: ProducerToolchainIdentity::default(),
-        source: ProvenanceSourceIdentity {
-            package_name: resolved_package_name,
-            package_version: resolved_package_version,
-            entry_file: source_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("entry.sm")
-                .to_string(),
-            source_hash,
-            manifest_hash,
-        },
-        contract: ProvenanceContractIdentity::default(),
-    };
-
-    Ok(provenance)
+    Ok(ProvenanceSourceIdentity {
+        package_name: resolved_package_name,
+        package_version: resolved_package_version,
+        entry_file: source_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("entry.sm")
+            .to_string(),
+        source_hash: sha256_prefixed_hex(&source_bytes),
+        manifest_hash,
+        compile_input: None,
+    })
 }
 
 /// Generate and save companion provenance for a compiled artifact.
