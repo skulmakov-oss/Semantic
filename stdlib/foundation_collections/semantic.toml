@@ -1,0 +1,6 @@
+[package]
+name = "foundation_collections"
+version = "0.1.0"
+
+[project]
+entry = "src/main.sm"

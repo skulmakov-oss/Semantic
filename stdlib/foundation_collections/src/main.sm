@@ -1,0 +1,2 @@
+Import "foundation_observe.sm"
+fn main() { return; }

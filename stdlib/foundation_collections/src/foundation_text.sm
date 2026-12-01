@@ -1,0 +1,21 @@
+// P3. Compare valid UTF-8 as unsigned bytes, with shorter prefixes first.
+fn fl_text_byte(value: text, index: u32) -> u32 {
+    match text_byte_at(value, index) {
+        Option::Some(octet) => { return octet; }
+        Option::None => { assert(false); }
+    }
+    return 0u32;
+}
+
+fn fl_text_less(a: text, b: text) -> bool {
+    let na = text_len(a);
+    let nb = text_len(b);
+    let mut i = 0u32;
+    while i < na && i < nb {
+        let x = fl_text_byte(a, i);
+        let y = fl_text_byte(b, i);
+        if x != y { return x < y; }
+        i = i + 1u32;
+    }
+    return na < nb;
+}

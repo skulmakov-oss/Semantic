@@ -1,0 +1,78 @@
+Import "foundation_identity.sm"
+Import "foundation_planes.sm"
+
+record FoundationSeed { key: KeyV1, state: quad, origin: i32 }
+record FoundationEdge { source: KeyV1, target: KeyV1, rule: i32 }
+record FoundationGraph {
+    nodes: Sequence(KeyV1),
+    seeds: Sequence(FoundationSeed),
+    edges: Sequence(FoundationEdge),
+}
+record FoundationLink { source: i32, target: i32, rule: i32 }
+record FoundationClosure { cells: Sequence(P2Planes), checks: i32, done: bool }
+
+fn fl_graph_index(keys: Sequence(KeyV1), key: KeyV1) -> i32 {
+    match fl_key_find(keys, key) {
+        Option::Some(i) => { return i; }
+        Option::None => { assert(false); }
+    }
+    return -1;
+}
+
+fn fl_graph_indices(keys: Sequence(KeyV1)) -> Map(KeyV1, i32) {
+    let mut indices: Map(KeyV1, i32) = map_empty();
+    for i in 0..len(keys) {
+        assert(!map_contains(indices, keys[i]));
+        indices = map_set(indices, keys[i], i);
+    }
+    return indices;
+}
+
+fn fl_graph_lookup(indices: Map(KeyV1, i32), key: KeyV1) -> i32 {
+    let index = map_get(indices, key, -1);
+    assert(index >= 0);
+    return index;
+}
+
+fn fl_graph_put(cells: Sequence(P2Planes), at: i32, p: P2Planes) -> Sequence(P2Planes) {
+    match p2_replace_planes(cells, at, p) {
+        Option::Some(updated) => { return updated; }
+        Option::None => { assert(false); }
+    }
+    return cells;
+}
+
+fn fl_graph_closure(g: FoundationGraph, cap: i32) -> FoundationClosure {
+    assert(cap >= 0);
+    let indices = fl_graph_indices(g.nodes);
+    let mut seed_cells: Sequence(P2Planes) = [];
+    for node in g.nodes { seed_cells = push(seed_cells, fl_planes_empty()); }
+    for seed in g.seeds {
+        let at = fl_graph_lookup(indices, seed.key);
+        let p = fl_planes_join(seed_cells[at], fl_planes_seed(seed.state, seed.origin));
+        seed_cells = fl_graph_put(seed_cells, at, p);
+    }
+
+    let mut links: Sequence(FoundationLink) = [];
+    for edge in g.edges {
+        assert(edge.rule >= 0 && edge.rule <= 3);
+        let src = fl_graph_lookup(indices, edge.source);
+        let dst = fl_graph_lookup(indices, edge.target);
+        links = push(links, FoundationLink { source: src, target: dst, rule: edge.rule });
+    }
+
+    let mut previous = seed_cells;
+    for round in 0..cap {
+        let mut next = seed_cells;
+        for edge in links {
+            let evidence = fl_planes_transfer(previous[edge.source], edge.rule);
+            let joined = fl_planes_join(next[edge.target], evidence);
+            next = fl_graph_put(next, edge.target, joined);
+        }
+        if next == previous {
+            return FoundationClosure { cells: next, checks: round + 1, done: true };
+        }
+        previous = next;
+    }
+    return FoundationClosure { cells: previous, checks: cap, done: false };
+}
