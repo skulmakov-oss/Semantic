@@ -1,0 +1,67 @@
+// #2119 P4: the P2 adapter hidden-key limitation, detected with native
+// cardinality. The record has the P2 i32 -> i32 adapter shape: a builtin Map
+// plus a key inventory. P2 could only check that every inventory key is
+// stored and listed once; a stored key missing from the inventory was
+// unobservable. With map_len, "inventory keys are distinct and stored" plus
+// "inventory length == map_len(values)" proves inventory == dom(values).
+
+record ShapeIntIntMap {
+    values: Map(i32, i32),
+    inventory: Sequence(i32),
+}
+
+fn shape_put(m: ShapeIntIntMap, key: i32, value: i32) -> ShapeIntIntMap {
+    if map_contains(m.values, key) {
+        return ShapeIntIntMap { values: map_set(m.values, key, value), inventory: m.inventory };
+    }
+    return ShapeIntIntMap { values: map_set(m.values, key, value), inventory: push(m.inventory, key) };
+}
+
+// The P2 checkable part of the invariant (members stored, no duplicates).
+fn p2_check(m: ShapeIntIntMap) -> bool {
+    let mut seen: Map(i32, bool) = map_empty();
+    for key in m.inventory {
+        if !map_contains(m.values, key) || map_contains(seen, key) {
+            return false;
+        }
+        seen = map_set(seen, key, true);
+    }
+    return true;
+}
+
+// Complete validation: the P2 check plus native cardinality.
+fn p4_check(m: ShapeIntIntMap) -> bool {
+    return p2_check(m) && len(m.inventory) == map_len(m.values);
+}
+
+fn show_i32(s: Sequence(i32)) -> text {
+    let mut out: text = "[";
+    for i in 0..len(s) {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + to_text(s[i]);
+    }
+    return out + "]";
+}
+
+fn verdict(name: text, m: ShapeIntIntMap) -> text {
+    return " " + name + "=" + to_text(p2_check(m)) + to_text(p4_check(m)) + show_i32(map_keys(m.values));
+}
+
+fn main() {
+    let label: text = args_read(0u32);
+    let empty_values: Map(i32, i32) = map_empty();
+    let none: Sequence(i32) = [];
+    let e: ShapeIntIntMap = ShapeIntIntMap { values: empty_values, inventory: none };
+    let honest: ShapeIntIntMap = shape_put(shape_put(shape_put(e, 9, 0), -2, 4), 9, 7);
+    let hidden: ShapeIntIntMap = ShapeIntIntMap { values: honest.values, inventory: [-2] };
+    let reordered: ShapeIntIntMap = ShapeIntIntMap { values: honest.values, inventory: [-2, 9] };
+    let dup: ShapeIntIntMap = ShapeIntIntMap { values: honest.values, inventory: [9, -2, 9] };
+    let missing: ShapeIntIntMap = ShapeIntIntMap { values: honest.values, inventory: [9, -2, 1] };
+    let hidden_default: ShapeIntIntMap = ShapeIntIntMap { values: map_set(empty_values, 0, 0), inventory: none };
+    stdout_write(label + verdict("empty", e) + verdict("honest", honest) + verdict("hidden", hidden)
+        + verdict("reordered", reordered) + verdict("dup", dup) + verdict("missing", missing)
+        + verdict("hidden_default", hidden_default));
+    return;
+}

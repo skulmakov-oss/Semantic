@@ -5,8 +5,8 @@ use crate::semcode_format::{
     AdtDescriptorTable, CallableValueFamily, Opcode, ACTIVATION_MODE_FRAME_ENTRY,
     ACTIVATION_MODE_STORE_VAR_SITE, MAGIC0, MAGIC1, MAGIC10, MAGIC11, MAGIC12, MAGIC13, MAGIC14,
     MAGIC15, MAGIC16, MAGIC17, MAGIC18, MAGIC2, MAGIC20, MAGIC21, MAGIC22, MAGIC23, MAGIC24,
-    MAGIC25, MAGIC3, MAGIC4, MAGIC5, MAGIC6, MAGIC7, MAGIC8, MAGIC9, OWNERSHIP_EVENT_KIND_BORROW,
-    OWNERSHIP_EVENT_KIND_WRITE, OWNERSHIP_PATH_COMPONENT_FIELD_SYMBOL,
+    MAGIC25, MAGIC27, MAGIC3, MAGIC4, MAGIC5, MAGIC6, MAGIC7, MAGIC8, MAGIC9,
+    OWNERSHIP_EVENT_KIND_BORROW, OWNERSHIP_EVENT_KIND_WRITE, OWNERSHIP_PATH_COMPONENT_FIELD_SYMBOL,
     OWNERSHIP_PATH_COMPONENT_SEQUENCE_INDEX, OWNERSHIP_PATH_COMPONENT_TUPLE_INDEX,
     OWNERSHIP_SECTION_TAG, SEMCODE_ADT_DESCRIPTOR_MIN_REVISION,
     SEMCODE_OWNERSHIP_ANCHOR_MIN_REVISION, SEMCODE_SIGNATURE_MIN_REVISION, SIGNATURE_SECTION_TAG,
@@ -1895,7 +1895,10 @@ fn emit_semcode(
     // requirements at once.
     // Endian calls need their own admission authority; core Bytes programs
     // retain V24 and every other program retains its previous header floor.
-    if has_v25_endian_instr(funcs) {
+    if has_map_observation_call(funcs) {
+        opcode_driven_magic = MAGIC27;
+        opcode_driven_require_ownership_section = true;
+    } else if has_v25_endian_instr(funcs) {
         opcode_driven_magic = MAGIC25;
         opcode_driven_require_ownership_section = true;
     } else if has_v24_bytes_instr(funcs) {
@@ -2974,6 +2977,20 @@ fn has_v7_clock_read_instr(funcs: &[IrFunction]) -> bool {
         f.instrs
             .iter()
             .any(|i| matches!(i, IrInstr::ClockRead { .. }))
+    })
+}
+
+fn has_map_observation_call(funcs: &[IrFunction]) -> bool {
+    let internal_names = funcs
+        .iter()
+        .map(|function| function.name.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    funcs.iter().any(|function| {
+        function.instrs.iter().any(|instruction| {
+            matches!(instruction, IrInstr::Call { name, .. }
+                if matches!(name.as_str(), "map_len" | "map_keys")
+                    && !internal_names.contains(name.as_str()))
+        })
     })
 }
 
@@ -5053,6 +5070,58 @@ fn lower_expr_with_expected(
                         ),
                     }),
                 };
+            }
+            let call_name = resolve_symbol_name(arena, *name)?;
+            if matches!(call_name, "map_len" | "map_keys") && !fn_table.contains_key(name) {
+                if args.len() != 1 || args[0].name.is_some() {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "builtin '{call_name}' takes exactly one positional argument"
+                        ),
+                    });
+                }
+                let (src, arg_ty) = lower_expr_with_expected(
+                    args[0].value,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    None,
+                    ret_ty,
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                let Type::Map(map) = arg_ty else {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "builtin '{call_name}' argument must be Map, got {arg_ty:?}"
+                        ),
+                    });
+                };
+                let dst = alloc(next)?;
+                out.push(IrInstr::Call {
+                    dst: Some(dst),
+                    name: call_name.to_string(),
+                    args: vec![src],
+                });
+                let result = if call_name == "map_len" {
+                    Type::I32
+                } else {
+                    Type::Sequence(SequenceType {
+                        family: SequenceCollectionFamily::OrderedSequence,
+                        item: map.key,
+                    })
+                };
+                return Ok((dst, result));
             }
             // builtin map_empty() — contextual type required
             if resolve_symbol_name(arena, *name)? == "map_empty" {
@@ -11745,6 +11814,27 @@ fn lower_expr_stmt_with_parts(
                           used as a statement; use 'let q: Map(K, V) = map_empty()'"
                     .to_string(),
             });
+        }
+        if matches!(resolve_symbol_name(arena, *name)?, "map_len" | "map_keys")
+            && !fn_table.contains_key(name)
+        {
+            lower_expr_with_expected(
+                expr_id,
+                arena,
+                next,
+                out,
+                env,
+                loop_stack,
+                fn_table,
+                record_table,
+                adt_table,
+                None,
+                ret_ty,
+                closure_state,
+                ownership_events,
+                lowered_locals,
+            )?;
+            return Ok(());
         }
         // builtin map_contains(Map(K,V), K) as statement
         if resolve_symbol_name(arena, *name)? == "map_contains" {

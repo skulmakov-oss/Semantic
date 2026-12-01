@@ -211,6 +211,8 @@ const BUILTIN_NAMESPACE: &[(&str, BuiltinNamePolicy)] = &[
     ("map_contains", BuiltinNamePolicy::Reserved),
     ("map_get", BuiltinNamePolicy::Reserved),
     ("map_set", BuiltinNamePolicy::Reserved),
+    ("map_len", BuiltinNamePolicy::UserShadowable),
+    ("map_keys", BuiltinNamePolicy::UserShadowable),
     ("print", BuiltinNamePolicy::Reserved),
     ("to_text", BuiltinNamePolicy::Reserved),
     // SHF-1B (#2004): compiler-grade UTF-8 byte inspection

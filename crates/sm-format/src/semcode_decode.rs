@@ -221,8 +221,9 @@ pub fn decode_semcode(bytes: &[u8]) -> Result<DecodedSemCode<'_>, DecodeError> {
     } else {
         None
     };
-    // Revision-derived, never tag-sniffed. Older revisions do not gain EVR0.
-    let evr0 = if header.rev >= SEMCODE_EVR0_MIN_REVISION {
+    // EVR0 belongs only to the structural revision. Section presence is
+    // derived from the header, never from the next tag in the payload.
+    let evr0 = if header.rev == SEMCODE_EVR0_MIN_REVISION {
         Some(
             decode_evr0_section(bytes, &mut cursor).map_err(|err| match err.kind {
                 Evr0ErrorKind::Invalid => DecodeError::InvalidEvidenceSection {

@@ -26,6 +26,8 @@ pub const MAGIC24: [u8; 8] = *b"SEMCOD24";
 pub const MAGIC25: [u8; 8] = *b"SEMCOD25";
 /// Q3.10 B2-1: structural-only evidence revision; never executable yet.
 pub const MAGIC26: [u8; 8] = *b"SEMCOD26";
+/// #2119: executable Map observation revision.
+pub const MAGIC27: [u8; 8] = *b"SEMCOD27";
 
 pub const CAP_DEBUG_SYMBOLS: u32 = 1 << 0;
 pub const CAP_F64_MATH: u32 = 1 << 1;
@@ -77,6 +79,8 @@ pub const CAP_OWNERSHIP_ADT_BORROW_PATHS: u32 = 1 << 27;
 pub const CAP_BYTES_VALUES: u32 = 1 << 28;
 /// SHF-2B: pure fixed-width little-endian helpers (`semantic.compiler.endian/0.1`).
 pub const CAP_BYTES_ENDIAN: u32 = 1 << 29;
+/// #2119: versioned admission for native Map cardinality and key enumeration.
+pub const CAP_MAP_OBSERVATION: u32 = 1 << 30;
 
 pub const SIGNATURE_SECTION_TAG: [u8; 4] = *b"SIG0";
 
@@ -574,14 +578,23 @@ pub const HEADER_V26: SemcodeHeaderSpec = SemcodeHeaderSpec {
     rev: 27,
     capabilities: HEADER_V25.capabilities,
 };
+/// The first and currently only revision carrying an EVR0 section.
 pub const SEMCODE_EVR0_MIN_REVISION: u16 = HEADER_V26.rev;
+
+/// #2119: reuses rev26's executable layout (ADT0 and no EVR0).
+pub const HEADER_V27: SemcodeHeaderSpec = SemcodeHeaderSpec {
+    magic: MAGIC27,
+    epoch: 0,
+    rev: 28,
+    capabilities: HEADER_V25.capabilities | CAP_MAP_OBSERVATION,
+};
 
 pub fn supported_headers() -> &'static [SemcodeHeaderSpec] {
     &[
         HEADER_V0, HEADER_V1, HEADER_V2, HEADER_V3, HEADER_V4, HEADER_V5, HEADER_V6, HEADER_V7,
         HEADER_V8, HEADER_V9, HEADER_V10, HEADER_V11, HEADER_V12, HEADER_V13, HEADER_V14,
         HEADER_V15, HEADER_V16, HEADER_V17, HEADER_V18, HEADER_V19, HEADER_V20, HEADER_V21,
-        HEADER_V22, HEADER_V23, HEADER_V24, HEADER_V25, HEADER_V26,
+        HEADER_V22, HEADER_V23, HEADER_V24, HEADER_V25, HEADER_V26, HEADER_V27,
     ]
 }
 
