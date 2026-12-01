@@ -377,15 +377,14 @@ fn d3_n3_wrong_constructor_payloads_stay_rejected() {
 }
 
 #[test]
-fn d3_declaration_and_generic_boundaries_are_unchanged() {
+fn d3_nominal_declaration_boundary_and_specialized_generic_match() {
     // Declared payloads are still validated raw, before any match exists.
     assert_eq!(
         rejected(&with_main("enum O {\n    W(Zq),\n}\n", "")),
         "unknown record type 'Zq' in variant 'O::W' payload item 0"
     );
     assert!(rejected(&with_main("enum G<X> {\n    W(X),\n}\n", "")).contains("generic enum 'G'"));
-    // A match inside a generic function now typechecks; lowering admission
-    // of the generic function itself is unchanged.
+    // The same match in a generic function survives concrete specialization.
     let src = with_main(
         &format!(
             "{INNER}{OUTER}{IS_B}fn pick<X>(o: Outer, t: X) -> X {{\n{}\n    return t;\n}}\n",
@@ -399,14 +398,8 @@ fn d3_declaration_and_generic_boundaries_are_unchanged() {
         "    let r: i32 = pick(Outer::Wrap(Inner::B), 3);",
     );
     typechecks(&src);
-    match compile_program_to_ir(&src).expect_err("generic lowering stays gated") {
-        CompilePipelineError::Frontend(err) => {
-            assert!(
-                err.message.contains("generic function 'pick'"),
-                "{}",
-                err.message
-            )
-        }
-        other => panic!("expected the generic admission error, got {other:?}"),
-    }
+    let ir = compile_program_to_ir(&src).expect("generic match lowers after specialization");
+    assert!(ir
+        .iter()
+        .any(|function| function.name == "__generic::pick::i32"));
 }

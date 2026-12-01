@@ -1,0 +1,83 @@
+Import "collection_helpers.sm" { member_by, set_equal_by, insert_by, union_by as combine, checked_replace, put }
+
+record Reading {
+    value: i32,
+}
+
+fn int_order(p: (i32, i32)) -> bool {
+    let (a, b) = p;
+    return a < b;
+}
+
+fn int_eq(p: (i32, i32)) -> bool {
+    let (a, b) = p;
+    return a == b;
+}
+
+fn text_eq(p: (text, text)) -> bool {
+    let (a, b) = p;
+    return a == b;
+}
+
+fn quad_eq(p: (quad, quad)) -> bool {
+    let (a, b) = p;
+    return a == b;
+}
+
+fn record_order(p: (Reading, Reading)) -> bool {
+    let (a, b) = p;
+    return a.value < b.value;
+}
+
+fn main() {
+    let int_before: Closure((i32, i32) -> bool) = (p => int_order(p));
+    let int_equal: Closure((i32, i32) -> bool) = (p => int_eq(p));
+    let a: Sequence(i32) = [2, 5];
+    let b: Sequence(i32) = [1, 2, 8];
+    let joined: Sequence(i32) = combine(a, b, int_before);
+    assert(joined == [1, 2, 5, 8]);
+    assert(a == [2, 5]);
+    assert(set_equal_by(joined, combine(b, a, int_before), int_equal));
+    assert(member_by(joined, 5, int_equal));
+    assert(!member_by(joined, 4, int_equal));
+    assert(!set_equal_by(joined, [1, 2, 5, 9], int_equal));
+
+    let equivalent: Sequence(Sequence(i32)) = [[3], [4]];
+    let replacement: Option(Sequence(Sequence(i32))) = checked_replace(equivalent, 1, [7]);
+    let changed: Sequence(Sequence(i32)) = match replacement {
+        Option::Some(values) => { values }
+        Option::None => { assert(false); equivalent }
+    };
+    assert(changed[0][0] == 3);
+    assert(changed[1][0] == 7);
+    assert(equivalent[1][0] == 4);
+
+    let words: Sequence(text) = ["état", "état"];
+    assert(match checked_replace(words, -1, "x") {
+        Option::Some(_) => { false }
+        Option::None => { true }
+    });
+    assert(match checked_replace(words, 2, "x") {
+        Option::Some(_) => { false }
+        Option::None => { true }
+    });
+    let text_equal: Closure((text, text) -> bool) = (p => text_eq(p));
+    assert(member_by(words, "état", text_equal));
+    assert(!member_by(["état"], "état", text_equal));
+
+    let quad_equal: Closure((quad, quad) -> bool) = (p => quad_eq(p));
+    assert(member_by([N, S], S, quad_equal));
+    assert(!member_by([N, S], T, quad_equal));
+
+    let readings: Sequence(Reading) = [Reading { value: 2 }];
+    let record_before: Closure((Reading, Reading) -> bool) = (p => record_order(p));
+    let records: Sequence(Reading) = insert_by(readings, Reading { value: 1 }, record_before);
+    assert(records[0].value == 1);
+    assert(records[1].value == 2);
+
+    let empty: Map(i32, text) = map_empty();
+    let keyed: Map(i32, text) = put(empty, value = "état", key = -1);
+    assert(map_get(keyed, -1, "") == "état");
+    assert(!map_contains(empty, -1));
+    return;
+}

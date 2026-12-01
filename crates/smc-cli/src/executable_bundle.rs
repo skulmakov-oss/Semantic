@@ -879,7 +879,7 @@ fn render_type(arena: &AstArena, ty: &Type) -> String {
             render_type(arena, &map.val)
         ),
         Type::Closure(closure) => format!(
-            "fn({}) -> {}",
+            "Closure({} -> {})",
             render_type(arena, &closure.param),
             render_type(arena, &closure.ret)
         ),

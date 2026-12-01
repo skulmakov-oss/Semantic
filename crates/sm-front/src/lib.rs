@@ -135,6 +135,12 @@ pub use typecheck::{
     derive_validation_plan_table, type_check_function, type_check_function_with_table,
     type_check_program,
 };
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[doc(hidden)]
+pub use typecheck::{
+    substitute_type_variables, type_check_program_with_generic_calls, validate_generic_argument,
+    InferredGenericCall,
+};
 
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[derive(Debug, Clone, PartialEq, Eq)]

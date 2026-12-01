@@ -395,32 +395,58 @@ narrowed. No applied nominal type representation, source instantiation
 syntax, or field/payload monomorphisation has been implemented — that
 remains a distinct, larger undertaking, not attempted here.
 
-Generic *function* declarations that pass the frontend admission described
-above are not part of the Included executable surface either: no IR
-monomorphisation or specialization pass exists in `crates/sm-ir/src/passes/`
-(only `StructuralCleanup` and `CrystalFold`), so a generic function's
-`type_params` had no counterpart admission check anywhere in
-`crates/sm-ir/src/legacy_lowering.rs` prior to SSF-07 #1717. Before that fix,
-whether a generic function's declaration reached IR lowering at all depended
-on incidental structure rather than a deliberate boundary: a type parameter
-referenced directly or nested in `params`/`ret` happened to fail because
-lowering reused the non-generic `canonicalize_declared_type`, which rejects
-any `TypeVar`, but a type parameter declared and never referenced in its own
-signature (e.g. `fn marker<T>(x: i32) -> i32`) had no `TypeVar` for that
-incidental path to catch and silently lowered as an ordinary, non-generic
-`IrFunction` — `type_params` discarded, not preserved, checked, or
-specialized. `ensure_function_is_ir_concrete`, the single admission check
-`lower_function_to_ir_with_tables` now runs first (the shared choke point
-every public `compile_program_to_ir*`/`compile_program_to_semcode*`/
-`lower_function_to_ir` entrypoint funnels through), rejects every generic
-function declaration deterministically and uniformly — used or unused type
-parameter, called or uncalled, trait-bounded or not — with a diagnostic
-naming the function and stating that concrete IR monomorphisation is not
-implemented. This closes the false-ready surface without implementing
-monomorphisation: generic function *declarations* and call-site *type
-inference* remain frontend-admitted and closed (#1634, #1648, #1649), but
-executing one is deterministically rejected, not silently erased, until a
-real specialization pass exists.
+### Bounded executable generic functions (#2119 P6)
+
+The Rust-like whole-program pipeline specializes top-level functions with one
+type parameter. At least one parameter type must constrain that parameter.
+The type checker infers the argument from the bound parameter slots, checks
+the template body with the type parameter opaque, and resolves declared
+trait bounds against the existing concrete implementations. Code is
+generated for instances requested by checked calls in ordinary functions
+and their generic dependencies. A valid template without a request emits
+zero functions. Generic entry points, impl methods, and applied user
+record or enum types are outside this profile.
+
+An executable type argument can be i32, u32, bool, quad, text, or a declared
+non-generic nominal record. Ordered Sequence, Option, Result, and tuple
+arguments can contain admitted arguments recursively. Type checking rejects
+inferred arguments outside these families. A record's identity
+is its resolved declaration even when another record has identical fields.
+Type parameters can occur in checked parameter and result types and in
+values with inferred local types. Explicit local storage annotations remain
+subject to the concrete-storage rule below.
+
+A collection algorithm that needs equality or ordering can accept a typed
+`Closure((T, T) -> bool)` parameter. The caller supplies a closure with the
+corresponding concrete argument pair and bool result. For a set represented
+as a strictly sorted Sequence, ordering must be a strict total order over
+its element equality classes. Define equality using a matching relation
+and use the same order for insertion, union, and observation. The compiler
+checks the comparator's type. The caller is responsible for its laws.
+Operators and builtins on an opaque type parameter still require their
+existing static operand families. In particular, a generic value can be
+stored in a Map with a concrete, admitted key type. A Map operation on an
+opaque key type rejects during type checking.
+
+A specialization has an internal symbol identifying the checked declaration
+and the exact concrete type argument, including nominal identity and
+nested shape. Instances are collected deterministically from checked
+expression identities and shared across calls. Calls and bodies are
+lowered with concrete types and use ordinary verified SemCode execution.
+Specialization runs before optimization in both O0 and O1. A reachable
+cycle through generic declarations rejects, including same-type recursion
+and expansions that change the type argument. Existing calls through
+ordinary concrete functions use the normal VM runtime limits.
+
+The compiler caps generic call analysis at 16,384 inference visits per
+program, including contextual revisits. Each inferred type argument is
+bounded to eight levels and 64 type nodes, with the root counting as level
+one and nominal declarations counting as leaves. The same bounds apply
+after generic-to-generic substitution. A program can produce up to 64
+distinct instances. Together the instances and their lifted closure bodies
+can add up to 65,536 unoptimized IR instructions. The existing SemCode
+function count and symbol limits apply. Exceeding a limit produces a
+deterministic compile-time diagnostic before emission.
 
 Storage-type admission — the question of whether a `Type` may be the type of
 a field, an ADT payload item, or an annotated `const`/`let`/tuple-destructure/

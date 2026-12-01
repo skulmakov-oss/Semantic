@@ -295,10 +295,36 @@ pub fn type_check_function(program: &Program) -> Result<(), FrontendError> {
     validate_record_declarations(program, &record_table, &adt_table)?;
     validate_adt_declarations(program, &record_table, &adt_table)?;
     validate_schema_declarations(program, &schema_table, &record_table, &adt_table)?;
-    type_check_function_with_tables(func, &program.arena, &table, &record_table, &adt_table, &[])
+    type_check_function_with_tables(
+        func,
+        &program.arena,
+        &table,
+        &record_table,
+        &adt_table,
+        &[],
+        &mut TypeCheckContext::default(),
+    )
 }
 
 pub fn type_check_program(p: &Program) -> Result<(), FrontendError> {
+    type_check_program_with_generic_calls(p).map(|_| ())
+}
+
+/// The lowering pipeline consumes this checked call-site information before it
+/// builds concrete instances. An argument in a template body can still refer
+/// to that template's type parameter.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InferredGenericCall {
+    pub caller_template: Option<SymbolId>,
+    pub callee: SymbolId,
+    pub type_argument: Type,
+}
+
+#[doc(hidden)]
+pub fn type_check_program_with_generic_calls(
+    p: &Program,
+) -> Result<BTreeMap<ExprId, InferredGenericCall>, FrontendError> {
     validate_executable_imports(p)?;
     let table = build_fn_table(p)?;
     let record_table = build_record_table(p)?;
@@ -334,8 +360,17 @@ pub fn type_check_program(p: &Program) -> Result<(), FrontendError> {
             message: "main must have signature fn main()".to_string(),
         });
     }
+    let mut context = TypeCheckContext::default();
     for f in &p.functions {
-        type_check_function_with_tables(f, &p.arena, &table, &record_table, &adt_table, &p.impls)?;
+        type_check_function_with_tables(
+            f,
+            &p.arena,
+            &table,
+            &record_table,
+            &adt_table,
+            &p.impls,
+            &mut context,
+        )?;
     }
     for imp in &p.impls {
         for method in &imp.methods {
@@ -346,10 +381,11 @@ pub fn type_check_program(p: &Program) -> Result<(), FrontendError> {
                 &record_table,
                 &adt_table,
                 &p.impls,
+                &mut context,
             )?;
         }
     }
-    Ok(())
+    Ok(context.generic_calls)
 }
 
 pub fn derive_validation_plan_table(
@@ -423,7 +459,15 @@ pub fn type_check_function_with_table(
 ) -> Result<(), FrontendError> {
     let empty_records = RecordTable::new();
     let empty_adts = AdtTable::new();
-    type_check_function_with_tables(func, arena, table, &empty_records, &empty_adts, &[])
+    type_check_function_with_tables(
+        func,
+        arena,
+        table,
+        &empty_records,
+        &empty_adts,
+        &[],
+        &mut TypeCheckContext::default(),
+    )
 }
 
 fn type_check_function_with_tables(
@@ -433,8 +477,10 @@ fn type_check_function_with_tables(
     record_table: &RecordTable,
     adt_table: &AdtTable,
     impl_list: &[ImplDecl],
+    loop_stack: &mut TypeCheckContext,
 ) -> Result<(), FrontendError> {
     validate_function_generic_arity(func, arena)?;
+    loop_stack.caller_template = (!func.type_params.is_empty()).then_some(func.name);
     if func.params.len() != func.param_defaults.len() {
         return Err(FrontendError {
             detail: None,
@@ -442,9 +488,8 @@ fn type_check_function_with_tables(
             message: "function parameter/default metadata length mismatch".to_string(),
         });
     }
-    // Generic functions: canonicalize with type_params scope, skip executable
-    // type checks for TypeVar params (those are checked per call-site after
-    // substitution). Body type-check is deferred until Wave 3 monomorphisation.
+    // Check the template body with opaque type parameters. Call-site
+    // substitution later supplies the concrete signature used by lowering.
     let is_generic = !func.type_params.is_empty();
     let canonical_params = func
         .params
@@ -511,7 +556,6 @@ fn type_check_function_with_tables(
         )?;
     }
     let mut empty_env = ScopeEnv::new();
-    let mut default_loop_stack = Vec::new();
     for ((name, ty), default_expr) in canonical_params.iter().zip(func.param_defaults.iter()) {
         if let Some(default_expr) = default_expr {
             let default_ty = infer_expr_type(
@@ -522,7 +566,7 @@ fn type_check_function_with_tables(
                 record_table,
                 adt_table,
                 Type::Unit,
-                &mut default_loop_stack,
+                loop_stack,
                 impl_list,
             )?;
             if let Err(err) = ensure_const_initializer_safe(*default_expr, arena, &mut empty_env) {
@@ -545,7 +589,15 @@ fn type_check_function_with_tables(
             )?;
         }
     }
-    check_requires_clauses(func, arena, table, record_table, adt_table, impl_list)?;
+    check_requires_clauses(
+        func,
+        arena,
+        table,
+        record_table,
+        adt_table,
+        impl_list,
+        loop_stack,
+    )?;
     check_ensures_clauses(
         func,
         arena,
@@ -554,6 +606,7 @@ fn type_check_function_with_tables(
         adt_table,
         &canonical_ret,
         impl_list,
+        loop_stack,
     )?;
     check_invariant_clauses(
         func,
@@ -563,9 +616,9 @@ fn type_check_function_with_tables(
         adt_table,
         &canonical_ret,
         impl_list,
+        loop_stack,
     )?;
     let mut env = ScopeEnv::with_params(&canonical_params);
-    let mut loop_stack = Vec::new();
     for stmt in &func.body {
         check_stmt(
             *stmt,
@@ -575,7 +628,7 @@ fn type_check_function_with_tables(
             table,
             record_table,
             adt_table,
-            &mut loop_stack,
+            loop_stack,
             impl_list,
         )?;
     }
@@ -631,6 +684,7 @@ fn check_requires_clauses(
     record_table: &RecordTable,
     adt_table: &AdtTable,
     impl_list: &[ImplDecl],
+    loop_stack: &mut TypeCheckContext,
 ) -> Result<(), FrontendError> {
     if func.requires.is_empty() {
         return Ok(());
@@ -652,7 +706,6 @@ fn check_requires_clauses(
         })
         .collect::<Result<Vec<_>, FrontendError>>()?;
     let mut env = ScopeEnv::with_params(&params);
-    let mut loop_stack = Vec::new();
     for condition in &func.requires {
         ensure_requires_expr_supported(*condition, arena)?;
         let condition_ty = infer_expr_type(
@@ -669,7 +722,7 @@ fn check_requires_clauses(
                 arena,
                 &func.type_params,
             )?,
-            &mut loop_stack,
+            loop_stack,
             impl_list,
         )?;
         if condition_ty != Type::Bool {
@@ -694,6 +747,7 @@ fn check_ensures_clauses(
     adt_table: &AdtTable,
     canonical_ret: &Type,
     impl_list: &[ImplDecl],
+    loop_stack: &mut TypeCheckContext,
 ) -> Result<(), FrontendError> {
     if func.ensures.is_empty() {
         return Ok(());
@@ -721,7 +775,6 @@ fn check_ensures_clauses(
             env.insert_const(result_symbol, canonical_ret.clone());
         }
     }
-    let mut loop_stack = Vec::new();
     for condition in &func.ensures {
         ensure_ensures_expr_supported(*condition, arena)?;
         let condition_ty = infer_expr_type(
@@ -732,7 +785,7 @@ fn check_ensures_clauses(
             record_table,
             adt_table,
             canonical_ret.clone(),
-            &mut loop_stack,
+            loop_stack,
             impl_list,
         )?;
         if condition_ty != Type::Bool {
@@ -757,6 +810,7 @@ fn check_invariant_clauses(
     adt_table: &AdtTable,
     canonical_ret: &Type,
     impl_list: &[ImplDecl],
+    loop_stack: &mut TypeCheckContext,
 ) -> Result<(), FrontendError> {
     if func.invariants.is_empty() {
         return Ok(());
@@ -785,7 +839,6 @@ fn check_invariant_clauses(
             env.insert_const(result_symbol, canonical_ret.clone());
         }
     }
-    let mut loop_stack = Vec::new();
     for condition in &func.invariants {
         ensure_invariant_expr_supported(*condition, arena)?;
         let condition_ty = infer_expr_type(
@@ -796,7 +849,7 @@ fn check_invariant_clauses(
             record_table,
             adt_table,
             canonical_ret.clone(),
-            &mut loop_stack,
+            loop_stack,
             impl_list,
         )?;
         if condition_ty != Type::Bool {
@@ -874,6 +927,56 @@ struct LoopTypeFrame {
     break_ty: Option<Type>,
 }
 
+const MAX_GENERIC_CALL_CHECKS: usize = 16_384;
+
+const MAX_GENERIC_TYPE_DEPTH: usize = 8;
+const MAX_GENERIC_TYPE_NODES: usize = 64;
+
+/// Check executable type arguments without examining the fields of nominal
+/// records. A template may forward its own opaque parameter to another
+/// checked template before the compiler applies the concrete substitution.
+#[doc(hidden)]
+pub fn validate_generic_argument(ty: &Type) -> Result<(), &'static str> {
+    fn visit(ty: &Type, depth: usize, remaining: &mut usize) -> Result<(), &'static str> {
+        if depth > MAX_GENERIC_TYPE_DEPTH {
+            return Err("type depth exceeds 8");
+        }
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or("type size exceeds 64 nodes")?;
+        let next = depth + 1;
+        match ty {
+            Type::I32 | Type::U32 | Type::Bool | Type::Quad | Type::Text | Type::Record(_) | Type::TypeVar(_) => {}
+            Type::Tuple(items) => {
+                for item in items {
+                    visit(item, next, remaining)?;
+                }
+            }
+            Type::Sequence(sequence) if sequence.family == SequenceCollectionFamily::OrderedSequence => {
+                visit(&sequence.item, next, remaining)?;
+            }
+            Type::Option(item) => visit(item, next, remaining)?,
+            Type::Result(ok, err) => {
+                visit(ok, next, remaining)?;
+                visit(err, next, remaining)?;
+            }
+            _ => return Err("requires i32, u32, bool, quad, text, a nominal record, Sequence, Option, Result or a tuple"),
+        }
+        Ok(())
+    }
+
+    let mut remaining = MAX_GENERIC_TYPE_NODES;
+    visit(ty, 1, &mut remaining)
+}
+
+#[derive(Default)]
+struct TypeCheckContext {
+    loops: Vec<LoopTypeFrame>,
+    caller_template: Option<SymbolId>,
+    generic_calls: BTreeMap<ExprId, InferredGenericCall>,
+    generic_call_checks: usize,
+}
+
 // ──────────────────────────────────────────────────────────────
 // SSF-08 Lane 1: canonical branch-join helpers.
 //
@@ -893,7 +996,7 @@ struct LoopTypeFrame {
 /// Either `check_stmt` or `check_loop_expr_stmt` -- both already share this
 /// exact signature. A plain `fn` pointer (not a closure) so it can be
 /// threaded through recursive calls without borrow-checker friction against
-/// the `&mut Vec<LoopTypeFrame>`/`&mut ScopeEnv` parameters passed alongside it.
+/// the `&mut TypeCheckContext`/`&mut ScopeEnv` parameters passed alongside it.
 type BodyStmtChecker = fn(
     StmtId,
     &AstArena,
@@ -902,7 +1005,7 @@ type BodyStmtChecker = fn(
     &FnTable,
     &RecordTable,
     &AdtTable,
-    &mut Vec<LoopTypeFrame>,
+    &mut TypeCheckContext,
     &[ImplDecl],
 ) -> Result<(), FrontendError>;
 
@@ -924,7 +1027,7 @@ fn check_if_branches_joined(
     table: &FnTable,
     record_table: &RecordTable,
     adt_table: &AdtTable,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
     check_body_stmt: BodyStmtChecker,
 ) -> Result<(), FrontendError> {
@@ -1082,7 +1185,7 @@ fn check_match_arms_joined(
     table: &FnTable,
     record_table: &RecordTable,
     adt_table: &AdtTable,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
     check_body_stmt: BodyStmtChecker,
 ) -> Result<(), FrontendError> {
@@ -1232,7 +1335,7 @@ fn run_loop_body_to_fixed_point(
     table: &FnTable,
     record_table: &RecordTable,
     adt_table: &AdtTable,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
     insert_loop_locals: impl Fn(&mut ScopeEnv),
     check_body_stmt: BodyStmtChecker,
@@ -1282,7 +1385,7 @@ fn check_stmt(
     table: &FnTable,
     record_table: &RecordTable,
     adt_table: &AdtTable,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<(), FrontendError> {
     let stmt = arena.stmt(stmt_id);
@@ -1979,7 +2082,7 @@ fn check_stmt(
                         .to_string(),
                 });
             }
-            loop_stack.push(LoopTypeFrame {
+            loop_stack.loops.push(LoopTypeFrame {
                 kind: LoopTypeFrameKind::Control,
                 break_ty: None,
             });
@@ -1996,11 +2099,14 @@ fn check_stmt(
                 |_| {},
                 check_stmt,
             );
-            let _ = loop_stack.pop().expect("control loop frame must exist");
+            let _ = loop_stack
+                .loops
+                .pop()
+                .expect("control loop frame must exist");
             result
         }
         Stmt::Loop { body } => {
-            loop_stack.push(LoopTypeFrame {
+            loop_stack.loops.push(LoopTypeFrame {
                 kind: LoopTypeFrameKind::Control,
                 break_ty: None,
             });
@@ -2017,7 +2123,10 @@ fn check_stmt(
                 |_| {},
                 check_stmt,
             );
-            let _ = loop_stack.pop().expect("control loop frame must exist");
+            let _ = loop_stack
+                .loops
+                .pop()
+                .expect("control loop frame must exist");
             result
         }
         Stmt::ForEach {
@@ -2119,7 +2228,7 @@ fn check_stmt(
             })
         }
         Stmt::Break(None) => {
-            let frame = loop_stack.last().ok_or(FrontendError {
+            let frame = loop_stack.loops.last().ok_or(FrontendError {
                 detail: None,
                 pos: 0,
                 message: "bare break is allowed only inside while or statement loop".to_string(),
@@ -2146,7 +2255,7 @@ fn check_stmt(
                 loop_stack,
                 impl_list,
             )?;
-            let frame = loop_stack.last_mut().ok_or(FrontendError {
+            let frame = loop_stack.loops.last_mut().ok_or(FrontendError {
                 detail: None,
                 pos: 0,
                 message: "break with value is allowed only inside loop expression".to_string(),
@@ -2175,7 +2284,7 @@ fn check_stmt(
             Ok(())
         }
         Stmt::Continue => {
-            let frame = loop_stack.last().ok_or(FrontendError {
+            let frame = loop_stack.loops.last().ok_or(FrontendError {
                 detail: None,
                 pos: 0,
                 message: "continue is allowed only inside while or statement loop".to_string(),
@@ -2306,37 +2415,44 @@ fn check_stmt(
 /// recursively, through every currently admitted structural type family. A
 /// `TypeVar` occurrence is substituted wherever it appears -- directly, or
 /// nested inside `Tuple`/`Sequence`/`Map`/`Option`/`Result`/`Closure`/
-/// `Measured` -- not only at the top level. This is frontend call-site type
-/// substitution, distinct from IR monomorphisation (#1717, unaffected):
+/// `Measured` -- not only at the top level. Both call-site checking and concrete IR use this same substitution:
 /// `Record`/`Adt` are nominal leaves with no applied type arguments (#1650)
 /// and are never recursed into. Exhaustive over every `Type` variant, no
 /// catch-all arm, so a future variant forces an explicit decision here
 /// rather than silently passing through unsubstituted (mirrors the
 /// exhaustiveness discipline `ensure_executable_type_supported` established
 /// for #1647).
-fn subst_apply(ty: &Type, subst: &BTreeMap<SymbolId, Type>) -> Type {
+#[doc(hidden)]
+pub fn substitute_type_variables(ty: &Type, subst: &BTreeMap<SymbolId, Type>) -> Type {
     match ty {
         Type::TypeVar(id) => subst.get(id).cloned().unwrap_or_else(|| ty.clone()),
-        Type::Tuple(items) => Type::Tuple(items.iter().map(|t| subst_apply(t, subst)).collect()),
+        Type::Tuple(items) => Type::Tuple(
+            items
+                .iter()
+                .map(|t| substitute_type_variables(t, subst))
+                .collect(),
+        ),
         Type::Sequence(sequence) => Type::Sequence(SequenceType {
             family: sequence.family,
-            item: Box::new(subst_apply(sequence.item.as_ref(), subst)),
+            item: Box::new(substitute_type_variables(sequence.item.as_ref(), subst)),
         }),
         Type::Map(map) => Type::Map(MapType {
-            key: Box::new(subst_apply(map.key.as_ref(), subst)),
-            val: Box::new(subst_apply(map.val.as_ref(), subst)),
+            key: Box::new(substitute_type_variables(map.key.as_ref(), subst)),
+            val: Box::new(substitute_type_variables(map.val.as_ref(), subst)),
         }),
         Type::Closure(closure) => Type::Closure(ClosureType {
             family: closure.family,
             capture: closure.capture,
-            param: Box::new(subst_apply(closure.param.as_ref(), subst)),
-            ret: Box::new(subst_apply(closure.ret.as_ref(), subst)),
+            param: Box::new(substitute_type_variables(closure.param.as_ref(), subst)),
+            ret: Box::new(substitute_type_variables(closure.ret.as_ref(), subst)),
         }),
-        Type::Measured(base, unit) => Type::Measured(Box::new(subst_apply(base, subst)), *unit),
-        Type::Option(item) => Type::Option(Box::new(subst_apply(item, subst))),
+        Type::Measured(base, unit) => {
+            Type::Measured(Box::new(substitute_type_variables(base, subst)), *unit)
+        }
+        Type::Option(item) => Type::Option(Box::new(substitute_type_variables(item, subst))),
         Type::Result(ok_ty, err_ty) => Type::Result(
-            Box::new(subst_apply(ok_ty, subst)),
-            Box::new(subst_apply(err_ty, subst)),
+            Box::new(substitute_type_variables(ok_ty, subst)),
+            Box::new(substitute_type_variables(err_ty, subst)),
         ),
         Type::Quad
         | Type::QVec(_)
@@ -2655,7 +2771,7 @@ fn infer_expr_type(
     record_table: &RecordTable,
     adt_table: &AdtTable,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
     // M9.9: path-aware read check. Extract the most specific path reachable
@@ -3845,6 +3961,14 @@ fn infer_expr_type(
             // -- and apply it before checking argument/return types.
             if !sig.type_params.is_empty() {
                 let fn_name = resolve_symbol_name(arena, *name)?;
+                loop_stack.generic_call_checks += 1;
+                if loop_stack.generic_call_checks > MAX_GENERIC_CALL_CHECKS {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: arena.expr_anchor(expr_id).unwrap_or(0),
+                        message: format!("generic call analysis exceeds {MAX_GENERIC_CALL_CHECKS} inference visits"),
+                    });
+                }
                 // FA-02-016 / #1648 corrective: prove sig.type_params is an
                 // honest ownership boundary before trusting it -- table is a
                 // public, caller-suppliable FnTable, not necessarily built
@@ -3905,6 +4029,13 @@ fn infer_expr_type(
                         });
                     }
                 }
+                for argument in subst.values() {
+                    validate_generic_argument(argument).map_err(|reason| FrontendError {
+                        detail: None,
+                        pos: arena.expr_anchor(expr_id).unwrap_or(0),
+                        message: format!("invalid executable type argument for generic function '{fn_name}': {reason}"),
+                    })?;
+                }
                 // M9.2 Wave 3: trait bound satisfaction check.
                 // After substitution is fully inferred, verify that each bound
                 // T: TraitName is satisfied by the concrete type substituted for T.
@@ -3929,9 +4060,12 @@ fn infer_expr_type(
                     }
                 }
                 // Substitute TypeVar → concrete in all param types and ret.
-                let concrete_params: Vec<Type> =
-                    sig.params.iter().map(|p| subst_apply(p, &subst)).collect();
-                let concrete_ret = subst_apply(&sig.ret, &subst);
+                let concrete_params: Vec<Type> = sig
+                    .params
+                    .iter()
+                    .map(|p| substitute_type_variables(p, &subst))
+                    .collect();
+                let concrete_ret = substitute_type_variables(&sig.ret, &subst);
                 // Second pass: check every argument against its concrete type.
                 for (i, arg) in ordered_args.slots.iter().enumerate() {
                     let expected_ty = concrete_params[i].clone();
@@ -3968,6 +4102,28 @@ fn infer_expr_type(
                                 message: format!(
                                     "arg {} for '{}' has type {:?}, expected {:?}",
                                     i, fn_name, at, expected_ty,
+                                ),
+                            });
+                        }
+                    }
+                }
+                if let [param] = sig.type_params.as_slice() {
+                    // A call can be visited again during contextual checking or
+                    // a data-flow join. Its instantiated type must agree.
+                    let site = InferredGenericCall {
+                        caller_template: loop_stack.caller_template,
+                        callee: *name,
+                        type_argument: subst
+                            .remove(param)
+                            .expect("inference checked every parameter"),
+                    };
+                    if let Some(previous) = loop_stack.generic_calls.insert(expr_id, site.clone()) {
+                        if previous != site {
+                            return Err(FrontendError {
+                                detail: None,
+                                pos: arena.expr_anchor(expr_id).unwrap_or(0),
+                                message: format!(
+                                    "inconsistent generic argument inference for '{fn_name}'"
                                 ),
                             });
                         }
@@ -5390,7 +5546,7 @@ mod tests {
         collect_generic_constraints(&expected_val, &actual_val, &program.arena, &mut subst)
             .expect("Map value position must infer T");
         assert_eq!(subst.get(&t), Some(&Type::I32));
-        assert_eq!(subst_apply(&expected_val, &subst), actual_val);
+        assert_eq!(substitute_type_variables(&expected_val, &subst), actual_val);
 
         // Map(T, i32) + Map(text, i32) -> T = text (key position,
         // independent generic parameter usage -- not two type variables).
@@ -5406,7 +5562,10 @@ mod tests {
         collect_generic_constraints(&expected_key, &actual_key, &program.arena, &mut subst2)
             .expect("Map key position must infer T");
         assert_eq!(subst2.get(&t), Some(&Type::Text));
-        assert_eq!(subst_apply(&expected_key, &subst2), actual_key);
+        assert_eq!(
+            substitute_type_variables(&expected_key, &subst2),
+            actual_key
+        );
     }
 
     #[test]
@@ -5432,7 +5591,10 @@ mod tests {
         collect_generic_constraints(&expected_param, &actual_param, &program.arena, &mut subst)
             .expect("Closure param position must infer T");
         assert_eq!(subst.get(&t), Some(&Type::Text));
-        assert_eq!(subst_apply(&expected_param, &subst), actual_param);
+        assert_eq!(
+            substitute_type_variables(&expected_param, &subst),
+            actual_param
+        );
 
         // Closure(i32 -> T) + Closure(i32 -> bool) -> T = bool (ret).
         let expected_ret = Type::Closure(ClosureType {
@@ -5451,7 +5613,10 @@ mod tests {
         collect_generic_constraints(&expected_ret, &actual_ret, &program.arena, &mut subst2)
             .expect("Closure return position must infer T");
         assert_eq!(subst2.get(&t), Some(&Type::Bool));
-        assert_eq!(subst_apply(&expected_ret, &subst2), actual_ret);
+        assert_eq!(
+            substitute_type_variables(&expected_ret, &subst2),
+            actual_ret
+        );
     }
 
     #[test]
@@ -5468,7 +5633,7 @@ mod tests {
         collect_generic_constraints(&expected, &actual, &program.arena, &mut subst)
             .expect("Measured base must infer T");
         assert_eq!(subst.get(&t), Some(&Type::I32));
-        assert_eq!(subst_apply(&expected, &subst), actual);
+        assert_eq!(substitute_type_variables(&expected, &subst), actual);
 
         // A different unit must not be absorbed by T: no unit erasure, no
         // coercive magic -- yields no constraint, left to final
@@ -11453,7 +11618,7 @@ mod tests {
         let table = FnTable::new();
         let record_table = RecordTable::new();
         let adt_table = AdtTable::new();
-        let mut loop_stack = Vec::new();
+        let mut loop_stack = TypeCheckContext::default();
         check_stmt(
             stmt,
             &arena,
@@ -11552,7 +11717,7 @@ mod tests {
             },
         );
         let adt_table = AdtTable::new();
-        let mut loop_stack = Vec::new();
+        let mut loop_stack = TypeCheckContext::default();
         check_stmt(
             stmt,
             &arena,
@@ -14359,7 +14524,7 @@ fn check_builtin_assert_stmt(
     record_table: &RecordTable,
     adt_table: &AdtTable,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<bool, FrontendError> {
     let Expr::Call(name, args) = arena.expr(expr_id) else {
@@ -14418,7 +14583,7 @@ fn infer_value_block_type(
     record_table: &RecordTable,
     adt_table: &AdtTable,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<(Type, ScopeEnv), FrontendError> {
     let mut block_env = env.clone();
@@ -14521,7 +14686,7 @@ fn infer_match_expr_type(
     record_table: &RecordTable,
     adt_table: &AdtTable,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
     let scrutinee_ty = infer_expr_type(
@@ -14669,7 +14834,7 @@ fn infer_loop_expr_type(
     record_table: &RecordTable,
     adt_table: &AdtTable,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
     // SSF-08 Lane 1 (#1660): same fixed-point loop-carried ownership
@@ -14678,7 +14843,7 @@ fn infer_loop_expr_type(
     // creates must be visible to (and able to conflict with) the next, and
     // any restriction that survives every pass must persist onto `env`
     // after the loop, not be discarded with `body_env`.
-    loop_stack.push(LoopTypeFrame {
+    loop_stack.loops.push(LoopTypeFrame {
         kind: LoopTypeFrameKind::Expression,
         break_ty: None,
     });
@@ -14695,7 +14860,7 @@ fn infer_loop_expr_type(
         |_| {},
         check_loop_expr_stmt,
     );
-    let frame = loop_stack.pop().expect("loop frame must exist");
+    let frame = loop_stack.loops.pop().expect("loop frame must exist");
     result?;
     frame.break_ty.ok_or(FrontendError {
         detail: None,
@@ -14712,7 +14877,7 @@ fn check_loop_expr_stmt(
     table: &FnTable,
     record_table: &RecordTable,
     adt_table: &AdtTable,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<(), FrontendError> {
     match arena.stmt(stmt_id) {
@@ -16273,7 +16438,7 @@ fn infer_record_literal_type(
     record_table: &RecordTable,
     adt_table: &AdtTable,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
     let record = record_table
@@ -16364,7 +16529,7 @@ fn infer_record_field_access_type(
     record_table: &RecordTable,
     adt_table: &AdtTable,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
     // M9.9: use no-check variant for the base; caller already verified full path.
@@ -16422,7 +16587,7 @@ fn infer_sequence_index_type(
     record_table: &RecordTable,
     adt_table: &AdtTable,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
     // M9.9: use no-check variant for the base; caller already verified full path.
@@ -16479,7 +16644,7 @@ fn infer_record_update_type(
     record_table: &RecordTable,
     adt_table: &AdtTable,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
     let base_ty = infer_expr_type(
@@ -16584,7 +16749,7 @@ fn infer_adt_ctor_type(
     adt_table: &AdtTable,
     expected: Option<&Type>,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
     if let Some(ty) = infer_std_form_ctor_type(
@@ -16680,7 +16845,7 @@ fn infer_expr_type_with_expected(
     adt_table: &AdtTable,
     expected: Option<Type>,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
     match arena.expr(expr_id) {
@@ -16843,7 +17008,7 @@ fn infer_sequence_literal_type(
     adt_table: &AdtTable,
     expected: Option<&Type>,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
     let expected_item = match expected {
@@ -16943,7 +17108,7 @@ fn infer_closure_literal_type(
     adt_table: &AdtTable,
     expected: Option<&Type>,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
     let Some(Type::Closure(expected_closure)) = expected else {
@@ -17013,7 +17178,7 @@ fn infer_std_form_ctor_type(
     adt_table: &AdtTable,
     expected: Option<&Type>,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Option<Type>, FrontendError> {
     let type_name = resolve_symbol_name(arena, ctor_expr.adt_name)?;
@@ -17320,7 +17485,7 @@ fn check_match_guard(
     record_table: &RecordTable,
     adt_table: &AdtTable,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<(), FrontendError> {
     if let Some(expr_id) = guard {
@@ -17356,7 +17521,7 @@ fn check_return_payload(
     record_table: &RecordTable,
     adt_table: &AdtTable,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<(), FrontendError> {
     let got = if let Some(expr_id) = value {
@@ -18001,7 +18166,7 @@ fn infer_expr_type_no_check(
     record_table: &RecordTable,
     adt_table: &AdtTable,
     ret_ty: Type,
-    loop_stack: &mut Vec<LoopTypeFrame>,
+    loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
     match arena.expr(expr_id) {
