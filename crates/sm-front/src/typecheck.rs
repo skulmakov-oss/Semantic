@@ -2749,12 +2749,12 @@ fn check_map_key_type(
             return Ok(());
         }
         format!(
-            "{operation} does not support key record '{name_text}'; \
+            "builtin '{operation}' does not support key record '{name_text}'; \
              a Map key record must declare one to eight scalar fields \
              (i32, u32, bool, text, quad) and have depth one"
         )
     } else {
-        format!("{operation} does not support key type {key:?}")
+        format!("builtin '{operation}' does not support key type {key:?}")
     };
     Err(FrontendError {
         detail: None,
