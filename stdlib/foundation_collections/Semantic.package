@@ -1,0 +1,4 @@
+format 1
+package foundation_collections
+manifest_dir .
+module_root src

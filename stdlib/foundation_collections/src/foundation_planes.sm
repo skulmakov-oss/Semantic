@@ -1,0 +1,35 @@
+Import "foundation_sets.sm"
+Import "p2_seq_replace.sm"
+
+fn fl_planes_empty() -> P2Planes {
+    return P2Planes { truth: fl_i32_empty(), falsity: fl_i32_empty() };
+}
+
+fn fl_planes_join(a: P2Planes, b: P2Planes) -> P2Planes {
+    return P2Planes {
+        truth: fl_i32_union(a.truth, b.truth),
+        falsity: fl_i32_union(a.falsity, b.falsity),
+    };
+}
+
+fn fl_planes_seed(state: quad, origin: i32) -> P2Planes {
+    let mut p = fl_planes_empty();
+    if (state && T) == T { p = p with { truth: [origin] }; }
+    if (state && F) == F { p = p with { falsity: [origin] }; }
+    return p;
+}
+
+fn fl_planes_state(p: P2Planes) -> quad {
+    let mut state: quad = N;
+    if !is_empty(p.truth) { state = state || T; }
+    if !is_empty(p.falsity) { state = state || F; }
+    return state;
+}
+
+fn fl_planes_transfer(p: P2Planes, rule: i32) -> P2Planes {
+    if rule == 0 { return p; }
+    if rule == 1 { return P2Planes { truth: p.falsity, falsity: p.truth }; }
+    if rule == 2 { return p with { falsity: fl_i32_empty() }; }
+    assert(rule == 3);
+    return p with { truth: fl_i32_empty() };
+}

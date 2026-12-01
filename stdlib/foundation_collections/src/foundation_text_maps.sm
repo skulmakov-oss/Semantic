@@ -1,0 +1,128 @@
+Import "foundation_sets.sm"
+
+// Match P2's persistent value plus deduplicating insertion-order inventory.
+fn fl_text_map_order(inventory: Sequence(text)) -> Sequence(text) {
+    let mut ordered = fl_text_empty();
+    for key in inventory { ordered = fl_text_insert(ordered, key); }
+    return fl_text_items(ordered);
+}
+
+record P2TextI32Map { values: Map(text, i32), inventory: Sequence(text) }
+
+fn fl_ti_empty() -> P2TextI32Map {
+    let values: Map(text, i32) = map_empty();
+    return P2TextI32Map { values: values, inventory: fl_text_empty() };
+}
+
+fn fl_ti_put(m: P2TextI32Map, key: text, value: i32) -> P2TextI32Map {
+    let mut keys = m.inventory;
+    if !map_contains(m.values, key) { keys = push(keys, key); }
+    return P2TextI32Map { values: map_set(m.values, key, value), inventory: keys };
+}
+
+fn fl_ti_get_present(m: P2TextI32Map, key: text) -> Option(i32) {
+    if map_contains(m.values, key) { return Option::Some(map_get(m.values, key, 0)); }
+    return Option::None;
+}
+
+fn fl_ti_keys(m: P2TextI32Map) -> Sequence(text) = fl_text_map_order(m.inventory);
+fn fl_ti_size(m: P2TextI32Map) -> i32 = len(m.inventory);
+
+fn fl_ti_well_formed(m: P2TextI32Map) -> bool {
+    let mut seen: Map(text, bool) = map_empty();
+    for key in m.inventory {
+        if !map_contains(m.values, key) || map_contains(seen, key) { return false; }
+        seen = map_set(seen, key, true);
+    }
+    return true;
+}
+
+fn fl_ti_equal(a: P2TextI32Map, b: P2TextI32Map) -> bool {
+    if !fl_ti_well_formed(a) || !fl_ti_well_formed(b) { return false; }
+    if fl_ti_size(a) != fl_ti_size(b) { return false; }
+    for key in a.inventory {
+        if !map_contains(b.values, key) { return false; }
+        if map_get(a.values, key, 0) != map_get(b.values, key, 0) { return false; }
+    }
+    return true;
+}
+
+record P2TextTextMap { values: Map(text, text), inventory: Sequence(text) }
+
+fn fl_tt_empty() -> P2TextTextMap {
+    let values: Map(text, text) = map_empty();
+    return P2TextTextMap { values: values, inventory: fl_text_empty() };
+}
+
+fn fl_tt_put(m: P2TextTextMap, key: text, value: text) -> P2TextTextMap {
+    let mut keys = m.inventory;
+    if !map_contains(m.values, key) { keys = push(keys, key); }
+    return P2TextTextMap { values: map_set(m.values, key, value), inventory: keys };
+}
+
+fn fl_tt_get_present(m: P2TextTextMap, key: text) -> Option(text) {
+    if map_contains(m.values, key) { return Option::Some(map_get(m.values, key, "")); }
+    return Option::None;
+}
+
+fn fl_tt_keys(m: P2TextTextMap) -> Sequence(text) = fl_text_map_order(m.inventory);
+fn fl_tt_size(m: P2TextTextMap) -> i32 = len(m.inventory);
+
+fn fl_tt_well_formed(m: P2TextTextMap) -> bool {
+    let mut seen: Map(text, bool) = map_empty();
+    for key in m.inventory {
+        if !map_contains(m.values, key) || map_contains(seen, key) { return false; }
+        seen = map_set(seen, key, true);
+    }
+    return true;
+}
+
+fn fl_tt_equal(a: P2TextTextMap, b: P2TextTextMap) -> bool {
+    if !fl_tt_well_formed(a) || !fl_tt_well_formed(b) { return false; }
+    if fl_tt_size(a) != fl_tt_size(b) { return false; }
+    for key in a.inventory {
+        if !map_contains(b.values, key) { return false; }
+        if map_get(a.values, key, "") != map_get(b.values, key, "") { return false; }
+    }
+    return true;
+}
+
+record P2TextQuadMap { values: Map(text, quad), inventory: Sequence(text) }
+
+fn fl_tq_empty() -> P2TextQuadMap {
+    let values: Map(text, quad) = map_empty();
+    return P2TextQuadMap { values: values, inventory: fl_text_empty() };
+}
+
+fn fl_tq_put(m: P2TextQuadMap, key: text, value: quad) -> P2TextQuadMap {
+    let mut keys = m.inventory;
+    if !map_contains(m.values, key) { keys = push(keys, key); }
+    return P2TextQuadMap { values: map_set(m.values, key, value), inventory: keys };
+}
+
+fn fl_tq_get_present(m: P2TextQuadMap, key: text) -> Option(quad) {
+    if map_contains(m.values, key) { return Option::Some(map_get(m.values, key, N)); }
+    return Option::None;
+}
+
+fn fl_tq_keys(m: P2TextQuadMap) -> Sequence(text) = fl_text_map_order(m.inventory);
+fn fl_tq_size(m: P2TextQuadMap) -> i32 = len(m.inventory);
+
+fn fl_tq_well_formed(m: P2TextQuadMap) -> bool {
+    let mut seen: Map(text, bool) = map_empty();
+    for key in m.inventory {
+        if !map_contains(m.values, key) || map_contains(seen, key) { return false; }
+        seen = map_set(seen, key, true);
+    }
+    return true;
+}
+
+fn fl_tq_equal(a: P2TextQuadMap, b: P2TextQuadMap) -> bool {
+    if !fl_tq_well_formed(a) || !fl_tq_well_formed(b) { return false; }
+    if fl_tq_size(a) != fl_tq_size(b) { return false; }
+    for key in a.inventory {
+        if !map_contains(b.values, key) { return false; }
+        if map_get(a.values, key, N) != map_get(b.values, key, N) { return false; }
+    }
+    return true;
+}
