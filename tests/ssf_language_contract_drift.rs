@@ -50,7 +50,7 @@ fn ssf_01_language_contract_keeps_its_version_and_evidence_map() {
         // PR #1838).
         "max(structural floor, opcode/capability floor)",
         "(`SEMCOD19`, revision 20) can structurally carry",
-        "the current compiler emits `SEMCOD19` unconditionally for every compiled artifact",
+        "the current compiler emits `SEMCOD22` by default and promotes per-feature on top of that structural floor",
     ] {
         assert!(
             profile.contains(required),

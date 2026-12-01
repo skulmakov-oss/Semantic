@@ -403,12 +403,12 @@ Discipline rules:
 
 `SEMCOD19`
 
-- promoted contract used unconditionally by the current emitter for every
-  compiled artifact (#1773 / FA-09-005), independent of which opcodes the
-  program actually uses - every function envelope under this revision
-  carries a canonical callable-signature record, so the revision floor
-  applies uniformly rather than being promoted per-opcode like the
-  revisions above
+- historical structural floor introduced by #1773 / FA-09-005 where every
+  function envelope first carried a canonical callable-signature record
+  (`SIG0`) independent of emitted opcodes; subsequently superseded as the
+  default emitted revision by `SEMCOD22` (mandatory `ADT0`) and per-feature
+  promotions up to `SEMCOD27`/`SEMCOD28` (while `SEMCOD26` remains
+  structural-only for `EVR0`)
 - carries forward the same capability envelope as `SEMCOD18` unchanged - no
   new capability bit is introduced; the gap this closes is a missing
   version-identity gate (every function's signature is now structurally

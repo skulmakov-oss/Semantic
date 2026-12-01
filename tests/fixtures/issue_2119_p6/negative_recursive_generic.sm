@@ -1,0 +1,8 @@
+fn recurse<T>(value: T) -> i32 {
+    return recurse([value]);
+}
+
+fn main() {
+    let _ = recurse(1);
+    return;
+}

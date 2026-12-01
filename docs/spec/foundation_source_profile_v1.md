@@ -599,11 +599,10 @@ for whichever is higher:
   regardless of which opcodes a program uses, including an ordinary
   zero-argument function that uses neither `Map(K, V)` nor QTruth.
 
-The structural floor (`SEMCOD19`) is currently higher than every documented
-opcode/capability floor, so **the current compiler emits `SEMCOD19` unconditionally for every compiled artifact**.
-`SEMCOD19` is a structural requirement, not evidence that a program used a
+The structural floor introduced by `SEMCOD19` (revision 20, mandatory `SIG0`) was later raised to `SEMCOD22` (revision 23, mandatory `ADT0`), so the emitter no longer emits `SEMCOD19` unconditionally: **the current compiler emits `SEMCOD22` by default and promotes per-feature on top of that structural floor** (`SEMCOD23` for plain `u32`, `SEMCOD24`/`SEMCOD25` for `Bytes`/endian helpers, `SEMCOD27` for `CAP_MAP_OBSERVATION`, and `SEMCOD28` for `CAP_STRUCTURAL_MAP_KEYS`; `SEMCOD26` remains structural-only for `EVR0` and is never emitted as an executable artifact).
+A structural floor is a format-envelope requirement, not evidence that a program used a
 new opcode capability; the opcode/capability computation above is preserved
-unchanged beneath the structural floor so a future opcode needing a
+unchanged beneath the structural floor so any feature needing a
 still-newer revision continues to promote correctly on top of it (mirrors
 the #1732 precedent: a header revision closing a version-identity gap, not a
 capability gap).
