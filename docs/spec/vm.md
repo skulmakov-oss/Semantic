@@ -105,6 +105,11 @@ on every loop iteration, making `max_steps` genuine execution fuel rather
 than a diagnostic count. A malformed opcode that fails to decode charges no
 `Step`. Full semantics are frozen in
 `docs/roadmap/stable_foundation/ssf08_1759_steps_calls_contract_decision.md`.
+Map operations admitted by revisions 28 and 29 additionally charge their
+bounded key work against the same execution-wide Steps limit. See
+[Map observation](compiler_map_observation_v0.md) and
+[nominal keys](compiler_structural_map_keys_v0.md). A program using only
+previously admitted instructions and calls retains its exact Step charges.
 
 ## Trap And Error Model
 

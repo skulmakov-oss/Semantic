@@ -7,6 +7,9 @@ U32(u32),
 Bool(bool),
 Text(String),
 Quad(u8),
+Record(RecordMapKey),
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RecordMapKey {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosureValue {
 pub function_name: String,
