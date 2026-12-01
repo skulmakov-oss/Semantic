@@ -1,0 +1,128 @@
+// #2119 P4 candidate golden: native read-only Map cardinality (map_len)
+// and canonical scalar keys (map_keys), semantic.compiler.map_observe/0.1.
+
+fn show_i32(s: Sequence(i32)) -> text {
+    let mut out: text = "[";
+    for i in 0..len(s) {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + to_text(s[i]);
+    }
+    return out + "]";
+}
+
+fn show_u32(s: Sequence(u32)) -> text {
+    let mut out: text = "[";
+    for i in 0..len(s) {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + to_text(s[i]);
+    }
+    return out + "]";
+}
+
+fn show_bool(s: Sequence(bool)) -> text {
+    let mut out: text = "[";
+    for i in 0..len(s) {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + to_text(s[i]);
+    }
+    return out + "]";
+}
+
+fn show_quad(s: Sequence(quad)) -> text {
+    let mut out: text = "[";
+    for q in s {
+        out = out + to_text(q);
+    }
+    return out + "]";
+}
+
+// Each text key is shown as its UTF-8 byte length and its content.
+fn show_text(s: Sequence(text)) -> text {
+    let mut out: text = "[";
+    for i in 0..len(s) {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + to_text(text_len(s[i])) + ":" + s[i];
+    }
+    return out + "]";
+}
+
+fn main() {
+    let label: text = args_read(0u32);
+    let mut out: text = label;
+
+    let e: Map(i32, i32) = map_empty();
+    out = out + " empty=" + to_text(map_len(e)) + show_i32(map_keys(e));
+
+    let mut mi: Map(i32, i32) = map_empty();
+    mi = map_set(mi, 5, 1);
+    mi = map_set(mi, -2147483647 - 1, 0);
+    mi = map_set(mi, 0, 0);
+    mi = map_set(mi, 2147483647, 2);
+    mi = map_set(mi, -1, 3);
+    mi = map_set(mi, 5, 1);
+    mi = map_set(mi, 0, 9);
+    out = out + " i32=" + to_text(map_len(mi)) + show_i32(map_keys(mi)) + to_text(map_get(mi, 0, 7));
+
+    let before: Map(i32, i32) = mi;
+    let before_keys: Sequence(i32) = map_keys(mi);
+    mi = map_set(mi, 3, 3);
+    out = out + " persist=" + to_text(map_len(before)) + to_text(map_len(mi)) + show_i32(before_keys)
+        + show_i32(map_keys(before)) + show_i32(map_keys(mi));
+
+    let mut mu: Map(u32, i32) = map_empty();
+    mu = map_set(mu, 4294967295u32, 1);
+    mu = map_set(mu, 0u32, 2);
+    mu = map_set(mu, 2147483648u32, 3);
+    mu = map_set(mu, 1u32, 4);
+    out = out + " u32=" + to_text(map_len(mu)) + show_u32(map_keys(mu));
+
+    let mut mb: Map(bool, i32) = map_empty();
+    mb = map_set(mb, true, 0);
+    let only_true: Map(bool, i32) = mb;
+    mb = map_set(mb, false, 0);
+    out = out + " bool=" + to_text(map_len(only_true)) + show_bool(map_keys(only_true)) + to_text(map_len(mb))
+        + show_bool(map_keys(mb));
+
+    let mut mq: Map(quad, i32) = map_empty();
+    mq = map_set(mq, S, 1);
+    mq = map_set(mq, T, 2);
+    let partial: Map(quad, i32) = mq;
+    mq = map_set(mq, N, 0);
+    mq = map_set(mq, F, 4);
+    mq = map_set(mq, N, 5);
+    out = out + " quad=" + to_text(map_len(partial)) + show_quad(map_keys(partial)) + to_text(map_len(mq))
+        + show_quad(map_keys(mq));
+
+    let mut mt: Map(text, i32) = map_empty();
+    mt = map_set(mt, "b", 1);
+    mt = map_set(mt, "", 0);
+    mt = map_set(mt, "a", 2);
+    mt = map_set(mt, "ab", 3);
+    mt = map_set(mt, "é", 4);
+    mt = map_set(mt, "é", 5);
+    mt = map_set(mt, "Z", 6);
+    mt = map_set(mt, "𐀀", 7);
+    mt = map_set(mt, "~", 8);
+    mt = map_set(mt, "a", 9);
+    out = out + " text=" + to_text(map_len(mt)) + show_text(map_keys(mt));
+
+    let mut seen: i32 = 0;
+    for k in map_keys(mt) {
+        if map_contains(mt, k) {
+            seen = seen + 1;
+        }
+    }
+    let method_count = mt.map_len();
+    let method_keys = mt.map_keys();
+    out = out + " contains=" + to_text(seen == map_len(mt)) + " ufcs=" + to_text(method_count) + to_text(len(method_keys));
+    stdout_write(out);
+    return;
+}

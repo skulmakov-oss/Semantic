@@ -8,11 +8,11 @@ use sm_format::semcode_format::{
     read_f64_le, read_i32_le, read_u16_le, read_u32_le, read_u8, Opcode, SemcodeFormatError,
     SemcodeHeaderSpec, CAP_ARGS_READ, CAP_BYTES_ENDIAN, CAP_BYTES_VALUES, CAP_CLOCK_READ,
     CAP_CLOSURE_VALUES, CAP_DEBUG_SYMBOLS, CAP_EVENT_POST, CAP_F64_MATH, CAP_FS_READ, CAP_FS_WRITE,
-    CAP_FX_MATH, CAP_FX_VALUES, CAP_GATE_SURFACE, CAP_MAP_VALUES, CAP_OWNERSHIP_ADT_BORROW_PATHS,
-    CAP_OWNERSHIP_FIELD_PATHS, CAP_OWNERSHIP_PATHS, CAP_OWNERSHIP_SEQUENCE_PATHS, CAP_PATH_INSPECT,
-    CAP_PRNG, CAP_SEQUENCE_ITERATION, CAP_SEQUENCE_VALUES, CAP_STATE_QUERY, CAP_STATE_UPDATE,
-    CAP_STDERR_WRITE, CAP_STDIN_READ_TEXT, CAP_STDOUT, CAP_STDOUT_WRITE, CAP_TEXT_VALUES,
-    CAP_TIME_DURATION,
+    CAP_FX_MATH, CAP_FX_VALUES, CAP_GATE_SURFACE, CAP_MAP_OBSERVATION, CAP_MAP_VALUES,
+    CAP_OWNERSHIP_ADT_BORROW_PATHS, CAP_OWNERSHIP_FIELD_PATHS, CAP_OWNERSHIP_PATHS,
+    CAP_OWNERSHIP_SEQUENCE_PATHS, CAP_PATH_INSPECT, CAP_PRNG, CAP_SEQUENCE_ITERATION,
+    CAP_SEQUENCE_VALUES, CAP_STATE_QUERY, CAP_STATE_UPDATE, CAP_STDERR_WRITE, CAP_STDIN_READ_TEXT,
+    CAP_STDOUT, CAP_STDOUT_WRITE, CAP_TEXT_VALUES, CAP_TIME_DURATION,
 };
 use sm_runtime_core::RuntimeQuotas;
 use std::collections::HashSet;
@@ -1018,6 +1018,13 @@ pub fn verify_semcode_token_with_quotas_and_limits(
                             "builtin call target '{}' requires capability bits 0x{required_capabilities:08x}",
                             callee
                         ),
+                    ));
+                } else if required_capabilities & CAP_MAP_OBSERVATION != 0 && *argc != Some(1) {
+                    diagnostics.push(diag(
+                        VerificationCode::CallArgumentCountMismatch,
+                        Some(function.verified.name.clone()),
+                        Some(*offset),
+                        format!("builtin call target '{callee}' requires exactly one argument"),
                     ));
                 }
                 continue;
@@ -4652,6 +4659,8 @@ fn builtin_call_required_capabilities(name: &str) -> Option<u32> {
         "fs_read_text" => Some(CAP_FS_READ),
         "fs_write_text" => Some(CAP_FS_WRITE),
         "time_duration_ms" => Some(CAP_TIME_DURATION),
+        "map_len" => Some(CAP_MAP_VALUES | CAP_MAP_OBSERVATION),
+        "map_keys" => Some(CAP_MAP_VALUES | CAP_SEQUENCE_VALUES | CAP_MAP_OBSERVATION),
         _ => None,
     }
 }

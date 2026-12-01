@@ -3203,6 +3203,59 @@ fn infer_expr_type(
                     }),
                 };
             }
+            let call_name = resolve_symbol_name(arena, *name)?;
+            if matches!(call_name, "map_len" | "map_keys") && !table.contains_key(name) {
+                if args.len() != 1 || args[0].name.is_some() {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "builtin '{call_name}' takes exactly one positional argument"
+                        ),
+                    });
+                }
+                let arg_ty = infer_expr_type(
+                    args[0].value,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty,
+                    loop_stack,
+                    impl_list,
+                )?;
+                let Type::Map(map) = arg_ty else {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "builtin '{call_name}' argument must be Map, got {arg_ty:?}"
+                        ),
+                    });
+                };
+                if !matches!(
+                    map.key.as_ref(),
+                    Type::I32 | Type::U32 | Type::Bool | Type::Text | Type::Quad
+                ) {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "builtin '{call_name}' does not support key type {:?}",
+                            map.key
+                        ),
+                    });
+                }
+                return Ok(if call_name == "map_len" {
+                    Type::I32
+                } else {
+                    Type::Sequence(SequenceType {
+                        family: SequenceCollectionFamily::OrderedSequence,
+                        item: map.key,
+                    })
+                });
+            }
             // builtin map_empty() — requires contextual Map type; handled in
             // infer_expr_type_with_expected. If we reach here, context is absent.
             if resolve_symbol_name(arena, *name)? == "map_empty" {

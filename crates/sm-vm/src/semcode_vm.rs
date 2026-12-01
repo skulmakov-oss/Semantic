@@ -8,6 +8,7 @@ use prom_abi::{
 };
 use prom_cap::{CapabilityChecker, CapabilityDenied};
 use semantic_core_quad::{QuadState, QuadroReg32};
+use sm_format::semcode_format::CAP_MAP_OBSERVATION;
 use sm_runtime_core::hello_observation_sink::{
     HelloObservationClass, HelloObservationEvent, HelloObservationSequenceIndex,
 };
@@ -187,6 +188,7 @@ pub struct FunctionBytecode {
     /// (`SEMCODE_SIGNATURE_MIN_REVISION`) - `validate_call_arguments` treats
     /// that as "nothing to enforce", preserving pre-#1773 behavior exactly.
     pub signature: Option<CallableSignature>,
+    capabilities: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,7 +207,8 @@ pub struct VM {
     /// #1759: execution-wide opcode-dispatch fuel counter, per
     /// `ssf08_1759_steps_calls_contract_decision.md` - charged once per
     /// successfully decoded opcode in `exec_loop_with_profile`, before that
-    /// instruction's semantic body runs. Never reset by frame entry/exit.
+    /// instruction's semantic body runs. Versioned Map enumeration additionally
+    /// charges for output cells and copied key bytes. Never reset by frame entry/exit.
     pub steps: usize,
     /// #1759: execution-wide admitted non-root call counter, per
     /// `ssf08_1759_steps_calls_contract_decision.md` - charged once per
@@ -1654,7 +1657,7 @@ fn decode_and_map_errors(
             }
         })?;
     // Raw/diagnostic paths must not execute structurally parsed rev27.
-    if header.rev >= sm_format::semcode_format::SEMCODE_EVR0_MIN_REVISION {
+    if header.rev == sm_format::semcode_format::SEMCODE_EVR0_MIN_REVISION {
         return Err(RuntimeError::BadFormat(
             "rev27 EVR0 is structural-only and not executable".to_string(),
         ));
@@ -1846,6 +1849,7 @@ fn build_vm_program_view_from_decoded(
             code: env.code_slice.to_vec(),
             instr_start: env.instr_start_offset,
             signature: env.signature.clone(),
+            capabilities: header.capabilities,
         };
         validate_function_bytecode(&f)?;
         if out.insert(name.clone(), f).is_some() {
@@ -2704,27 +2708,14 @@ where
         let mut cur = f.instr_start + pc;
         let opcode = Opcode::from_byte(read_u8(&f.code, &mut cur).map_err(map_format_err)?)
             .map_err(map_format_err)?;
-        // #1759: the sole Steps choke point - charged immediately after a
+        // #1759: charge for dispatch immediately after a
         // successful opcode decode, before profiling (non-authoritative),
         // the write-execution-site check, and this opcode's own semantic
         // body. A failed decode above never reaches this line, so a
         // malformed opcode byte charges no Step. No refund on a later
         // failure within this same dispatch - see
         // ssf08_1759_steps_calls_contract_decision.md §2-§3.
-        if adaptive_charge(
-            vm,
-            crate::arg_policy::ArgResource::Steps,
-            QuotaKind::Steps,
-            1,
-        )? {
-            *vm.steps = vm
-                .arg_governor
-                .as_ref()
-                .expect("adaptive governor")
-                .used(crate::arg_policy::ArgResource::Steps) as usize;
-        } else {
-            *vm.steps = charge_counter(*vm.steps, vm.config.quotas.max_steps, QuotaKind::Steps)?;
-        }
+        charge_steps(vm, 1)?;
         profile.record_opcode(opcode);
         // #1891 Checkpoint W2F: check every Write path attached to this
         // exact PC against the frame's currently active borrows BEFORE the
@@ -3653,6 +3644,14 @@ where
                         if has_dst { Some(dst) } else { None },
                     )?;
                     continue;
+                } else if matches!(callee.as_str(), "map_len" | "map_keys")
+                    && f.capabilities & CAP_MAP_OBSERVATION != 0
+                {
+                    let result = eval_map_observation(vm, &callee, &args)?;
+                    if has_dst {
+                        set_reg(vm, frame_idx, dst, result)?;
+                    }
+                    next_pc = cur - f.instr_start;
                 } else if let Some(result) =
                     try_eval_builtin_call(host, observation, &callee, &args)?
                 {
@@ -5441,6 +5440,29 @@ fn write_reg(
     Ok(())
 }
 
+fn charge_steps(vm: &mut ExecState<'_>, amount: usize) -> Result<(), RuntimeError> {
+    if adaptive_charge(
+        vm,
+        crate::arg_policy::ArgResource::Steps,
+        QuotaKind::Steps,
+        amount as u64,
+    )? {
+        *vm.steps = vm
+            .arg_governor
+            .as_ref()
+            .expect("adaptive governor")
+            .used(crate::arg_policy::ArgResource::Steps) as usize;
+    } else {
+        *vm.steps = charge_counter_by(
+            *vm.steps,
+            vm.config.quotas.max_steps,
+            QuotaKind::Steps,
+            amount,
+        )?;
+    }
+    Ok(())
+}
+
 fn enforce_quota(quotas: &RuntimeQuotas, kind: QuotaKind, used: usize) -> Result<(), RuntimeError> {
     if let Some(exceeded) = quotas.exceed(kind, used) {
         return Err(RuntimeError::QuotaExceeded(exceeded));
@@ -5461,7 +5483,16 @@ fn enforce_quota(quotas: &RuntimeQuotas, kind: QuotaKind, used: usize) -> Result
 /// VM execution mechanics, not public quota vocabulary - stays private here
 /// rather than moving to `sm-runtime-core`.
 fn charge_counter(used: usize, limit: usize, kind: QuotaKind) -> Result<usize, RuntimeError> {
-    match used.checked_add(1) {
+    charge_counter_by(used, limit, kind, 1)
+}
+
+fn charge_counter_by(
+    used: usize,
+    limit: usize,
+    kind: QuotaKind,
+    amount: usize,
+) -> Result<usize, RuntimeError> {
+    match used.checked_add(amount) {
         Some(next) if next > limit => Err(RuntimeError::QuotaExceeded(QuotaExceeded {
             kind,
             limit,
@@ -5596,6 +5627,71 @@ fn map_key_from_value(v: Value) -> Result<MapKey, RuntimeError> {
             other
         ))),
     }
+}
+
+// Independent per-operation caps bound temporary output even when the caller
+// has a high Steps budget. Cells and copied text are also charged to Steps.
+const MAX_MAP_KEYS_ENTRIES: usize = 65_536;
+const MAX_MAP_KEYS_TEXT_BYTES: usize = 1_048_576;
+
+fn eval_map_observation(
+    vm: &mut ExecState<'_>,
+    name: &str,
+    args: &[Value],
+) -> Result<Value, RuntimeError> {
+    expect_builtin_arity(name, args, 1)?;
+    let Value::Map(map) = &args[0] else {
+        return Err(RuntimeError::TypeMismatchRuntime(format!(
+            "builtin '{name}' argument must be Map"
+        )));
+    };
+    if name == "map_len" {
+        let len = i32::try_from(map.len())
+            .map_err(|_| RuntimeError::Trap(RuntimeTrap::ArithmeticOverflow))?;
+        return Ok(Value::I32(len));
+    }
+
+    charge_counter_by(0, MAX_MAP_KEYS_ENTRIES, QuotaKind::Steps, map.len())?;
+    charge_steps(vm, map.len())?;
+    let mut keys = Vec::with_capacity(map.len());
+    let mut text_bytes = 0;
+    let mut family = None;
+    for (key, _) in map.iter() {
+        let current = core::mem::discriminant(key);
+        if *family.get_or_insert(current) != current {
+            return Err(RuntimeError::TypeMismatchRuntime(
+                "map_keys requires a homogeneous key family".to_string(),
+            ));
+        }
+        let value = match key {
+            MapKey::I32(x) => Value::I32(*x),
+            MapKey::U32(x) => Value::U32(*x),
+            MapKey::Bool(x) => Value::Bool(*x),
+            MapKey::Text(x) => {
+                text_bytes = charge_counter_by(
+                    text_bytes,
+                    MAX_MAP_KEYS_TEXT_BYTES,
+                    QuotaKind::Steps,
+                    x.len(),
+                )?;
+                charge_steps(vm, x.len())?;
+                Value::Text(x.clone())
+            }
+            MapKey::Quad(x) => Value::Quad(match x {
+                0 => QuadVal::N,
+                1 => QuadVal::F,
+                2 => QuadVal::T,
+                3 => QuadVal::S,
+                _ => {
+                    return Err(RuntimeError::TypeMismatchRuntime(
+                        "invalid quad Map key".to_string(),
+                    ))
+                }
+            }),
+        };
+        keys.push(value);
+    }
+    Ok(Value::Sequence(Arc::new(keys)))
 }
 
 /// Canonical deterministic xorshift64 transition for the Semantic runtime.
