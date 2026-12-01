@@ -52,6 +52,8 @@ scope:
     - tests/**
     - docs/spec/**
     - docs/architecture/**
+    - stdlib/**
+    - examples/qualification/ssf11/corpus.json
     - README.md
     - CONTRIBUTING.md
     - crates/prom-abi/src/lib.rs
@@ -76,7 +78,6 @@ scope:
     - crates/*/Cargo.toml
     - crates/*/Cargo.lock
     - apps/**
-    - examples/**
     - reports/**
     - tools/**
     - experiments/**
