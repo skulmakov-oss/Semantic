@@ -1,11 +1,11 @@
 use super::*;
 use crate::semcode_decode::MAX_SIGNATURE_PARAMETERS_PER_FUNCTION;
 use crate::semcode_format::{
-    header_spec_from_magic, write_f64_le, write_i32_le, write_u16_le, write_u32_le,
-    AdtDescriptorTable, CallableValueFamily, Opcode, ACTIVATION_MODE_FRAME_ENTRY,
+    header_spec_from_magic, structural_map_builtin_arity, write_f64_le, write_i32_le, write_u16_le,
+    write_u32_le, AdtDescriptorTable, CallableValueFamily, Opcode, ACTIVATION_MODE_FRAME_ENTRY,
     ACTIVATION_MODE_STORE_VAR_SITE, MAGIC0, MAGIC1, MAGIC10, MAGIC11, MAGIC12, MAGIC13, MAGIC14,
     MAGIC15, MAGIC16, MAGIC17, MAGIC18, MAGIC2, MAGIC20, MAGIC21, MAGIC22, MAGIC23, MAGIC24,
-    MAGIC25, MAGIC27, MAGIC3, MAGIC4, MAGIC5, MAGIC6, MAGIC7, MAGIC8, MAGIC9,
+    MAGIC25, MAGIC27, MAGIC28, MAGIC3, MAGIC4, MAGIC5, MAGIC6, MAGIC7, MAGIC8, MAGIC9,
     OWNERSHIP_EVENT_KIND_BORROW, OWNERSHIP_EVENT_KIND_WRITE, OWNERSHIP_PATH_COMPONENT_FIELD_SYMBOL,
     OWNERSHIP_PATH_COMPONENT_SEQUENCE_INDEX, OWNERSHIP_PATH_COMPONENT_TUPLE_INDEX,
     OWNERSHIP_SECTION_TAG, SEMCODE_ADT_DESCRIPTOR_MIN_REVISION,
@@ -1895,7 +1895,10 @@ fn emit_semcode(
     // requirements at once.
     // Endian calls need their own admission authority; core Bytes programs
     // retain V24 and every other program retains its previous header floor.
-    if has_map_observation_call(funcs) {
+    if has_external_call(funcs, |name| structural_map_builtin_arity(name).is_some()) {
+        opcode_driven_magic = MAGIC28;
+        opcode_driven_require_ownership_section = true;
+    } else if has_external_call(funcs, |name| matches!(name, "map_len" | "map_keys")) {
         opcode_driven_magic = MAGIC27;
         opcode_driven_require_ownership_section = true;
     } else if has_v25_endian_instr(funcs) {
@@ -2980,7 +2983,7 @@ fn has_v7_clock_read_instr(funcs: &[IrFunction]) -> bool {
     })
 }
 
-fn has_map_observation_call(funcs: &[IrFunction]) -> bool {
+fn has_external_call(funcs: &[IrFunction], matches_name: impl Fn(&str) -> bool) -> bool {
     let internal_names = funcs
         .iter()
         .map(|function| function.name.as_str())
@@ -2988,7 +2991,7 @@ fn has_map_observation_call(funcs: &[IrFunction]) -> bool {
     funcs.iter().any(|function| {
         function.instrs.iter().any(|instruction| {
             matches!(instruction, IrInstr::Call { name, .. }
-                if matches!(name.as_str(), "map_len" | "map_keys")
+                if matches_name(name)
                     && !internal_names.contains(name.as_str()))
         })
     })
@@ -5108,9 +5111,14 @@ fn lower_expr_with_expected(
                     });
                 };
                 let dst = alloc(next)?;
+                let target = match (map.key.as_ref(), call_name) {
+                    (Type::Record(_), "map_len") => "$map_record_len",
+                    (Type::Record(_), _) => "$map_record_keys",
+                    _ => call_name,
+                };
                 out.push(IrInstr::Call {
                     dst: Some(dst),
-                    name: call_name.to_string(),
+                    name: target.to_string(),
                     args: vec![src],
                 });
                 let result = if call_name == "map_len" {
@@ -5198,6 +5206,7 @@ fn lower_expr_with_expected(
                     });
                 };
                 let key_ty = map_type.key.as_ref().clone();
+                let structural_key = matches!(key_ty, Type::Record(_));
                 let (key_reg, _) = lower_expr_with_expected(
                     args[1].value,
                     arena,
@@ -5215,11 +5224,14 @@ fn lower_expr_with_expected(
                     lowered_locals,
                 )?;
                 let dst = alloc(next)?;
-                out.push(IrInstr::MapContains {
-                    dst,
-                    map: map_reg,
-                    key: key_reg,
-                });
+                out.push(map_access_instruction(
+                    structural_key,
+                    IrInstr::MapContains {
+                        dst,
+                        map: map_reg,
+                        key: key_reg,
+                    },
+                ));
                 return Ok((dst, Type::Bool));
             }
             // builtin map_get(Map(K, V), K, V) -> V
@@ -5259,6 +5271,7 @@ fn lower_expr_with_expected(
                     });
                 };
                 let key_ty = map_type.key.as_ref().clone();
+                let structural_key = matches!(key_ty, Type::Record(_));
                 let val_ty = map_type.val.as_ref().clone();
                 let (key_reg, _) = lower_expr_with_expected(
                     args[1].value,
@@ -5293,12 +5306,15 @@ fn lower_expr_with_expected(
                     lowered_locals,
                 )?;
                 let dst = alloc(next)?;
-                out.push(IrInstr::MapGet {
-                    dst,
-                    map: map_reg,
-                    key: key_reg,
-                    default_val: default_reg,
-                });
+                out.push(map_access_instruction(
+                    structural_key,
+                    IrInstr::MapGet {
+                        dst,
+                        map: map_reg,
+                        key: key_reg,
+                        default_val: default_reg,
+                    },
+                ));
                 return Ok((dst, val_ty));
             }
             // builtin map_set(Map(K, V), K, V) -> Map(K, V)
@@ -5338,6 +5354,7 @@ fn lower_expr_with_expected(
                     });
                 };
                 let key_ty = map_type.key.as_ref().clone();
+                let structural_key = matches!(key_ty, Type::Record(_));
                 let val_ty = map_type.val.as_ref().clone();
                 let (key_reg, _) = lower_expr_with_expected(
                     args[1].value,
@@ -5373,12 +5390,15 @@ fn lower_expr_with_expected(
                 )?;
                 let dst = alloc(next)?;
                 let ret_map_ty = map_ty.clone();
-                out.push(IrInstr::MapSet {
-                    dst,
-                    map: map_reg,
-                    key: key_reg,
-                    val: val_reg,
-                });
+                out.push(map_access_instruction(
+                    structural_key,
+                    IrInstr::MapSet {
+                        dst,
+                        map: map_reg,
+                        key: key_reg,
+                        val: val_reg,
+                    },
+                ));
                 return Ok((dst, ret_map_ty));
             }
             // builtin print(msg: text) -> ()
@@ -11483,6 +11503,28 @@ fn alloc_loop_expr_id(next: &mut u16) -> u16 {
     id
 }
 
+fn map_access_instruction(structural_key: bool, scalar_instruction: IrInstr) -> IrInstr {
+    if !structural_key {
+        return scalar_instruction;
+    }
+    let (dst, name, args) = match scalar_instruction {
+        IrInstr::MapContains { dst, map, key } => (dst, "$map_record_contains", vec![map, key]),
+        IrInstr::MapGet {
+            dst,
+            map,
+            key,
+            default_val,
+        } => (dst, "$map_record_get", vec![map, key, default_val]),
+        IrInstr::MapSet { dst, map, key, val } => (dst, "$map_record_set", vec![map, key, val]),
+        _ => unreachable!("map_access_instruction receives only Map access instructions"),
+    };
+    IrInstr::Call {
+        dst: Some(dst),
+        name: name.to_string(),
+        args,
+    }
+}
+
 fn lower_expr_stmt_with_parts(
     expr_id: ExprId,
     arena: &AstArena,
@@ -11873,6 +11915,7 @@ fn lower_expr_stmt_with_parts(
                 });
             };
             let key_ty = map_type.key.as_ref().clone();
+            let structural_key = matches!(key_ty, Type::Record(_));
             let (key_reg, _) = lower_expr_with_expected(
                 args[1].value,
                 arena,
@@ -11890,11 +11933,14 @@ fn lower_expr_stmt_with_parts(
                 lowered_locals,
             )?;
             let dst = alloc(next)?;
-            out.push(IrInstr::MapContains {
-                dst,
-                map: map_reg,
-                key: key_reg,
-            });
+            out.push(map_access_instruction(
+                structural_key,
+                IrInstr::MapContains {
+                    dst,
+                    map: map_reg,
+                    key: key_reg,
+                },
+            ));
             return Ok(());
         }
         // builtin map_get(Map(K,V), K, V) as statement
@@ -11934,6 +11980,7 @@ fn lower_expr_stmt_with_parts(
                 });
             };
             let key_ty = map_type.key.as_ref().clone();
+            let structural_key = matches!(key_ty, Type::Record(_));
             let val_ty = map_type.val.as_ref().clone();
             let (key_reg, _) = lower_expr_with_expected(
                 args[1].value,
@@ -11968,12 +12015,15 @@ fn lower_expr_stmt_with_parts(
                 lowered_locals,
             )?;
             let dst = alloc(next)?;
-            out.push(IrInstr::MapGet {
-                dst,
-                map: map_reg,
-                key: key_reg,
-                default_val: default_reg,
-            });
+            out.push(map_access_instruction(
+                structural_key,
+                IrInstr::MapGet {
+                    dst,
+                    map: map_reg,
+                    key: key_reg,
+                    default_val: default_reg,
+                },
+            ));
             return Ok(());
         }
         // builtin map_set(Map(K,V), K, V) as statement
@@ -12013,6 +12063,7 @@ fn lower_expr_stmt_with_parts(
                 });
             };
             let key_ty = map_type.key.as_ref().clone();
+            let structural_key = matches!(key_ty, Type::Record(_));
             let val_ty = map_type.val.as_ref().clone();
             let (key_reg, _) = lower_expr_with_expected(
                 args[1].value,
@@ -12047,12 +12098,15 @@ fn lower_expr_stmt_with_parts(
                 lowered_locals,
             )?;
             let dst = alloc(next)?;
-            out.push(IrInstr::MapSet {
-                dst,
-                map: map_reg,
-                key: key_reg,
-                val: val_reg,
-            });
+            out.push(map_access_instruction(
+                structural_key,
+                IrInstr::MapSet {
+                    dst,
+                    map: map_reg,
+                    key: key_reg,
+                    val: val_reg,
+                },
+            ));
             return Ok(());
         }
         // builtin print(msg: text) as statement

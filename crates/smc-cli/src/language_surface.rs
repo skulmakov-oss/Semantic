@@ -157,6 +157,8 @@ pub(crate) fn describe_json() -> Result<String, String> {
                 magic(&sm_format::semcode_format::MAGIC23),
                 magic(&sm_format::semcode_format::MAGIC24),
                 magic(&sm_format::semcode_format::MAGIC25),
+                magic(&sm_format::semcode_format::MAGIC27),
+                magic(&sm_format::semcode_format::MAGIC28),
             ],
         },
         runtime: Runtime {
