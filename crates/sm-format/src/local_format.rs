@@ -28,6 +28,8 @@ pub const MAGIC25: [u8; 8] = *b"SEMCOD25";
 pub const MAGIC26: [u8; 8] = *b"SEMCOD26";
 /// #2119: executable Map observation revision.
 pub const MAGIC27: [u8; 8] = *b"SEMCOD27";
+/// #2119: executable nominal record Map keys.
+pub const MAGIC28: [u8; 8] = *b"SEMCOD28";
 
 pub const CAP_DEBUG_SYMBOLS: u32 = 1 << 0;
 pub const CAP_F64_MATH: u32 = 1 << 1;
@@ -81,6 +83,8 @@ pub const CAP_BYTES_VALUES: u32 = 1 << 28;
 pub const CAP_BYTES_ENDIAN: u32 = 1 << 29;
 /// #2119: versioned admission for native Map cardinality and key enumeration.
 pub const CAP_MAP_OBSERVATION: u32 = 1 << 30;
+/// #2119: versioned admission for fixed nominal record Map keys.
+pub const CAP_STRUCTURAL_MAP_KEYS: u32 = 1 << 31;
 
 pub const SIGNATURE_SECTION_TAG: [u8; 4] = *b"SIG0";
 
@@ -589,12 +593,30 @@ pub const HEADER_V27: SemcodeHeaderSpec = SemcodeHeaderSpec {
     capabilities: HEADER_V25.capabilities | CAP_MAP_OBSERVATION,
 };
 
+/// #2119: structural Map calls use rev28's layout unchanged.
+pub const HEADER_V28: SemcodeHeaderSpec = SemcodeHeaderSpec {
+    magic: MAGIC28,
+    epoch: 0,
+    rev: 29,
+    capabilities: HEADER_V27.capabilities | CAP_STRUCTURAL_MAP_KEYS,
+};
+
+/// The executable arity of compiler-internal structural Map calls.
+pub fn structural_map_builtin_arity(name: &str) -> Option<usize> {
+    match name {
+        "$map_record_len" | "$map_record_keys" => Some(1),
+        "$map_record_contains" => Some(2),
+        "$map_record_get" | "$map_record_set" => Some(3),
+        _ => None,
+    }
+}
+
 pub fn supported_headers() -> &'static [SemcodeHeaderSpec] {
     &[
         HEADER_V0, HEADER_V1, HEADER_V2, HEADER_V3, HEADER_V4, HEADER_V5, HEADER_V6, HEADER_V7,
         HEADER_V8, HEADER_V9, HEADER_V10, HEADER_V11, HEADER_V12, HEADER_V13, HEADER_V14,
         HEADER_V15, HEADER_V16, HEADER_V17, HEADER_V18, HEADER_V19, HEADER_V20, HEADER_V21,
-        HEADER_V22, HEADER_V23, HEADER_V24, HEADER_V25, HEADER_V26, HEADER_V27,
+        HEADER_V22, HEADER_V23, HEADER_V24, HEADER_V25, HEADER_V26, HEADER_V27, HEADER_V28,
     ]
 }
 

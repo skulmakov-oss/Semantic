@@ -15,11 +15,9 @@
 //! value stays logically independent: this is value semantics with structural
 //! sharing, not aliasing.
 //!
-//! Order. Entries are kept in ascending `MapKey` order (`Ord` is derived, so the
-//! order is total and platform-independent). Semantic exposes no map iteration,
-//! map equality or map serialization (`docs/spec/foundation_stdlib_v0.md`: "no
-//! observable map-order promise"), so this order is only visible through the Rust
-//! API (`iter`, `Debug`).
+//! Order. Entries are kept in ascending MapKey order. The versioned native
+//! observation calls enumerate the tree in that order. Scalar ordering and
+//! declared structural field ordering are specified by their source contracts.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -61,7 +59,7 @@ impl Node {
     }
 }
 
-/// Persistent ordered map from scalar `MapKey`s to runtime values.
+/// Persistent ordered map from admitted keys to runtime values.
 #[derive(Clone, Default)]
 pub struct SemMap {
     root: Link,
@@ -91,6 +89,14 @@ impl SemMap {
             };
         }
         None
+    }
+
+    pub(super) fn root_key(&self) -> Option<&MapKey> {
+        self.root.as_deref().map(|root| &root.entry.0)
+    }
+
+    pub(super) fn height(&self) -> usize {
+        usize::from(height(&self.root))
     }
 
     pub fn contains_key(&self, key: &MapKey) -> bool {

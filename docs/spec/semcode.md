@@ -159,6 +159,7 @@ Current supported header family:
 - `SEMCOD25`
 - `SEMCOD26` (structural-only)
 - `SEMCOD27`
+- `SEMCOD28`
 
 - `SEMCOD15`
 - `SEMCOD16`
@@ -195,6 +196,7 @@ Observed runtime support in the current toolchain:
 - `SEMCOD25`: epoch `0`, revision `26`
 - `SEMCOD26`: epoch `0`, revision `27`, structural-only
 - `SEMCOD27`: epoch `0`, revision `28`
+- `SEMCOD28`: epoch `0`, revision `29`
 
 Header responsibilities:
 
@@ -624,6 +626,7 @@ Current canonical capability families:
 - `CAP_OWNERSHIP_ADT_BORROW_PATHS`
 - `CAP_MAP_VALUES`
 - `CAP_MAP_OBSERVATION`
+- `CAP_STRUCTURAL_MAP_KEYS`
 - `CAP_DEBUG_SYMBOLS`
 - `CAP_BYTES_VALUES`
 - `CAP_BYTES_ENDIAN`
@@ -640,6 +643,9 @@ Contract rule:
 `SEMCOD27` inherits `SEMCOD25`'s executable envelope, carries ADT0,
 and adds `CAP_MAP_OBSERVATION` for native Map cardinality and key
 enumeration. See [the Map observation contract](compiler_map_observation_v0.md).
+
+`SEMCOD28` inherits `SEMCOD27`'s envelope and adds
+`CAP_STRUCTURAL_MAP_KEYS` for [nominal Map keys](compiler_structural_map_keys_v0.md).
 
 ## Structural Contract
 

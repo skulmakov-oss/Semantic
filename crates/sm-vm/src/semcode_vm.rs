@@ -8,7 +8,9 @@ use prom_abi::{
 };
 use prom_cap::{CapabilityChecker, CapabilityDenied};
 use semantic_core_quad::{QuadState, QuadroReg32};
-use sm_format::semcode_format::CAP_MAP_OBSERVATION;
+use sm_format::semcode_format::{
+    structural_map_builtin_arity, CAP_MAP_OBSERVATION, CAP_STRUCTURAL_MAP_KEYS,
+};
 use sm_runtime_core::hello_observation_sink::{
     HelloObservationClass, HelloObservationEvent, HelloObservationSequenceIndex,
 };
@@ -27,11 +29,7 @@ use std::sync::Arc;
 
 pub use crate::sem_map::{Iter as SemMapIter, SemMap};
 
-/// Scalar key type for Map values.
-///
-/// Only scalar types that support deterministic equality are admitted as map keys.
-/// This mirrors the type-checker's key guard (i32|u32|bool|text|quad) and avoids
-/// making `Value` universally hashable or ordered.
+/// Exact ordered representation of the admitted scalar and nominal Map keys.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MapKey {
     I32(i32),
@@ -39,6 +37,16 @@ pub enum MapKey {
     Bool(bool),
     Text(String),
     Quad(u8),
+    Record(RecordMapKey),
+}
+
+/// A validated, flat nominal key. Only scalar variants occur in the fields.
+/// Comparison uses the exact type name and declaration-ordered field values.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RecordMapKey {
+    type_name: String,
+    fields: Box<[MapKey]>,
+    size: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3328,6 +3336,12 @@ where
                     ));
                 };
                 let key = map_key_from_value(get_reg(vm, frame_idx, key_reg)?)?;
+                if matches!(map.root_key(), Some(MapKey::Record(_))) {
+                    return Err(RuntimeError::TypeMismatchRuntime(
+                        "scalar MAP_SET cannot change a nominal record Map's key family"
+                            .to_string(),
+                    ));
+                }
                 let val = get_reg(vm, frame_idx, val_reg)?;
                 // `map` shares its tree with the source register; `insert` copies only
                 // the still-shared nodes on one path, so the source value is unchanged.
@@ -3626,12 +3640,34 @@ where
                 let callee_sid = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let argc = read_u16_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
                 let callee = lookup_str(f, callee_sid)?.to_string();
+                let internal = functions.contains_key(&callee);
+                if !internal {
+                    if let Some(expected) = map_builtin_arity(f.capabilities, &callee) {
+                        if argc != expected {
+                            return Err(RuntimeError::TypeMismatchRuntime(format!(
+                                "builtin '{callee}' requires {expected} argument(s)"
+                            )));
+                        }
+                        // Validate key families and sizes on borrowed values
+                        // before cloning any application-controlled argument.
+                        let mut registers = [0; 3];
+                        for reg in &mut registers[..argc] {
+                            *reg = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
+                        }
+                        let result = eval_map_builtin(vm, frame_idx, &callee, &registers[..argc])?;
+                        if has_dst {
+                            set_reg(vm, frame_idx, dst, result)?;
+                        }
+                        vm.callstack[frame_idx].pc = cur - f.instr_start;
+                        continue;
+                    }
+                }
                 let mut args = Vec::with_capacity(argc);
                 for _ in 0..argc {
                     let r = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                     args.push(get_reg(vm, frame_idx, r)?);
                 }
-                if functions.contains_key(&callee) {
+                if internal {
                     // Argument validation happens inside `push_frame` itself
                     // (#1773 / FA-09-005) - see `validate_call_arguments`'s
                     // doc comment.
@@ -3644,14 +3680,6 @@ where
                         if has_dst { Some(dst) } else { None },
                     )?;
                     continue;
-                } else if matches!(callee.as_str(), "map_len" | "map_keys")
-                    && f.capabilities & CAP_MAP_OBSERVATION != 0
-                {
-                    let result = eval_map_observation(vm, &callee, &args)?;
-                    if has_dst {
-                        set_reg(vm, frame_idx, dst, result)?;
-                    }
-                    next_pc = cur - f.instr_start;
                 } else if let Some(result) =
                     try_eval_builtin_call(host, observation, &callee, &args)?
                 {
@@ -5404,12 +5432,20 @@ fn take_reg(vm: &mut ExecState<'_>, frame_idx: usize, r: u16) -> Result<Value, R
 }
 
 fn get_reg(vm: &ExecState<'_>, frame_idx: usize, r: u16) -> Result<Value, RuntimeError> {
+    get_reg_ref(vm, frame_idx, r).cloned()
+}
+
+fn get_reg_ref<'a>(
+    vm: &'a ExecState<'_>,
+    frame_idx: usize,
+    r: u16,
+) -> Result<&'a Value, RuntimeError> {
     match vm
         .callstack
         .get(frame_idx)
         .and_then(|fr| fr.regs.get(r as usize))
     {
-        Some(RegisterSlot::Value(v)) => Ok(v.clone()),
+        Some(RegisterSlot::Value(v)) => Ok(v),
         Some(RegisterSlot::Uninitialized) => Err(RuntimeError::BadFormat(format!(
             "read uninitialized reg r{}",
             r
@@ -5632,20 +5668,138 @@ fn map_key_from_value(v: Value) -> Result<MapKey, RuntimeError> {
 // Independent per-operation caps bound temporary output even when the caller
 // has a high Steps budget. Cells and copied text are also charged to Steps.
 const MAX_MAP_KEYS_ENTRIES: usize = 65_536;
-const MAX_MAP_KEYS_TEXT_BYTES: usize = 1_048_576;
+const MAX_MAP_KEYS_COPY_BYTES: usize = 1_048_576;
 
-fn eval_map_observation(
+const MAX_RECORD_MAP_KEY_FIELDS: usize = 8;
+const MAX_RECORD_MAP_KEY_BYTES: usize = 16_384;
+
+fn map_builtin_arity(capabilities: u32, name: &str) -> Option<usize> {
+    if capabilities & CAP_STRUCTURAL_MAP_KEYS != 0 {
+        if let Some(arity) = structural_map_builtin_arity(name) {
+            return Some(arity);
+        }
+    }
+    (capabilities & CAP_MAP_OBSERVATION != 0 && matches!(name, "map_len" | "map_keys")).then_some(1)
+}
+
+fn eval_map_builtin(
     vm: &mut ExecState<'_>,
+    frame_idx: usize,
     name: &str,
-    args: &[Value],
+    regs: &[u16],
 ) -> Result<Value, RuntimeError> {
-    expect_builtin_arity(name, args, 1)?;
-    let Value::Map(map) = &args[0] else {
+    let Value::Map(map) = get_reg_ref(vm, frame_idx, regs[0])? else {
         return Err(RuntimeError::TypeMismatchRuntime(format!(
             "builtin '{name}' argument must be Map"
         )));
     };
-    if name == "map_len" {
+    let mut map = map.clone();
+    if regs.len() == 1 {
+        let record_keys = name.starts_with("$map_record_");
+        return eval_map_observation(vm, &map, name.ends_with("_len"), record_keys);
+    }
+
+    let Value::Record(record) = get_reg_ref(vm, frame_idx, regs[1])? else {
+        return Err(RuntimeError::TypeMismatchRuntime(
+            "structural Map access requires a nominal record key".to_string(),
+        ));
+    };
+    let size = record_map_key_size(record)?;
+    // An AVL access makes at most height comparisons. The extra units cover
+    // construction and comparing the shape against the map's existing root.
+    charge_steps(vm, size * (map.height() + 2))?;
+    let Value::Record(record) = get_reg_ref(vm, frame_idx, regs[1])? else {
+        unreachable!("key register was unchanged while charging Steps");
+    };
+    let fields = record
+        .slots
+        .iter()
+        .cloned()
+        .map(map_key_from_value)
+        .collect::<Result<Box<[_]>, _>>()?;
+    let key = MapKey::Record(RecordMapKey {
+        type_name: record.type_name.clone(),
+        fields,
+        size,
+    });
+    if map
+        .root_key()
+        .is_some_and(|root| !same_map_key_family(root, &key))
+    {
+        return Err(RuntimeError::TypeMismatchRuntime(
+            "structural Map key must match the map's nominal record shape".to_string(),
+        ));
+    }
+    match name {
+        "$map_record_contains" => Ok(Value::Bool(map.contains_key(&key))),
+        "$map_record_get" => match map.get(&key) {
+            Some(value) => Ok(value.clone()),
+            None => get_reg(vm, frame_idx, regs[2]),
+        },
+        "$map_record_set" => {
+            let value = get_reg(vm, frame_idx, regs[2])?;
+            map.insert(key, value);
+            Ok(Value::Map(map))
+        }
+        _ => unreachable!("the versioned Map call table limits the names"),
+    }
+}
+
+fn record_map_key_size(record: &RecordCarrier<Value>) -> Result<usize, RuntimeError> {
+    if record.type_name.is_empty() || !(1..=MAX_RECORD_MAP_KEY_FIELDS).contains(&record.slots.len())
+    {
+        return Err(RuntimeError::TypeMismatchRuntime(
+            "a structural Map key requires a nominal record with one to eight scalar fields"
+                .to_string(),
+        ));
+    }
+    let limit = MAX_RECORD_MAP_KEY_BYTES;
+    let mut size = charge_counter_by(4, limit, QuotaKind::Steps, record.type_name.len())?;
+    for field in &record.slots {
+        let bytes = match field {
+            Value::I32(_) | Value::U32(_) => 5,
+            Value::Bool(_) | Value::Quad(_) => 2,
+            Value::Text(text) => charge_counter_by(5, limit, QuotaKind::Steps, text.len())?,
+            _ => {
+                return Err(RuntimeError::TypeMismatchRuntime(
+                    "structural Map key fields must be scalar (i32, u32, bool, text, quad)"
+                        .to_string(),
+                ))
+            }
+        };
+        size = charge_counter_by(size, limit, QuotaKind::Steps, bytes)?;
+    }
+    Ok(size)
+}
+
+fn same_map_key_family(a: &MapKey, b: &MapKey) -> bool {
+    match (a, b) {
+        (MapKey::Record(a), MapKey::Record(b)) => {
+            a.type_name == b.type_name
+                && a.fields.len() == b.fields.len()
+                && a.fields.iter().zip(&b.fields).all(|(left, right)| {
+                    core::mem::discriminant(left) == core::mem::discriminant(right)
+                })
+        }
+        _ => core::mem::discriminant(a) == core::mem::discriminant(b),
+    }
+}
+
+fn eval_map_observation(
+    vm: &mut ExecState<'_>,
+    map: &SemMap,
+    cardinality_only: bool,
+    record_keys: bool,
+) -> Result<Value, RuntimeError> {
+    if map
+        .root_key()
+        .is_some_and(|key| matches!(key, MapKey::Record(_)) != record_keys)
+    {
+        return Err(RuntimeError::TypeMismatchRuntime(
+            "map observation requires the declared scalar or nominal record key family".to_string(),
+        ));
+    }
+    if cardinality_only {
         let len = i32::try_from(map.len())
             .map_err(|_| RuntimeError::Trap(RuntimeTrap::ArithmeticOverflow))?;
         return Ok(Value::I32(len));
@@ -5654,44 +5808,57 @@ fn eval_map_observation(
     charge_counter_by(0, MAX_MAP_KEYS_ENTRIES, QuotaKind::Steps, map.len())?;
     charge_steps(vm, map.len())?;
     let mut keys = Vec::with_capacity(map.len());
-    let mut text_bytes = 0;
+    let mut copied_bytes = 0;
     let mut family = None;
     for (key, _) in map.iter() {
-        let current = core::mem::discriminant(key);
-        if *family.get_or_insert(current) != current {
+        let copy_bytes = match key {
+            MapKey::Text(text) => text.len(),
+            MapKey::Record(record) => record.size,
+            _ => 0,
+        };
+        copied_bytes = charge_counter_by(
+            copied_bytes,
+            MAX_MAP_KEYS_COPY_BYTES,
+            QuotaKind::Steps,
+            copy_bytes,
+        )?;
+        charge_steps(vm, copy_bytes)?;
+        if !same_map_key_family(family.get_or_insert(key), key) {
             return Err(RuntimeError::TypeMismatchRuntime(
                 "map_keys requires a homogeneous key family".to_string(),
             ));
         }
-        let value = match key {
-            MapKey::I32(x) => Value::I32(*x),
-            MapKey::U32(x) => Value::U32(*x),
-            MapKey::Bool(x) => Value::Bool(*x),
-            MapKey::Text(x) => {
-                text_bytes = charge_counter_by(
-                    text_bytes,
-                    MAX_MAP_KEYS_TEXT_BYTES,
-                    QuotaKind::Steps,
-                    x.len(),
-                )?;
-                charge_steps(vm, x.len())?;
-                Value::Text(x.clone())
-            }
-            MapKey::Quad(x) => Value::Quad(match x {
-                0 => QuadVal::N,
-                1 => QuadVal::F,
-                2 => QuadVal::T,
-                3 => QuadVal::S,
-                _ => {
-                    return Err(RuntimeError::TypeMismatchRuntime(
-                        "invalid quad Map key".to_string(),
-                    ))
-                }
-            }),
-        };
-        keys.push(value);
+        keys.push(map_key_to_value(key)?);
     }
     Ok(Value::Sequence(Arc::new(keys)))
+}
+
+fn map_key_to_value(key: &MapKey) -> Result<Value, RuntimeError> {
+    Ok(match key {
+        MapKey::I32(x) => Value::I32(*x),
+        MapKey::U32(x) => Value::U32(*x),
+        MapKey::Bool(x) => Value::Bool(*x),
+        MapKey::Text(x) => Value::Text(x.clone()),
+        MapKey::Quad(x) => Value::Quad(match x {
+            0 => QuadVal::N,
+            1 => QuadVal::F,
+            2 => QuadVal::T,
+            3 => QuadVal::S,
+            _ => {
+                return Err(RuntimeError::TypeMismatchRuntime(
+                    "invalid quad Map key".to_string(),
+                ))
+            }
+        }),
+        MapKey::Record(record) => Value::Record(RecordCarrier {
+            type_name: record.type_name.clone(),
+            slots: record
+                .fields
+                .iter()
+                .map(map_key_to_value)
+                .collect::<Result<_, _>>()?,
+        }),
+    })
 }
 
 /// Canonical deterministic xorshift64 transition for the Semantic runtime.

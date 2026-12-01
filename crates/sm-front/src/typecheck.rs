@@ -2600,6 +2600,53 @@ fn concrete_type_matches_impl_for(concrete_ty: &Type, for_type: SymbolId) -> boo
     }
 }
 
+fn is_scalar_map_key(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::I32 | Type::U32 | Type::Bool | Type::Text | Type::Quad
+    )
+}
+
+fn check_map_key_type(
+    key: &Type,
+    records: &RecordTable,
+    arena: &AstArena,
+    operation: &str,
+) -> Result<(), FrontendError> {
+    if is_scalar_map_key(key) {
+        return Ok(());
+    }
+    let message = if let Type::Record(name) = key {
+        let name_text = resolve_symbol_name(arena, *name)?;
+        let record = records.get(name).ok_or_else(|| FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!("unknown Map key record '{name_text}'"),
+        })?;
+        if record.type_params.is_empty()
+            && (1..=8).contains(&record.fields.len())
+            && record
+                .fields
+                .iter()
+                .all(|field| is_scalar_map_key(&field.ty))
+        {
+            return Ok(());
+        }
+        format!(
+            "{operation} does not support key record '{name_text}'; \
+             a Map key record must declare one to eight scalar fields \
+             (i32, u32, bool, text, quad) and have depth one"
+        )
+    } else {
+        format!("{operation} does not support key type {key:?}")
+    };
+    Err(FrontendError {
+        detail: None,
+        pos: 0,
+        message,
+    })
+}
+
 fn infer_expr_type(
     expr_id: ExprId,
     arena: &AstArena,
@@ -3234,19 +3281,7 @@ fn infer_expr_type(
                         ),
                     });
                 };
-                if !matches!(
-                    map.key.as_ref(),
-                    Type::I32 | Type::U32 | Type::Bool | Type::Text | Type::Quad
-                ) {
-                    return Err(FrontendError {
-                        detail: None,
-                        pos: 0,
-                        message: format!(
-                            "builtin '{call_name}' does not support key type {:?}",
-                            map.key
-                        ),
-                    });
-                }
+                check_map_key_type(&map.key, record_table, arena, call_name)?;
                 return Ok(if call_name == "map_len" {
                     Type::I32
                 } else {
@@ -3299,20 +3334,7 @@ fn infer_expr_type(
                     });
                 };
                 let key_ty = map_type.key.as_ref().clone();
-                match &key_ty {
-                    Type::I32 | Type::U32 | Type::Bool | Type::Text | Type::Quad => {}
-                    other => {
-                        return Err(FrontendError {
-                            detail: None,
-                            pos: 0,
-                            message: format!(
-                                "builtin 'map_contains' does not support key type {:?}; \
-                                 admitted key types are i32, u32, bool, text, quad",
-                                other
-                            ),
-                        });
-                    }
-                }
+                check_map_key_type(&key_ty, record_table, arena, "map_contains")?;
                 let actual_key_ty = infer_expr_type(
                     args[1].value,
                     arena,
@@ -3370,20 +3392,7 @@ fn infer_expr_type(
                 };
                 let key_ty = map_type.key.as_ref().clone();
                 let val_ty = map_type.val.as_ref().clone();
-                match &key_ty {
-                    Type::I32 | Type::U32 | Type::Bool | Type::Text | Type::Quad => {}
-                    other => {
-                        return Err(FrontendError {
-                            detail: None,
-                            pos: 0,
-                            message: format!(
-                                "builtin 'map_get' does not support key type {:?}; \
-                                 admitted key types are i32, u32, bool, text, quad",
-                                other
-                            ),
-                        });
-                    }
-                }
+                check_map_key_type(&key_ty, record_table, arena, "map_get")?;
                 let actual_key_ty = infer_expr_type(
                     args[1].value,
                     arena,
@@ -3462,20 +3471,7 @@ fn infer_expr_type(
                 };
                 let key_ty = map_type.key.as_ref().clone();
                 let val_ty = map_type.val.as_ref().clone();
-                match &key_ty {
-                    Type::I32 | Type::U32 | Type::Bool | Type::Text | Type::Quad => {}
-                    other => {
-                        return Err(FrontendError {
-                            detail: None,
-                            pos: 0,
-                            message: format!(
-                                "builtin 'map_set' does not support key type {:?}; \
-                                 admitted key types are i32, u32, bool, text, quad",
-                                other
-                            ),
-                        });
-                    }
-                }
+                check_map_key_type(&key_ty, record_table, arena, "map_set")?;
                 let actual_key_ty = infer_expr_type(
                     args[1].value,
                     arena,
@@ -16786,21 +16782,10 @@ fn infer_expr_type_with_expected(
             if let Ok("map_empty") = resolve_symbol_name(arena, *name).as_deref() {
                 if args.is_empty() {
                     match expected.as_ref() {
-                        Some(ty @ Type::Map(map_ty)) => match map_ty.key.as_ref() {
-                            Type::I32 | Type::U32 | Type::Bool | Type::Text | Type::Quad => {
-                                return Ok(ty.clone());
-                            }
-                            invalid_key => {
-                                return Err(FrontendError {
-                                        detail: None,
-                                        pos: 0,
-                                        message: format!(
-                                            "map_empty() does not support key type {:?}; admitted key types are i32, u32, bool, text, quad",
-                                            invalid_key
-                                        ),
-                                    });
-                            }
-                        },
+                        Some(ty @ Type::Map(map_ty)) => {
+                            check_map_key_type(&map_ty.key, record_table, arena, "map_empty")?;
+                            return Ok(ty.clone());
+                        }
                         _ => {
                             return Err(FrontendError {
                                 detail: None,
