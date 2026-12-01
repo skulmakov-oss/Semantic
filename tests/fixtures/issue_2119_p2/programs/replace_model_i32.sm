@@ -1,0 +1,47 @@
+// #2119 P2.1 model-based interpreter: tape = [length, values..., then
+// triples (base version, at, x)]. Every successful replace appends a version;
+// "n" marks None. All versions are re-hashed at the end (persistence check).
+Import "p2_seq_replace.sm"
+Import "p2_tape.sm"
+
+fn digest(s: Sequence(i32)) -> i32 {
+    let mut h: i32 = len(s);
+    for v in s {
+        h = (h * 31 + v + 1000) % 1000003;
+    }
+    return h;
+}
+
+fn main() {
+    let label: text = args_read(0u32);
+    let tape: Sequence(i32) = p2_tape();
+    let n: i32 = tape[0];
+    let mut first: Sequence(i32) = [];
+    for i in 0..n {
+        first = push(first, tape[1 + i]);
+    }
+    let mut versions: Sequence(Sequence(i32)) = [first];
+    let mut out: text = label;
+    let mut i: i32 = 1 + n;
+    while i < len(tape) {
+        let base: i32 = tape[i];
+        let at: i32 = tape[i + 1];
+        let x: i32 = tape[i + 2];
+        i = i + 3;
+        match p2_replace_i32(versions[base], at, x) {
+            Option::Some(t) => {
+                versions = push(versions, t);
+                out = out + " " + to_text(digest(t));
+            }
+            Option::None => {
+                out = out + " n";
+            }
+        }
+    }
+    out = out + " |";
+    for v in versions {
+        out = out + " " + to_text(digest(v));
+    }
+    stdout_write(out);
+    return;
+}

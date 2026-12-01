@@ -1,0 +1,82 @@
+Import "foundation_graph.sm"
+Import "foundation_text_maps.sm"
+Import "../../issue_2119_p2/lib/p2_map_adapters.sm"
+
+fn fl_frame(value: text) -> text = to_text(text_len(value)) + ":" + value;
+
+fn fl_key_frame(key: KeyV1) -> text {
+    return fl_frame(key.scope) + fl_frame(key.subject) + fl_frame(key.predicate) + to_text(key.epoch);
+}
+
+fn fl_render_i32(s: Sequence(i32)) -> text {
+    let mut out = "-";
+    for v in s { out = out + "," + to_text(v); }
+    return out;
+}
+
+fn fl_render_text(s: Sequence(text)) -> text {
+    let mut out = "-";
+    for v in s { out = out + "," + fl_frame(v); }
+    return out;
+}
+
+fn fl_render_quad(s: Sequence(quad)) -> text {
+    let mut out = "-";
+    for v in s { out = out + "," + to_text(v); }
+    return out;
+}
+
+fn fl_count(value: Option(i32)) -> i32 {
+    match value {
+        Option::Some(v) => { return v; }
+        Option::None => { return 0; }
+    }
+    return 0;
+}
+
+fn fl_graph_output(g: FoundationGraph, cap: i32) -> text {
+    let solved = fl_graph_closure(g, cap);
+    if !solved.done { return "F1 UNKNOWN"; }
+    let mut out = "F1 " + to_text(solved.checks);
+    let mut scopes = fl_text_empty();
+    let mut states = fl_quad_empty();
+    let mut predicate_counts = fl_ti_empty();
+    let mut state_counts = p2_qi_empty();
+
+    for key in fl_key_items(g.nodes) {
+        let cell = solved.cells[fl_graph_index(g.nodes, key)];
+        let state = fl_planes_state(cell);
+        out = out + " " + fl_key_frame(key) + "=" + to_text(state)
+            + ":" + fl_render_i32(fl_i32_items(cell.truth))
+            + ":" + fl_render_i32(fl_i32_items(cell.falsity));
+        scopes = fl_text_insert(scopes, key.scope);
+        states = fl_quad_insert(states, state);
+        let pc = fl_count(fl_ti_get_present(predicate_counts, key.predicate));
+        let qc = fl_count(p2_qi_get_present(state_counts, state));
+        predicate_counts = fl_ti_put(predicate_counts, key.predicate, pc + 1);
+        state_counts = p2_qi_put(state_counts, state, qc + 1);
+    }
+
+    out = out + " |scopes " + fl_render_text(fl_text_items(scopes)) + " |predicates";
+    for key in fl_ti_keys(predicate_counts) {
+        out = out + " " + fl_frame(key) + "=" + to_text(fl_count(fl_ti_get_present(predicate_counts, key)));
+    }
+    out = out + " |states";
+    for state in fl_quad_items(states) {
+        out = out + " " + to_text(state) + "=" + to_text(fl_count(p2_qi_get_present(state_counts, state)));
+    }
+    return out;
+}
+
+fn fl_graph_reverse(g: FoundationGraph) -> FoundationGraph {
+    let mut nodes: Sequence(KeyV1) = [];
+    let mut seeds: Sequence(FoundationSeed) = [];
+    let mut edges: Sequence(FoundationEdge) = [];
+    let mut i = len(g.nodes);
+    while i > 0 { i = i - 1; nodes = push(nodes, g.nodes[i]); }
+    i = len(g.seeds);
+    while i > 0 { i = i - 1; seeds = push(seeds, g.seeds[i]); }
+    i = len(g.edges);
+    while i > 0 { i = i - 1; edges = push(edges, g.edges[i]); }
+    return FoundationGraph { nodes: nodes, seeds: seeds, edges: edges };
+}

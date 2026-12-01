@@ -1,0 +1,145 @@
+// #2119 P2.1 candidate: checked persistent Sequence replacement (concrete instances).
+// Source-level library, imported with a bare local import: Import "p2_seq_replace.sm".
+// Contract (FORMAL_CONTRACTS replace): checked index, typed None for invalid
+// positions, old value observably unchanged, no hidden effects. The unchecked
+// builtin `s[i]` is unchanged and still raises its runtime error out of range.
+
+/// Evidence-plane cell used to qualify replacement of a nested record shape
+/// (a record whose fields are Sequences).
+record P2Planes {
+    truth: Sequence(i32),
+    falsity: Sequence(i32),
+}
+
+/// Checked replacement in a Sequence(i32): `None` if `at` is negative or `at >= len(s)`; otherwise `Some(t)` with
+/// `len(t) == len(s)`, `t[at] == x` and `t[j] == s[j]` for every other `j`.
+/// `s` itself is never modified (persistent value); positions are visited in
+/// increasing order and the result is a separately built Sequence.
+fn p2_replace_i32(s: Sequence(i32), at: i32, x: i32) -> Option(Sequence(i32)) {
+    if at < 0 || at >= len(s) {
+        return Option::None;
+    }
+    let mut out: Sequence(i32) = [];
+    for i in 0..len(s) {
+        if i == at {
+            out = push(out, x);
+        } else {
+            out = push(out, s[i]);
+        }
+    }
+    return Option::Some(out);
+}
+
+/// Checked replacement in a Sequence(u32): `None` if `at` is negative or `at >= len(s)`; otherwise `Some(t)` with
+/// `len(t) == len(s)`, `t[at] == x` and `t[j] == s[j]` for every other `j`.
+/// `s` itself is never modified (persistent value); positions are visited in
+/// increasing order and the result is a separately built Sequence.
+fn p2_replace_u32(s: Sequence(u32), at: i32, x: u32) -> Option(Sequence(u32)) {
+    if at < 0 || at >= len(s) {
+        return Option::None;
+    }
+    let mut out: Sequence(u32) = [];
+    for i in 0..len(s) {
+        if i == at {
+            out = push(out, x);
+        } else {
+            out = push(out, s[i]);
+        }
+    }
+    return Option::Some(out);
+}
+
+/// Checked replacement in a Sequence(bool): `None` if `at` is negative or `at >= len(s)`; otherwise `Some(t)` with
+/// `len(t) == len(s)`, `t[at] == x` and `t[j] == s[j]` for every other `j`.
+/// `s` itself is never modified (persistent value); positions are visited in
+/// increasing order and the result is a separately built Sequence.
+fn p2_replace_bool(s: Sequence(bool), at: i32, x: bool) -> Option(Sequence(bool)) {
+    if at < 0 || at >= len(s) {
+        return Option::None;
+    }
+    let mut out: Sequence(bool) = [];
+    for i in 0..len(s) {
+        if i == at {
+            out = push(out, x);
+        } else {
+            out = push(out, s[i]);
+        }
+    }
+    return Option::Some(out);
+}
+
+/// Checked replacement in a Sequence(text): `None` if `at` is negative or `at >= len(s)`; otherwise `Some(t)` with
+/// `len(t) == len(s)`, `t[at] == x` and `t[j] == s[j]` for every other `j`.
+/// `s` itself is never modified (persistent value); positions are visited in
+/// increasing order and the result is a separately built Sequence.
+fn p2_replace_text(s: Sequence(text), at: i32, x: text) -> Option(Sequence(text)) {
+    if at < 0 || at >= len(s) {
+        return Option::None;
+    }
+    let mut out: Sequence(text) = [];
+    for i in 0..len(s) {
+        if i == at {
+            out = push(out, x);
+        } else {
+            out = push(out, s[i]);
+        }
+    }
+    return Option::Some(out);
+}
+
+/// Checked replacement in a Sequence(quad): `None` if `at` is negative or `at >= len(s)`; otherwise `Some(t)` with
+/// `len(t) == len(s)`, `t[at] == x` and `t[j] == s[j]` for every other `j`.
+/// `s` itself is never modified (persistent value); positions are visited in
+/// increasing order and the result is a separately built Sequence.
+fn p2_replace_quad(s: Sequence(quad), at: i32, x: quad) -> Option(Sequence(quad)) {
+    if at < 0 || at >= len(s) {
+        return Option::None;
+    }
+    let mut out: Sequence(quad) = [];
+    for i in 0..len(s) {
+        if i == at {
+            out = push(out, x);
+        } else {
+            out = push(out, s[i]);
+        }
+    }
+    return Option::Some(out);
+}
+
+/// Checked replacement of a whole inner Sequence in a Sequence(Sequence(i32)): `None` if `at` is negative or `at >= len(s)`; otherwise `Some(t)` with
+/// `len(t) == len(s)`, `t[at] == x` and `t[j] == s[j]` for every other `j`.
+/// `s` itself is never modified (persistent value); positions are visited in
+/// increasing order and the result is a separately built Sequence.
+fn p2_replace_i32_seq(s: Sequence(Sequence(i32)), at: i32, x: Sequence(i32)) -> Option(Sequence(Sequence(i32))) {
+    if at < 0 || at >= len(s) {
+        return Option::None;
+    }
+    let mut out: Sequence(Sequence(i32)) = [];
+    for i in 0..len(s) {
+        if i == at {
+            out = push(out, x);
+        } else {
+            out = push(out, s[i]);
+        }
+    }
+    return Option::Some(out);
+}
+
+/// Checked replacement of a nested record in a Sequence(P2Planes): `None` if `at` is negative or `at >= len(s)`; otherwise `Some(t)` with
+/// `len(t) == len(s)`, `t[at] == x` and `t[j] == s[j]` for every other `j`.
+/// `s` itself is never modified (persistent value); positions are visited in
+/// increasing order and the result is a separately built Sequence.
+fn p2_replace_planes(s: Sequence(P2Planes), at: i32, x: P2Planes) -> Option(Sequence(P2Planes)) {
+    if at < 0 || at >= len(s) {
+        return Option::None;
+    }
+    let mut out: Sequence(P2Planes) = [];
+    for i in 0..len(s) {
+        if i == at {
+            out = push(out, x);
+        } else {
+            out = push(out, s[i]);
+        }
+    }
+    return Option::Some(out);
+}

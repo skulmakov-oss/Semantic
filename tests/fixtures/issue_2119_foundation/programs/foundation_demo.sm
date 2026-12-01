@@ -1,0 +1,33 @@
+Import "../lib/foundation_observe.sm"
+
+fn demo_graph() -> FoundationGraph {
+    let a = KeyV1 { scope: "plant", subject: "line/1", predicate: "é", epoch: 0 };
+    let b = KeyV1 { scope: "plant", subject: "line/1", predicate: "é", epoch: 0 };
+    let c = KeyV1 { scope: "", subject: "line:2", predicate: "state", epoch: -1 };
+    let d = KeyV1 { scope: "", subject: "isolated", predicate: "state", epoch: 0 };
+    return FoundationGraph {
+        nodes: [b, d, a, c],
+        seeds: [
+            FoundationSeed { key: a, state: S, origin: 7 },
+            FoundationSeed { key: a, state: T, origin: 3 },
+            FoundationSeed { key: b, state: F, origin: 11 }
+        ],
+        edges: [
+            FoundationEdge { source: a, target: b, rule: 1 },
+            FoundationEdge { source: b, target: c, rule: 2 }
+        ],
+    };
+}
+
+fn main() {
+    let mode = args_read(0u32);
+    let g = demo_graph();
+    if mode == "reverse" {
+        stdout_write(fl_graph_output(fl_graph_reverse(g), 16));
+    } else if mode == "limited" {
+        stdout_write(fl_graph_output(g, 1));
+    } else {
+        assert(mode == "forward");
+        stdout_write(fl_graph_output(g, 16));
+    }
+}

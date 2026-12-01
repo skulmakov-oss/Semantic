@@ -1,0 +1,328 @@
+// #2119 P2.2 candidate: deterministic scalar Map adapters with an explicit
+// key inventory. Source-level library: Import "p2_map_adapters.sm".
+// Key orders (shared provisional P0 contract): i32 signed numeric; quad
+// N < F < T < S. Text keys need the P3 byte comparator and are not provided
+// here (integration contract: same adapter shape, observed through a sort
+// using the P3 text_less).
+// Representation (measured, see the candidate handoff): a deduplicating
+// append inventory keeps put O(1) in VM steps; canonical order is produced
+// only when keys are observed. The builtin map_empty/map_set/map_get/
+// map_contains keep their meaning.
+
+fn p2_min_i32(a: i32, b: i32) -> i32 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+/// Ascending signed sort of a copy (bottom-up merge sort; the input is not
+/// modified). Stable; equal elements keep their relative order.
+fn p2_sort_i32(s: Sequence(i32)) -> Sequence(i32) {
+    let n: i32 = len(s);
+    let mut cur: Sequence(i32) = s;
+    let mut width: i32 = 1;
+    while width < n {
+        let mut next: Sequence(i32) = [];
+        let mut lo: i32 = 0;
+        while lo < n {
+            let mid: i32 = p2_min_i32(lo + width, n);
+            let hi: i32 = p2_min_i32(lo + 2 * width, n);
+            let mut i: i32 = lo;
+            let mut j: i32 = mid;
+            while i < mid || j < hi {
+                if j >= hi {
+                    next = push(next, cur[i]);
+                    i = i + 1;
+                } else if i >= mid {
+                    next = push(next, cur[j]);
+                    j = j + 1;
+                } else if cur[j] < cur[i] {
+                    next = push(next, cur[j]);
+                    j = j + 1;
+                } else {
+                    next = push(next, cur[i]);
+                    i = i + 1;
+                }
+            }
+            lo = hi;
+        }
+        cur = next;
+        width = width * 2;
+    }
+    return cur;
+}
+
+/// i32 -> i32 adapter. Invariant (established by `p2_ii_empty`, preserved by `p2_ii_put`):
+/// `inventory` lists every stored key exactly once, in first-insertion order.
+/// Canonical (ascending) order is produced on observation by `p2_ii_keys`.
+record P2IntIntMap {
+    values: Map(i32, i32),
+    inventory: Sequence(i32),
+}
+
+fn p2_ii_empty() -> P2IntIntMap {
+    let values: Map(i32, i32) = map_empty();
+    let inventory: Sequence(i32) = [];
+    return P2IntIntMap { values: values, inventory: inventory };
+}
+
+/// Persistent put: `key -> value` replaces any stored value; a new key is
+/// appended to the inventory once (presence decided by `map_contains`).
+/// `m` is unchanged.
+fn p2_ii_put(m: P2IntIntMap, key: i32, value: i32) -> P2IntIntMap {
+    if map_contains(m.values, key) {
+        return P2IntIntMap { values: map_set(m.values, key, value), inventory: m.inventory };
+    }
+    return P2IntIntMap { values: map_set(m.values, key, value), inventory: push(m.inventory, key) };
+}
+
+/// `Some(v)` iff `key` is stored (including a stored value equal to any
+/// fallback); `None` iff absent. Never infers presence from a value.
+fn p2_ii_get_present(m: P2IntIntMap, key: i32) -> Option(i32) {
+    if map_contains(m.values, key) {
+        return Option::Some(map_get(m.values, key, 0));
+    }
+    return Option::None;
+}
+
+/// Canonical keys: each stored key once, ascending signed numeric order.
+fn p2_ii_keys(m: P2IntIntMap) -> Sequence(i32) = p2_sort_i32(m.inventory);
+
+fn p2_ii_size(m: P2IntIntMap) -> i32 = len(m.inventory);
+
+/// Checkable part of the invariant: every inventory key is stored and none
+/// is listed twice. A stored key missing from the inventory cannot be
+/// observed from source (no native Map enumeration); adapters built only
+/// through `p2_ii_empty`/`p2_ii_put` never contain one.
+fn p2_ii_well_formed(m: P2IntIntMap) -> bool {
+    let mut seen: Map(i32, bool) = map_empty();
+    for key in m.inventory {
+        if !map_contains(m.values, key) || map_contains(seen, key) {
+            return false;
+        }
+        seen = map_set(seen, key, true);
+    }
+    return true;
+}
+
+/// Extensional equality: same key set and equal values for every key.
+/// Policy for a malformed operand (fails `p2_ii_well_formed`): not equal to
+/// anything, including itself (fail closed).
+fn p2_ii_equal(a: P2IntIntMap, b: P2IntIntMap) -> bool {
+    if !p2_ii_well_formed(a) || !p2_ii_well_formed(b) {
+        return false;
+    }
+    if len(a.inventory) != len(b.inventory) {
+        return false;
+    }
+    for key in a.inventory {
+        if !map_contains(b.values, key) {
+            return false;
+        }
+        if map_get(a.values, key, 0) != map_get(b.values, key, 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// i32 -> text adapter. Invariant (established by `p2_it_empty`, preserved by `p2_it_put`):
+/// `inventory` lists every stored key exactly once, in first-insertion order.
+/// Canonical (ascending) order is produced on observation by `p2_it_keys`.
+record P2IntTextMap {
+    values: Map(i32, text),
+    inventory: Sequence(i32),
+}
+
+fn p2_it_empty() -> P2IntTextMap {
+    let values: Map(i32, text) = map_empty();
+    let inventory: Sequence(i32) = [];
+    return P2IntTextMap { values: values, inventory: inventory };
+}
+
+/// Persistent put: `key -> value` replaces any stored value; a new key is
+/// appended to the inventory once (presence decided by `map_contains`).
+/// `m` is unchanged.
+fn p2_it_put(m: P2IntTextMap, key: i32, value: text) -> P2IntTextMap {
+    if map_contains(m.values, key) {
+        return P2IntTextMap { values: map_set(m.values, key, value), inventory: m.inventory };
+    }
+    return P2IntTextMap { values: map_set(m.values, key, value), inventory: push(m.inventory, key) };
+}
+
+/// `Some(v)` iff `key` is stored (including a stored value equal to any
+/// fallback); `None` iff absent. Never infers presence from a value.
+fn p2_it_get_present(m: P2IntTextMap, key: i32) -> Option(text) {
+    if map_contains(m.values, key) {
+        return Option::Some(map_get(m.values, key, ""));
+    }
+    return Option::None;
+}
+
+/// Canonical keys: each stored key once, ascending signed numeric order.
+fn p2_it_keys(m: P2IntTextMap) -> Sequence(i32) = p2_sort_i32(m.inventory);
+
+fn p2_it_size(m: P2IntTextMap) -> i32 = len(m.inventory);
+
+/// Checkable part of the invariant: every inventory key is stored and none
+/// is listed twice. A stored key missing from the inventory cannot be
+/// observed from source (no native Map enumeration); adapters built only
+/// through `p2_it_empty`/`p2_it_put` never contain one.
+fn p2_it_well_formed(m: P2IntTextMap) -> bool {
+    let mut seen: Map(i32, bool) = map_empty();
+    for key in m.inventory {
+        if !map_contains(m.values, key) || map_contains(seen, key) {
+            return false;
+        }
+        seen = map_set(seen, key, true);
+    }
+    return true;
+}
+
+/// Extensional equality: same key set and equal values for every key.
+/// Policy for a malformed operand (fails `p2_it_well_formed`): not equal to
+/// anything, including itself (fail closed).
+fn p2_it_equal(a: P2IntTextMap, b: P2IntTextMap) -> bool {
+    if !p2_it_well_formed(a) || !p2_it_well_formed(b) {
+        return false;
+    }
+    if len(a.inventory) != len(b.inventory) {
+        return false;
+    }
+    for key in a.inventory {
+        if !map_contains(b.values, key) {
+            return false;
+        }
+        if map_get(a.values, key, "") != map_get(b.values, key, "") {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// i32 -> quad adapter. Invariant (established by `p2_iq_empty`, preserved by `p2_iq_put`):
+/// `inventory` lists every stored key exactly once, in first-insertion order.
+/// Canonical (ascending) order is produced on observation by `p2_iq_keys`.
+record P2IntQuadMap {
+    values: Map(i32, quad),
+    inventory: Sequence(i32),
+}
+
+fn p2_iq_empty() -> P2IntQuadMap {
+    let values: Map(i32, quad) = map_empty();
+    let inventory: Sequence(i32) = [];
+    return P2IntQuadMap { values: values, inventory: inventory };
+}
+
+/// Persistent put: `key -> value` replaces any stored value; a new key is
+/// appended to the inventory once (presence decided by `map_contains`).
+/// `m` is unchanged.
+fn p2_iq_put(m: P2IntQuadMap, key: i32, value: quad) -> P2IntQuadMap {
+    if map_contains(m.values, key) {
+        return P2IntQuadMap { values: map_set(m.values, key, value), inventory: m.inventory };
+    }
+    return P2IntQuadMap { values: map_set(m.values, key, value), inventory: push(m.inventory, key) };
+}
+
+/// `Some(v)` iff `key` is stored (including a stored value equal to any
+/// fallback); `None` iff absent. Never infers presence from a value.
+fn p2_iq_get_present(m: P2IntQuadMap, key: i32) -> Option(quad) {
+    if map_contains(m.values, key) {
+        return Option::Some(map_get(m.values, key, N));
+    }
+    return Option::None;
+}
+
+/// Canonical keys: each stored key once, ascending signed numeric order.
+fn p2_iq_keys(m: P2IntQuadMap) -> Sequence(i32) = p2_sort_i32(m.inventory);
+
+fn p2_iq_size(m: P2IntQuadMap) -> i32 = len(m.inventory);
+
+/// Checkable part of the invariant: every inventory key is stored and none
+/// is listed twice. A stored key missing from the inventory cannot be
+/// observed from source (no native Map enumeration); adapters built only
+/// through `p2_iq_empty`/`p2_iq_put` never contain one.
+fn p2_iq_well_formed(m: P2IntQuadMap) -> bool {
+    let mut seen: Map(i32, bool) = map_empty();
+    for key in m.inventory {
+        if !map_contains(m.values, key) || map_contains(seen, key) {
+            return false;
+        }
+        seen = map_set(seen, key, true);
+    }
+    return true;
+}
+
+/// Extensional equality: same key set and equal values for every key.
+/// Policy for a malformed operand (fails `p2_iq_well_formed`): not equal to
+/// anything, including itself (fail closed).
+fn p2_iq_equal(a: P2IntQuadMap, b: P2IntQuadMap) -> bool {
+    if !p2_iq_well_formed(a) || !p2_iq_well_formed(b) {
+        return false;
+    }
+    if len(a.inventory) != len(b.inventory) {
+        return false;
+    }
+    for key in a.inventory {
+        if !map_contains(b.values, key) {
+            return false;
+        }
+        if map_get(a.values, key, N) != map_get(b.values, key, N) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// quad -> i32 adapter. The quad carrier is finite, so the key set is read
+/// back exactly by probing N, F, T, S in canonical order: no separate
+/// inventory is needed and none can go stale.
+record P2QuadIntMap {
+    values: Map(quad, i32),
+}
+
+fn p2_qi_empty() -> P2QuadIntMap {
+    let values: Map(quad, i32) = map_empty();
+    return P2QuadIntMap { values: values };
+}
+
+fn p2_qi_put(m: P2QuadIntMap, key: quad, value: i32) -> P2QuadIntMap {
+    return P2QuadIntMap { values: map_set(m.values, key, value) };
+}
+
+fn p2_qi_get_present(m: P2QuadIntMap, key: quad) -> Option(i32) {
+    if map_contains(m.values, key) {
+        return Option::Some(map_get(m.values, key, 0));
+    }
+    return Option::None;
+}
+
+/// Canonical keys N < F < T < S, each stored key once.
+fn p2_qi_keys(m: P2QuadIntMap) -> Sequence(quad) {
+    let all: Sequence(quad) = [N, F, T, S];
+    let mut out: Sequence(quad) = [];
+    for q in all {
+        if map_contains(m.values, q) {
+            out = push(out, q);
+        }
+    }
+    return out;
+}
+
+fn p2_qi_size(m: P2QuadIntMap) -> i32 = len(p2_qi_keys(m));
+
+fn p2_qi_equal(a: P2QuadIntMap, b: P2QuadIntMap) -> bool {
+    let all: Sequence(quad) = [N, F, T, S];
+    for q in all {
+        if map_contains(a.values, q) != map_contains(b.values, q) {
+            return false;
+        }
+        if map_contains(a.values, q) {
+            if map_get(a.values, q, 0) != map_get(b.values, q, 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
