@@ -34,3 +34,13 @@ plus two, covering construction, shape checks and the AVL traversal.
 Enumeration charges its normal cell cost plus each reconstructed record's
 size against the same cumulative 1,048,576-byte per-operation cap. A map
 clones its root in constant time and updates only one AVL path.
+
+## Rust Public API Note (`sm_vm::MapKey::Record`)
+
+Admitting nominal record keys adds the `MapKey::Record(RecordMapKey)` variant
+to the public Rust `sm_vm::MapKey` enum. Because `MapKey` is not marked
+`#[non_exhaustive]`, downstream Rust callers performing exhaustive `match`
+expressions over `sm_vm::MapKey` must add a `MapKey::Record(_)` arm when
+upgrading to this `main` revision. This is a forward-only `main` source API
+change tracked in `tests/golden_snapshots/public_api/sm_vm_semcode_vm.txt` and
+does not alter any published stable release contract.

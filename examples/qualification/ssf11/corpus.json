@@ -687,15 +687,98 @@
       "qualification_role": "foundation+onboarding"
     },
     {
-      "case_id": "ssf11.f05.generic_helper_not_executable",
+      "case_id": "ssf11.f05.generic_helper_executable",
+      "family_id": "F05",
+      "kind": "positive",
+      "profile": "pure",
+      "maturity": "Landed and qualified on `main`",
+      "entry_path": "examples/qualification/ssf11/f05_generic_boundary/main.sm",
+      "contract_refs": [
+        "docs/spec/foundation_source_profile_v1.md",
+        "docs/roadmap/stable_foundation/semantic_stable_foundation_matrix.md",
+        "docs/roadmap/stable_foundation/ssf07_exit_reconciliation_record.md"
+      ],
+      "steps": [
+        {
+          "args": [
+            "check",
+            "{entry}"
+          ],
+          "expected_exit": 0
+        },
+        {
+          "args": [
+            "compile",
+            "{entry}",
+            "-o",
+            "{artifact}",
+            "--opt-level",
+            "O0"
+          ],
+          "expected_exit": 0
+        },
+        {
+          "args": [
+            "verify",
+            "{artifact}"
+          ],
+          "expected_exit": 0
+        },
+        {
+          "args": [
+            "run-smc",
+            "{artifact}"
+          ],
+          "expected_exit": 0
+        },
+        {
+          "args": [
+            "compile",
+            "{entry}",
+            "-o",
+            "{artifact}",
+            "--opt-level",
+            "O1"
+          ],
+          "expected_exit": 0
+        },
+        {
+          "args": [
+            "verify",
+            "{artifact}"
+          ],
+          "expected_exit": 0
+        },
+        {
+          "args": [
+            "run-smc",
+            "{artifact}"
+          ],
+          "expected_exit": 0
+        },
+        {
+          "args": [
+            "run",
+            "{entry}"
+          ],
+          "expected_exit": 0
+        }
+      ],
+      "expected_observable": "check, O0/O1 compile, standalone verify, verified run-smc, and run all exit 0; assert(identity(7) == 7) succeeds",
+      "bootstrap_comparable": true,
+      "qualification_role": "foundation",
+      "note": "Transitions historical case ssf11.f05.generic_helper_not_executable (which prior to #2119 P6 rejected IR lowering under #1717 with 'concrete IR monomorphisation is not implemented') to bounded executable monomorphisation. Broader trait-bounded generics and recursive generic templates remain excluded (see ssf11.f05.recursive_generic_rejected)."
+    },
+    {
+      "case_id": "ssf11.f05.recursive_generic_rejected",
       "family_id": "F05",
       "kind": "negative",
       "profile": "pure",
       "maturity": "Roadmap",
-      "entry_path": "examples/qualification/ssf11/f05_generic_boundary/main.sm",
+      "entry_path": "tests/fixtures/issue_2119_p6/negative_recursive_generic.sm",
       "contract_refs": [
-        "docs/roadmap/stable_foundation/semantic_stable_foundation_matrix.md",
-        "docs/roadmap/stable_foundation/ssf07_exit_reconciliation_record.md"
+        "docs/spec/foundation_source_profile_v1.md",
+        "docs/roadmap/stable_foundation/semantic_stable_foundation_matrix.md"
       ],
       "steps": [
         {
@@ -714,8 +797,7 @@
           ],
           "expected_exit": 1,
           "stderr_contains": [
-            "generic function 'identity'",
-            "concrete IR monomorphisation is not implemented"
+            "recursive executable generic expansion through 'recurse' is not supported"
           ],
           "artifact_absent": true
         },
@@ -726,14 +808,14 @@
           ],
           "expected_exit": 1,
           "stderr_contains": [
-            "concrete IR monomorphisation is not implemented"
+            "recursive executable generic expansion through 'recurse' is not supported"
           ]
         }
       ],
-      "expected_observable": "frontend admits the generic declaration (check exit 0), but IR lowering rejects it deterministically before any SemCode exists; nothing executes",
+      "expected_observable": "frontend admits the generic declaration (check exit 0), while compile and run reject recursive generic expansion deterministically without writing an artifact",
       "bootstrap_comparable": false,
       "qualification_role": "boundary",
-      "note": "Not Bootstrap-comparable yet: the only failure discriminator is the #1717 IR-boundary wording, and no stable diagnostic code exists for it. Exit statuses and the absent artifact remain Foundation evidence. Becomes comparable once a canonical code is assigned (RETURN-TO-OWNER SSF-07/SSF-09)."
+      "note": "Preserves F05 negative boundary evidence for genuinely unsupported recursive generic expansion after bounded monomorphisation admitted identity<T> (#2119 P6)."
     },
     {
       "case_id": "ssf11.f06.project_model",

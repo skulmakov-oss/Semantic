@@ -348,3 +348,11 @@ It must not:
 - silently coerce one supported `SEMCODE*` family into another
 - accept malformed bytecode by best effort
 - treat verifier rejection as a normal runtime success path
+
+### Rust Host-Side `MapKey::Record` Extension (#2119)
+
+Under `SEMCOD28` (`CAP_STRUCTURAL_MAP_KEYS`), the public Rust `sm_vm::MapKey`
+enum includes `MapKey::Record(RecordMapKey)` alongside the five scalar key
+variants (`I32`, `U32`, `Bool`, `Text`, `Quad`). Downstream Rust consumers that
+match exhaustively on `MapKey` must handle `MapKey::Record(_)` when adopting
+this forward-only `main` API revision.
