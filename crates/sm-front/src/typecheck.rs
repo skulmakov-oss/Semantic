@@ -1492,10 +1492,14 @@ enum LoopFixedPointMode {
 ///   `header_0 = entry`
 ///   `header_{k+1} = Join(entry, fallthrough(header_k) if reachable, continue_edges(header_k))`
 ///
-/// Because every transfer function (`mark_path_state`, `reinitialize_moved_paths`,
-/// `join_ownership_from`) is monotone and `header_0 = entry <= header_{k+1}`,
-/// the sequence is strictly ascending on a finite lattice and guaranteed to
-/// converge within `MAX_FIXED_POINT_ITERATIONS`.
+/// Under the stated monotonicity assumptions (`mark_path_state`,
+/// `reinitialize_moved_paths`, `join_ownership_from`) and `header_0 = entry`,
+/// iteration from the entry state forms a non-decreasing chain on a finite
+/// ownership lattice and therefore eventually stabilizes.
+///
+/// `MAX_FIXED_POINT_ITERATIONS` is a separate operational safety bound.
+/// If stabilization is not established within that bound, ownership
+/// analysis fails closed rather than admitting an unconverged state.
 ///
 /// Exit join at fixed point (`header`):
 ///   - `While`: `Join(after_cond(header), break_exits)` (preserves zero-iteration
