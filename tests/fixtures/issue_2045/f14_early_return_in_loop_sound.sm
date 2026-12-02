@@ -1,0 +1,20 @@
+fn step(stop_early: bool) -> i32 {
+    let mut t: (i32, i32) = (1, 2);
+    let mut i: i32 = 0;
+    while i < 3 {
+        let (a, b) = t;
+        if stop_early && i == 1 {
+            return a;
+        }
+        t = (a + 1, b);
+        i = i + 1;
+    }
+    let (final_a, _) = t;
+    return final_a;
+}
+
+fn main() {
+    assert(step(false) == 4);
+    assert(step(true) == 2);
+    return;
+}

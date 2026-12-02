@@ -1,0 +1,9 @@
+fn main() {
+    let mut t: (i32, i32) = (1, 2);
+    let (a, b) = t;
+    while false {
+        t = (3, 4);
+    }
+    let (c, d) = t;
+    return;
+}

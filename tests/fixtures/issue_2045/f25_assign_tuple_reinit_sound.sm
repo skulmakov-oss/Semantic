@@ -1,0 +1,18 @@
+fn main() {
+    let mut t: (i32, i32) = (1, 2);
+    let mut u: (i32, i32) = (10, 20);
+    let mut i: i32 = 0;
+    while i < 2 {
+        let (a, b) = t;
+        let (x, y) = u;
+        (t, u) = ((a + 1, b), (x + 1, y));
+        i = i + 1;
+    }
+    let (fa, fb) = t;
+    let (fx, fy) = u;
+    assert(fa == 3);
+    assert(fb == 2);
+    assert(fx == 12);
+    assert(fy == 20);
+    return;
+}

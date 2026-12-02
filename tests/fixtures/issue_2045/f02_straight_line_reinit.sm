@@ -1,0 +1,9 @@
+fn main() {
+    let mut t: (i32, i32) = (1, 2);
+    let (a, b) = t;
+    t = (a + 1, b);
+    let (c, d) = t;
+    assert(c == 2);
+    assert(d == 2);
+    return;
+}

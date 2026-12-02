@@ -1,0 +1,14 @@
+fn main() {
+    let mut t: (i32, i32) = (1, 2);
+    let (a, b) = t;
+    let _ = a;
+    let _ = b;
+    for k in 0..0 {
+        let _ = k;
+        t = (3, 4);
+    }
+    let (c, d) = t;
+    let _ = c;
+    let _ = d;
+    return;
+}
