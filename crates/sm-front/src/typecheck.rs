@@ -1475,10 +1475,43 @@ fn run_loop_body_to_fixed_point(
     check_body_stmt: BodyStmtChecker,
 ) -> Result<StmtFlow, FrontendError> {
     const MAX_FIXED_POINT_ITERATIONS: usize = 64;
+    run_loop_body_to_fixed_point_with_cap(
+        body,
+        mode,
+        MAX_FIXED_POINT_ITERATIONS,
+        arena,
+        env,
+        ret_ty,
+        table,
+        record_table,
+        adt_table,
+        loop_stack,
+        impl_list,
+        insert_loop_locals,
+        check_body_stmt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_loop_body_to_fixed_point_with_cap(
+    body: &[StmtId],
+    mode: LoopFixedPointMode,
+    max_iterations: usize,
+    arena: &AstArena,
+    env: &mut ScopeEnv,
+    ret_ty: Type,
+    table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    loop_stack: &mut TypeCheckContext,
+    impl_list: &[ImplDecl],
+    insert_loop_locals: impl Fn(&mut ScopeEnv),
+    check_body_stmt: BodyStmtChecker,
+) -> Result<StmtFlow, FrontendError> {
     let entry = env.clone();
     let mut header = entry.clone();
     let has_own_frame = !matches!(mode, LoopFixedPointMode::For);
-    for _ in 0..MAX_FIXED_POINT_ITERATIONS {
+    for _ in 0..max_iterations {
         if has_own_frame {
             let frame = loop_stack.loops.last_mut().ok_or(FrontendError {
                 detail: None,
@@ -13571,6 +13604,81 @@ mod tests {
             }
         "#;
         assert!(typecheck_source(dead_after_break).is_err());
+    }
+
+    #[test]
+    fn issue_2045_fixed_point_cap_fails_closed_when_not_converged() {
+        // Construct a loop body whose ownership state requires 2 rounds to
+        // stabilize (round 1 adds a Borrowed restriction on `pair.0`, round 2
+        // reaches fixed point). Running with cap = 1 MUST fail closed rather
+        // than silently admitting an unconverged state.
+        let mut arena = AstArena::default();
+        let pair_sym = arena.intern_symbol("pair");
+        let left_sym = arena.intern_symbol("left");
+        let val_expr = arena.alloc_expr(Expr::Var(pair_sym));
+        let stmt = arena.alloc_stmt(Stmt::LetTuple {
+            items: vec![
+                TuplePatternItem::Bind {
+                    name: left_sym,
+                    capture: CaptureMode::Borrow,
+                },
+                TuplePatternItem::Discard,
+            ],
+            ty: None,
+            value: val_expr,
+        });
+
+        let body = [stmt];
+        let table = FnTable::new();
+        let record_table = RecordTable::new();
+        let adt_table = AdtTable::new();
+
+        // Cap = 1 cannot witness convergence after round 1 widens `header` -> fail closed.
+        let mut env_cap1 = ScopeEnv::new();
+        env_cap1.insert_mut(pair_sym, Type::Tuple(vec![Type::I32, Type::I32]));
+        let mut ctx_cap1 = TypeCheckContext::default();
+        let err = run_loop_body_to_fixed_point_with_cap(
+            &body,
+            LoopFixedPointMode::For,
+            1,
+            &arena,
+            &mut env_cap1,
+            Type::Unit,
+            &table,
+            &record_table,
+            &adt_table,
+            &mut ctx_cap1,
+            &[],
+            |_| {},
+            check_stmt,
+        )
+        .expect_err("exceeding fixed-point cap must fail closed");
+        assert!(
+            err.message.contains("did not reach a fixed point"),
+            "unexpected cap failure message: {}",
+            err.message
+        );
+
+        // Cap = 2 converges cleanly on round 2 (Borrowed + Borrowed is allowed & stable).
+        let mut env_cap2 = ScopeEnv::new();
+        env_cap2.insert_mut(pair_sym, Type::Tuple(vec![Type::I32, Type::I32]));
+        let mut ctx_cap2 = TypeCheckContext::default();
+        run_loop_body_to_fixed_point_with_cap(
+            &body,
+            LoopFixedPointMode::For,
+            2,
+            &arena,
+            &mut env_cap2,
+            Type::Unit,
+            &table,
+            &record_table,
+            &adt_table,
+            &mut ctx_cap2,
+            &[],
+            |_| {},
+            check_stmt,
+        )
+        .expect("cap = 2 must converge cleanly");
     }
 
     #[test]
