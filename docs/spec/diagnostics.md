@@ -388,11 +388,17 @@ none; no layer substitutes a guessed one.
   `range: null`
 - byte offset `0` is a real position (line 1, column 1) and is rendered as
   one; "no position" is never encoded as offset `0`
-- the RustLike type checker anchors exactly three failure families at a
-  token the parser recorded: a `let` binding type mismatch at the binding
-  name, an unknown variable at its identifier, and an `if let` pattern or
-  branch-type failure at its `if` keyword; the range is that token's exact
-  extent, proven against the analyzed source tokens
+- the RustLike type checker anchors four failure families at a token the
+  parser recorded: a `let` binding type mismatch at the binding name, an
+  unknown variable at its identifier, an `if let` pattern or branch-type
+  failure at its `if` keyword, and ownership path-availability or
+  pattern-capture failures (`use of moved value`, `use of partially moved
+  value`, `cannot move from borrowed path`, etc.) at the offending variable or
+  scrutinee root identifier; the range is that token's exact extent, proven
+  against the analyzed source tokens
+- `E0201` ownership path-availability and pattern-capture diagnostics render
+  ownership-specific help guidance rather than generic type-compatibility help;
+  ordinary `E0201` type mismatches keep their existing type-compatibility help
 - a range that refers to a composed executable bundle is never presented as a
   position of the root or of one helper file; it is either mapped back to the
   single original source it lies in or the diagnostic is unlocated
