@@ -619,19 +619,18 @@ fn type_check_function_with_tables(
         loop_stack,
     )?;
     let mut env = ScopeEnv::with_params(&canonical_params);
-    for stmt in &func.body {
-        check_stmt(
-            *stmt,
-            arena,
-            &mut env,
-            canonical_ret.clone(),
-            table,
-            record_table,
-            adt_table,
-            loop_stack,
-            impl_list,
-        )?;
-    }
+    let _ = check_stmt_block(
+        &func.body,
+        arena,
+        &mut env,
+        canonical_ret.clone(),
+        table,
+        record_table,
+        adt_table,
+        loop_stack,
+        impl_list,
+        check_stmt,
+    )?;
     // S2043 CP04: a non-unit function must return on every path. This is
     // the same structural criterion the IR lowering can prove (its body ends
     // in `Ret` with no join left to fall into), so `check` and `compile`
@@ -915,6 +914,17 @@ fn ensure_invariant_result_usage(func: &Function, arena: &AstArena) -> Result<()
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StmtFlow {
+    /// Execution may fall through normally to the next statement.
+    Continue,
+    /// Execution definitely transferred away (`break`, `continue`, `return`,
+    /// an exhaustive branch whose every arm diverged, or an infinite `loop`
+    /// with no reachable `break`). Subsequent statements in the same block are
+    /// unreachable for live ownership flow.
+    Diverges,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LoopTypeFrameKind {
     Expression,
@@ -925,6 +935,27 @@ enum LoopTypeFrameKind {
 struct LoopTypeFrame {
     kind: LoopTypeFrameKind,
     break_ty: Option<Type>,
+    /// Scope depth of the enclosing environment immediately before entering
+    /// this loop (before pushing the loop body's own scope).
+    entry_scope_depth: usize,
+    /// Ownership states captured at every reachable `break` targeting this
+    /// loop, already truncated to `entry_scope_depth`.
+    break_exits: Vec<ScopeEnv>,
+    /// Ownership states captured at every reachable `continue` targeting this
+    /// loop, already truncated to `entry_scope_depth`.
+    continue_edges: Vec<ScopeEnv>,
+}
+
+impl LoopTypeFrame {
+    fn new(kind: LoopTypeFrameKind, entry_scope_depth: usize) -> Self {
+        Self {
+            kind,
+            break_ty: None,
+            entry_scope_depth,
+            break_exits: Vec::new(),
+            continue_edges: Vec::new(),
+        }
+    }
 }
 
 const MAX_GENERIC_CALL_CHECKS: usize = 16_384;
@@ -977,6 +1008,22 @@ struct TypeCheckContext {
     generic_call_checks: usize,
 }
 
+impl TypeCheckContext {
+    fn snapshot_loop_edge_counts(&self) -> Vec<(usize, usize)> {
+        self.loops
+            .iter()
+            .map(|frame| (frame.break_exits.len(), frame.continue_edges.len()))
+            .collect()
+    }
+
+    fn restore_loop_edge_counts(&mut self, counts: &[(usize, usize)]) {
+        for (frame, &(breaks, continues)) in self.loops.iter_mut().zip(counts.iter()) {
+            frame.break_exits.truncate(breaks);
+            frame.continue_edges.truncate(continues);
+        }
+    }
+}
+
 // ──────────────────────────────────────────────────────────────
 // SSF-08 Lane 1: canonical branch-join helpers.
 //
@@ -1007,15 +1054,81 @@ type BodyStmtChecker = fn(
     &AdtTable,
     &mut TypeCheckContext,
     &[ImplDecl],
-) -> Result<(), FrontendError>;
+) -> Result<StmtFlow, FrontendError>;
+
+/// Issue #2045: check a statement sequence with abrupt-exit awareness.
+///
+/// Once a statement diverges (`break`, `continue`, `return`, exhaustive
+/// diverging branch, or break-less infinite loop), subsequent dead statements
+/// in the same block are still typechecked on an isolated clone of `env` with
+/// loop-edge recording rolled back — so type/syntax errors in unreachable code
+/// are still caught while dead reinitializations, moves, or jumps can NEVER
+/// pollute live ownership states (`env`, `break_exits`, `continue_edges`).
+#[allow(clippy::too_many_arguments)]
+fn check_stmt_block(
+    stmts: &[StmtId],
+    arena: &AstArena,
+    env: &mut ScopeEnv,
+    ret_ty: Type,
+    table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    loop_stack: &mut TypeCheckContext,
+    impl_list: &[ImplDecl],
+    check_body_stmt: BodyStmtChecker,
+) -> Result<StmtFlow, FrontendError> {
+    let mut flow = StmtFlow::Continue;
+    let mut dead_env: Option<ScopeEnv> = None;
+    for &s in stmts {
+        match flow {
+            StmtFlow::Continue => {
+                flow = check_body_stmt(
+                    s,
+                    arena,
+                    env,
+                    ret_ty.clone(),
+                    table,
+                    record_table,
+                    adt_table,
+                    loop_stack,
+                    impl_list,
+                )?;
+                if flow == StmtFlow::Diverges {
+                    dead_env = Some(env.clone());
+                }
+            }
+            StmtFlow::Diverges => {
+                let d_env = dead_env
+                    .as_mut()
+                    .expect("dead_env initialized upon block divergence");
+                let saved_edges = loop_stack.snapshot_loop_edge_counts();
+                let res = check_body_stmt(
+                    s,
+                    arena,
+                    d_env,
+                    ret_ty.clone(),
+                    table,
+                    record_table,
+                    adt_table,
+                    loop_stack,
+                    impl_list,
+                );
+                loop_stack.restore_loop_edge_counts(&saved_edges);
+                let _ = res?;
+            }
+        }
+    }
+    Ok(flow)
+}
 
 /// Checks `if condition { then_block } else { else_block }` (statement
 /// form) through the canonical join: each branch is checked from its own
-/// clone of the pre-if `env`, with its own branch-local scope, then both
-/// resulting states are conservatively joined back into `env`. An empty
-/// `else_block` (no source-level `else`) naturally represents "0 statements
-/// ran", i.e. the unchanged pre-if state, without special-casing -- it is
-/// still one of the two joined successors.
+/// clone of the pre-if `env`, with its own branch-local scope, then all
+/// *reachable fallthrough* states are conservatively joined back into `env`.
+/// An empty `else_block` (no source-level `else`) naturally represents "0
+/// statements ran" (`StmtFlow::Continue`), i.e. the unchanged pre-if state.
+/// When both branches diverge (`break` / `continue` / `return`), the `if`
+/// statement itself diverges and contributes no fallthrough path.
 #[allow(clippy::too_many_arguments)]
 fn check_if_branches_joined(
     condition: ExprId,
@@ -1030,7 +1143,7 @@ fn check_if_branches_joined(
     loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
     check_body_stmt: BodyStmtChecker,
-) -> Result<(), FrontendError> {
+) -> Result<StmtFlow, FrontendError> {
     let ct = infer_expr_type(
         condition,
         arena,
@@ -1052,40 +1165,48 @@ fn check_if_branches_joined(
 
     let mut then_env = env.clone();
     then_env.push_scope();
-    for s in then_block {
-        check_body_stmt(
-            *s,
-            arena,
-            &mut then_env,
-            ret_ty.clone(),
-            table,
-            record_table,
-            adt_table,
-            loop_stack,
-            impl_list,
-        )?;
-    }
+    let then_flow = check_stmt_block(
+        then_block,
+        arena,
+        &mut then_env,
+        ret_ty.clone(),
+        table,
+        record_table,
+        adt_table,
+        loop_stack,
+        impl_list,
+        check_body_stmt,
+    )?;
     then_env.pop_scope();
 
     let mut else_env = env.clone();
     else_env.push_scope();
-    for s in else_block {
-        check_body_stmt(
-            *s,
-            arena,
-            &mut else_env,
-            ret_ty.clone(),
-            table,
-            record_table,
-            adt_table,
-            loop_stack,
-            impl_list,
-        )?;
-    }
+    let else_flow = check_stmt_block(
+        else_block,
+        arena,
+        &mut else_env,
+        ret_ty,
+        table,
+        record_table,
+        adt_table,
+        loop_stack,
+        impl_list,
+        check_body_stmt,
+    )?;
     else_env.pop_scope();
 
-    env.join_ownership_from(&[then_env, else_env])?;
-    Ok(())
+    let mut successors = Vec::new();
+    if then_flow == StmtFlow::Continue {
+        successors.push(then_env);
+    }
+    if else_flow == StmtFlow::Continue {
+        successors.push(else_env);
+    }
+    if successors.is_empty() {
+        return Ok(StmtFlow::Diverges);
+    }
+    env.join_ownership_from(&successors)?;
+    Ok(StmtFlow::Continue)
 }
 
 /// SSF-08 Lane 1 (#1663): `true` if `expr_id` is *syntactically* attempting
@@ -1188,7 +1309,7 @@ fn check_match_arms_joined(
     loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
     check_body_stmt: BodyStmtChecker,
-) -> Result<(), FrontendError> {
+) -> Result<StmtFlow, FrontendError> {
     let st = infer_expr_type(
         scrutinee,
         arena,
@@ -1236,21 +1357,22 @@ fn check_match_arms_joined(
             loop_stack,
             impl_list,
         )?;
-        for s in &arm.block {
-            check_body_stmt(
-                *s,
-                arena,
-                &mut arm_env,
-                ret_ty.clone(),
-                table,
-                record_table,
-                adt_table,
-                loop_stack,
-                impl_list,
-            )?;
-        }
+        let arm_flow = check_stmt_block(
+            &arm.block,
+            arena,
+            &mut arm_env,
+            ret_ty.clone(),
+            table,
+            record_table,
+            adt_table,
+            loop_stack,
+            impl_list,
+            check_body_stmt,
+        )?;
         arm_env.pop_scope();
-        successors.push(arm_env);
+        if arm_flow == StmtFlow::Continue {
+            successors.push(arm_env);
+        }
     }
 
     match default {
@@ -1276,59 +1398,69 @@ fn check_match_arms_joined(
         Some(default_body) => {
             let mut def_env = env.clone();
             def_env.push_scope();
-            for s in default_body {
-                check_body_stmt(
-                    *s,
-                    arena,
-                    &mut def_env,
-                    ret_ty.clone(),
-                    table,
-                    record_table,
-                    adt_table,
-                    loop_stack,
-                    impl_list,
-                )?;
-            }
+            let def_flow = check_stmt_block(
+                default_body,
+                arena,
+                &mut def_env,
+                ret_ty,
+                table,
+                record_table,
+                adt_table,
+                loop_stack,
+                impl_list,
+                check_body_stmt,
+            )?;
             def_env.pop_scope();
-            successors.push(def_env);
+            if def_flow == StmtFlow::Continue {
+                successors.push(def_env);
+            }
         }
     }
 
+    if successors.is_empty() {
+        return Ok(StmtFlow::Diverges);
+    }
     env.join_ownership_from(&successors)?;
-    Ok(())
+    Ok(StmtFlow::Continue)
 }
 
-/// SSF-08 Lane 1 (#1657/#1660): run a loop body against a monotonically
-/// growing candidate ownership state until a fixed point is reached, so a
-/// restriction one logical iteration creates is visible to (and can
-/// legitimately conflict with) the next. Concretely: `candidate` starts as
-/// an unchanged clone of the pre-loop `env`; each round clones `candidate`,
-/// pushes a fresh scope, installs the loop-local binding(s) via
-/// `insert_loop_locals`, checks `body` against it, pops the scope, and
-/// joins the result back onto `candidate`. Iterating stops once a round
-/// produces no new restriction (`ScopeEnv` derives `PartialEq`, so this is
-/// an exact equality check, not a heuristic). Because `path_state`
-/// accumulation is monotonic and bounded by the finite set of paths the
-/// loop body's own syntax can mention, this always converges -- in
-/// practice within 2 rounds (round 1 discovers what one pass does; round 2
-/// either finds nothing new, or the body's own re-check against its own
-/// round-1 output legitimately errors, e.g. "move from already-moved
-/// path", which is exactly the required "iteration N+1 cannot forget what
-/// iteration N did" property). `MAX_FIXED_POINT_ITERATIONS` is a defensive
-/// cap, not an expected case -- exceeding it means an invariant elsewhere
-/// is broken, so it fails closed rather than looping forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopFixedPointMode {
+    /// `while condition { body }`: condition evaluated at header before each
+    /// iteration (including iteration 0); zero-iteration and condition-false
+    /// exits carry `after_cond`, joined with all `break_exits`.
+    While { condition: ExprId },
+    /// `for x in ... { body }`: may execute zero times (exit carries `header`);
+    /// does not push its own control loop frame.
+    For,
+    /// Bare `loop { body }` or `Expr::Loop`: cannot exit with zero iterations;
+    /// exits exclusively through `break_exits` (or diverges if none exist).
+    InfiniteLoop,
+}
+
+/// SSF-08 Lane 1 (#1657/#1660) & Issue #2045: run a loop body to its least
+/// fixed point over the monotone ownership lattice with separate header,
+/// back-edge (`fallthrough` + `continue`), and exit (`cond-false` / `zero-iter`
+/// + `break`) joins.
 ///
-/// Per `ScopeEnv::join_ownership_from`'s conservative-join law, starting
-/// `candidate` from the *unchanged* pre-loop state and only ever adding
-/// restrictions is sound for both "the loop may run zero times"
-/// (`while`/`for`, where that baseline is a real possibility) and "the loop
-/// always runs at least once" (a bare `loop { .. }` statement, where it
-/// is not) -- a successor that happens to contribute no new restriction
-/// can never *remove* one found elsewhere, so including it is never
-/// unsound, only sometimes redundant.
+/// Header recurrence:
+///   `header_0 = entry`
+///   `header_{k+1} = Join(entry, fallthrough(header_k) if reachable, continue_edges(header_k))`
+///
+/// Because every transfer function (`mark_path_state`, `reinitialize_moved_paths`,
+/// `join_ownership_from`) is monotone and `header_0 = entry <= header_{k+1}`,
+/// the sequence is strictly ascending on a finite lattice and guaranteed to
+/// converge within `MAX_FIXED_POINT_ITERATIONS`.
+///
+/// Exit join at fixed point (`header`):
+///   - `While`: `Join(after_cond(header), break_exits)` (preserves zero-iteration
+///     entry state since `header >= entry`).
+///   - `For`: `header` (preserves zero-iteration entry state since `header >= entry`).
+///   - `InfiniteLoop`: `Join(break_exits)` if non-empty, else `StmtFlow::Diverges`.
 #[allow(clippy::too_many_arguments)]
 fn run_loop_body_to_fixed_point(
     body: &[StmtId],
+    mode: LoopFixedPointMode,
     arena: &AstArena,
     env: &mut ScopeEnv,
     ret_ty: Type,
@@ -1339,34 +1471,109 @@ fn run_loop_body_to_fixed_point(
     impl_list: &[ImplDecl],
     insert_loop_locals: impl Fn(&mut ScopeEnv),
     check_body_stmt: BodyStmtChecker,
-) -> Result<(), FrontendError> {
+) -> Result<StmtFlow, FrontendError> {
     const MAX_FIXED_POINT_ITERATIONS: usize = 64;
-    let mut candidate = env.clone();
+    let entry = env.clone();
+    let mut header = entry.clone();
+    let has_own_frame = !matches!(mode, LoopFixedPointMode::For);
     for _ in 0..MAX_FIXED_POINT_ITERATIONS {
-        let mut body_env = candidate.clone();
-        body_env.push_scope();
-        insert_loop_locals(&mut body_env);
-        for stmt in body {
-            check_body_stmt(
-                *stmt,
+        if has_own_frame {
+            let frame = loop_stack.loops.last_mut().ok_or(FrontendError {
+                detail: None,
+                pos: 0,
+                message: "internal ownership state: loop frame missing during fixed-point analysis"
+                    .to_string(),
+            })?;
+            frame.break_exits.clear();
+            frame.continue_edges.clear();
+        }
+
+        let mut after_cond = header.clone();
+        if let LoopFixedPointMode::While { condition } = mode {
+            let condition_ty = infer_expr_type(
+                condition,
                 arena,
-                &mut body_env,
-                ret_ty.clone(),
+                &mut after_cond,
                 table,
                 record_table,
                 adt_table,
+                ret_ty.clone(),
                 loop_stack,
                 impl_list,
             )?;
+            if condition_ty != Type::Bool {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: "while condition must be bool; explicit compare is required for quad"
+                        .to_string(),
+                });
+            }
         }
+
+        let mut body_env = after_cond.clone();
+        body_env.push_scope();
+        insert_loop_locals(&mut body_env);
+        let body_flow = check_stmt_block(
+            body,
+            arena,
+            &mut body_env,
+            ret_ty.clone(),
+            table,
+            record_table,
+            adt_table,
+            loop_stack,
+            impl_list,
+            check_body_stmt,
+        )?;
         body_env.pop_scope();
-        let mut next_candidate = candidate.clone();
-        next_candidate.join_ownership_from(&[body_env])?;
-        if next_candidate == candidate {
-            *env = candidate;
-            return Ok(());
+
+        let mut back_edges = Vec::new();
+        back_edges.push(entry.clone());
+        if body_flow == StmtFlow::Continue {
+            back_edges.push(body_env);
         }
-        candidate = next_candidate;
+        if has_own_frame {
+            let frame = loop_stack
+                .loops
+                .last()
+                .expect("loop frame verified above");
+            back_edges.extend(frame.continue_edges.iter().cloned());
+        }
+
+        let mut next_header = entry.clone();
+        next_header.join_ownership_from(&back_edges)?;
+        if next_header == header {
+            match mode {
+                LoopFixedPointMode::While { .. } => {
+                    let frame = loop_stack
+                        .loops
+                        .last()
+                        .expect("while loop frame must exist");
+                    let mut exit_edges = Vec::with_capacity(1 + frame.break_exits.len());
+                    exit_edges.push(after_cond);
+                    exit_edges.extend(frame.break_exits.iter().cloned());
+                    env.join_ownership_from(&exit_edges)?;
+                    return Ok(StmtFlow::Continue);
+                }
+                LoopFixedPointMode::For => {
+                    *env = header;
+                    return Ok(StmtFlow::Continue);
+                }
+                LoopFixedPointMode::InfiniteLoop => {
+                    let frame = loop_stack
+                        .loops
+                        .last()
+                        .expect("infinite loop frame must exist");
+                    if frame.break_exits.is_empty() {
+                        return Ok(StmtFlow::Diverges);
+                    }
+                    env.join_ownership_from(&frame.break_exits)?;
+                    return Ok(StmtFlow::Continue);
+                }
+            }
+        }
+        header = next_header;
     }
     Err(FrontendError {
         detail: None,
@@ -1387,7 +1594,7 @@ fn check_stmt(
     adt_table: &AdtTable,
     loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
-) -> Result<(), FrontendError> {
+) -> Result<StmtFlow, FrontendError> {
     let stmt = arena.stmt(stmt_id);
     match stmt {
         Stmt::Const { name, ty, value } => {
@@ -1443,7 +1650,7 @@ fn check_stmt(
                 vt
             };
             env.insert_const(*name, final_ty);
-            Ok(())
+            Ok(StmtFlow::Continue)
         }
         Stmt::Let {
             name,
@@ -1507,7 +1714,7 @@ fn check_stmt(
             } else {
                 env.insert(*name, final_ty);
             }
-            Ok(())
+            Ok(StmtFlow::Continue)
         }
         Stmt::LetTuple { items, ty, value } => {
             if let Some(ann) = ty {
@@ -1610,7 +1817,7 @@ fn check_stmt(
             // field being destructured) is tracked correctly instead of
             // silently bypassed.
             apply_arm_pattern_capture(*value, &plan, arena, env)?;
-            Ok(())
+            Ok(StmtFlow::Continue)
         }
         Stmt::LetRecord {
             record_name,
@@ -1669,7 +1876,7 @@ fn check_stmt(
             // field being destructured) is tracked correctly instead of
             // silently bypassed.
             apply_arm_pattern_capture(*value, &plan, arena, env)?;
-            Ok(())
+            Ok(StmtFlow::Continue)
         }
         Stmt::LetElseRecord {
             record_name,
@@ -1699,10 +1906,11 @@ fn check_stmt(
                     ),
                 });
             }
+            let mut else_env = env.clone();
             check_return_payload(
                 *else_return,
                 arena,
-                env,
+                &mut else_env,
                 table,
                 record_table,
                 adt_table,
@@ -1786,7 +1994,7 @@ fn check_stmt(
             // field being destructured) is tracked correctly instead of
             // silently bypassed.
             apply_arm_pattern_capture(*value, &plan, arena, env)?;
-            Ok(())
+            Ok(StmtFlow::Continue)
         }
         Stmt::LetElseTuple {
             items,
@@ -1850,10 +2058,11 @@ fn check_stmt(
                     ),
                 });
             }
+            let mut else_env = env.clone();
             check_return_payload(
                 *else_return,
                 arena,
-                env,
+                &mut else_env,
                 table,
                 record_table,
                 adt_table,
@@ -1876,7 +2085,7 @@ fn check_stmt(
             // field being destructured) is tracked correctly instead of
             // silently bypassed.
             apply_arm_pattern_capture(*value, &plan, arena, env)?;
-            Ok(())
+            Ok(StmtFlow::Continue)
         }
         Stmt::Discard { ty, value } => {
             // FA-02-020 / #1652: `let _ = expr;` evaluates and discards, so
@@ -1923,7 +2132,7 @@ fn check_stmt(
                     "discard binding".to_string(),
                 )?;
             }
-            Ok(())
+            Ok(StmtFlow::Continue)
         }
         Stmt::Assign { name, value } => {
             let target_ty = env.get(*name).ok_or(FrontendError {
@@ -1962,7 +2171,11 @@ fn check_stmt(
                 *value,
                 arena,
                 format!("assignment to '{}'", resolve_symbol_name(arena, *name)?),
-            )
+            )?;
+            // Issue #2045: whole-variable assignment reinitializes only `Moved`
+            // paths AFTER RHS evaluation and type/const checks have succeeded.
+            env.reinitialize_moved_paths(*name)?;
+            Ok(StmtFlow::Continue)
         }
         Stmt::AssignTuple { items, value } => {
             let value_ty = infer_expr_type(
@@ -1994,6 +2207,7 @@ fn check_stmt(
                     ),
                 });
             }
+            let mut validated_targets = Vec::new();
             for (item, item_ty) in items.iter().zip(item_tys) {
                 let Some(name) = item else {
                     continue;
@@ -2026,8 +2240,12 @@ fn check_stmt(
                         resolve_symbol_name(arena, *name)?
                     ),
                 )?;
+                validated_targets.push(*name);
             }
-            Ok(())
+            for name in validated_targets {
+                env.reinitialize_moved_paths(name)?;
+            }
+            Ok(StmtFlow::Continue)
         }
         Stmt::ForRange { name, range, body } => {
             let range_ty = infer_expr_type(
@@ -2050,6 +2268,7 @@ fn check_stmt(
             }
             run_loop_body_to_fixed_point(
                 body,
+                LoopFixedPointMode::For,
                 arena,
                 env,
                 ret_ty,
@@ -2063,31 +2282,14 @@ fn check_stmt(
             )
         }
         Stmt::While { condition, body } => {
-            let condition_ty = infer_expr_type(
-                *condition,
-                arena,
-                env,
-                table,
-                record_table,
-                adt_table,
-                ret_ty.clone(),
-                loop_stack,
-                impl_list,
-            )?;
-            if condition_ty != Type::Bool {
-                return Err(FrontendError {
-                    detail: None,
-                    pos: 0,
-                    message: "while condition must be bool; explicit compare is required for quad"
-                        .to_string(),
-                });
-            }
-            loop_stack.loops.push(LoopTypeFrame {
-                kind: LoopTypeFrameKind::Control,
-                break_ty: None,
-            });
+            loop_stack
+                .loops
+                .push(LoopTypeFrame::new(LoopTypeFrameKind::Control, env.scope_depth()));
             let result = run_loop_body_to_fixed_point(
                 body,
+                LoopFixedPointMode::While {
+                    condition: *condition,
+                },
                 arena,
                 env,
                 ret_ty,
@@ -2106,12 +2308,12 @@ fn check_stmt(
             result
         }
         Stmt::Loop { body } => {
-            loop_stack.loops.push(LoopTypeFrame {
-                kind: LoopTypeFrameKind::Control,
-                break_ty: None,
-            });
+            loop_stack
+                .loops
+                .push(LoopTypeFrame::new(LoopTypeFrameKind::Control, env.scope_depth()));
             let result = run_loop_body_to_fixed_point(
                 body,
+                LoopFixedPointMode::InfiniteLoop,
                 arena,
                 env,
                 ret_ty,
@@ -2149,6 +2351,7 @@ fn check_stmt(
             if iterable_ty == Type::RangeI32 {
                 return run_loop_body_to_fixed_point(
                     body,
+                    LoopFixedPointMode::For,
                     arena,
                     env,
                     ret_ty,
@@ -2165,6 +2368,7 @@ fn check_stmt(
                 let item_ty = sequence_ty.item.as_ref().clone();
                 return run_loop_body_to_fixed_point(
                     body,
+                    LoopFixedPointMode::For,
                     arena,
                     env,
                     ret_ty,
@@ -2185,6 +2389,7 @@ fn check_stmt(
             )? {
                 return run_loop_body_to_fixed_point(
                     body,
+                    LoopFixedPointMode::For,
                     arena,
                     env,
                     ret_ty,
@@ -2228,7 +2433,7 @@ fn check_stmt(
             })
         }
         Stmt::Break(None) => {
-            let frame = loop_stack.loops.last().ok_or(FrontendError {
+            let frame = loop_stack.loops.last_mut().ok_or(FrontendError {
                 detail: None,
                 pos: 0,
                 message: "bare break is allowed only inside while or statement loop".to_string(),
@@ -2241,7 +2446,10 @@ fn check_stmt(
                         .to_string(),
                 });
             }
-            Ok(())
+            let mut snap = env.clone();
+            snap.truncate_to_depth(frame.entry_scope_depth)?;
+            frame.break_exits.push(snap);
+            Ok(StmtFlow::Diverges)
         }
         Stmt::Break(Some(value)) => {
             let break_ty = infer_expr_type(
@@ -2281,10 +2489,13 @@ fn check_stmt(
             } else {
                 frame.break_ty = Some(break_ty);
             }
-            Ok(())
+            let mut snap = env.clone();
+            snap.truncate_to_depth(frame.entry_scope_depth)?;
+            frame.break_exits.push(snap);
+            Ok(StmtFlow::Diverges)
         }
         Stmt::Continue => {
-            let frame = loop_stack.loops.last().ok_or(FrontendError {
+            let frame = loop_stack.loops.last_mut().ok_or(FrontendError {
                 detail: None,
                 pos: 0,
                 message: "continue is allowed only inside while or statement loop".to_string(),
@@ -2296,7 +2507,10 @@ fn check_stmt(
                     message: "continue is allowed only inside while or statement loop".to_string(),
                 });
             }
-            Ok(())
+            let mut snap = env.clone();
+            snap.truncate_to_depth(frame.entry_scope_depth)?;
+            frame.continue_edges.push(snap);
+            Ok(StmtFlow::Diverges)
         }
         Stmt::Guard {
             condition,
@@ -2322,17 +2536,19 @@ fn check_stmt(
                             .to_string(),
                 });
             }
+            let mut else_env = env.clone();
             check_return_payload(
                 *else_return,
                 arena,
-                env,
+                &mut else_env,
                 table,
                 record_table,
                 adt_table,
                 ret_ty,
                 loop_stack,
                 impl_list,
-            )
+            )?;
+            Ok(StmtFlow::Continue)
         }
         Stmt::If {
             condition,
@@ -2370,17 +2586,20 @@ fn check_stmt(
             impl_list,
             check_stmt,
         ),
-        Stmt::Return(v) => check_return_payload(
-            *v,
-            arena,
-            env,
-            table,
-            record_table,
-            adt_table,
-            ret_ty,
-            loop_stack,
-            impl_list,
-        ),
+        Stmt::Return(v) => {
+            check_return_payload(
+                *v,
+                arena,
+                env,
+                table,
+                record_table,
+                adt_table,
+                ret_ty,
+                loop_stack,
+                impl_list,
+            )?;
+            Ok(StmtFlow::Diverges)
+        }
         Stmt::Expr(e) => {
             if check_builtin_assert_stmt(
                 *e,
@@ -2393,7 +2612,7 @@ fn check_stmt(
                 loop_stack,
                 impl_list,
             )? {
-                return Ok(());
+                return Ok(StmtFlow::Continue);
             }
             let _ = infer_expr_type(
                 *e,
@@ -2406,7 +2625,7 @@ fn check_stmt(
                 loop_stack,
                 impl_list,
             )?;
-            Ok(())
+            Ok(StmtFlow::Continue)
         }
     }
 }
@@ -13202,6 +13421,156 @@ mod tests {
     }
 
     #[test]
+    fn issue_2045_reinitialize_moved_paths_clears_moved_preserves_borrowed_and_consumed() {
+        let mut env = ScopeEnv::new();
+        let sym = SymbolId(42);
+        env.insert_mut(sym, Type::Tuple(vec![Type::I32, Type::I32]));
+        env.mark_path_state(
+            sym,
+            PatternPath::root().tuple_index(0),
+            PathAvailability::Moved,
+        )
+        .expect("mark moved");
+        env.mark_path_state(
+            sym,
+            PatternPath::root().tuple_index(1),
+            PathAvailability::Borrowed,
+        )
+        .expect("mark borrowed");
+        env.reinitialize_moved_paths(sym)
+            .expect("reinitialize known binding");
+
+        // Moved child is cleared; Borrowed child strictly survives.
+        env.check_path_available(sym, &PatternPath::root())
+            .expect("whole path available after Moved cleared");
+        let borrow_err = env
+            .check_capture_allowed(sym, &PatternPath::root().tuple_index(1), CaptureMode::Move)
+            .expect_err("Borrowed path must survive whole-variable reinitialization");
+        assert!(borrow_err.message.contains("borrowed"));
+
+        // `consumed` is left untouched by reinitialize_moved_paths.
+        env.mark_consumed(sym).expect("mark consumed");
+        env.reinitialize_moved_paths(sym)
+            .expect("reinitialize does not clear consumed");
+        assert!(env.is_consumed(sym).expect("is_consumed"));
+
+        // Missing binding fails closed.
+        let missing_err = env
+            .reinitialize_moved_paths(SymbolId(999))
+            .expect_err("missing binding must fail closed");
+        assert!(missing_err.message.contains("internal ownership state"));
+    }
+
+    #[test]
+    fn issue_2045_truncate_to_depth_fails_closed_on_invalid_target() {
+        let mut env = ScopeEnv::new();
+        assert_eq!(env.scope_depth(), 1);
+        env.push_scope();
+        assert_eq!(env.scope_depth(), 2);
+        env.truncate_to_depth(1).expect("truncate to depth 1");
+        assert_eq!(env.scope_depth(), 1);
+        assert!(env.truncate_to_depth(0).is_err());
+        assert!(env.truncate_to_depth(2).is_err());
+    }
+
+    #[test]
+    fn issue_2045_while_destructure_reinit_admits_and_zero_iter_rejects() {
+        let ok_src = r#"
+            fn main() {
+                let mut t: (i32, i32) = (1, 2);
+                let mut i: i32 = 0;
+                while i < 3 {
+                    let (a, b) = t;
+                    t = (a + 1, b);
+                    i = i + 1;
+                }
+                let (c, d) = t;
+                let _ = c;
+                let _ = d;
+                return;
+            }
+        "#;
+        typecheck_source(ok_src).expect("reinitialized tuple across while loop must typecheck");
+
+        let zero_iter_src = r#"
+            fn main() {
+                let mut t: (i32, i32) = (1, 2);
+                let (a, b) = t;
+                let _ = a;
+                let _ = b;
+                while false {
+                    t = (3, 4);
+                }
+                let (c, d) = t;
+                let _ = c;
+                let _ = d;
+                return;
+            }
+        "#;
+        let err = typecheck_source(zero_iter_src)
+            .expect_err("zero-iteration while loop must preserve pre-loop move");
+        assert!(err.message.contains("moved"), "unexpected: {}", err.message);
+    }
+
+    #[test]
+    fn issue_2045_abrupt_jump_bypass_and_dead_reinit_reject() {
+        let continue_bypass = r#"
+            fn main() {
+                let mut t: (i32, i32) = (1, 2);
+                let mut i: i32 = 0;
+                while i < 3 {
+                    let (a, b) = t;
+                    if i == 1 {
+                        i = i + 1;
+                        continue;
+                    }
+                    t = (a + 1, b);
+                    i = i + 1;
+                }
+                return;
+            }
+        "#;
+        assert!(typecheck_source(continue_bypass).is_err());
+
+        let break_bypass = r#"
+            fn main() {
+                let mut t: (i32, i32) = (1, 2);
+                let mut i: i32 = 0;
+                while i < 3 {
+                    let (a, b) = t;
+                    if i == 1 {
+                        break;
+                    }
+                    t = (a + 1, b);
+                    i = i + 1;
+                }
+                let (c, d) = t;
+                let _ = c;
+                let _ = d;
+                return;
+            }
+        "#;
+        assert!(typecheck_source(break_bypass).is_err());
+
+        let dead_after_break = r#"
+            fn main() {
+                let mut t: (i32, i32) = (1, 2);
+                let mut i: i32 = 0;
+                while i < 2 {
+                    let (a, b) = t;
+                    break;
+                    t = (a + 1, b);
+                }
+                let (c, d) = t;
+                let _ = c;
+                let _ = d;
+                return;
+            }
+        "#;
+        assert!(typecheck_source(dead_after_break).is_err());
+    }
+
+    #[test]
     fn match_or_pattern_rejects_regardless_of_consistent_capture_modes() {
         // Or-pattern where all alternatives borrow the same way is still
         // rejected — SSF-07 blanket-rejects or-pattern match arms before
@@ -14595,7 +14964,7 @@ fn infer_value_block_type(
             | Stmt::LetTuple { .. }
             | Stmt::Discard { .. }
             | Stmt::Expr(_) => {
-                check_stmt(
+                let _ = check_stmt(
                     *stmt,
                     arena,
                     &mut block_env,
@@ -14843,12 +15212,13 @@ fn infer_loop_expr_type(
     // creates must be visible to (and able to conflict with) the next, and
     // any restriction that survives every pass must persist onto `env`
     // after the loop, not be discarded with `body_env`.
-    loop_stack.loops.push(LoopTypeFrame {
-        kind: LoopTypeFrameKind::Expression,
-        break_ty: None,
-    });
+    loop_stack.loops.push(LoopTypeFrame::new(
+        LoopTypeFrameKind::Expression,
+        env.scope_depth(),
+    ));
     let result = run_loop_body_to_fixed_point(
         &loop_expr.body,
+        LoopFixedPointMode::InfiniteLoop,
         arena,
         env,
         ret_ty,
@@ -14861,7 +15231,7 @@ fn infer_loop_expr_type(
         check_loop_expr_stmt,
     );
     let frame = loop_stack.loops.pop().expect("loop frame must exist");
-    result?;
+    let _ = result?;
     frame.break_ty.ok_or(FrontendError {
         detail: None,
         pos: 0,
@@ -14879,7 +15249,7 @@ fn check_loop_expr_stmt(
     adt_table: &AdtTable,
     loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
-) -> Result<(), FrontendError> {
+) -> Result<StmtFlow, FrontendError> {
     match arena.stmt(stmt_id) {
         Stmt::LetElseTuple { .. } | Stmt::LetElseRecord { .. } => Err(FrontendError {
             detail: None,

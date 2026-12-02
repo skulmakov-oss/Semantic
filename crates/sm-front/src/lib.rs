@@ -513,6 +513,53 @@ impl ScopeEnv {
         Ok(())
     }
 
+    /// Issue #2045: Whole-variable reinitialization after a validated
+    /// assignment (`x = rhs` or `(x, ..) = rhs`). Clears only
+    /// `PathAvailability::Moved` entries for the innermost binding `name`:
+    ///
+    /// - strictly preserves `PathAvailability::Borrowed` entries (active
+    ///   borrows and runtime R0002 checks remain intact);
+    /// - leaves `consumed` unchanged;
+    /// - never touches outer shadowed bindings;
+    /// - fails closed if `name` is missing.
+    ///
+    /// Callers MUST invoke this only *after* RHS evaluation, type checking,
+    /// and const/target validation have succeeded.
+    pub(crate) fn reinitialize_moved_paths(
+        &mut self,
+        name: SymbolId,
+    ) -> Result<(), crate::types::FrontendError> {
+        let binding = self.require_binding_mut(name)?;
+        binding
+            .path_state
+            .retain(|(_, state)| *state != crate::types::PathAvailability::Moved);
+        Ok(())
+    }
+
+    /// Current lexical scope depth (always >= 1).
+    pub(crate) fn scope_depth(&self) -> usize {
+        self.scopes.len()
+    }
+
+    /// Drop inner lexical scopes down to `target_depth` when capturing a
+    /// `break` or `continue` edge snapshot for an enclosing loop frame.
+    /// Fails closed if `target_depth` is invalid or deeper than `self`.
+    pub(crate) fn truncate_to_depth(
+        &mut self,
+        target_depth: usize,
+    ) -> Result<(), crate::types::FrontendError> {
+        if target_depth == 0 || self.scopes.len() < target_depth {
+            return Err(crate::types::FrontendError {
+                detail: None,
+                pos: 0,
+                message: "internal ownership state: cannot truncate scope depth below target"
+                    .to_string(),
+            });
+        }
+        self.scopes.truncate(target_depth);
+        Ok(())
+    }
+
     /// M9.7: Check that accessing `access_path` within `name` is allowed.
     ///
     /// Rejects if any stored path overlaps `access_path` with state `Moved`.
