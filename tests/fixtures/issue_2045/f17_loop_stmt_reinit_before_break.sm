@@ -1,0 +1,12 @@
+fn main() {
+    let mut t: (i32, i32) = (1, 2);
+    let (a, b) = t;
+    loop {
+        t = (a + 5, b + 5);
+        break;
+    }
+    let (c, d) = t;
+    assert(c == 6);
+    assert(d == 7);
+    return;
+}

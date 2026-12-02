@@ -1,0 +1,12 @@
+fn main() {
+    let mut t: (i32, i32) = (1, 2);
+    for k in 0..3 {
+        let _ = k;
+        let (a, b) = t;
+        t = (a + 1, b);
+    }
+    let (c, d) = t;
+    assert(c == 4);
+    assert(d == 2);
+    return;
+}

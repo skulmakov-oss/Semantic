@@ -1,0 +1,9 @@
+fn main() {
+    let mut pair: (i32, i32) = (1, 2);
+    let (ref left, _): (i32, i32) = pair;
+    pair = (3, 4);
+    let (moved, _): (i32, i32) = pair;
+    let _ = left;
+    let _ = moved;
+    return;
+}

@@ -1,0 +1,16 @@
+fn main() {
+    let mut t: (i32, i32) = (1, 2);
+    let mut i: i32 = 0;
+    while i < 3 {
+        let (a, b) = t;
+        t = (a + 1, b);
+        if i == 1 {
+            break;
+        }
+        i = i + 1;
+    }
+    let (c, d) = t;
+    assert(c == 3);
+    assert(d == 2);
+    return;
+}

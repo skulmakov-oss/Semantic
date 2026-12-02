@@ -1,0 +1,8 @@
+fn main() {
+    let mut t: (i32, i32) = (1, 2);
+    let (a, b) = t;
+    t = t;
+    let _ = a;
+    let _ = b;
+    return;
+}

@@ -1,0 +1,15 @@
+record Point { x: i32, y: i32 }
+
+fn main() {
+    let mut p: Point = Point { x: 1, y: 2 };
+    let mut i: i32 = 0;
+    while i < 2 && p.x > 0 {
+        let Point { x: px, y: _ } = p;
+        let _ = px;
+        if i == 0 {
+            p = Point { x: 2, y: 2 };
+        }
+        i = i + 1;
+    }
+    return;
+}

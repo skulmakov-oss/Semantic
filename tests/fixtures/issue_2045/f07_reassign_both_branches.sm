@@ -1,0 +1,17 @@
+fn main() {
+    let mut t: (i32, i32) = (1, 2);
+    let mut i: i32 = 0;
+    while i < 2 {
+        let (a, b) = t;
+        if i == 0 {
+            t = (a + 1, b);
+        } else {
+            t = (a + 2, b);
+        }
+        i = i + 1;
+    }
+    let (final_a, final_b) = t;
+    assert(final_a == 4);
+    assert(final_b == 2);
+    return;
+}

@@ -1,0 +1,14 @@
+record Point { x: i32, y: i32 }
+
+fn main() {
+    let mut p: Point = Point { x: 1, y: 2 };
+    let mut i: i32 = 0;
+    while i < 3 {
+        let Point { x: px, y: py } = p;
+        p = Point { x: px + 1, y: py };
+        i = i + 1;
+    }
+    assert(p.x == 4);
+    assert(p.y == 2);
+    return;
+}
