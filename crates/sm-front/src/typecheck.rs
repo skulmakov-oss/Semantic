@@ -914,6 +914,49 @@ fn ensure_invariant_result_usage(func: &Function, arena: &AstArena) -> Result<()
     Ok(())
 }
 
+impl ScopeEnv {
+    /// Issue #2045: Whole-variable reinitialization after a validated
+    /// assignment (`x = rhs` or `(x, ..) = rhs`). Clears only
+    /// `PathAvailability::Moved` entries for the innermost binding `name`:
+    ///
+    /// - strictly preserves `PathAvailability::Borrowed` entries (active
+    ///   borrows and runtime R0002 checks remain intact);
+    /// - leaves `consumed` unchanged;
+    /// - never touches outer shadowed bindings;
+    /// - fails closed if `name` is missing.
+    ///
+    /// Callers MUST invoke this only *after* RHS evaluation, type checking,
+    /// and const/target validation have succeeded.
+    fn reinitialize_moved_paths(&mut self, name: SymbolId) -> Result<(), FrontendError> {
+        let binding = self.require_binding_mut(name)?;
+        binding
+            .path_state
+            .retain(|(_, state)| *state != PathAvailability::Moved);
+        Ok(())
+    }
+
+    /// Current lexical scope depth (always >= 1).
+    fn scope_depth(&self) -> usize {
+        self.scopes.len()
+    }
+
+    /// Drop inner lexical scopes down to `target_depth` when capturing a
+    /// `break` or `continue` edge snapshot for an enclosing loop frame.
+    /// Fails closed if `target_depth` is invalid or deeper than `self`.
+    fn truncate_to_depth(&mut self, target_depth: usize) -> Result<(), FrontendError> {
+        if target_depth == 0 || self.scopes.len() < target_depth {
+            return Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: "internal ownership state: cannot truncate scope depth below target"
+                    .to_string(),
+            });
+        }
+        self.scopes.truncate(target_depth);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StmtFlow {
     /// Execution may fall through normally to the next statement.
