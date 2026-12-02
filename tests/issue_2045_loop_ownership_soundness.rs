@@ -264,7 +264,13 @@ fn non_ownership_e0201_type_mismatch_retains_type_compatibility_help() {
         "fn main() {\n    let x: i32 = true;\n    let _ = x;\n    return;\n}\n",
     )
     .expect("write");
-    let (code, stdout, stderr) = smc(&["check", src.to_str().unwrap(), "--no-cache", "--color", "never"]);
+    let (code, stdout, stderr) = smc(&[
+        "check",
+        src.to_str().unwrap(),
+        "--no-cache",
+        "--color",
+        "never",
+    ]);
     let combined = format!("{stdout}{stderr}");
     assert_eq!(code, 1, "{combined}");
     assert!(

@@ -1612,10 +1612,7 @@ fn run_loop_body_to_fixed_point_with_cap(
             back_edges.push(body_env);
         }
         if has_own_frame {
-            let frame = loop_stack
-                .loops
-                .last()
-                .expect("loop frame verified above");
+            let frame = loop_stack.loops.last().expect("loop frame verified above");
             back_edges.extend(frame.continue_edges.iter().cloned());
         }
 
@@ -2360,9 +2357,10 @@ fn check_stmt(
             )
         }
         Stmt::While { condition, body } => {
-            loop_stack
-                .loops
-                .push(LoopTypeFrame::new(LoopTypeFrameKind::Control, env.scope_depth()));
+            loop_stack.loops.push(LoopTypeFrame::new(
+                LoopTypeFrameKind::Control,
+                env.scope_depth(),
+            ));
             let result = run_loop_body_to_fixed_point(
                 body,
                 LoopFixedPointMode::While {
@@ -2386,9 +2384,10 @@ fn check_stmt(
             result
         }
         Stmt::Loop { body } => {
-            loop_stack
-                .loops
-                .push(LoopTypeFrame::new(LoopTypeFrameKind::Control, env.scope_depth()));
+            loop_stack.loops.push(LoopTypeFrame::new(
+                LoopTypeFrameKind::Control,
+                env.scope_depth(),
+            ));
             let result = run_loop_body_to_fixed_point(
                 body,
                 LoopFixedPointMode::InfiniteLoop,
