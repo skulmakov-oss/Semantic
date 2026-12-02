@@ -17,10 +17,11 @@
 //! stream the parser consumed, and that token's text is byte-identical to the
 //! source at that offset; the range is then exactly that token's extent.
 //! Type-checker errors carry positional authority only when the checker
-//! attached a parser-recorded anchor as structured detail (S2043 CP02: `let`
-//! binding mismatches, unknown variables and `if let` pattern/branch
-//! failures); the range is then proven under the same token rule. Every other
-//! type-checker error reports offset `0` and never carries a range.
+//! attached a parser-recorded anchor as structured detail (S2043 CP02 +
+//! #2045: `let` binding mismatches, unknown variables, `if let` pattern/branch
+//! failures, and ownership path-availability/capture failures); the range is
+//! then proven under the same token rule. Every other type-checker error
+//! reports offset `0` and never carries a range.
 
 use crate::lexer::LexFailure;
 use crate::types::{FrontendError, FrontendErrorKind, Token, TokenKind};

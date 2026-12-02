@@ -1273,7 +1273,9 @@ fn apply_arm_pattern_capture(
     };
     for item in &plan.items {
         let full_path = base_path.extend(&item.path);
-        arm_env.check_capture_allowed(root, &full_path, item.capture)?;
+        arm_env
+            .check_capture_allowed(root, &full_path, item.capture)
+            .map_err(|e| anchor_type_error(e, expr_access_path_anchor(scrutinee_expr, arena)))?;
         let avail = match item.capture {
             CaptureMode::Move => PathAvailability::Moved,
             CaptureMode::Borrow => PathAvailability::Borrowed,
@@ -3008,7 +3010,8 @@ fn infer_expr_type(
     // its own correct diagnostic instead of a duplicate/incorrect one.
     if let Some((name, path)) = expr_access_path(expr_id, arena) {
         if env.get(name).is_some() {
-            env.check_path_available(name, &path)?;
+            env.check_path_available(name, &path)
+                .map_err(|e| anchor_type_error(e, expr_access_path_anchor(expr_id, arena)))?;
         }
     }
     let expr = arena.expr(expr_id);
@@ -18498,6 +18501,21 @@ pub(crate) fn expr_access_path(
             }
             None
         }
+        _ => None,
+    }
+}
+
+/// Issue #2045: resolve the parser-recorded source anchor of a static access
+/// path expression (`x`, `p.field`, `seq[0]`), walking through projection
+/// chains to the proven root identifier token. Returns `None` if no parser
+/// anchor was recorded so unlocated diagnostics never fabricate a position.
+fn expr_access_path_anchor(expr_id: ExprId, arena: &AstArena) -> Option<usize> {
+    if let Some(pos) = arena.expr_anchor(expr_id) {
+        return Some(pos);
+    }
+    match arena.expr(expr_id) {
+        Expr::RecordField(field_expr) => expr_access_path_anchor(field_expr.base, arena),
+        Expr::SequenceIndex(index_expr) => expr_access_path_anchor(index_expr.base, arena),
         _ => None,
     }
 }

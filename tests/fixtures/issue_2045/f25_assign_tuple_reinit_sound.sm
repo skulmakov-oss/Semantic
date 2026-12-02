@@ -9,10 +9,10 @@ fn main() {
         i = i + 1;
     }
     let (fa, fb) = t;
-    let (fx, fy) = u;
+    let (gx, gy) = u;
     assert(fa == 3);
     assert(fb == 2);
-    assert(fx == 12);
-    assert(fy == 20);
+    assert(gx == 12);
+    assert(gy == 20);
     return;
 }

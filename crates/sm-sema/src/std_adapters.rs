@@ -1242,7 +1242,7 @@ fn render_diag_in(
     } else {
         String::new()
     };
-    if let Some(help) = diagnostic_help_core(code) {
+    if let Some(help) = diagnostic_help_for_message(code, &message) {
         append_help_line(&mut body, help);
     }
     let header = if located {
@@ -1276,6 +1276,28 @@ fn render_diag_in(
         frontend_error_kind: None,
         canonical: Box::new(CanonicalAttachment::semantic(range)),
     }
+}
+
+fn diagnostic_help_for_message(code: &str, message: &str) -> Option<&'static str> {
+    if code == "E0201" {
+        if message.starts_with("cannot move from borrowed path") {
+            return Some(
+                "Cannot move out of a borrowed path while the borrow is active; borrow with 'ref' instead.",
+            );
+        }
+        if message.starts_with("use of moved value")
+            || message.starts_with("use of partially moved value")
+            || message.starts_with("cannot capture moved value")
+            || message.starts_with("cannot borrow from moved path")
+            || message.starts_with("cannot move from already-moved path")
+            || message.starts_with("pattern capture against a projected scrutinee")
+        {
+            return Some(
+                "Reinitialize the whole binding before using it again, or capture with 'ref' to avoid moving.",
+            );
+        }
+    }
+    diagnostic_help_core(code)
 }
 
 fn to_core_diag_level(level: DiagLevel) -> ton618_core::DiagLevel {
