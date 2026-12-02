@@ -367,13 +367,28 @@ fn tracked_worktree_guard_rejects_unstaged_and_staged_changes() {
     );
     let unstaged = run_helper("admission_guard_lib.ps1", check, repo, &[]);
     assert!(!unstaged.status.success(), "{}", text(&unstaged));
-    assert!(text(&unstaged).contains("tracked files differ from HEAD"));
-    assert!(text(&unstaged).contains("tracked.txt"));
+    assert!(
+        text(&unstaged).contains("tracked files differ from HEAD"),
+        "unstaged guard exited with {}; expected tracked files differ from HEAD:\n{}",
+        unstaged.status,
+        text(&unstaged)
+    );
+    assert!(
+        text(&unstaged).contains("tracked.txt"),
+        "unstaged guard exited with {}; expected tracked.txt:\n{}",
+        unstaged.status,
+        text(&unstaged)
+    );
 
     git(repo, &["add", "tracked.txt"]);
     let staged = run_helper("admission_guard_lib.ps1", check, repo, &[]);
     assert!(!staged.status.success(), "{}", text(&staged));
-    assert!(text(&staged).contains("tracked files differ from HEAD"));
+    assert!(
+        text(&staged).contains("tracked files differ from HEAD"),
+        "staged guard exited with {}; expected tracked files differ from HEAD:\n{}",
+        staged.status,
+        text(&staged)
+    );
 }
 
 // FND-190: `-BaseRef origin/release` must refresh `origin/release`, not
