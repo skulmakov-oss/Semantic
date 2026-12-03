@@ -42,7 +42,7 @@ use sm_sema::{
 };
 use sm_verify::{verify_semcode, verify_semcode_token_with_quotas, VerificationCode};
 use sm_vm::{
-    disasm_semcode, run_semcode_collecting_hello_observations_with_config,
+    disasm_semcode, run_verified_entry_semcode_collecting_hello_observations_with_config,
     run_verified_entry_semcode_with_application_host_and_capabilities_and_config,
     run_verified_entry_semcode_with_application_host_and_capabilities_and_config_metered,
     RuntimeError,
@@ -4805,20 +4805,23 @@ fn stable_text_hash(text: &str) -> u64 {
 fn collect_controlled_observation_envelope(
     bytes: &[u8],
 ) -> Result<ControlledObservationInternalEnvelope, String> {
-    // #1762 (FA-08-004): construct exactly one ExecutionConfig and thread
-    // it, unchanged, through admission, execution, and provenance -
-    // never reconstruct a second, independently-hardcoded config that
-    // happens to agree today. Both `verify_semcode_token_with_quotas` and
-    // `run_semcode_collecting_hello_observations_with_config` consume
-    // this same instance, so the audit metadata built from it below
-    // records the actual authority, not a value derived after the fact.
+    // #1762 (FA-08-004) + SPQ-1H WP-P0-01 (F-SPQ-01): construct exactly one
+    // ExecutionConfig and thread both it and the verified admission token
+    // continuously through admission, entry resolution, execution, and audit
+    // provenance without dropping the proof token or re-entering a raw route.
     let execution_config = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
 
-    verify_semcode_token_with_quotas(bytes, execution_config.quotas)
+    let verified = verify_semcode_token_with_quotas(bytes, execution_config.quotas)
         .map_err(|report| report.to_string())?;
+    let entry = verified
+        .require_entry("main")
+        .map_err(|err| err.to_string())?;
 
-    let events = run_semcode_collecting_hello_observations_with_config(bytes, execution_config)
-        .map_err(|e| e.to_string())?;
+    let events = run_verified_entry_semcode_collecting_hello_observations_with_config(
+        &entry,
+        execution_config,
+    )
+    .map_err(|e| e.to_string())?;
     qualify_collected_observation_events(events, execution_config)
 }
 
@@ -4845,7 +4848,7 @@ fn qualify_collected_observation_events(
 
     // Reuses the SAME `execution_config` already passed to
     // `verify_semcode_token_with_quotas` and
-    // `run_semcode_collecting_hello_observations_with_config` above - the
+    // `run_verified_entry_semcode_collecting_hello_observations_with_config` above - the
     // recorded provenance is the actual authority, not a value
     // reconstructed after the fact (#1762).
     let mut audit_trail = AuditTrail::new(AuditSessionMetadata {

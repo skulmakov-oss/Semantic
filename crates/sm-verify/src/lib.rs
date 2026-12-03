@@ -537,6 +537,7 @@ pub struct VerifiedSemCode<'a> {
     program: VerifiedProgram,
     decoded: Vec<sm_format::semcode_decode::DecodedFunctionEnvelope<'a>>,
     artifact_hash: [u8; 32],
+    admitted_quotas: RuntimeQuotas,
 }
 
 /// Error type for canonical entry resolution.
@@ -606,6 +607,12 @@ impl<'token, 'bytes> VerifiedEntrySemCode<'token, 'bytes> {
     pub fn matches_artifact(&self, bytes: &[u8]) -> bool {
         self.artifact.matches_artifact(bytes)
     }
+
+    /// Returns the exact `RuntimeQuotas` profile against which this token's
+    /// underlying artifact was admitted by `sm-verify` (SPQ-1H WP-P0-01).
+    pub fn admitted_quotas(&self) -> RuntimeQuotas {
+        self.artifact.admitted_quotas()
+    }
 }
 
 #[cfg(feature = "std")]
@@ -631,6 +638,12 @@ impl<'a> VerifiedSemCode<'a> {
 
     pub fn matches_artifact(&self, bytes: &[u8]) -> bool {
         self.bytes == bytes && self.artifact_hash == sm_format::sha256::sha256(bytes)
+    }
+
+    /// Returns the exact `RuntimeQuotas` profile against which this artifact
+    /// was admitted by `sm-verify` (SPQ-1H WP-P0-01).
+    pub fn admitted_quotas(&self) -> RuntimeQuotas {
+        self.admitted_quotas
     }
 
     pub fn function_names(&self) -> impl Iterator<Item = &str> {
@@ -1056,6 +1069,7 @@ pub fn verify_semcode_token_with_quotas_and_limits(
             program: VerifiedProgram { header, functions },
             decoded: decoded_functions,
             artifact_hash,
+            admitted_quotas: quotas,
         })
     } else {
         Err(RejectReport { diagnostics })
