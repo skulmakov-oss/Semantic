@@ -162,7 +162,10 @@ fn map_value_semantics_and_counters_are_unchanged() {
 
 #[test]
 fn compiler_shaped_symbol_table_keeps_counters() {
-    assert_ok_with_counters(SYMBOL_TABLE, 134049, 4000, 2);
+    // Baseline pre-Model-D dispatch count (134_049) + exact Model D ConcatText
+    // copied-byte work for `"sym" + to_text(i % 2000)` over 4000 iterations
+    // (2 * (10*4 + 90*5 + 900*6 + 1000*7) = 25_780 bytes) = 159_829.
+    assert_ok_with_counters(SYMBOL_TABLE, 159_829, 4000, 2);
 }
 
 #[test]

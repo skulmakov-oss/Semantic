@@ -180,9 +180,9 @@ destination value:
 | `bytes_extend(a, b)` | `a.len() + b.len()` bytes |
 | `bytes_slice(b, start, end)` | `end - start` bytes when bounds are valid (`0` on `Option::None`) |
 | `MakeSequence` (`[e_0, ..., e_{k-1}]`) | `k` materialized elements (`0` for `[]`) |
-| `SequencePush` (`push(s, v)`) | `s.len() + 1` logical materialized elements |
+| `SequencePush` (`push(s, v)`) | `1` logical appended element (independent of `Arc` refcount) |
 | `SequencePrepend` (`prepend(s, v)`) | `s.len() + 1` logical materialized elements |
-| `SequencePop` (`pop(s)`) | `s.len() - 1` logical materialized elements (after non-empty check) |
+| `SequencePop` (`pop(s)`) | `0` additional work (shrinks by 1; dispatch step already charged) |
 
 Invariants and explicit non-claims:
 
