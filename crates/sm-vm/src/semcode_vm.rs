@@ -2893,8 +2893,30 @@ where
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let lhs = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let rhs = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
-                let mut out = as_text(get_reg(vm, frame_idx, lhs)?)?;
-                out.push_str(&as_text(get_reg(vm, frame_idx, rhs)?)?);
+                let lhs_len = match get_reg_ref(vm, frame_idx, lhs)? {
+                    Value::Text(s) => s.len(),
+                    _ => {
+                        return Err(RuntimeError::TypeMismatchRuntime(
+                            "expected text".to_string(),
+                        ))
+                    }
+                };
+                let rhs_len = match get_reg_ref(vm, frame_idx, rhs)? {
+                    Value::Text(s) => s.len(),
+                    _ => {
+                        return Err(RuntimeError::TypeMismatchRuntime(
+                            "expected text".to_string(),
+                        ))
+                    }
+                };
+                charge_materialization_work(vm, lhs_len, rhs_len)?;
+                let mut out = String::with_capacity(lhs_len + rhs_len);
+                if let Value::Text(s) = get_reg_ref(vm, frame_idx, lhs)? {
+                    out.push_str(s);
+                }
+                if let Value::Text(s) = get_reg_ref(vm, frame_idx, rhs)? {
+                    out.push_str(s);
+                }
                 set_reg(vm, frame_idx, dst, Value::Text(out))?;
                 next_pc = cur - f.instr_start;
             }
@@ -2906,6 +2928,7 @@ where
                 for _ in 0..count {
                     srcs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
                 }
+                charge_materialization_work(vm, count, 0)?;
                 let mut items = Vec::with_capacity(count);
                 for (idx, &src) in srcs.iter().enumerate() {
                     let is_last_use_in_instr = !srcs[idx + 1..].contains(&src);
@@ -3271,6 +3294,17 @@ where
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let seq_reg = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let val_reg = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
+                let seq_len = match get_reg_ref(vm, frame_idx, seq_reg)? {
+                    Value::Sequence(items) => items.len(),
+                    _ => {
+                        return Err(RuntimeError::TypeMismatchRuntime(
+                            "SEQUENCE_PUSH first argument must be sequence".to_string(),
+                        ));
+                    }
+                };
+                // Model D (OD-03): charge deterministic logical materialization work
+                // before consuming operands or mutating the sequence.
+                charge_materialization_work(vm, seq_len, 1)?;
                 let dead_ops = plan.dead_operands_at(&func_name, pc);
                 let sequence = if plan.site(&func_name, pc) == Some(ConsumeSite::SequenceOperand)
                     || (seq_reg != val_reg && dead_ops.is_some_and(|ops| ops.contains(&seq_reg)))
@@ -3280,9 +3314,7 @@ where
                     get_reg(vm, frame_idx, seq_reg)?
                 };
                 let Value::Sequence(items) = sequence else {
-                    return Err(RuntimeError::TypeMismatchRuntime(
-                        "SEQUENCE_PUSH first argument must be sequence".to_string(),
-                    ));
+                    unreachable!("SEQUENCE_PUSH first argument validated above");
                 };
                 let new_val =
                     if seq_reg != val_reg && dead_ops.is_some_and(|ops| ops.contains(&val_reg)) {
@@ -3299,11 +3331,18 @@ where
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let seq_reg = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let val_reg = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
+                let seq_len = match get_reg_ref(vm, frame_idx, seq_reg)? {
+                    Value::Sequence(items) => items.len(),
+                    _ => {
+                        return Err(RuntimeError::TypeMismatchRuntime(
+                            "SEQUENCE_PREPEND first argument must be sequence".to_string(),
+                        ));
+                    }
+                };
+                charge_materialization_work(vm, seq_len, 1)?;
                 let sequence = get_reg(vm, frame_idx, seq_reg)?;
                 let Value::Sequence(items) = sequence else {
-                    return Err(RuntimeError::TypeMismatchRuntime(
-                        "SEQUENCE_PREPEND first argument must be sequence".to_string(),
-                    ));
+                    unreachable!("SEQUENCE_PREPEND first argument validated above");
                 };
                 let new_val = get_reg(vm, frame_idx, val_reg)?;
                 let mut new_items = Vec::with_capacity(items.len() + 1);
@@ -3315,17 +3354,26 @@ where
             Opcode::SequencePop => {
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let src = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
+                let seq_len = match get_reg_ref(vm, frame_idx, src)? {
+                    Value::Sequence(items) => {
+                        if items.is_empty() {
+                            return Err(RuntimeError::TypeMismatchRuntime(
+                                "SEQUENCE_POP source must be non-empty".to_string(),
+                            ));
+                        }
+                        items.len()
+                    }
+                    _ => {
+                        return Err(RuntimeError::TypeMismatchRuntime(
+                            "SEQUENCE_POP source must be sequence".to_string(),
+                        ));
+                    }
+                };
+                charge_materialization_work(vm, seq_len - 1, 0)?;
                 let sequence = get_reg(vm, frame_idx, src)?;
                 let Value::Sequence(items) = sequence else {
-                    return Err(RuntimeError::TypeMismatchRuntime(
-                        "SEQUENCE_POP source must be sequence".to_string(),
-                    ));
+                    unreachable!("SEQUENCE_POP source validated above");
                 };
-                if items.is_empty() {
-                    return Err(RuntimeError::TypeMismatchRuntime(
-                        "SEQUENCE_POP source must be non-empty".to_string(),
-                    ));
-                }
                 let mut new_items = items;
                 Arc::make_mut(&mut new_items).pop();
                 set_reg(vm, frame_idx, dst, Value::Sequence(new_items))?;
@@ -3727,7 +3775,7 @@ where
                         )?;
                         continue;
                     } else if let Some(result) =
-                        try_eval_builtin_call(host, observation, &callee, &args)?
+                        try_eval_builtin_call(Some(vm), host, observation, &callee, &args)?
                     {
                         if has_dst {
                             set_reg(vm, frame_idx, dst, result)?;
@@ -5523,6 +5571,36 @@ fn write_reg(
     Ok(())
 }
 
+/// SPQ-1H H8 (OD-03 Model D): deterministically charge `base + extra` logical
+/// copied-byte or element-materialization work units to `QuotaKind::Steps`
+/// before allocating or mutating the destination container. Uses checked
+/// arithmetic so overflow fails closed with `QuotaExceeded { kind: Steps, used: usize::MAX }`.
+fn charge_materialization_work(
+    vm: &mut ExecState<'_>,
+    base: usize,
+    extra: usize,
+) -> Result<(), RuntimeError> {
+    let Some(total) = base.checked_add(extra) else {
+        let limit = vm
+            .arg_governor
+            .as_ref()
+            .map(|g| {
+                g.budget(crate::arg_policy::ArgResource::Steps)
+                    .min(usize::MAX as u64) as usize
+            })
+            .unwrap_or(vm.config.quotas.max_steps);
+        return Err(RuntimeError::QuotaExceeded(QuotaExceeded {
+            kind: QuotaKind::Steps,
+            limit,
+            used: usize::MAX,
+        }));
+    };
+    if total == 0 {
+        return Ok(());
+    }
+    charge_steps(vm, total)
+}
+
 fn charge_steps(vm: &mut ExecState<'_>, amount: usize) -> Result<(), RuntimeError> {
     if adaptive_charge(
         vm,
@@ -6155,6 +6233,7 @@ fn value_eq(a: &Value, b: &Value) -> Result<bool, RuntimeError> {
 }
 
 fn try_eval_builtin_call<'a, H: VmHostBridge>(
+    vm: Option<&mut ExecState<'_>>,
     host: &mut H,
     observation: &mut HelloObservationRuntime<'a>,
     name: &str,
@@ -6172,9 +6251,9 @@ fn try_eval_builtin_call<'a, H: VmHostBridge>(
         }
         "to_text" => Value::Text(value_to_text(expect_builtin_to_text_arg(name, args)?)?),
         "text_len" | "text_byte_at" | "text_slice" | "text_starts_with" | "text_ends_with"
-        | "text_find" | "text_is_empty" => eval_compiler_text_builtin(name, args)?,
+        | "text_find" | "text_is_empty" => eval_compiler_text_builtin(vm, name, args)?,
         "bytes_empty" | "bytes_len" | "bytes_push" | "bytes_extend" | "bytes_get"
-        | "bytes_slice" => eval_compiler_bytes_builtin(name, args)?,
+        | "bytes_slice" => eval_compiler_bytes_builtin(vm, name, args)?,
         "write_u16_le" | "write_u32_le" | "write_i32_le" | "read_u16_le" | "read_u32_le"
         | "read_i32_le" => eval_compiler_endian_builtin(name, args)?,
         "print" => {
@@ -6255,7 +6334,11 @@ fn try_eval_builtin_call<'a, H: VmHostBridge>(
 /// SHF-1B (#2004): the seven `semantic.compiler.text/0.1` operations
 /// (`docs/spec/compiler_text_v0.md` §6). All indices are UTF-8 byte offsets;
 /// `None` results are canonical `Option` values, identical to `MakeAdt`'s.
-fn eval_compiler_text_builtin(name: &str, args: &[Value]) -> Result<Value, RuntimeError> {
+fn eval_compiler_text_builtin(
+    vm: Option<&mut ExecState<'_>>,
+    name: &str,
+    args: &[Value],
+) -> Result<Value, RuntimeError> {
     let arity = match name {
         "text_len" | "text_is_empty" => 1,
         "text_slice" => 3,
@@ -6282,6 +6365,11 @@ fn eval_compiler_text_builtin(name: &str, args: &[Value]) -> Result<Value, Runti
                 && end <= text.len()
                 && text.is_char_boundary(start)
                 && text.is_char_boundary(end);
+            if valid {
+                if let Some(vm) = vm {
+                    charge_materialization_work(vm, end - start, 0)?;
+                }
+            }
             option_value(valid.then(|| Value::Text(text[start..end].to_string())))
         }
         "text_starts_with" => Value::Bool(
@@ -6309,7 +6397,11 @@ fn eval_compiler_text_builtin(name: &str, args: &[Value]) -> Result<Value, Runti
 /// SHF-2A2 (#2015): the six `semantic.compiler.bytes/0.1` operations
 /// (`docs/spec/compiler_bytes_v0.md` §6). All indices are byte offsets;
 /// `None` results are canonical `Option` values, identical to `MakeAdt`'s.
-fn eval_compiler_bytes_builtin(name: &str, args: &[Value]) -> Result<Value, RuntimeError> {
+fn eval_compiler_bytes_builtin(
+    vm: Option<&mut ExecState<'_>>,
+    name: &str,
+    args: &[Value],
+) -> Result<Value, RuntimeError> {
     match name {
         "bytes_empty" => {
             expect_builtin_arity(name, args, 0)?;
@@ -6330,6 +6422,9 @@ fn eval_compiler_bytes_builtin(name: &str, args: &[Value]) -> Result<Value, Runt
                     .checked_add(1)
                     .ok_or(RuntimeError::Trap(RuntimeTrap::ArithmeticOverflow))?;
                 let _ = next_len;
+                if let Some(vm) = vm {
+                    charge_materialization_work(vm, bytes.len(), 1)?;
+                }
                 let mut new_bytes = bytes.to_vec();
                 new_bytes.push(val as u8);
                 Ok(option_value(Some(Value::Bytes(new_bytes))))
@@ -6346,6 +6441,9 @@ fn eval_compiler_bytes_builtin(name: &str, args: &[Value]) -> Result<Value, Runt
             let _combined_len = len_a
                 .checked_add(len_b)
                 .ok_or(RuntimeError::Trap(RuntimeTrap::ArithmeticOverflow))?;
+            if let Some(vm) = vm {
+                charge_materialization_work(vm, a.len(), b.len())?;
+            }
             let mut result = Vec::with_capacity(a.len() + b.len());
             result.extend_from_slice(a);
             result.extend_from_slice(b);
@@ -6365,6 +6463,11 @@ fn eval_compiler_bytes_builtin(name: &str, args: &[Value]) -> Result<Value, Runt
             let start = compiler_u32_arg(name, args, 1)? as usize;
             let end = compiler_u32_arg(name, args, 2)? as usize;
             let valid = start <= end && end <= bytes.len();
+            if valid {
+                if let Some(vm) = vm {
+                    charge_materialization_work(vm, end - start, 0)?;
+                }
+            }
             Ok(option_value(
                 valid.then(|| Value::Bytes(bytes[start..end].to_vec())),
             ))
@@ -6538,16 +6641,6 @@ fn decode_text_literal(raw: &str) -> String {
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(raw)
         .to_string()
-}
-
-fn as_text(v: Value) -> Result<String, RuntimeError> {
-    if let Value::Text(x) = v {
-        Ok(x)
-    } else {
-        Err(RuntimeError::TypeMismatchRuntime(
-            "expected text".to_string(),
-        ))
-    }
 }
 
 fn value_to_text(v: Value) -> Result<String, RuntimeError> {
@@ -11195,11 +11288,18 @@ mod tests {
         let mut observation = HelloObservationRuntime::discard();
 
         let mut host = UnavailableVmHost;
-        let err = try_eval_builtin_call(&mut host, &mut observation, "print", &[Value::I32(10)])
-            .expect_err("i32 must fail");
+        let err = try_eval_builtin_call(
+            None,
+            &mut host,
+            &mut observation,
+            "print",
+            &[Value::I32(10)],
+        )
+        .expect_err("i32 must fail");
         assert!(matches!(err, RuntimeError::TypeMismatchRuntime(_)));
 
         let err = try_eval_builtin_call(
+            None,
             &mut host,
             &mut observation,
             "print",
@@ -12624,17 +12724,53 @@ mod tests {
 
     #[test]
     fn compiler_text_builtins_reject_wrong_runtime_families() {
-        let err = eval_compiler_text_builtin("text_len", &[Value::U32(1)]).expect_err("u32");
+        let err = eval_compiler_text_builtin(None, "text_len", &[Value::U32(1)]).expect_err("u32");
         assert!(matches!(err, RuntimeError::TypeMismatchRuntime(_)));
         let err = eval_compiler_text_builtin(
+            None,
             "text_byte_at",
             &[Value::Text("a".to_string()), Value::I32(0)],
         )
         .expect_err("i32 index");
         assert!(matches!(err, RuntimeError::TypeMismatchRuntime(_)));
-        let err = eval_compiler_text_builtin("text_slice", &[Value::Text("a".to_string())])
+        let err = eval_compiler_text_builtin(None, "text_slice", &[Value::Text("a".to_string())])
             .expect_err("arity");
         assert!(matches!(err, RuntimeError::TypeMismatchRuntime(_)));
+    }
+
+    #[test]
+    fn model_d_materialization_work_checked_overflow_fails_closed() {
+        let mut callstack = Vec::new();
+        let config = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+        let mut effect_calls = 0usize;
+        let mut steps = 0usize;
+        let mut calls = 0usize;
+        let mut peak_frames = 0usize;
+        let symbols = RuntimeSymbolTable::default();
+        let mut prng_state = 0u64;
+        let mut arg_governor = None;
+        let mut state = ExecState {
+            callstack: &mut callstack,
+            config: &config,
+            effect_calls: &mut effect_calls,
+            steps: &mut steps,
+            calls: &mut calls,
+            peak_frames: &mut peak_frames,
+            symbols: &symbols,
+            prng_state: &mut prng_state,
+            arg_governor: &mut arg_governor,
+        };
+        let err = charge_materialization_work(&mut state, usize::MAX, 1)
+            .expect_err("overflow must fail closed");
+        assert_eq!(
+            err,
+            RuntimeError::QuotaExceeded(QuotaExceeded {
+                kind: QuotaKind::Steps,
+                limit: config.quotas.max_steps,
+                used: usize::MAX,
+            })
+        );
+        assert_eq!(*state.steps, 0, "failed charge must not mutate steps");
     }
 
     /// SHF-RF B1/Z2 (#2037): regression coverage for removing the per-instruction

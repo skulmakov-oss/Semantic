@@ -164,21 +164,55 @@ omitted Calls and a Steps budget below 16384.
   same bytes is identical with and without the envelope.
 - The CLI reports the effective quotas in `--metrics json`.
 
+### Model D — Deterministic Copied-Byte and Materialization-Work Accounting (OD-03 / SPQ-1H H8)
+
+To bound per-operation copying and sequence materialization traffic without
+depending on host memory allocators, host RSS, or incidental reference counts,
+`sm-vm` charges deterministic logical work units to `QuotaKind::Steps` using
+checked arithmetic (`checked_add`) **before** allocating or mutating the
+destination value:
+
+| Operation | Additional `Steps` Work Charged Before Allocation/Mutation |
+|---|---|
+| `ConcatText` (`lhs + rhs`) | `lhs.len() + rhs.len()` UTF-8 bytes |
+| `text_slice(t, start, end)` | `end - start` UTF-8 bytes when bounds are valid (`0` on `Option::None`) |
+| `bytes_push(b, byte)` | `b.len() + 1` bytes when `byte <= 255` (`0` on `Option::None`) |
+| `bytes_extend(a, b)` | `a.len() + b.len()` bytes |
+| `bytes_slice(b, start, end)` | `end - start` bytes when bounds are valid (`0` on `Option::None`) |
+| `MakeSequence` (`[e_0, ..., e_{k-1}]`) | `k` materialized elements (`0` for `[]`) |
+| `SequencePush` (`push(s, v)`) | `s.len() + 1` logical materialized elements |
+| `SequencePrepend` (`prepend(s, v)`) | `s.len() + 1` logical materialized elements |
+| `SequencePop` (`pop(s)`) | `s.len() - 1` logical materialized elements (after non-empty check) |
+
+Invariants and explicit non-claims:
+
+- Existing `map_keys` (`MAX_MAP_KEYS_ENTRIES = 65_536`, `MAX_MAP_KEYS_COPY_BYTES = 1_048_576`)
+  and nominal record Map key (`MAX_RECORD_MAP_KEY_FIELDS = 8`, `MAX_RECORD_MAP_KEY_BYTES = 16_384`)
+  work charges and caps remain unchanged with zero double-charging.
+- Charges depend strictly on logical lengths (`str::len`, `Vec::len`, element
+  count), never on host RSS, allocator capacity, or `Arc` reference count.
+  Unique and shared values incur identical `Steps` charges.
+- Overflow in work addition or step accumulation fails closed with
+  `RuntimeError::QuotaExceeded(QuotaExceeded { kind: Steps, limit, used: usize::MAX })`
+  before any allocation or state mutation.
+- **Explicit non-claim:** Model D bounds deterministic logical copied-byte and
+  materialization work charged to `Steps`; it is **not** a general aggregate
+  heap-memory ceiling, does not meter live retained heap bytes across frames,
+  and does not bound wall-clock time.
+
 ### Non-claims
 
-Quota values bound counts, not cost:
+Quota values bound counts and deterministic Model D copied-byte/materialization
+work, not total host heap residency or wall-clock time:
 
-- `Steps` charges each decoded opcode. Versioned Map operations also charge
-  their bounded key work. A single dispatch may clone a composite value
-  (`Sequence`, `Tuple`, `Record`, `Map`, `Text`) whose size is unbounded,
-  because register and variable reads copy values. CPU time and allocation
-  traffic are therefore not bounded by `max_steps`.
-  - SHF-R R0 measured `push`, `len`, indexing, field reads, record update
-    and tuple passing at a constant step count but with wall time growing
-    linearly in the size of the touched value.
+- `Steps` charges each decoded opcode, versioned Map operation work, and
+  Model D logical copied-byte/materialization work for `Text`, `Bytes`, and
+  `Sequence` operations. Composite value clones on register/variable reads,
+  retained nested structures, and live frame memory remain outside any
+  aggregate heap-memory bound.
 - Frames are heap-allocated, and each frame may hold up to `max_registers`
-  values of unbounded size. No quota accounts for bytes; there is no
-  aggregate heap bound.
+  values. No quota accounts for total live heap residency; there is no
+  aggregate heap-memory ceiling.
 - No quota bounds wall-clock time.
 
 Raising `max_steps` or `max_frames` is therefore not a memory-safety or
