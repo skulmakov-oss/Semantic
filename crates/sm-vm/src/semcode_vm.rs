@@ -259,12 +259,14 @@ thread_local! {
 thread_local! {
     static VM_TEST_E2_FIELD_MOVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static VM_TEST_E2_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VM_TEST_SEQ_PUSH_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 fn vm_test_reset_e2_counters() {
     VM_TEST_E2_FIELD_MOVES.with(|c| c.set(0));
     VM_TEST_E2_FALLBACKS.with(|c| c.set(0));
+    VM_TEST_SEQ_PUSH_CLONES.with(|c| c.set(0));
 }
 
 #[cfg(test)]
@@ -276,6 +278,11 @@ fn vm_test_get_e2_counters() -> (usize, usize) {
 }
 
 #[cfg(test)]
+fn vm_test_get_seq_push_clones() -> usize {
+    VM_TEST_SEQ_PUSH_CLONES.with(|c| c.get())
+}
+
+#[cfg(test)]
 fn vm_test_record_e2_move() {
     VM_TEST_E2_FIELD_MOVES.with(|c| c.set(c.get() + 1));
 }
@@ -283,6 +290,11 @@ fn vm_test_record_e2_move() {
 #[cfg(test)]
 fn vm_test_record_e2_fallback() {
     VM_TEST_E2_FALLBACKS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn vm_test_record_seq_push_clone() {
+    VM_TEST_SEQ_PUSH_CLONES.with(|c| c.set(c.get() + 1));
 }
 
 #[cfg(test)]
@@ -3114,27 +3126,36 @@ where
                 let index = read_u16_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
                 let expected_name = lookup_str(f, sid)?.to_string();
 
-                // Always validate the actual source register first to preserve error precedence
-                let src_val = get_reg(vm, frame_idx, src)?;
-                let Value::Record(src_record) = src_val else {
-                    return Err(RuntimeError::TypeMismatchRuntime(
-                        "RECORD_GET source must be record".to_string(),
-                    ));
-                };
-                if src_record.type_name != expected_name {
-                    return Err(RuntimeError::TypeMismatchRuntime(format!(
-                        "RECORD_GET expected record '{}', got '{}'",
-                        expected_name, src_record.type_name
-                    )));
-                }
-                if index >= src_record.slots.len() {
-                    return Err(RuntimeError::BadFormat(format!(
-                        "record-get index out of bounds: {}",
-                        index
-                    )));
+                // Always validate the actual source register first (zero-clone borrow) to preserve error precedence
+                {
+                    let src_val = get_reg_ref(vm, frame_idx, src)?;
+                    let Value::Record(src_record) = src_val else {
+                        return Err(RuntimeError::TypeMismatchRuntime(
+                            "RECORD_GET source must be record".to_string(),
+                        ));
+                    };
+                    if src_record.type_name != expected_name {
+                        return Err(RuntimeError::TypeMismatchRuntime(format!(
+                            "RECORD_GET expected record '{}', got '{}'",
+                            expected_name, src_record.type_name
+                        )));
+                    }
+                    if index >= src_record.slots.len() {
+                        return Err(RuntimeError::BadFormat(format!(
+                            "record-get index out of bounds: {}",
+                            index
+                        )));
+                    }
                 }
 
-                // SHF-P2 / E2: check if this site qualifies for moving the field out of the local
+                // SHF-P2 / E2 / WP-P1-02B: move the consumed field out of the local's
+                // owned RecordCarrier and clear the same slot in statically proven
+                // allowed snapshot registers. Each local and register owns its own
+                // RecordCarrier by value; shared storage exists only inside COW field
+                // buffers (e.g. Value::Sequence(Arc<Vec<Value>>)). Any other local or
+                // unproven register (whether an unrelated record of the same type or an
+                // actual alias) retains its own RecordCarrier and Arc handle untouched,
+                // so Arc::make_mut still clones automatically whenever truly aliased.
                 let mut moved_item = None;
                 if let Some(site) = plan.field_move_at(&func_name, pc) {
                     if site.field_idx == index {
@@ -3146,57 +3167,26 @@ where
                             _ => false,
                         };
                         if local_matches {
-                            // Verify uniqueness of the local's record:
-                            // 1. No other local variable holds a Record of this type.
-                            let other_locals_count = frame
-                                .locals
-                                .iter()
-                                .filter(|(s, v)| {
-                                    *s != &site.local_symbol
-                                        && matches!(v, Value::Record(r) if r.type_name == expected_name)
-                                })
-                                .count();
-                            // 2. Only registers defined from this local (such as the base record or projection sources) hold it.
-                            // The field-sensitive analysis proved that all uses of these loaded registers are RECORD_GET for fields != field_idx.
-                            let unproven_registers_count = frame
-                                .regs
-                                .iter()
-                                .enumerate()
-                                .filter(|(r_idx, slot)| {
-                                    if let RegisterSlot::Value(Value::Record(r)) = slot {
-                                        r.type_name == expected_name
-                                            && *r_idx != src as usize
-                                            && !site.allowed_registers.contains(&(*r_idx as u16))
-                                    } else {
-                                        false
-                                    }
-                                })
-                                .count();
-                            if other_locals_count == 0 && unproven_registers_count == 0 {
-                                if let Some(Value::Record(rec)) =
-                                    frame.locals.get_mut(&site.local_symbol)
-                                {
-                                    moved_item =
-                                        Some(std::mem::replace(&mut rec.slots[index], Value::Unit));
-                                }
-                                // Also clear this consumed field slot in any live registers holding the snapshot
-                                // (such as earlier base record registers). This drops their reference to the buffer.
-                                for &r_idx in &site.allowed_registers {
-                                    let r_idx = r_idx as usize;
-                                    if let Some(RegisterSlot::Value(Value::Record(r))) =
-                                        frame.regs.get_mut(r_idx)
-                                    {
-                                        if r.type_name == expected_name && index < r.slots.len() {
-                                            r.slots[index] = Value::Unit;
-                                        }
-                                    }
-                                }
-                                #[cfg(test)]
-                                vm_test_record_e2_move();
-                            } else {
-                                #[cfg(test)]
-                                vm_test_record_e2_fallback();
+                            if let Some(Value::Record(rec)) =
+                                frame.locals.get_mut(&site.local_symbol)
+                            {
+                                moved_item =
+                                    Some(std::mem::replace(&mut rec.slots[index], Value::Unit));
                             }
+                            // Also clear this consumed field slot in any live registers holding the snapshot
+                            // (such as earlier base record registers). This drops their reference to the buffer.
+                            for &r_idx in &site.allowed_registers {
+                                let r_idx = r_idx as usize;
+                                if let Some(RegisterSlot::Value(Value::Record(r))) =
+                                    frame.regs.get_mut(r_idx)
+                                {
+                                    if r.type_name == expected_name && index < r.slots.len() {
+                                        r.slots[index] = Value::Unit;
+                                    }
+                                }
+                            }
+                            #[cfg(test)]
+                            vm_test_record_e2_move();
                         } else {
                             #[cfg(test)]
                             vm_test_record_e2_fallback();
@@ -3204,7 +3194,15 @@ where
                     }
                 }
 
-                let item = moved_item.unwrap_or_else(|| src_record.slots[index].clone());
+                let item = match moved_item {
+                    Some(v) => v,
+                    None => {
+                        let Value::Record(src_record) = get_reg_ref(vm, frame_idx, src)? else {
+                            unreachable!("RECORD_GET source validated above");
+                        };
+                        src_record.slots[index].clone()
+                    }
+                };
                 set_reg(vm, frame_idx, dst, item)?;
                 next_pc = cur - f.instr_start;
             }
@@ -3320,6 +3318,10 @@ where
                         get_reg(vm, frame_idx, val_reg)?
                     };
                 let mut new_items = items;
+                #[cfg(test)]
+                if Arc::strong_count(&new_items) > 1 {
+                    vm_test_record_seq_push_clone();
+                }
                 Arc::make_mut(&mut new_items).push(new_val);
                 set_reg(vm, frame_idx, dst, Value::Sequence(new_items))?;
                 next_pc = cur - f.instr_start;
@@ -3482,9 +3484,12 @@ where
                     let name = lookup_str(f, sid).unwrap_or("<unknown>");
                     RuntimeError::UnknownVariable(name.to_string())
                 };
-                // SHF-P3: an accepted accumulator triple moves the local into the
-                // register; it is restored by the triple's STORE_VAR. Same error if absent.
-                let val = if plan.site(&func_name, pc) == Some(ConsumeSite::Local) {
+                // SHF-P3 / WP-P1-02B: an accepted accumulator or call-restored local
+                // move takes the local into the register; it is restored by the paired
+                // STORE_VAR. Same error if absent.
+                let val = if plan.site(&func_name, pc) == Some(ConsumeSite::Local)
+                    || plan.call_local_move_at(&func_name, pc) == Some(ConsumeSite::Local)
+                {
                     vm.callstack[frame_idx]
                         .locals
                         .remove(&symbol)
@@ -3503,7 +3508,12 @@ where
                 let sid = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let src = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let symbol = lookup_symbol(f, sid)?;
-                let val = if plan.site(&func_name, pc) == Some(ConsumeSite::StoreSource) {
+                let val = if plan.site(&func_name, pc) == Some(ConsumeSite::StoreSource)
+                    || plan.call_local_move_at(&func_name, pc) == Some(ConsumeSite::StoreSource)
+                    || plan
+                        .dead_operands_at(&func_name, pc)
+                        .is_some_and(|ops| ops.contains(&src))
+                {
                     take_reg(vm, frame_idx, src)?
                 } else {
                     get_reg(vm, frame_idx, src)?
@@ -3744,10 +3754,24 @@ where
                     }
                     next_pc = cur - f.instr_start;
                 } else {
-                    let mut args = Vec::with_capacity(argc);
+                    let mut arg_regs = Vec::with_capacity(argc);
                     for _ in 0..argc {
-                        let r = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
-                        args.push(get_reg(vm, frame_idx, r)?);
+                        arg_regs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
+                    }
+                    // WP-P1-02B: move dead argument registers on their last occurrence in
+                    // the call operand list BEFORE pushing the callee frame (internal calls
+                    // `continue` past the post-dispatch E1 dead-operand cleanup, so clearing
+                    // here drops the caller's Arc handle while the callee executes).
+                    let dead_ops = plan.dead_operands_at(&func_name, pc);
+                    let mut args = Vec::with_capacity(argc);
+                    for (idx, &r) in arg_regs.iter().enumerate() {
+                        let is_last_use = !arg_regs[idx + 1..].contains(&r);
+                        let val = if is_last_use && dead_ops.is_some_and(|ops| ops.contains(&r)) {
+                            take_reg(vm, frame_idx, r)?
+                        } else {
+                            get_reg(vm, frame_idx, r)?
+                        };
+                        args.push(val);
                     }
                     if internal {
                         // Argument validation happens inside `push_frame` itself
@@ -3887,7 +3911,7 @@ where
                 let has_src = read_u8(&f.code, &mut cur).map_err(map_format_err)? != 0;
                 let ret_val = if has_src {
                     let src = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
-                    get_reg(vm, frame_idx, src)?
+                    take_reg(vm, frame_idx, src)?
                 } else {
                     Value::Unit
                 };
@@ -4271,6 +4295,7 @@ struct FieldMoveSite {
 #[derive(Debug, Default)]
 struct ConsumptionPlan {
     sites: HashMap<String, HashMap<usize, ConsumeSite>>,
+    call_local_moves: HashMap<String, HashMap<usize, ConsumeSite>>,
     dead_operands: HashMap<String, HashMap<usize, Vec<u16>>>,
     field_moves: HashMap<String, HashMap<usize, FieldMoveSite>>,
 }
@@ -4278,12 +4303,17 @@ struct ConsumptionPlan {
 impl ConsumptionPlan {
     fn build(functions: &HashMap<String, FunctionBytecode>) -> Self {
         let mut sites = HashMap::new();
+        let mut call_local_moves = HashMap::new();
         let mut dead_operands = HashMap::new();
         let mut field_moves = HashMap::new();
         for (name, f) in functions {
             let s = plan_function(f);
             if !s.is_empty() {
                 sites.insert(name.clone(), s);
+            }
+            let cm = plan_call_local_moves(f);
+            if !cm.is_empty() {
+                call_local_moves.insert(name.clone(), cm);
             }
             let d = compute_register_liveness(f);
             if !d.is_empty() {
@@ -4296,6 +4326,7 @@ impl ConsumptionPlan {
         }
         Self {
             sites,
+            call_local_moves,
             dead_operands,
             field_moves,
         }
@@ -4308,6 +4339,17 @@ impl ConsumptionPlan {
             return None;
         }
         self.sites.get(func).and_then(|s| s.get(&pc)).copied()
+    }
+
+    #[inline]
+    fn call_local_move_at(&self, func: &str, pc: usize) -> Option<ConsumeSite> {
+        if self.call_local_moves.is_empty() {
+            return None;
+        }
+        self.call_local_moves
+            .get(func)
+            .and_then(|s| s.get(&pc))
+            .copied()
     }
 
     #[inline]
@@ -4839,6 +4881,131 @@ fn compute_register_liveness(f: &FunctionBytecode) -> HashMap<usize, Vec<u16>> {
     dead_operands
 }
 
+/// WP-P1-02B: Straight-line call-restored local consumption (`b = step(b, ...)`).
+/// When a local `S` is loaded into a single-use call argument register `r_arg`,
+/// passed to `CALL r_ret = callee(..., r_arg, ...)`, and immediately overwritten
+/// by `STORE_VAR S, r_ret` with no intervening access to `S`, no control-flow
+/// barrier, no jump target inside `(a.pc, c.pc]`, and `S` not in `borrowed_roots`,
+/// moving `S` out of `frame.locals` at `LOAD_VAR` drops the caller's duplicate
+/// `Arc` reference while `callee` executes.
+fn plan_call_local_moves(f: &FunctionBytecode) -> HashMap<usize, ConsumeSite> {
+    let mut sites = HashMap::new();
+    let mut instrs = Vec::new();
+    let Ok(mut jumps) = scan_function_bytecode(f, Some(&mut instrs)) else {
+        return sites;
+    };
+    if !instrs.iter().any(|i| i.opcode == Some(Opcode::Call)) {
+        return sites;
+    }
+    jumps.sort_unstable();
+
+    let symbol_of =
+        |sid: Option<&u16>| sid.and_then(|sid| f.symbol_ids.get(*sid as usize).copied());
+    let borrowed_roots: HashSet<SymbolId> =
+        f.borrowed_paths.iter().map(|bp| bp.path.root).collect();
+    let jump_target_in = |lo: usize, hi: usize| {
+        let k = jumps.partition_point(|&t| t <= lo);
+        jumps.get(k).is_some_and(|&t| t <= hi)
+    };
+    let mut reg_pcs: HashMap<u16, Vec<usize>> = HashMap::new();
+    for ins in &instrs {
+        for &r in &ins.u16s {
+            reg_pcs.entry(r).or_default().push(ins.pc);
+        }
+    }
+    let used_elsewhere = |reg: u16, allowed: [usize; 2]| {
+        reg_pcs
+            .get(&reg)
+            .is_some_and(|pcs| pcs.iter().any(|pc| !allowed.contains(pc)))
+    };
+
+    for (bi, b) in instrs.iter().enumerate() {
+        if b.opcode != Some(Opcode::Call) || !b.writes_dst {
+            continue;
+        }
+        let Some(&r_ret) = b.u16s.first() else {
+            continue;
+        };
+        let argc = b.u16s.get(2).copied().unwrap_or(0) as usize;
+        let Some(args) = b.u16s.get(3..3 + argc) else {
+            continue;
+        };
+        let Some(c) = instrs.get(bi + 1) else {
+            continue;
+        };
+        if c.opcode != Some(Opcode::StoreVar) || c.u16s.get(1) != Some(&r_ret) {
+            continue;
+        }
+        let Some(local_sym) = symbol_of(c.u16s.first()) else {
+            continue;
+        };
+        if borrowed_roots.contains(&local_sym) {
+            continue;
+        }
+        for &r_arg in args {
+            if r_arg == r_ret {
+                continue;
+            }
+            if args.iter().filter(|&&r| r == r_arg).count() != 1 {
+                continue;
+            }
+            let mut found_ai = None;
+            for prev in (0..bi).rev() {
+                let p = &instrs[prev];
+                if p.opcode == Some(Opcode::LoadVar)
+                    && p.u16s.first() == Some(&r_arg)
+                    && symbol_of(p.u16s.get(1)) == Some(local_sym)
+                {
+                    found_ai = Some(prev);
+                    break;
+                }
+                if matches!(
+                    p.opcode,
+                    Some(Opcode::Jmp)
+                        | Some(Opcode::JmpIf)
+                        | Some(Opcode::Ret)
+                        | Some(Opcode::Call)
+                        | Some(Opcode::ClosureCall)
+                ) {
+                    break;
+                }
+                if (p.opcode == Some(Opcode::LoadVar)
+                    && symbol_of(p.u16s.get(1)) == Some(local_sym))
+                    || (p.opcode == Some(Opcode::StoreVar)
+                        && symbol_of(p.u16s.first()) == Some(local_sym))
+                {
+                    break;
+                }
+                let (d, _) = if let Some(op) = p.opcode {
+                    operand_defs_uses(op, p)
+                } else {
+                    (None, Vec::new())
+                };
+                if d == Some(r_arg) {
+                    break;
+                }
+            }
+            let Some(ai) = found_ai else {
+                continue;
+            };
+            let a = &instrs[ai];
+            if jump_target_in(a.pc, c.pc) {
+                continue;
+            }
+            if used_elsewhere(r_arg, [a.pc, b.pc]) {
+                continue;
+            }
+            if sites.contains_key(&a.pc) || sites.contains_key(&c.pc) {
+                continue;
+            }
+            sites.insert(a.pc, ConsumeSite::Local);
+            sites.insert(c.pc, ConsumeSite::StoreSource);
+            break;
+        }
+    }
+    sites
+}
+
 /// SHF-P2 / E2: Field-sensitive analysis for record field consumption from a local.
 fn plan_record_field_consumption(f: &FunctionBytecode) -> HashMap<usize, FieldMoveSite> {
     let mut sites = HashMap::new();
@@ -4921,13 +5088,17 @@ fn plan_record_field_consumption(f: &FunctionBytecode) -> HashMap<usize, FieldMo
             continue;
         }
 
-        // Find the restoring STORE_VAR following RECORD_GET in straight-line code
+        // Find the restoring STORE_VAR (or straight-line RET in non-main helper
+        // functions where the local dies with the frame) following RECORD_GET.
         let mut store_idx = None;
         for (next, next_ins) in instrs.iter().enumerate().skip(i + 1) {
-            if matches!(
-                next_ins.opcode,
-                Some(Opcode::Jmp) | Some(Opcode::JmpIf) | Some(Opcode::Ret)
-            ) {
+            if next_ins.opcode == Some(Opcode::Ret) {
+                if f.name != "main" {
+                    store_idx = Some(next);
+                }
+                break;
+            }
+            if matches!(next_ins.opcode, Some(Opcode::Jmp) | Some(Opcode::JmpIf)) {
                 break;
             }
             if next_ins.opcode == Some(Opcode::StoreVar)
@@ -13966,6 +14137,113 @@ mod tests {
                 "expected at least 100 field moves, got {moves}"
             );
             assert_eq!(fallbacks, 0, "expected 0 fallbacks");
+        }
+
+        #[test]
+        fn wp_p1_02b_sibling_record_and_helper_call_achieve_zero_sequence_clones() {
+            // 1. Sibling local of identical record type must NOT trigger false aliasing fallback.
+            let sibling_src = "record Box { xs: Sequence(i32) }\n\
+                               fn main() {\n\
+                                   let other: Box = Box { xs: [99] };\n\
+                                   let mut b: Box = Box { xs: [] };\n\
+                                   let mut i: i32 = 0;\n\
+                                   while i < 50 {\n\
+                                       b = Box { xs: push(b.xs, i) };\n\
+                                       i = i + 1;\n\
+                                   }\n\
+                                   assert(len(b.xs) == 50 && b.xs[49] == 49);\n\
+                                   assert(len(other.xs) == 1 && other.xs[0] == 99);\n\
+                                   return;\n\
+                               }\n";
+            let sibling_bytes = compile(sibling_src);
+            vm_test_reset_e2_counters();
+            let res = run_with(&sibling_bytes, config(100_000), true);
+            assert_eq!(res.0, Ok(()));
+            let (moves, fallbacks) = vm_test_get_e2_counters();
+            let clones = vm_test_get_seq_push_clones();
+            assert!(moves >= 50, "expected >=50 moves, got {moves}");
+            assert_eq!(fallbacks, 0, "expected 0 fallbacks with sibling Box local");
+            assert_eq!(
+                clones, 0,
+                "expected 0 Arc::make_mut sequence clones with sibling Box local"
+            );
+            assert_equivalent_under_every_steps_limit(sibling_src, true);
+
+            // 2. Helper-call record update (`b = step(b, i)`) must move local + dead call arg +
+            //    dead parameter field before Ret, achieving 0 Arc::make_mut clones across loop.
+            let helper_src = "record Box { xs: Sequence(i32) }\n\
+                              fn step(b: Box, x: i32) -> Box {\n\
+                                  return Box { xs: push(b.xs, x) };\n\
+                              }\n\
+                              fn main() {\n\
+                                  let mut b: Box = Box { xs: [] };\n\
+                                  let mut i: i32 = 0;\n\
+                                  while i < 50 {\n\
+                                      b = step(b, i);\n\
+                                      i = i + 1;\n\
+                                  }\n\
+                                  assert(len(b.xs) == 50 && b.xs[49] == 49);\n\
+                                  return;\n\
+                              }\n";
+            let helper_bytes = compile(helper_src);
+            vm_test_reset_e2_counters();
+            let res = run_with(&helper_bytes, config(100_000), true);
+            assert_eq!(res.0, Ok(()));
+            let (moves, fallbacks) = vm_test_get_e2_counters();
+            let clones = vm_test_get_seq_push_clones();
+            assert!(moves >= 50, "expected >=50 helper field moves, got {moves}");
+            assert_eq!(fallbacks, 0, "expected 0 fallbacks in helper update");
+            assert_eq!(
+                clones, 0,
+                "expected 0 Arc::make_mut sequence clones in helper update"
+            );
+            assert_equivalent_under_every_steps_limit(helper_src, true);
+
+            // 3. Genuine alias (`let alias = b`) clones ONCE on iteration 0 (preserving alias.xs),
+            //    then achieves 0 clones on iterations 1..49!
+            let aliased_src = "record Box { xs: Sequence(i32) }\n\
+                               fn step(b: Box, x: i32) -> Box {\n\
+                                   return Box { xs: push(b.xs, x) };\n\
+                               }\n\
+                               fn main() {\n\
+                                   let mut b: Box = Box { xs: [7] };\n\
+                                   let alias: Box = b;\n\
+                                   let mut i: i32 = 0;\n\
+                                   while i < 20 {\n\
+                                       b = step(b, i);\n\
+                                       i = i + 1;\n\
+                                   }\n\
+                                   assert(len(alias.xs) == 1 && alias.xs[0] == 7);\n\
+                                   assert(len(b.xs) == 21 && b.xs[20] == 19);\n\
+                                   return;\n\
+                               }\n";
+            let aliased_bytes = compile(aliased_src);
+            vm_test_reset_e2_counters();
+            let res = run_with(&aliased_bytes, config(100_000), true);
+            assert_eq!(res.0, Ok(()));
+            assert_eq!(
+                vm_test_get_seq_push_clones(),
+                1,
+                "aliased record must clone exactly once (on first divergence) and preserve alias"
+            );
+            assert_equivalent_under_every_steps_limit(aliased_src, true);
+
+            // 4. Duplicate argument (`b = combine(b, b)`) must stay completely equivalent!
+            let dup_arg_src = "record Box { xs: Sequence(i32) }\n\
+                               fn combine(a: Box, c: Box) -> Box {\n\
+                                   return Box { xs: push(a.xs, len(c.xs)) };\n\
+                               }\n\
+                               fn main() {\n\
+                                   let mut b: Box = Box { xs: [] };\n\
+                                   let mut i: i32 = 0;\n\
+                                   while i < 8 {\n\
+                                       b = combine(b, b);\n\
+                                       i = i + 1;\n\
+                                   }\n\
+                                   assert(len(b.xs) == 8 && b.xs[7] == 7);\n\
+                                   return;\n\
+                               }\n";
+            assert_equivalent_under_every_steps_limit(dup_arg_src, true);
         }
 
         #[test]
