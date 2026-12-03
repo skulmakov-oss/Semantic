@@ -12,20 +12,30 @@ Its bounded Standard Library v0 companion is
 Component specs below describe current implementation and draft contracts; they
 do not widen that selected public contour by implication.
 
-Current documents in this PR:
+Current documents in this bundle:
 
 - `foundation_source_profile_v1.md` - versioned Stable Foundation Rust-like
   source contract candidate and explicit experimental/deferred boundary
 - `foundation_stdlib_v0.md` - versioned language-owned Standard Library v0
   family index, deterministic semantics, and deferred APIs
-- `compiler_text_v0.md` - SHF-1A compiler-grade UTF-8 byte-inspection text contract
-  (`semantic.compiler.text/0.1`); SHF-1B implementation on `main`; SHF-1C lexer-probe
-  qualification on its PR branch (SHF-1 completes only when it lands); not in `v1.2.0`
+- `compiler_text_v0.md` - SHF-1 compiler-grade UTF-8 byte-inspection text contract
+  (`semantic.compiler.text/0.1`); SHF-1A contract, SHF-1B implementation, and
+  SHF-1C lexer-probe qualification landed on `main`; not in `v1.2.0`
 - `compiler_u32_v0.md` - SHF-3A deterministic plain-`u32` arithmetic and ordering contract
   (`semantic.compiler.u32/0.1`); contract and implementation landed and qualified on `main`,
   not in `v1.2.0`
-- `compiler_bytes_v0.md` - SHF-2A1 byte value domain and persistent `Bytes` buffer model contract
-  (`semantic.compiler.bytes/0.1`); SHF-2A1 contract and SHF-2A2 implementation/qualification COMPLETE and landed on `main`; not in `v1.2.0`; SHF-2B endian helpers and SHF-2C binary filesystem remain deferred
+- `compiler_bytes_v0.md` - SHF-2A byte value domain and persistent `Bytes` buffer model contract
+  (`semantic.compiler.bytes/0.1`); SHF-2A1 contract and SHF-2A2 implementation/qualification
+  landed on `main`; not in `v1.2.0`; SHF-2C binary filesystem remains deferred
+- `compiler_endian_v0.md` - SHF-2B deterministic fixed-width little-endian helpers
+  (`semantic.compiler.endian/0.1`); landed and qualified on `main`; not in `v1.2.0`
+- `compiler_map_observation_v0.md` - native Map cardinality and deterministic key enumeration
+  (`map_len`, `map_keys`, `SEMCOD27`); landed on `main`; not in `v1.2.0`
+- `compiler_structural_map_keys_v0.md` - nominal flat-record structural Map keys (`SEMCOD28`);
+  landed on `main`; not in `v1.2.0`
+- `controlled_application_boundary_v0.md` - verifier-first host application boundary
+  (`semantic.foundation.application/0.1`); Foundation candidate, not published stable
+- `cli.md` - current public `smc`/`svm` CLI surface and contract-sensitive command boundaries
 - `project_model_v0.md` - canonical manifest/layout, discovery, project command,
   path-containment, and identity boundary
 - `package_baseline_v0.md` - local-only dependency graph, deterministic
@@ -33,15 +43,20 @@ Current documents in this PR:
 - `syntax.md` - canonical Rust-like source syntax contract
 - `types.md` - source-level type contract and current type-family limits
 - `source_semantics.md` - source-level execution and binding semantics
+- `quad_logic_frame_v1.md` - canonical four-valued (`N`/`F`/`T`/`S`) quad logic frame specification
+- `branch_condition_quad_rule.md` - quad branch-condition admission and execution rule
 - `diagnostics.md` - source-facing parse, policy, type, and module diagnostics
 - `diagnostics_machine_schema_v1.md` - versioned machine-readable diagnostics schema (`smc check --format json`)
 - `language_surface_v1.md` - versioned machine-readable language surface (`smc language describe --format json`): per-feature release maturity and pipeline-stage status, checked against the running pipeline
 - `editor_lsp_baseline.md` - `smc lsp` language-server baseline, formatter contract, and documented editor path
 - `modules.md` - module, import, and re-export contract
-- `logos.md` - declarative Logos source-surface contract
+- `logos.md` - declarative Logos source-surface contract (non-executable profile boundary)
 - `source_style.md` - Semantic Canonical Source Style v0: presentation, layout,
   and formatter contract for both source surfaces
+- `ir.md` - intermediate representation contract
 - `semcode.md` - SemCode binary contract and compatibility rules
+- `evr0_proof_section_v0.md` - Q3.10 EVR0 proof section (`SEMCOD26` structural-only evidence revision; non-executable)
+- `portable_math_profile_draft_v0.md` - portable math profile draft boundary
 - `profile.md` - `ParserProfile` policy contract
 - `verifier.md` - SemCode admission verification contract
 - `vm.md` - Semantic VM public execution contract
