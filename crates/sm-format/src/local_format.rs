@@ -31,32 +31,144 @@ pub const MAGIC27: [u8; 8] = *b"SEMCOD27";
 /// #2119: executable nominal record Map keys.
 pub const MAGIC28: [u8; 8] = *b"SEMCOD28";
 
-pub const CAP_DEBUG_SYMBOLS: u32 = 1 << 0;
-pub const CAP_F64_MATH: u32 = 1 << 1;
-pub const CAP_GATE_SURFACE: u32 = 1 << 2;
-pub const CAP_FX_VALUES: u32 = 1 << 3;
-pub const CAP_FX_MATH: u32 = 1 << 4;
-pub const CAP_STATE_QUERY: u32 = 1 << 5;
-pub const CAP_STATE_UPDATE: u32 = 1 << 6;
-pub const CAP_EVENT_POST: u32 = 1 << 7;
-pub const CAP_CLOCK_READ: u32 = 1 << 8;
-pub const CAP_TEXT_VALUES: u32 = 1 << 9;
-pub const CAP_SEQUENCE_VALUES: u32 = 1 << 10;
-pub const CAP_CLOSURE_VALUES: u32 = 1 << 11;
-pub const CAP_OWNERSHIP_PATHS: u32 = 1 << 12;
-pub const CAP_OWNERSHIP_FIELD_PATHS: u32 = 1 << 13;
-pub const CAP_SEQUENCE_ITERATION: u32 = 1 << 14;
-pub const CAP_MAP_VALUES: u32 = 1 << 15;
-pub const CAP_PRNG: u32 = 1 << 16;
-pub const CAP_STDOUT: u32 = 1 << 17;
-pub const CAP_ARGS_READ: u32 = 1 << 18;
-pub const CAP_STDIN_READ_TEXT: u32 = 1 << 19;
-pub const CAP_STDOUT_WRITE: u32 = 1 << 20;
-pub const CAP_STDERR_WRITE: u32 = 1 << 21;
-pub const CAP_PATH_INSPECT: u32 = 1 << 22;
-pub const CAP_FS_READ: u32 = 1 << 23;
-pub const CAP_FS_WRITE: u32 = 1 << 24;
-pub const CAP_TIME_DURATION: u32 = 1 << 25;
+/// Deterministic 64-bit capability bitmask for SemCode header admission.
+///
+/// Bit positions `0..=31` preserve every frozen capability bit from the
+/// original `u32` registry (`CAP_DEBUG_SYMBOLS` through
+/// `CAP_STRUCTURAL_MAP_KEYS`). Bits `32..=63` are reserved for future
+/// explicitly authorized capabilities; this type widening allocates no new
+/// capability bits, opcodes, or SemCode header revisions and changes zero
+/// wire bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct CapabilityBits(pub u64);
+
+impl CapabilityBits {
+    /// Empty capability mask (no capability bits set).
+    pub const EMPTY: Self = Self(0);
+
+    /// Construct a capability mask from raw `u64` bits.
+    pub const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    /// Construct a single-bit capability mask at `bit_index` (`0..64`).
+    /// Returns `None` if `bit_index >= 64`.
+    pub const fn from_bit(bit_index: u32) -> Option<Self> {
+        if bit_index < 64 {
+            Some(Self(1u64 << bit_index))
+        } else {
+            None
+        }
+    }
+
+    /// Return the underlying raw `u64` bitmask without narrowing.
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// Return `true` iff no capability bits are set.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Return the bitwise union (`self | other`).
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Return the bitwise intersection (`self & other`).
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// Return bits set in `self` that are not set in `other` (`self & !other`).
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// Return `true` iff every bit set in `required` is also set in `self`.
+    pub const fn contains(self, required: Self) -> bool {
+        (self.0 & required.0) == required.0
+    }
+
+    /// Return `true` iff `self` and `other` share at least one set bit.
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+}
+
+impl core::ops::BitOr for CapabilityBits {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl core::ops::BitOrAssign for CapabilityBits {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl core::ops::BitAnd for CapabilityBits {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl core::ops::BitAndAssign for CapabilityBits {
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
+
+impl core::fmt::LowerHex for CapabilityBits {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::LowerHex::fmt(&self.0, f)
+    }
+}
+
+impl core::fmt::UpperHex for CapabilityBits {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::UpperHex::fmt(&self.0, f)
+    }
+}
+
+impl core::fmt::Display for CapabilityBits {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "0x{:016x}", self.0)
+    }
+}
+
+pub const CAP_DEBUG_SYMBOLS: CapabilityBits = CapabilityBits(1u64 << 0);
+pub const CAP_F64_MATH: CapabilityBits = CapabilityBits(1u64 << 1);
+pub const CAP_GATE_SURFACE: CapabilityBits = CapabilityBits(1u64 << 2);
+pub const CAP_FX_VALUES: CapabilityBits = CapabilityBits(1u64 << 3);
+pub const CAP_FX_MATH: CapabilityBits = CapabilityBits(1u64 << 4);
+pub const CAP_STATE_QUERY: CapabilityBits = CapabilityBits(1u64 << 5);
+pub const CAP_STATE_UPDATE: CapabilityBits = CapabilityBits(1u64 << 6);
+pub const CAP_EVENT_POST: CapabilityBits = CapabilityBits(1u64 << 7);
+pub const CAP_CLOCK_READ: CapabilityBits = CapabilityBits(1u64 << 8);
+pub const CAP_TEXT_VALUES: CapabilityBits = CapabilityBits(1u64 << 9);
+pub const CAP_SEQUENCE_VALUES: CapabilityBits = CapabilityBits(1u64 << 10);
+pub const CAP_CLOSURE_VALUES: CapabilityBits = CapabilityBits(1u64 << 11);
+pub const CAP_OWNERSHIP_PATHS: CapabilityBits = CapabilityBits(1u64 << 12);
+pub const CAP_OWNERSHIP_FIELD_PATHS: CapabilityBits = CapabilityBits(1u64 << 13);
+pub const CAP_SEQUENCE_ITERATION: CapabilityBits = CapabilityBits(1u64 << 14);
+pub const CAP_MAP_VALUES: CapabilityBits = CapabilityBits(1u64 << 15);
+pub const CAP_PRNG: CapabilityBits = CapabilityBits(1u64 << 16);
+pub const CAP_STDOUT: CapabilityBits = CapabilityBits(1u64 << 17);
+pub const CAP_ARGS_READ: CapabilityBits = CapabilityBits(1u64 << 18);
+pub const CAP_STDIN_READ_TEXT: CapabilityBits = CapabilityBits(1u64 << 19);
+pub const CAP_STDOUT_WRITE: CapabilityBits = CapabilityBits(1u64 << 20);
+pub const CAP_STDERR_WRITE: CapabilityBits = CapabilityBits(1u64 << 21);
+pub const CAP_PATH_INSPECT: CapabilityBits = CapabilityBits(1u64 << 22);
+pub const CAP_FS_READ: CapabilityBits = CapabilityBits(1u64 << 23);
+pub const CAP_FS_WRITE: CapabilityBits = CapabilityBits(1u64 << 24);
+pub const CAP_TIME_DURATION: CapabilityBits = CapabilityBits(1u64 << 25);
 /// #1718: explicit admission authority for `SequenceIndexStatic` ownership
 /// path components (both `Borrow` and `Write` events) - see
 /// `docs/roadmap/stable_foundation/ssf08_1718_path_family_contract_decision.md`.
@@ -67,7 +179,7 @@ pub const CAP_TIME_DURATION: u32 = 1 << 25;
 /// Borrow-only), and folding them into one generic "extended ownership" bit
 /// would erase that distinction and make a future, separately-authorized
 /// change to just one of them impossible without repurposing this bit.
-pub const CAP_OWNERSHIP_SEQUENCE_PATHS: u32 = 1 << 26;
+pub const CAP_OWNERSHIP_SEQUENCE_PATHS: CapabilityBits = CapabilityBits(1u64 << 26);
 /// #1718: explicit admission authority for `AdtPayload` ownership path
 /// components in `Borrow` events only. `Write(AdtPayload)` has no
 /// compiler-reachable production path and is unconditionally rejected at
@@ -75,16 +187,16 @@ pub const CAP_OWNERSHIP_SEQUENCE_PATHS: u32 = 1 << 26;
 /// doc comment above and the frozen contract decision. A future, separately
 /// authorized promotion of `Write(AdtPayload)` must allocate its own
 /// capability, never reinterpret this one.
-pub const CAP_OWNERSHIP_ADT_BORROW_PATHS: u32 = 1 << 27;
+pub const CAP_OWNERSHIP_ADT_BORROW_PATHS: CapabilityBits = CapabilityBits(1u64 << 27);
 /// SHF-2A2 (#2015): explicit admission authority for deterministic `Bytes`
 /// value operations (`semantic.compiler.bytes/0.1`).
-pub const CAP_BYTES_VALUES: u32 = 1 << 28;
+pub const CAP_BYTES_VALUES: CapabilityBits = CapabilityBits(1u64 << 28);
 /// SHF-2B: pure fixed-width little-endian helpers (`semantic.compiler.endian/0.1`).
-pub const CAP_BYTES_ENDIAN: u32 = 1 << 29;
+pub const CAP_BYTES_ENDIAN: CapabilityBits = CapabilityBits(1u64 << 29);
 /// #2119: versioned admission for native Map cardinality and key enumeration.
-pub const CAP_MAP_OBSERVATION: u32 = 1 << 30;
+pub const CAP_MAP_OBSERVATION: CapabilityBits = CapabilityBits(1u64 << 30);
 /// #2119: versioned admission for fixed nominal record Map keys.
-pub const CAP_STRUCTURAL_MAP_KEYS: u32 = 1 << 31;
+pub const CAP_STRUCTURAL_MAP_KEYS: CapabilityBits = CapabilityBits(1u64 << 31);
 
 pub const SIGNATURE_SECTION_TAG: [u8; 4] = *b"SIG0";
 
@@ -106,284 +218,142 @@ pub struct SemcodeHeaderSpec {
     pub magic: [u8; 8],
     pub epoch: u16,
     pub rev: u16,
-    pub capabilities: u32,
+    pub capabilities: CapabilityBits,
 }
 
 pub const HEADER_V0: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC0,
     epoch: 0,
     rev: 1,
-    capabilities: CAP_DEBUG_SYMBOLS | CAP_GATE_SURFACE,
+    capabilities: CAP_DEBUG_SYMBOLS.union(CAP_GATE_SURFACE),
 };
 
 pub const HEADER_V1: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC1,
     epoch: 0,
     rev: 2,
-    capabilities: CAP_DEBUG_SYMBOLS | CAP_F64_MATH | CAP_GATE_SURFACE,
+    capabilities: HEADER_V0.capabilities.union(CAP_F64_MATH),
 };
 
 pub const HEADER_V2: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC2,
     epoch: 0,
     rev: 3,
-    capabilities: CAP_DEBUG_SYMBOLS | CAP_F64_MATH | CAP_GATE_SURFACE | CAP_FX_VALUES,
+    capabilities: HEADER_V1.capabilities.union(CAP_FX_VALUES),
 };
 
 pub const HEADER_V3: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC3,
     epoch: 0,
     rev: 4,
-    capabilities: CAP_DEBUG_SYMBOLS | CAP_F64_MATH | CAP_GATE_SURFACE | CAP_FX_VALUES | CAP_FX_MATH,
+    capabilities: HEADER_V2.capabilities.union(CAP_FX_MATH),
 };
 
 pub const HEADER_V4: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC4,
     epoch: 0,
     rev: 5,
-    capabilities: CAP_DEBUG_SYMBOLS
-        | CAP_F64_MATH
-        | CAP_GATE_SURFACE
-        | CAP_FX_VALUES
-        | CAP_FX_MATH
-        | CAP_STATE_QUERY,
+    capabilities: HEADER_V3.capabilities.union(CAP_STATE_QUERY),
 };
 
 pub const HEADER_V5: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC5,
     epoch: 0,
     rev: 6,
-    capabilities: CAP_DEBUG_SYMBOLS
-        | CAP_F64_MATH
-        | CAP_GATE_SURFACE
-        | CAP_FX_VALUES
-        | CAP_FX_MATH
-        | CAP_STATE_QUERY
-        | CAP_STATE_UPDATE,
+    capabilities: HEADER_V4.capabilities.union(CAP_STATE_UPDATE),
 };
 
 pub const HEADER_V6: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC6,
     epoch: 0,
     rev: 7,
-    capabilities: CAP_DEBUG_SYMBOLS
-        | CAP_F64_MATH
-        | CAP_GATE_SURFACE
-        | CAP_FX_VALUES
-        | CAP_FX_MATH
-        | CAP_STATE_QUERY
-        | CAP_STATE_UPDATE
-        | CAP_EVENT_POST,
+    capabilities: HEADER_V5.capabilities.union(CAP_EVENT_POST),
 };
 
 pub const HEADER_V7: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC7,
     epoch: 0,
     rev: 8,
-    capabilities: CAP_DEBUG_SYMBOLS
-        | CAP_F64_MATH
-        | CAP_GATE_SURFACE
-        | CAP_FX_VALUES
-        | CAP_FX_MATH
-        | CAP_STATE_QUERY
-        | CAP_STATE_UPDATE
-        | CAP_EVENT_POST
-        | CAP_CLOCK_READ,
+    capabilities: HEADER_V6.capabilities.union(CAP_CLOCK_READ),
 };
 
 pub const HEADER_V8: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC8,
     epoch: 0,
     rev: 9,
-    capabilities: CAP_DEBUG_SYMBOLS
-        | CAP_F64_MATH
-        | CAP_GATE_SURFACE
-        | CAP_FX_VALUES
-        | CAP_FX_MATH
-        | CAP_STATE_QUERY
-        | CAP_STATE_UPDATE
-        | CAP_EVENT_POST
-        | CAP_CLOCK_READ
-        | CAP_TEXT_VALUES,
+    capabilities: HEADER_V7.capabilities.union(CAP_TEXT_VALUES),
 };
 
 pub const HEADER_V9: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC9,
     epoch: 0,
     rev: 10,
-    capabilities: CAP_DEBUG_SYMBOLS
-        | CAP_F64_MATH
-        | CAP_GATE_SURFACE
-        | CAP_FX_VALUES
-        | CAP_FX_MATH
-        | CAP_STATE_QUERY
-        | CAP_STATE_UPDATE
-        | CAP_EVENT_POST
-        | CAP_CLOCK_READ
-        | CAP_TEXT_VALUES
-        | CAP_SEQUENCE_VALUES,
+    capabilities: HEADER_V8.capabilities.union(CAP_SEQUENCE_VALUES),
 };
 
 pub const HEADER_V10: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC10,
     epoch: 0,
     rev: 11,
-    capabilities: CAP_DEBUG_SYMBOLS
-        | CAP_F64_MATH
-        | CAP_GATE_SURFACE
-        | CAP_FX_VALUES
-        | CAP_FX_MATH
-        | CAP_STATE_QUERY
-        | CAP_STATE_UPDATE
-        | CAP_EVENT_POST
-        | CAP_CLOCK_READ
-        | CAP_TEXT_VALUES
-        | CAP_SEQUENCE_VALUES
-        | CAP_CLOSURE_VALUES,
+    capabilities: HEADER_V9.capabilities.union(CAP_CLOSURE_VALUES),
 };
 
 pub const HEADER_V11: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC11,
     epoch: 0,
     rev: 12,
-    capabilities: CAP_DEBUG_SYMBOLS
-        | CAP_F64_MATH
-        | CAP_GATE_SURFACE
-        | CAP_FX_VALUES
-        | CAP_FX_MATH
-        | CAP_STATE_QUERY
-        | CAP_STATE_UPDATE
-        | CAP_EVENT_POST
-        | CAP_CLOCK_READ
-        | CAP_TEXT_VALUES
-        | CAP_SEQUENCE_VALUES
-        | CAP_CLOSURE_VALUES
-        | CAP_OWNERSHIP_PATHS,
+    capabilities: HEADER_V10.capabilities.union(CAP_OWNERSHIP_PATHS),
 };
 
 pub const HEADER_V12: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC12,
     epoch: 0,
     rev: 13,
-    capabilities: CAP_DEBUG_SYMBOLS
-        | CAP_F64_MATH
-        | CAP_GATE_SURFACE
-        | CAP_FX_VALUES
-        | CAP_FX_MATH
-        | CAP_STATE_QUERY
-        | CAP_STATE_UPDATE
-        | CAP_EVENT_POST
-        | CAP_CLOCK_READ
-        | CAP_TEXT_VALUES
-        | CAP_SEQUENCE_VALUES
-        | CAP_CLOSURE_VALUES
-        | CAP_OWNERSHIP_PATHS
-        | CAP_OWNERSHIP_FIELD_PATHS,
+    capabilities: HEADER_V11.capabilities.union(CAP_OWNERSHIP_FIELD_PATHS),
 };
 
 pub const HEADER_V13: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC13,
     epoch: 0,
     rev: 14,
-    capabilities: CAP_DEBUG_SYMBOLS
-        | CAP_F64_MATH
-        | CAP_GATE_SURFACE
-        | CAP_FX_VALUES
-        | CAP_FX_MATH
-        | CAP_STATE_QUERY
-        | CAP_STATE_UPDATE
-        | CAP_EVENT_POST
-        | CAP_CLOCK_READ
-        | CAP_TEXT_VALUES
-        | CAP_SEQUENCE_VALUES
-        | CAP_CLOSURE_VALUES
-        | CAP_OWNERSHIP_PATHS
-        | CAP_OWNERSHIP_FIELD_PATHS
-        | CAP_SEQUENCE_ITERATION,
+    capabilities: HEADER_V12.capabilities.union(CAP_SEQUENCE_ITERATION),
 };
 
 pub const HEADER_V14: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC14,
     epoch: 0,
     rev: 15,
-    capabilities: CAP_DEBUG_SYMBOLS
-        | CAP_F64_MATH
-        | CAP_GATE_SURFACE
-        | CAP_FX_VALUES
-        | CAP_FX_MATH
-        | CAP_STATE_QUERY
-        | CAP_STATE_UPDATE
-        | CAP_EVENT_POST
-        | CAP_CLOCK_READ
-        | CAP_TEXT_VALUES
-        | CAP_SEQUENCE_VALUES
-        | CAP_CLOSURE_VALUES
-        | CAP_OWNERSHIP_PATHS
-        | CAP_OWNERSHIP_FIELD_PATHS
-        | CAP_SEQUENCE_ITERATION
-        | CAP_MAP_VALUES,
+    capabilities: HEADER_V13.capabilities.union(CAP_MAP_VALUES),
 };
 
 pub const HEADER_V15: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC15,
     epoch: 0,
     rev: 16,
-    capabilities: CAP_DEBUG_SYMBOLS
-        | CAP_F64_MATH
-        | CAP_GATE_SURFACE
-        | CAP_FX_VALUES
-        | CAP_FX_MATH
-        | CAP_STATE_QUERY
-        | CAP_STATE_UPDATE
-        | CAP_EVENT_POST
-        | CAP_CLOCK_READ
-        | CAP_TEXT_VALUES
-        | CAP_SEQUENCE_VALUES
-        | CAP_CLOSURE_VALUES
-        | CAP_OWNERSHIP_PATHS
-        | CAP_OWNERSHIP_FIELD_PATHS
-        | CAP_SEQUENCE_ITERATION
-        | CAP_MAP_VALUES
-        | CAP_PRNG,
+    capabilities: HEADER_V14.capabilities.union(CAP_PRNG),
 };
 
 pub const HEADER_V16: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC16,
     epoch: 0,
     rev: 17,
-    capabilities: CAP_DEBUG_SYMBOLS
-        | CAP_F64_MATH
-        | CAP_GATE_SURFACE
-        | CAP_FX_VALUES
-        | CAP_FX_MATH
-        | CAP_STATE_QUERY
-        | CAP_STATE_UPDATE
-        | CAP_EVENT_POST
-        | CAP_CLOCK_READ
-        | CAP_TEXT_VALUES
-        | CAP_SEQUENCE_VALUES
-        | CAP_CLOSURE_VALUES
-        | CAP_OWNERSHIP_PATHS
-        | CAP_OWNERSHIP_FIELD_PATHS
-        | CAP_SEQUENCE_ITERATION
-        | CAP_MAP_VALUES
-        | CAP_PRNG
-        | CAP_STDOUT,
+    capabilities: HEADER_V15.capabilities.union(CAP_STDOUT),
 };
 
 pub const HEADER_V17: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC17,
     epoch: 0,
     rev: 18,
-    capabilities: HEADER_V16.capabilities
-        | CAP_ARGS_READ
-        | CAP_STDIN_READ_TEXT
-        | CAP_STDOUT_WRITE
-        | CAP_STDERR_WRITE
-        | CAP_PATH_INSPECT
-        | CAP_FS_READ
-        | CAP_FS_WRITE
-        | CAP_TIME_DURATION,
+    capabilities: HEADER_V16
+        .capabilities
+        .union(CAP_ARGS_READ)
+        .union(CAP_STDIN_READ_TEXT)
+        .union(CAP_STDOUT_WRITE)
+        .union(CAP_STDERR_WRITE)
+        .union(CAP_PATH_INSPECT)
+        .union(CAP_FS_READ)
+        .union(CAP_FS_WRITE)
+        .union(CAP_TIME_DURATION),
 };
 
 /// #1732 (FA-05-002): the first header revision whose contract actually
@@ -489,9 +459,10 @@ pub const HEADER_V21: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC21,
     epoch: 0,
     rev: 22,
-    capabilities: HEADER_V20.capabilities
-        | CAP_OWNERSHIP_SEQUENCE_PATHS
-        | CAP_OWNERSHIP_ADT_BORROW_PATHS,
+    capabilities: HEADER_V20
+        .capabilities
+        .union(CAP_OWNERSHIP_SEQUENCE_PATHS)
+        .union(CAP_OWNERSHIP_ADT_BORROW_PATHS),
 };
 
 /// #1718: the minimum SemCode header revision whose capability contract
@@ -558,7 +529,7 @@ pub const HEADER_V24: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC24,
     epoch: 0,
     rev: 25,
-    capabilities: HEADER_V23.capabilities | CAP_BYTES_VALUES,
+    capabilities: HEADER_V23.capabilities.union(CAP_BYTES_VALUES),
 };
 
 /// SHF-2A2 (#2015): the minimum header revision that admits deterministic `Bytes`
@@ -571,7 +542,7 @@ pub const HEADER_V25: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC25,
     epoch: 0,
     rev: 26,
-    capabilities: HEADER_V24.capabilities | CAP_BYTES_ENDIAN,
+    capabilities: HEADER_V24.capabilities.union(CAP_BYTES_ENDIAN),
 };
 
 /// Q3.10 B2-1: revision 27 is structural-only and requires ADT0 + EVR0.
@@ -590,7 +561,7 @@ pub const HEADER_V27: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC27,
     epoch: 0,
     rev: 28,
-    capabilities: HEADER_V25.capabilities | CAP_MAP_OBSERVATION,
+    capabilities: HEADER_V25.capabilities.union(CAP_MAP_OBSERVATION),
 };
 
 /// #2119: structural Map calls use rev28's layout unchanged.
@@ -598,7 +569,7 @@ pub const HEADER_V28: SemcodeHeaderSpec = SemcodeHeaderSpec {
     magic: MAGIC28,
     epoch: 0,
     rev: 29,
-    capabilities: HEADER_V27.capabilities | CAP_STRUCTURAL_MAP_KEYS,
+    capabilities: HEADER_V27.capabilities.union(CAP_STRUCTURAL_MAP_KEYS),
 };
 
 /// The executable arity of compiler-internal structural Map calls.

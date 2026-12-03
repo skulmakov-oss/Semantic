@@ -6,7 +6,7 @@ extern crate std;
 #[cfg(feature = "std")]
 use sm_format::semcode_format::{
     read_f64_le, read_i32_le, read_u16_le, read_u32_le, read_u8, structural_map_builtin_arity,
-    Opcode, SemcodeFormatError, SemcodeHeaderSpec, CAP_ARGS_READ, CAP_BYTES_ENDIAN,
+    CapabilityBits, Opcode, SemcodeFormatError, SemcodeHeaderSpec, CAP_ARGS_READ, CAP_BYTES_ENDIAN,
     CAP_BYTES_VALUES, CAP_CLOCK_READ, CAP_CLOSURE_VALUES, CAP_DEBUG_SYMBOLS, CAP_EVENT_POST,
     CAP_F64_MATH, CAP_FS_READ, CAP_FS_WRITE, CAP_FX_MATH, CAP_FX_VALUES, CAP_GATE_SURFACE,
     CAP_MAP_OBSERVATION, CAP_MAP_VALUES, CAP_OWNERSHIP_ADT_BORROW_PATHS, CAP_OWNERSHIP_FIELD_PATHS,
@@ -955,7 +955,7 @@ pub fn verify_semcode_token_with_quotas_and_limits(
         ));
     }
 
-    if header.capabilities & CAP_OWNERSHIP_PATHS != 0
+    if header.capabilities.intersects(CAP_OWNERSHIP_PATHS)
         && !pending_functions
             .iter()
             .any(|function| function.has_ownership_section)
@@ -1023,7 +1023,7 @@ pub fn verify_semcode_token_with_quotas_and_limits(
                 required_capabilities,
             } = resolution
             {
-                if header.capabilities & required_capabilities != required_capabilities {
+                if !header.capabilities.contains(required_capabilities) {
                     diagnostics.push(diag(
                         VerificationCode::CapabilityViolation,
                         Some(function.verified.name.clone()),
@@ -1562,7 +1562,7 @@ fn verify_ownership_path_family_contract(
     header: &SemcodeHeaderSpec,
     borrowed_paths: &[sm_format::semcode_decode::DecodedAccessPath],
     write_paths: &[sm_format::semcode_decode::DecodedAccessPath],
-) -> Result<u32, RejectReport> {
+) -> Result<CapabilityBits, RejectReport> {
     let mut has_record_field_ownership = false;
     // #1718: `has_sequence_ownership` and `has_adt_borrow_ownership` feed the
     // same capability-consistency mechanism `has_record_field_ownership`
@@ -1630,7 +1630,7 @@ fn verify_ownership_path_family_contract(
         ));
     }
 
-    let mut used_caps = 0u32;
+    let mut used_caps = CapabilityBits::EMPTY;
     if has_record_field_ownership {
         used_caps |= CAP_OWNERSHIP_FIELD_PATHS;
     }
@@ -1641,8 +1641,8 @@ fn verify_ownership_path_family_contract(
         used_caps |= CAP_OWNERSHIP_ADT_BORROW_PATHS;
     }
 
-    let missing_caps = used_caps & !header.capabilities;
-    if missing_caps != 0 {
+    let missing_caps = used_caps.difference(header.capabilities);
+    if !missing_caps.is_empty() {
         return Err(reject_one(
             name,
             VerificationCode::CapabilityViolation,
@@ -1834,7 +1834,7 @@ fn verify_function_code(
     let mut string_refs = Vec::new();
     let mut call_argcs = Vec::new();
     let mut max_register: Option<usize> = None;
-    let mut used_caps = 0u32;
+    let mut used_caps = CapabilityBits::EMPTY;
     while cursor < code.len() {
         let offset = cursor - instr_start;
         instr_starts.push(offset);
@@ -2006,8 +2006,8 @@ fn verify_function_code(
     // policy itself.
     used_caps |= ownership_family_caps;
 
-    let missing_caps = used_caps & !header.capabilities;
-    if missing_caps != 0 {
+    let missing_caps = used_caps.difference(header.capabilities);
+    if !missing_caps.is_empty() {
         return Err(reject_one(
             name,
             VerificationCode::CapabilityViolation,
@@ -2181,7 +2181,9 @@ fn instruction_successors_of(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CallTargetResolution {
     ProgramFunction,
-    Builtin { required_capabilities: u32 },
+    Builtin {
+        required_capabilities: CapabilityBits,
+    },
     Unresolved,
 }
 
@@ -4659,7 +4661,7 @@ fn decode_operands(
 }
 
 #[cfg(feature = "std")]
-fn builtin_call_required_capabilities(name: &str) -> Option<u32> {
+fn builtin_call_required_capabilities(name: &str) -> Option<CapabilityBits> {
     match name {
         "sin" | "cos" | "tan" | "sqrt" | "abs" | "pow" => Some(CAP_F64_MATH),
         "to_text" => Some(CAP_TEXT_VALUES),
@@ -4706,7 +4708,7 @@ fn builtin_call_required_capabilities(name: &str) -> Option<u32> {
 #[derive(Default)]
 struct OperandRefs {
     max_register: Option<usize>,
-    required_capabilities: u32,
+    required_capabilities: CapabilityBits,
 }
 
 /// #1756 Codex review round 18 (owner decision): every register an

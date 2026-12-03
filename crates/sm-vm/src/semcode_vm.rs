@@ -9,7 +9,7 @@ use prom_abi::{
 use prom_cap::{CapabilityChecker, CapabilityDenied};
 use semantic_core_quad::{QuadState, QuadroReg32};
 use sm_format::semcode_format::{
-    structural_map_builtin_arity, CAP_MAP_OBSERVATION, CAP_STRUCTURAL_MAP_KEYS,
+    structural_map_builtin_arity, CapabilityBits, CAP_MAP_OBSERVATION, CAP_STRUCTURAL_MAP_KEYS,
 };
 use sm_runtime_core::hello_observation_sink::{
     HelloObservationClass, HelloObservationEvent, HelloObservationSequenceIndex,
@@ -196,7 +196,7 @@ pub struct FunctionBytecode {
     /// (`SEMCODE_SIGNATURE_MIN_REVISION`) - `validate_call_arguments` treats
     /// that as "nothing to enforce", preserving pre-#1773 behavior exactly.
     pub signature: Option<CallableSignature>,
-    capabilities: u32,
+    capabilities: CapabilityBits,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5720,13 +5720,14 @@ const MAX_MAP_KEYS_COPY_BYTES: usize = 1_048_576;
 const MAX_RECORD_MAP_KEY_FIELDS: usize = 8;
 const MAX_RECORD_MAP_KEY_BYTES: usize = 16_384;
 
-fn map_builtin_arity(capabilities: u32, name: &str) -> Option<usize> {
-    if capabilities & CAP_STRUCTURAL_MAP_KEYS != 0 {
+fn map_builtin_arity(capabilities: CapabilityBits, name: &str) -> Option<usize> {
+    if capabilities.contains(CAP_STRUCTURAL_MAP_KEYS) {
         if let Some(arity) = structural_map_builtin_arity(name) {
             return Some(arity);
         }
     }
-    (capabilities & CAP_MAP_OBSERVATION != 0 && matches!(name, "map_len" | "map_keys")).then_some(1)
+    (capabilities.contains(CAP_MAP_OBSERVATION) && matches!(name, "map_len" | "map_keys"))
+        .then_some(1)
 }
 
 fn eval_map_builtin(
