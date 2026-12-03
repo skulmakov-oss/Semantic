@@ -401,7 +401,7 @@ impl<'a> Parser<'a> {
             match self.tokens[i].kind {
                 TokenKind::KwImport => imports.push(self.parse_import_decl()?),
                 TokenKind::KwEnum => adts.push(self.parse_adt_decl()?),
-                TokenKind::KwFn => functions.push(self.parse_function()?),
+                TokenKind::KwFn => functions.push(self.parse_top_level_function()?),
                 TokenKind::KwRecord => records.push(self.parse_record_decl()?),
                 TokenKind::KwSchema => schemas.push(self.parse_schema_decl()?),
                 TokenKind::KwTrait => traits.push(self.parse_trait_decl()?),
@@ -489,7 +489,7 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::KwFn => {
                     basis.promote(EvidenceBasis::Exclusive);
-                    match self.parse_function() {
+                    match self.parse_top_level_function() {
                         Ok(decl) => functions.push(decl),
                         Err(e) => break Err(e),
                     }
@@ -615,9 +615,23 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_top_level_function(&mut self) -> Result<Function, FrontendError> {
+        self.parse_function_inner(true)
+    }
+
     fn parse_function(&mut self) -> Result<Function, FrontendError> {
+        self.parse_function_inner(false)
+    }
+
+    fn parse_function_inner(
+        &mut self,
+        record_top_level_anchor: bool,
+    ) -> Result<Function, FrontendError> {
         self.expect(TokenKind::KwFn, "expected 'fn'")?;
-        let name = self.expect_symbol()?;
+        let (name, name_pos) = self.expect_symbol_with_pos()?;
+        if record_top_level_anchor {
+            self.arena.set_function_anchor(name, name_pos);
+        }
         let (type_params, trait_bounds) = self.parse_type_params_with_bounds()?;
         self.expect(TokenKind::LParen, "expected '('")?;
         let mut params = Vec::new();
@@ -4624,9 +4638,13 @@ impl<'a> Parser<'a> {
     }
 
     fn expect_symbol(&mut self) -> Result<SymbolId, FrontendError> {
+        self.expect_symbol_with_pos().map(|(sym, _)| sym)
+    }
+
+    fn expect_symbol_with_pos(&mut self) -> Result<(SymbolId, usize), FrontendError> {
         if self.check(TokenKind::Ident) {
-            let name = self.advance().text;
-            Ok(self.arena.intern_symbol(&name))
+            let tok = self.advance();
+            Ok((self.arena.intern_symbol(&tok.text), tok.pos))
         } else {
             Err(FrontendError {
                 detail: None,

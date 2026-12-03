@@ -354,11 +354,14 @@ pub fn type_check_program_with_generic_calls(
         message: "program must define fn main()".to_string(),
     })?;
     if !main_sig.params.is_empty() || main_sig.ret != Type::Unit {
-        return Err(FrontendError {
-            detail: None,
-            pos: 0,
-            message: "main must have signature fn main()".to_string(),
-        });
+        return Err(anchor_type_error(
+            FrontendError {
+                detail: None,
+                pos: 0,
+                message: "main must have signature fn main()".to_string(),
+            },
+            p.arena.function_anchor(main_id),
+        ));
     }
     let mut context = TypeCheckContext::default();
     for f in &p.functions {
