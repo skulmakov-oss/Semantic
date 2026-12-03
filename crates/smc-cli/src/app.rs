@@ -6072,14 +6072,17 @@ fn usage() -> String {
         "  smc test <project-root>",
         "  smc package inspect <project-root>",
         "  smc run <input.sm|project-root>",
-        "  smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [-- <application-args...>]",
+        "  smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--metrics json] [-- <application-args...>]",
         "  smc run-smc <input.smc>",
+        "  smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--metrics json] [-- <application-args...>]",
         "  smc disasm <input.smc>",
+        "  smc 7hell <input.sm> [--json]",
         "  smc look ui frame --from <snapshot> [--frame <n>] [--format text|draw-json] [--out <path>]",
         "  smc look ui frame <source-file> [--events <script>] [--frame <n>] [--format text|draw-json] [--out <path>]",
         "  smc hub tools",
         "  smc hub describe <tool-id>",
         "  smc hub invoke <tool-id> <operation-id> --input <file> [--out <file>]",
+        "  smc hub session --requests <file> [--out <file>] [--max-requests <n>] [--session-id <id>]",
         "  smc hub audit --request <request-id>",
     ]
     .join("\n")
