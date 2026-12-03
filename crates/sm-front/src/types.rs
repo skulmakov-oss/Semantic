@@ -1348,6 +1348,7 @@ pub struct AstArena {
 struct SourceAnchors {
     exprs: BTreeMap<u32, usize>,
     stmts: BTreeMap<u32, usize>,
+    functions: BTreeMap<SymbolId, usize>,
 }
 
 impl PartialEq for AstArena {
@@ -1381,6 +1382,11 @@ impl AstArena {
         self.anchors.stmts.insert(id.0, offset);
     }
 
+    /// Records the source byte offset of the name token for top-level function `name`.
+    pub(crate) fn set_function_anchor(&mut self, name: SymbolId, offset: usize) {
+        self.anchors.functions.entry(name).or_insert(offset);
+    }
+
     /// The parser-recorded source offset of `id`, if one was recorded.
     pub fn expr_anchor(&self, id: ExprId) -> Option<usize> {
         self.anchors.exprs.get(&id.0).copied()
@@ -1389,6 +1395,11 @@ impl AstArena {
     /// The parser-recorded source offset of `id`, if one was recorded.
     pub fn stmt_anchor(&self, id: StmtId) -> Option<usize> {
         self.anchors.stmts.get(&id.0).copied()
+    }
+
+    /// The parser-recorded source offset of top-level function `name`, if one was recorded.
+    pub(crate) fn function_anchor(&self, name: SymbolId) -> Option<usize> {
+        self.anchors.functions.get(&name).copied()
     }
 
     pub fn alloc_expr(&mut self, expr: Expr) -> ExprId {
