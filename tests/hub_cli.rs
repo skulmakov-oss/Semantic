@@ -14,9 +14,99 @@
 //! binary, so there is no bypass of Hub admission in this test file.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Concurrently spawned child process with deadlock-safe, independently
+/// drained stdout and stderr pipes (SPQ-1H WP-P2-01A / TD-01).
+///
+/// Starting reader threads immediately upon spawn guarantees that multiple
+/// concurrent children producing output beyond the OS pipe buffer can never
+/// deadlock waiting for the parent to call `wait_with_output()`. Dropping an
+/// unwaited `CapturedChild` kills and reaps the child so panics never leak
+/// orphan processes.
+struct CapturedChild {
+    child: Option<Child>,
+    stdout_thread: Option<JoinHandle<Vec<u8>>>,
+    stderr_thread: Option<JoinHandle<Vec<u8>>>,
+}
+
+impl CapturedChild {
+    fn spawn(mut cmd: Command) -> std::io::Result<Self> {
+        let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let stdout_pipe = child.stdout.take().expect("piped stdout");
+        let stderr_pipe = child.stderr.take().expect("piped stderr");
+
+        let stdout_thread = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut reader = stdout_pipe;
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        });
+        let stderr_thread = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut reader = stderr_pipe;
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        });
+
+        Ok(Self {
+            child: Some(child),
+            stdout_thread: Some(stdout_thread),
+            stderr_thread: Some(stderr_thread),
+        })
+    }
+
+    fn wait_with_output(mut self) -> std::io::Result<Output> {
+        let mut child = self.child.take().expect("child present");
+        let status = child.wait()?;
+        let stdout = self
+            .stdout_thread
+            .take()
+            .map(|h| h.join().unwrap_or_default())
+            .unwrap_or_default();
+        let stderr = self
+            .stderr_thread
+            .take()
+            .map(|h| h.join().unwrap_or_default())
+            .unwrap_or_default();
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+impl Drop for CapturedChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(h) = self.stdout_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn format_output_diag(output: &Output) -> String {
+    format!(
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
 
 fn smc_in(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_smc"))
@@ -30,12 +120,10 @@ fn smc_in(dir: &Path, args: &[&str]) -> Output {
 /// subprocesses before any of them completes -- required to actually
 /// exercise the cross-process project lock, unlike `smc_in`'s `.output()`
 /// which blocks until that one process exits.
-fn smc_spawn_in(dir: &Path, args: &[String]) -> std::process::Child {
-    Command::new(env!("CARGO_BIN_EXE_smc"))
-        .args(args)
-        .current_dir(dir)
-        .spawn()
-        .expect("spawn smc")
+fn smc_spawn_in(dir: &Path, args: &[String]) -> CapturedChild {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_smc"));
+    cmd.args(args).current_dir(dir);
+    CapturedChild::spawn(cmd).expect("spawn smc")
 }
 
 fn fixture_path(name: &str) -> String {
@@ -47,13 +135,15 @@ fn fixture_path(name: &str) -> String {
 }
 
 fn temp_dir(prefix: &str) -> PathBuf {
+    let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "{prefix}_{}_{}",
+        "{prefix}_{}_{}_{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
-            .as_nanos()
+            .as_nanos(),
+        seq
     ));
     fs::create_dir_all(&dir).expect("mkdir temp dir");
     dir
@@ -855,7 +945,8 @@ fn concurrent_invocations_against_the_same_project_do_not_lose_audit_records() {
         let output = child.wait_with_output().expect("wait for smc");
         assert!(
             output.status.success(),
-            "invocation for {request_id} failed: {output:?}"
+            "invocation for {request_id} failed:\n{}",
+            format_output_diag(&output)
         );
     }
 
@@ -913,7 +1004,8 @@ fn concurrent_inserts_against_the_same_index_do_not_lose_updates() {
         let output = child.wait_with_output().expect("wait for smc");
         assert!(
             output.status.success(),
-            "concurrent insert failed: {output:?}"
+            "concurrent insert failed:\n{}",
+            format_output_diag(&output)
         );
     }
 
@@ -1638,4 +1730,122 @@ fn recover_is_reachable_through_the_generic_invoke_command_not_a_dedicated_subco
         stdout_json(&output)["payload"]["outcome"],
         "AlreadyCommitted"
     );
+}
+
+// ---- SPQ-1H H2 (WP-P2-01A / TD-01): Deadlock-safe subprocess capture ----
+
+#[test]
+fn h2_spawn_captures_stdout_on_success() {
+    let dir = temp_dir("hub_cli_h2_stdout");
+    let args = vec!["hub".to_string(), "tools".to_string()];
+    let output = smc_spawn_in(&dir, &args)
+        .wait_with_output()
+        .expect("wait for smc");
+    assert!(output.status.success(), "{}", format_output_diag(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("vector.turbovec"),
+        "expected captured stdout to contain tool id, got: {stdout}"
+    );
+}
+
+#[test]
+fn h2_spawn_captures_stderr_and_nonzero_exit_on_failure() {
+    let dir = temp_dir("hub_cli_h2_stderr");
+    let args = vec![
+        "hub".to_string(),
+        "describe".to_string(),
+        "nonexistent.tool.spq1h".to_string(),
+    ];
+    let output = smc_spawn_in(&dir, &args)
+        .wait_with_output()
+        .expect("wait for smc");
+    assert!(
+        !output.status.success(),
+        "expected nonzero exit status, got: {}",
+        format_output_diag(&output)
+    );
+    assert!(
+        output.status.code().is_some_and(|c| c != 0),
+        "expected nonzero exit code"
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !combined.trim().is_empty(),
+        "failing spawned child must preserve diagnostic output (TD-01 regression)"
+    );
+}
+
+#[test]
+fn h2_spawn_drains_concurrent_output_exceeding_pipe_buffer_without_deadlock() {
+    // Each concurrent child emits >80 KiB to stdout (exceeding typical 64 KiB
+    // OS pipe buffers) while running simultaneously. Without dedicated pipe
+    // reader threads, waiting sequentially on child[0] would deadlock children
+    // whose pipe buffers fill before their turn.
+    let dir = temp_dir("hub_cli_h2_large_pipe");
+    let root = dir.join("root");
+    fs::create_dir_all(&root).expect("mkdir root");
+    let prog = dir.join("big_out.sm");
+    let chunk = "0123456789abcdef".repeat(32); // 512 bytes per write (< 1022 literal cap)
+    fs::write(
+        &prog,
+        format!(
+            "fn main() {{\n\
+             \tlet _ = args_read(0u32);\n\
+             \tlet mut i: i32 = 0;\n\
+             \twhile i < 180 {{\n\
+             \t\tstdout_write(\"{chunk}\\n\");\n\
+             \t\ti = i + 1;\n\
+             \t}}\n\
+             \treturn;\n\
+             }}\n"
+        ),
+    )
+    .expect("write program");
+
+    let children: Vec<_> = (0..4)
+        .map(|i| {
+            let args = vec![
+                "run".to_string(),
+                prog.to_str().unwrap().to_string(),
+                "--profile".to_string(),
+                "cli-read-only".to_string(),
+                "--root".to_string(),
+                root.to_str().unwrap().to_string(),
+                "--".to_string(),
+                format!("worker-{i}"),
+            ];
+            smc_spawn_in(&dir, &args)
+        })
+        .collect();
+
+    for (i, child) in children.into_iter().enumerate() {
+        let output = child.wait_with_output().expect("wait for large-output smc");
+        assert!(
+            output.status.success(),
+            "large-output child {i} failed:\n{}",
+            format_output_diag(&output)
+        );
+        assert!(
+            output.stdout.len() >= 180 * 513,
+            "child {i} truncated stdout: {} bytes",
+            output.stdout.len()
+        );
+        assert!(
+            !output.stderr.is_empty(),
+            "child {i} must also capture audit stderr independently"
+        );
+    }
+}
+
+#[test]
+fn h2_spawn_drop_reaps_unwaited_child_without_orphan() {
+    let dir = temp_dir("hub_cli_h2_drop");
+    let args = vec!["hub".to_string(), "tools".to_string()];
+    let child = smc_spawn_in(&dir, &args);
+    drop(child);
 }
