@@ -1119,6 +1119,52 @@ pub fn run_verified_entry_semcode_with_config(
     .map(|_| ())
 }
 
+fn quotas_within_admitted(requested: RuntimeQuotas, admitted: RuntimeQuotas) -> bool {
+    requested.max_steps <= admitted.max_steps
+        && requested.max_calls <= admitted.max_calls
+        && requested.max_stack_depth <= admitted.max_stack_depth
+        && requested.max_frames <= admitted.max_frames
+        && requested.max_registers <= admitted.max_registers
+        && requested.max_symbol_table <= admitted.max_symbol_table
+        && requested.max_effect_calls <= admitted.max_effect_calls
+        && requested.max_debug_symbols_per_function <= admitted.max_debug_symbols_per_function
+}
+
+/// Canonical token-first verified execution path collecting Hello observation
+/// events under an explicit [`ExecutionConfig`] (SPQ-1H `WP-P0-01` / `F-SPQ-01`).
+///
+/// Consumes a [`VerifiedEntrySemCode`] proof token directly so verifier
+/// admission and VM execution remain type-continuously bound. Rejects any
+/// `config.quotas` that would widen execution authority beyond the token's
+/// `admitted_quotas()` before preparing or running VM state.
+pub fn run_verified_entry_semcode_collecting_hello_observations_with_config(
+    token: &VerifiedEntrySemCode<'_, '_>,
+    config: ExecutionConfig,
+) -> Result<Vec<HelloObservationEvent>, RuntimeError> {
+    let admitted = token.admitted_quotas();
+    if !quotas_within_admitted(config.quotas, admitted) {
+        return Err(RuntimeError::VerifierRejected(RejectReport {
+            diagnostics: vec![sm_verify::VerificationDiagnostic {
+                code: sm_verify::VerificationCode::ResourceLimitExceeded,
+                function: Some(token.entry().to_string()),
+                offset: None,
+                message: "execution configuration widens quotas beyond verified token admission"
+                    .to_string(),
+            }],
+        }));
+    }
+    let program = prepare_verified_execution(token)?;
+    let mut events = Vec::new();
+    let collected = run_vm_program_view_with_entry_and_config_with_observation_runtime(
+        program,
+        token.entry(),
+        config,
+        HelloObservationRuntime::collect(&mut events),
+    )?;
+    debug_assert!(events.is_empty());
+    Ok(collected)
+}
+
 /// Canonical verified function invocation path with arguments and structured return value.
 ///
 /// Requires a `VerifiedEntrySemCode` token ensuring bytecode verification has
