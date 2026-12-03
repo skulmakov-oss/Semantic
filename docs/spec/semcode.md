@@ -604,7 +604,10 @@ The current capability contract is an envelope selected by the SemCode header
 magic and verified against actual opcode usage: every opcode must be covered
 by the envelope of the artifact's revision. The artifact does not serialize a
 capability bitset, and the envelope is not required to equal the exact set of
-capabilities used (#1727).
+capabilities used (#1727). In-memory capability masks are represented by
+`CapabilityBits(u64)` in `sm-format`: bits `0..=31` preserve all frozen
+capability assignments (`SEMCODE0`..`SEMCOD28`) and bits `32..=63` are reserved
+for future explicitly authorized capabilities without changing wire bytes.
 
 Current canonical capability families:
 

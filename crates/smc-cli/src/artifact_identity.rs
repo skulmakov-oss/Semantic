@@ -190,7 +190,7 @@ pub struct ArtifactHeaderSummary {
     pub magic: String,
     pub epoch: u16,
     pub revision: u16,
-    pub capabilities: u32,
+    pub capabilities: u64,
     pub capability_flags: Vec<String>,
 }
 
@@ -312,16 +312,19 @@ impl ArtifactIdentity {
                     functions,
                 }) => {
                     let mut cap_flags = Vec::new();
-                    if header.capabilities & CAP_DEBUG_SYMBOLS != 0 {
+                    if header.capabilities.intersects(CAP_DEBUG_SYMBOLS) {
                         cap_flags.push("DEBUG_SYMBOLS".to_string());
                     }
-                    if header.capabilities & CAP_OWNERSHIP_PATHS != 0 {
+                    if header.capabilities.intersects(CAP_OWNERSHIP_PATHS) {
                         cap_flags.push("OWNERSHIP_PATHS".to_string());
                     }
-                    if header.capabilities & CAP_OWNERSHIP_SEQUENCE_PATHS != 0 {
+                    if header.capabilities.intersects(CAP_OWNERSHIP_SEQUENCE_PATHS) {
                         cap_flags.push("OWNERSHIP_SEQUENCE_PATHS".to_string());
                     }
-                    if header.capabilities & CAP_OWNERSHIP_ADT_BORROW_PATHS != 0 {
+                    if header
+                        .capabilities
+                        .intersects(CAP_OWNERSHIP_ADT_BORROW_PATHS)
+                    {
                         cap_flags.push("OWNERSHIP_ADT_BORROW_PATHS".to_string());
                     }
                     if header.rev >= SEMCODE_ADT_DESCRIPTOR_MIN_REVISION {
@@ -372,7 +375,7 @@ impl ArtifactIdentity {
                             magic: String::from_utf8_lossy(&header.magic).to_string(),
                             epoch: header.epoch,
                             revision: header.rev,
-                            capabilities: header.capabilities,
+                            capabilities: header.capabilities.bits(),
                             capability_flags: cap_flags,
                         },
                         fn_summaries,
@@ -387,7 +390,9 @@ impl ArtifactIdentity {
                         (
                             u16::from_le_bytes([bytes[8], bytes[9]]),
                             u16::from_le_bytes([bytes[10], bytes[11]]),
-                            u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+                            u64::from(u32::from_le_bytes([
+                                bytes[12], bytes[13], bytes[14], bytes[15],
+                            ])),
                         )
                     } else {
                         (0, 0, 0)
