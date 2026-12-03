@@ -2667,8 +2667,24 @@ Law "Alpha" [priority 7]:
         assert_eq!(err.diag.canonical.range, Some(start..start + "value".len()));
         assert_eq!(err.diag.frontend_error_kind, None);
 
-        // A family without a recorded anchor stays unlocated.
+        // SPQ-1H H4 / WP-DIAG-01: invalid `fn main` signature is anchored at
+        // the `main` declaration token.
         let src = "fn main() -> i32 { return true; }";
+        let err = check_source_with_profile(src, &profile).expect_err("type check must fail");
+        assert_eq!(err.diag.code, "E0201");
+        let main_start = src.find("main").unwrap();
+        assert_eq!(
+            (err.diag.mark.line, err.diag.mark.col),
+            (1, main_start as u32 + 1)
+        );
+        assert_eq!(
+            err.diag.canonical.range,
+            Some(main_start..main_start + "main".len())
+        );
+        assert_eq!(err.diag.frontend_error_kind, None);
+
+        // A family without a recorded anchor (e.g. missing `fn main`) stays unlocated.
+        let src = "fn helper() -> i32 { return 1; }";
         let err = check_source_with_profile(src, &profile).expect_err("type check must fail");
         assert_eq!(err.diag.code, "E0201");
         assert_eq!(err.diag.mark, SourceMark::default());
