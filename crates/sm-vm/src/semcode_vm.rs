@@ -3294,17 +3294,14 @@ where
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let seq_reg = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let val_reg = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
-                let seq_len = match get_reg_ref(vm, frame_idx, seq_reg)? {
-                    Value::Sequence(items) => items.len(),
-                    _ => {
-                        return Err(RuntimeError::TypeMismatchRuntime(
-                            "SEQUENCE_PUSH first argument must be sequence".to_string(),
-                        ));
-                    }
-                };
-                // Model D (OD-03): charge deterministic logical materialization work
-                // before consuming operands or mutating the sequence.
-                charge_materialization_work(vm, seq_len, 1)?;
+                if !matches!(get_reg_ref(vm, frame_idx, seq_reg)?, Value::Sequence(_)) {
+                    return Err(RuntimeError::TypeMismatchRuntime(
+                        "SEQUENCE_PUSH first argument must be sequence".to_string(),
+                    ));
+                }
+                // Model D (OD-03): charge 1 deterministic logical element-append work
+                // unit before consuming operands or mutating (independent of Arc refcount).
+                charge_materialization_work(vm, 1, 0)?;
                 let dead_ops = plan.dead_operands_at(&func_name, pc);
                 let sequence = if plan.site(&func_name, pc) == Some(ConsumeSite::SequenceOperand)
                     || (seq_reg != val_reg && dead_ops.is_some_and(|ops| ops.contains(&seq_reg)))
@@ -3354,26 +3351,17 @@ where
             Opcode::SequencePop => {
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let src = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
-                let seq_len = match get_reg_ref(vm, frame_idx, src)? {
-                    Value::Sequence(items) => {
-                        if items.is_empty() {
-                            return Err(RuntimeError::TypeMismatchRuntime(
-                                "SEQUENCE_POP source must be non-empty".to_string(),
-                            ));
-                        }
-                        items.len()
-                    }
-                    _ => {
-                        return Err(RuntimeError::TypeMismatchRuntime(
-                            "SEQUENCE_POP source must be sequence".to_string(),
-                        ));
-                    }
-                };
-                charge_materialization_work(vm, seq_len - 1, 0)?;
                 let sequence = get_reg(vm, frame_idx, src)?;
                 let Value::Sequence(items) = sequence else {
-                    unreachable!("SEQUENCE_POP source validated above");
+                    return Err(RuntimeError::TypeMismatchRuntime(
+                        "SEQUENCE_POP source must be sequence".to_string(),
+                    ));
                 };
+                if items.is_empty() {
+                    return Err(RuntimeError::TypeMismatchRuntime(
+                        "SEQUENCE_POP source must be non-empty".to_string(),
+                    ));
+                }
                 let mut new_items = items;
                 Arc::make_mut(&mut new_items).pop();
                 set_reg(vm, frame_idx, dst, Value::Sequence(new_items))?;
