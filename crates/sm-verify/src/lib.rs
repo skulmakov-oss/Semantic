@@ -955,7 +955,9 @@ pub fn verify_semcode_token_with_quotas_and_limits(
         ));
     }
 
-    if header.capabilities.intersects(CAP_OWNERSHIP_PATHS)
+    if header
+        .capability_bits()
+        .intersects(CapabilityBits::from_bits(CAP_OWNERSHIP_PATHS))
         && !pending_functions
             .iter()
             .any(|function| function.has_ownership_section)
@@ -1023,7 +1025,10 @@ pub fn verify_semcode_token_with_quotas_and_limits(
                 required_capabilities,
             } = resolution
             {
-                if !header.capabilities.contains(required_capabilities) {
+                if !header
+                    .capability_bits()
+                    .contains(CapabilityBits::from_bits(required_capabilities))
+                {
                     diagnostics.push(diag(
                         VerificationCode::CapabilityViolation,
                         Some(function.verified.name.clone()),
@@ -1562,7 +1567,7 @@ fn verify_ownership_path_family_contract(
     header: &SemcodeHeaderSpec,
     borrowed_paths: &[sm_format::semcode_decode::DecodedAccessPath],
     write_paths: &[sm_format::semcode_decode::DecodedAccessPath],
-) -> Result<CapabilityBits, RejectReport> {
+) -> Result<u64, RejectReport> {
     let mut has_record_field_ownership = false;
     // #1718: `has_sequence_ownership` and `has_adt_borrow_ownership` feed the
     // same capability-consistency mechanism `has_record_field_ownership`
@@ -1630,7 +1635,7 @@ fn verify_ownership_path_family_contract(
         ));
     }
 
-    let mut used_caps = CapabilityBits::EMPTY;
+    let mut used_caps = 0u64;
     if has_record_field_ownership {
         used_caps |= CAP_OWNERSHIP_FIELD_PATHS;
     }
@@ -1641,7 +1646,7 @@ fn verify_ownership_path_family_contract(
         used_caps |= CAP_OWNERSHIP_ADT_BORROW_PATHS;
     }
 
-    let missing_caps = used_caps.difference(header.capabilities);
+    let missing_caps = CapabilityBits::from_bits(used_caps).difference(header.capability_bits());
     if !missing_caps.is_empty() {
         return Err(reject_one(
             name,
@@ -1834,7 +1839,7 @@ fn verify_function_code(
     let mut string_refs = Vec::new();
     let mut call_argcs = Vec::new();
     let mut max_register: Option<usize> = None;
-    let mut used_caps = CapabilityBits::EMPTY;
+    let mut used_caps = 0u64;
     while cursor < code.len() {
         let offset = cursor - instr_start;
         instr_starts.push(offset);
@@ -2006,7 +2011,7 @@ fn verify_function_code(
     // policy itself.
     used_caps |= ownership_family_caps;
 
-    let missing_caps = used_caps.difference(header.capabilities);
+    let missing_caps = CapabilityBits::from_bits(used_caps).difference(header.capability_bits());
     if !missing_caps.is_empty() {
         return Err(reject_one(
             name,
@@ -2181,9 +2186,7 @@ fn instruction_successors_of(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CallTargetResolution {
     ProgramFunction,
-    Builtin {
-        required_capabilities: CapabilityBits,
-    },
+    Builtin { required_capabilities: u64 },
     Unresolved,
 }
 
@@ -4661,7 +4664,7 @@ fn decode_operands(
 }
 
 #[cfg(feature = "std")]
-fn builtin_call_required_capabilities(name: &str) -> Option<CapabilityBits> {
+fn builtin_call_required_capabilities(name: &str) -> Option<u64> {
     match name {
         "sin" | "cos" | "tan" | "sqrt" | "abs" | "pow" => Some(CAP_F64_MATH),
         "to_text" => Some(CAP_TEXT_VALUES),
@@ -4708,7 +4711,7 @@ fn builtin_call_required_capabilities(name: &str) -> Option<CapabilityBits> {
 #[derive(Default)]
 struct OperandRefs {
     max_register: Option<usize>,
-    required_capabilities: CapabilityBits,
+    required_capabilities: u64,
 }
 
 /// #1756 Codex review round 18 (owner decision): every register an

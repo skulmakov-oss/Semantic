@@ -189,7 +189,7 @@ fn structural_capability_arity_and_runtime_shape_are_authoritative() {
         vec![CallableValueFamily::Map, CallableValueFamily::Record],
     );
     assert_eq!(&contains[..8], &MAGIC28);
-    assert_eq!(CAP_STRUCTURAL_MAP_KEYS.bits(), 1u64 << 31);
+    assert_eq!(CAP_STRUCTURAL_MAP_KEYS, 1 << 31);
     let mut downgraded = contains.clone();
     downgraded[..8].copy_from_slice(&MAGIC27);
     let error = verify_semcode_token(&downgraded).expect_err("downgrade");
