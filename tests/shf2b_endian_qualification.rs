@@ -2,9 +2,7 @@
 //! Literal vectors are independent of the host encoding functions under test.
 
 use sm_emit::{compile_program_to_semcode_with_options, CompileProfile, OptLevel};
-use sm_format::semcode_format::{
-    header_spec_from_magic, CAP_BYTES_ENDIAN, MAGIC22, MAGIC23, MAGIC24,
-};
+use sm_format::semcode_format::{header_spec_from_magic, MAGIC22, MAGIC23, MAGIC24};
 use sm_ir::{emit_ir_to_semcode, IrFunction, IrInstr};
 use sm_runtime_core::{AdtCarrier, RuntimeTrap};
 use sm_verify::{verify_semcode, verify_semcode_token, VerificationCode};
@@ -323,7 +321,7 @@ fn every_bare_endian_call_requires_new_authority_before_execution() {
         let magic: [u8; 8] = bytes[..8].try_into().unwrap();
         let spec = header_spec_from_magic(&magic).expect("new header");
         assert_eq!(spec.rev, 26);
-        assert!(spec.capabilities.contains(CAP_BYTES_ENDIAN));
+        assert_ne!(spec.capabilities & (1 << 29), 0);
         verify_semcode(&bytes).expect("structural admission precedes runtime type checking");
         for old in [MAGIC22, MAGIC23, MAGIC24] {
             let mut downgraded = bytes.clone();
@@ -345,10 +343,10 @@ fn every_bare_endian_call_requires_new_authority_before_execution() {
         &MAGIC24,
         "existing Bytes contract stays fixed"
     );
-    assert!(!header_spec_from_magic(&MAGIC24)
-        .unwrap()
-        .capabilities
-        .contains(CAP_BYTES_ENDIAN));
+    assert_eq!(
+        header_spec_from_magic(&MAGIC24).unwrap().capabilities & (1 << 29),
+        0
+    );
 }
 
 #[test]

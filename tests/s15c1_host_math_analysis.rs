@@ -540,10 +540,7 @@ fn s04_cap_f64_math_alone_never_proves_host_math_safety() {
     let with_sqrt = o0(DIRECT_SQRT);
     for bytes in [&float_only, &with_sqrt] {
         let header = decode_semcode(bytes).expect("decodes").header;
-        assert!(
-            header.capabilities.contains(CAP_F64_MATH),
-            "both carry the bit"
-        );
+        assert_ne!(header.capabilities & CAP_F64_MATH, 0, "both carry the bit");
     }
     assert_admit(&analyze(&float_only, "main"));
     assert_refuse_may(&analyze(&with_sqrt, "main"), &[Sqrt]);

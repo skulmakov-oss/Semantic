@@ -57,7 +57,7 @@ fn compat_v0_header_and_run() {
     // SEMCOD19 (the unconditional floor for every compiled artifact) always
     // carries every capability through V18, including CAP_F64_MATH, even
     // for a program with no f64 usage at all.
-    assert!(spec.capabilities.contains(CAP_GATE_SURFACE));
+    assert_ne!(spec.capabilities & CAP_GATE_SURFACE, 0);
     // Intentional byte-shim compatibility coverage: this test protects legacy bytecode execution.
     run_verified_semcode(&bytes).expect("verified run");
 }
@@ -77,7 +77,7 @@ fn compat_v1_header_and_run() {
     let spec = header_spec_from_magic(&magic).expect("known header");
     assert_eq!(spec.epoch, 0);
     assert_eq!(spec.rev, 23);
-    assert!(spec.capabilities.contains(CAP_F64_MATH));
+    assert_ne!(spec.capabilities & CAP_F64_MATH, 0);
     run_verified_semcode(&bytes).expect("verified run");
 }
 
@@ -127,7 +127,7 @@ fn compat_v2_header_and_run() {
     let spec = header_spec_from_magic(&magic).expect("known header");
     assert_eq!(spec.epoch, 0);
     assert_eq!(spec.rev, 23);
-    assert!(spec.capabilities.contains(CAP_FX_VALUES));
+    assert_ne!(spec.capabilities & CAP_FX_VALUES, 0);
     run_verified_semcode(&bytes).expect("verified run");
 }
 
@@ -150,8 +150,8 @@ fn compat_v3_header_and_run() {
     let spec = header_spec_from_magic(&magic).expect("known header");
     assert_eq!(spec.epoch, 0);
     assert_eq!(spec.rev, 23);
-    assert!(spec.capabilities.contains(CAP_FX_VALUES));
-    assert!(spec.capabilities.contains(CAP_FX_MATH));
+    assert_ne!(spec.capabilities & CAP_FX_VALUES, 0);
+    assert_ne!(spec.capabilities & CAP_FX_MATH, 0);
     run_verified_semcode(&bytes).expect("verified run");
 }
 
@@ -186,7 +186,7 @@ fn compat_v4_header_and_state_query_run() {
     let spec = header_spec_from_magic(&magic).expect("known header");
     assert_eq!(spec.epoch, 0);
     assert_eq!(spec.rev, 23);
-    assert!(spec.capabilities.contains(CAP_STATE_QUERY));
+    assert_ne!(spec.capabilities & CAP_STATE_QUERY, 0);
     let mut manifest = CapabilityManifest::new();
     manifest.allow(CapabilityKind::StateQuery);
     let mut host = RecordingHostAbi::with_state_query_value(AbiValue::I32(123));
@@ -220,7 +220,7 @@ fn compat_v5_header_and_state_update_run() {
     let spec = header_spec_from_magic(&magic).expect("known header");
     assert_eq!(spec.epoch, 0);
     assert_eq!(spec.rev, 23);
-    assert!(spec.capabilities.contains(CAP_STATE_UPDATE));
+    assert_ne!(spec.capabilities & CAP_STATE_UPDATE, 0);
     let mut manifest = CapabilityManifest::new();
     manifest.allow(CapabilityKind::StateUpdate);
     let mut host = RecordingHostAbi::default();
@@ -255,7 +255,7 @@ fn compat_v6_header_and_event_post_run() {
     let spec = header_spec_from_magic(&magic).expect("known header");
     assert_eq!(spec.epoch, 0);
     assert_eq!(spec.rev, 23);
-    assert!(spec.capabilities.contains(CAP_EVENT_POST));
+    assert_ne!(spec.capabilities & CAP_EVENT_POST, 0);
     let mut manifest = CapabilityManifest::new();
     manifest.allow(CapabilityKind::EventPost);
     let mut host = RecordingHostAbi::default();
@@ -292,7 +292,7 @@ fn compat_v7_header_and_clock_read_run() {
     let spec = header_spec_from_magic(&magic).expect("known header");
     assert_eq!(spec.epoch, 0);
     assert_eq!(spec.rev, 23);
-    assert!(spec.capabilities.contains(CAP_CLOCK_READ));
+    assert_ne!(spec.capabilities & CAP_CLOCK_READ, 0);
     let mut manifest = CapabilityManifest::new();
     manifest.allow(CapabilityKind::ClockRead);
     let mut host = RecordingHostAbi::with_clock_read_value(42);
@@ -321,7 +321,7 @@ fn compat_v8_header_and_text_run() {
     let spec = header_spec_from_magic(&magic).expect("known header");
     assert_eq!(spec.epoch, 0);
     assert_eq!(spec.rev, 23);
-    assert!(spec.capabilities.contains(CAP_TEXT_VALUES));
+    assert_ne!(spec.capabilities & CAP_TEXT_VALUES, 0);
     run_verified_semcode(&bytes).expect("verified run");
 }
 
@@ -343,7 +343,7 @@ fn compat_v9_header_and_sequence_run() {
     let spec = header_spec_from_magic(&magic).expect("known header");
     assert_eq!(spec.epoch, 0);
     assert_eq!(spec.rev, 23);
-    assert!(spec.capabilities.contains(CAP_SEQUENCE_VALUES));
+    assert_ne!(spec.capabilities & CAP_SEQUENCE_VALUES, 0);
     run_verified_semcode(&bytes).expect("verified run");
 }
 
@@ -365,7 +365,7 @@ fn compat_v10_header_and_closure_run() {
     let spec = header_spec_from_magic(&magic).expect("known header");
     assert_eq!(spec.epoch, 0);
     assert_eq!(spec.rev, 23);
-    assert!(spec.capabilities.contains(CAP_CLOSURE_VALUES));
+    assert_ne!(spec.capabilities & CAP_CLOSURE_VALUES, 0);
     run_verified_semcode(&bytes).expect("verified run");
 }
 

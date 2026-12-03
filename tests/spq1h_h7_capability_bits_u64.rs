@@ -17,7 +17,7 @@ use sm_vm::run_verified_entry_semcode_collecting_hello_observations;
 
 #[test]
 fn all_32_frozen_capability_bits_preserve_exact_positions_and_header_v0_to_v28() {
-    let frozen: &[(u32, CapabilityBits)] = &[
+    let frozen: &[(u32, u64)] = &[
         (0, CAP_DEBUG_SYMBOLS),
         (1, CAP_F64_MATH),
         (2, CAP_GATE_SURFACE),
@@ -53,8 +53,10 @@ fn all_32_frozen_capability_bits_preserve_exact_positions_and_header_v0_to_v28()
     ];
 
     let mut all_32 = CapabilityBits::EMPTY;
-    for &(bit, cap) in frozen {
-        assert_eq!(cap.bits(), 1u64 << bit, "bit {bit} shifted unexpectedly");
+    for &(bit, raw_cap) in frozen {
+        let cap = CapabilityBits::from_bits(raw_cap);
+        assert_eq!(raw_cap, 1u64 << bit, "bit {bit} shifted unexpectedly");
+        assert_eq!(cap.bits(), 1u64 << bit);
         assert_eq!(CapabilityBits::from_bit(bit), Some(cap));
         assert!(!all_32.intersects(cap), "duplicate capability bit {bit}");
         all_32 |= cap;
@@ -67,10 +69,11 @@ fn all_32_frozen_capability_bits_preserve_exact_positions_and_header_v0_to_v28()
     assert_eq!(headers.len(), 29);
     assert_eq!(headers[0], HEADER_V0);
     assert_eq!(headers[28], HEADER_V28);
-    assert_eq!(HEADER_V28.capabilities, all_32);
+    assert_eq!(HEADER_V28.capability_bits(), all_32);
+    assert_eq!(HEADER_V28.capabilities, all_32.bits());
     for h in headers {
         assert_eq!(
-            h.capabilities.bits() >> 32,
+            h.capability_bits().bits() >> 32,
             0,
             "no existing header may allocate speculative high capability bits: {:?}",
             h.magic
@@ -91,9 +94,12 @@ fn synthetic_high_bits_32_through_63_work_without_narrowing_or_truncation() {
     assert_ne!(bit32, CapabilityBits::EMPTY);
     assert_ne!(bit63, CapabilityBits::EMPTY);
 
-    let combined = CAP_DEBUG_SYMBOLS | CAP_STRUCTURAL_MAP_KEYS | bit32 | bit63;
-    assert!(combined.contains(CAP_DEBUG_SYMBOLS));
-    assert!(combined.contains(CAP_STRUCTURAL_MAP_KEYS));
+    let combined = CapabilityBits::from_bits(CAP_DEBUG_SYMBOLS)
+        | CapabilityBits::from_bits(CAP_STRUCTURAL_MAP_KEYS)
+        | bit32
+        | bit63;
+    assert!(combined.contains(CapabilityBits::from_bits(CAP_DEBUG_SYMBOLS)));
+    assert!(combined.contains(CapabilityBits::from_bits(CAP_STRUCTURAL_MAP_KEYS)));
     assert!(combined.contains(bit32));
     assert!(combined.contains(bit63));
     assert!(!combined.contains(bit48));
@@ -103,6 +109,11 @@ fn synthetic_high_bits_32_through_63_work_without_narrowing_or_truncation() {
     let missing = (bit32 | bit48).difference(combined);
     assert_eq!(missing, bit48);
     assert!(!missing.is_empty());
+
+    // Roundtrip conversions preserve full 64-bit precision without u32 narrowing.
+    let raw: u64 = combined.into();
+    assert_eq!(CapabilityBits::from(raw), combined);
+    assert_eq!(raw >> 32, (1u64 << 0) | (1u64 << 31));
 
     // Formatting preserves all 64 bits without u32 truncation.
     assert_eq!(format!("{bit32:08x}"), "100000000");

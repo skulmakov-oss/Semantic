@@ -157,7 +157,7 @@ mod tests {
         magic.copy_from_slice(&bytes[0..8]);
         let spec = header_spec_from_magic(&magic).expect("known header");
         assert_eq!(spec.rev, 23); // SSF-09 D2-2: HEADER_V22 is the emitter floor
-        assert!(spec.capabilities.contains(CAP_OWNERSHIP_PATHS));
+        assert_ne!(spec.capabilities & CAP_OWNERSHIP_PATHS, 0);
 
         let code = function_code(&bytes, "main");
         let mut cursor = skip_string_table(code);
@@ -240,8 +240,8 @@ mod tests {
         magic.copy_from_slice(&bytes[0..8]);
         let spec = header_spec_from_magic(&magic).expect("known header");
         assert_eq!(spec.rev, 23); // SSF-09 D2-2: HEADER_V22 is the emitter floor
-        assert!(spec.capabilities.contains(CAP_OWNERSHIP_PATHS));
-        assert!(spec.capabilities.contains(CAP_OWNERSHIP_FIELD_PATHS));
+        assert_ne!(spec.capabilities & CAP_OWNERSHIP_PATHS, 0);
+        assert_ne!(spec.capabilities & CAP_OWNERSHIP_FIELD_PATHS, 0);
 
         let code = function_code(&bytes, "main");
         let (strings, mut cursor) = read_string_table(code);
@@ -304,8 +304,8 @@ mod tests {
         magic.copy_from_slice(&bytes[0..8]);
         let spec = header_spec_from_magic(&magic).expect("known header");
         assert_eq!(spec.rev, 23); // SSF-09 D2-2: HEADER_V22 is the emitter floor
-        assert!(spec.capabilities.contains(CAP_OWNERSHIP_PATHS));
-        assert!(spec.capabilities.contains(CAP_OWNERSHIP_FIELD_PATHS));
+        assert_ne!(spec.capabilities & CAP_OWNERSHIP_PATHS, 0);
+        assert_ne!(spec.capabilities & CAP_OWNERSHIP_FIELD_PATHS, 0);
 
         let code = function_code(&bytes, "main");
         let mut cursor = skip_string_table(code);
@@ -362,8 +362,8 @@ mod tests {
         magic.copy_from_slice(&bytes[0..8]);
         let spec = header_spec_from_magic(&magic).expect("known header");
         assert_eq!(spec.rev, 23); // SSF-09 D2-2: HEADER_V22 is the emitter floor
-        assert!(spec.capabilities.contains(CAP_SEQUENCE_VALUES));
-        assert!(spec.capabilities.contains(CAP_SEQUENCE_ITERATION));
+        assert_ne!(spec.capabilities & CAP_SEQUENCE_VALUES, 0);
+        assert_ne!(spec.capabilities & CAP_SEQUENCE_ITERATION, 0);
 
         let code = function_code(&bytes, "main");
         let cursor = skip_optional_ownership_section(code, skip_string_table(code), spec.rev);

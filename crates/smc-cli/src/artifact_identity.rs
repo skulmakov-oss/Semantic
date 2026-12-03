@@ -311,19 +311,21 @@ impl ArtifactIdentity {
                     evr0: _, // structural-only evidence; never an admitted token
                     functions,
                 }) => {
+                    let header_caps = header.capability_bits();
                     let mut cap_flags = Vec::new();
-                    if header.capabilities.intersects(CAP_DEBUG_SYMBOLS) {
+                    if header_caps.intersects(CapabilityBits::from_bits(CAP_DEBUG_SYMBOLS)) {
                         cap_flags.push("DEBUG_SYMBOLS".to_string());
                     }
-                    if header.capabilities.intersects(CAP_OWNERSHIP_PATHS) {
+                    if header_caps.intersects(CapabilityBits::from_bits(CAP_OWNERSHIP_PATHS)) {
                         cap_flags.push("OWNERSHIP_PATHS".to_string());
                     }
-                    if header.capabilities.intersects(CAP_OWNERSHIP_SEQUENCE_PATHS) {
+                    if header_caps
+                        .intersects(CapabilityBits::from_bits(CAP_OWNERSHIP_SEQUENCE_PATHS))
+                    {
                         cap_flags.push("OWNERSHIP_SEQUENCE_PATHS".to_string());
                     }
-                    if header
-                        .capabilities
-                        .intersects(CAP_OWNERSHIP_ADT_BORROW_PATHS)
+                    if header_caps
+                        .intersects(CapabilityBits::from_bits(CAP_OWNERSHIP_ADT_BORROW_PATHS))
                     {
                         cap_flags.push("OWNERSHIP_ADT_BORROW_PATHS".to_string());
                     }
@@ -375,7 +377,7 @@ impl ArtifactIdentity {
                             magic: String::from_utf8_lossy(&header.magic).to_string(),
                             epoch: header.epoch,
                             revision: header.rev,
-                            capabilities: header.capabilities.bits(),
+                            capabilities: header_caps.bits(),
                             capability_flags: cap_flags,
                         },
                         fn_summaries,

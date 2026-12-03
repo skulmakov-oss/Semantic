@@ -199,7 +199,7 @@ fn raw_call(name: &str, args: Vec<u16>, params: Vec<CallableValueFamily>) -> Vec
 fn header_and_verifier_bind_capability_and_arity() {
     let bytes = raw_call("map_len", vec![0], vec![CallableValueFamily::Map]);
     assert_eq!(&bytes[..8], &MAGIC27);
-    assert_eq!(CAP_MAP_OBSERVATION.bits(), 1u64 << 30);
+    assert_eq!(CAP_MAP_OBSERVATION, 1 << 30);
     for old in [MAGIC22, MAGIC25] {
         let mut downgraded = bytes.clone();
         downgraded[..8].copy_from_slice(&old);

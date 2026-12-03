@@ -1640,7 +1640,7 @@ mod tests {
                 magic: *b"SEMC0000",
                 epoch: 0,
                 rev: 0,
-                capabilities: sm_emit::CapabilityBits::EMPTY,
+                capabilities: 0,
             },
             functions: vec![sm_verify::VerifiedFunction {
                 name: "main".to_string(),

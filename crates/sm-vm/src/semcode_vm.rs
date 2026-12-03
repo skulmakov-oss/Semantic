@@ -1903,7 +1903,7 @@ fn build_vm_program_view_from_decoded(
             code: env.code_slice.to_vec(),
             instr_start: env.instr_start_offset,
             signature: env.signature.clone(),
-            capabilities: header.capabilities,
+            capabilities: header.capability_bits(),
         };
         validate_function_bytecode(&f)?;
         if out.insert(name.clone(), f).is_some() {
@@ -5721,13 +5721,14 @@ const MAX_RECORD_MAP_KEY_FIELDS: usize = 8;
 const MAX_RECORD_MAP_KEY_BYTES: usize = 16_384;
 
 fn map_builtin_arity(capabilities: CapabilityBits, name: &str) -> Option<usize> {
-    if capabilities.contains(CAP_STRUCTURAL_MAP_KEYS) {
+    if capabilities.contains(CapabilityBits::from_bits(CAP_STRUCTURAL_MAP_KEYS)) {
         if let Some(arity) = structural_map_builtin_arity(name) {
             return Some(arity);
         }
     }
-    (capabilities.contains(CAP_MAP_OBSERVATION) && matches!(name, "map_len" | "map_keys"))
-        .then_some(1)
+    (capabilities.contains(CapabilityBits::from_bits(CAP_MAP_OBSERVATION))
+        && matches!(name, "map_len" | "map_keys"))
+    .then_some(1)
 }
 
 fn eval_map_builtin(
