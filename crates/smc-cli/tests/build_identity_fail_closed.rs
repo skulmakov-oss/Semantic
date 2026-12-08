@@ -308,3 +308,235 @@ fn discover_local_dependency_closure_fails_closed_when_entry_crate_is_missing() 
     let result = build_script::discover_local_dependency_closure(&graph, "smc-cli");
     assert!(result.is_err());
 }
+
+// --- PE-01: the workspace-root package (the shipped `smc` binary) is part of
+// the source identity; scopes stay separate (C14 provenance checkpoint) ---
+
+/// A miniature workspace: root package `semantic_language` (owning
+/// `src/bin/smc.rs`) depending on local `smc-cli`, plus an external crate.
+fn fixture_workspace(prefix: &str) -> PathBuf {
+    let ws = mk_temp_dir(prefix);
+    fs::create_dir_all(ws.join("src/bin")).expect("mkdir");
+    fs::create_dir_all(ws.join("crates/smc-cli/src")).expect("mkdir");
+    fs::create_dir_all(ws.join("tests")).expect("mkdir");
+    fs::write(
+        ws.join("Cargo.toml"),
+        b"[package]\nname = \"semantic_language\"\n",
+    )
+    .expect("w");
+    fs::write(ws.join("src/lib.rs"), b"pub fn lib() {}").expect("w");
+    fs::write(ws.join("src/bin/smc.rs"), b"fn main() { /* 7hell */ }").expect("w");
+    fs::write(ws.join("tests/it.rs"), b"#[test] fn t() {}").expect("w");
+    fs::write(
+        ws.join("crates/smc-cli/Cargo.toml"),
+        b"[package]\nname = \"smc-cli\"\n",
+    )
+    .expect("w");
+    fs::write(ws.join("crates/smc-cli/src/lib.rs"), b"pub fn cli() {}").expect("w");
+    fs::write(
+        ws.join("Cargo.lock"),
+        b"version = 4\n\n[[package]]\nname = \"semantic_language\"\nversion = \"0.1.0\"\ndependencies = [\n \"serde\",\n \"smc-cli\",\n]\n\n[[package]]\nname = \"smc-cli\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .expect("w");
+    ws
+}
+
+fn fixture_identity(ws: &std::path::Path) -> u64 {
+    build_script::source_identity(
+        ws,
+        &ws.join("crates"),
+        build_script::IDENTITY_ENTRY_PACKAGES,
+    )
+    .expect("source identity")
+}
+
+#[test]
+fn pe01_root_package_binary_source_changes_the_identity() {
+    let ws = fixture_workspace("pe01_root_bin");
+    let before = fixture_identity(&ws);
+    assert_eq!(before, fixture_identity(&ws), "same inputs, same identity");
+    fs::write(
+        ws.join("src/bin/smc.rs"),
+        b"fn main() { /* 7hell changed */ }",
+    )
+    .expect("w");
+    assert_ne!(
+        before,
+        fixture_identity(&ws),
+        "src/bin/smc.rs is identity input"
+    );
+}
+
+#[test]
+fn pe01_root_manifest_and_new_root_source_change_the_identity() {
+    let ws = fixture_workspace("pe01_root_manifest");
+    let before = fixture_identity(&ws);
+    fs::write(
+        ws.join("Cargo.toml"),
+        b"[package]\nname = \"semantic_language\"\n[features]\nx = []\n",
+    )
+    .expect("w");
+    let after_manifest = fixture_identity(&ws);
+    assert_ne!(before, after_manifest, "root Cargo.toml is identity input");
+    fs::write(ws.join("src/bin/extra.rs"), b"fn main() {}").expect("w");
+    assert_ne!(
+        after_manifest,
+        fixture_identity(&ws),
+        "an added root bin is identity input"
+    );
+}
+
+#[test]
+fn pe01_out_of_scope_inputs_do_not_change_source_identity() {
+    let ws = fixture_workspace("pe01_scope");
+    let before = fixture_identity(&ws);
+    // Integration tests, non-.rs files and external-dependency resolution
+    // (Cargo.lock versions) are not source identity.
+    fs::write(ws.join("tests/it.rs"), b"#[test] fn t2() {}").expect("w");
+    fs::write(ws.join("src/notes.md"), b"doc").expect("w");
+    let lock = fs::read_to_string(ws.join("Cargo.lock")).expect("lock");
+    fs::write(ws.join("Cargo.lock"), lock.replace("1.0.0", "1.0.1")).expect("w");
+    assert_eq!(before, fixture_identity(&ws));
+}
+
+#[test]
+fn pe01_identity_is_checkout_path_independent_and_label_domain_separated() {
+    let a = fixture_workspace("pe01_path_a");
+    let b = fixture_workspace("pe01_path_b");
+    assert_eq!(fixture_identity(&a), fixture_identity(&b));
+    // Root-package labels cannot alias crates/ labels.
+    let mut root_label = 0u64;
+    build_script::hash_file_labeled(
+        (&a, build_script::ROOT_PACKAGE_LABEL),
+        &a.join("src/lib.rs"),
+        &mut root_label,
+    )
+    .expect("root label");
+    let mut crate_label = 0u64;
+    build_script::hash_file(&a, &a.join("src/lib.rs"), &mut crate_label).expect("crate label");
+    assert_ne!(root_label, crate_label);
+}
+
+#[test]
+fn pe01_missing_root_package_source_fails_closed() {
+    let ws = fixture_workspace("pe01_missing");
+    fs::remove_dir_all(ws.join("src")).expect("rm");
+    assert!(build_script::source_identity(
+        &ws,
+        &ws.join("crates"),
+        build_script::IDENTITY_ENTRY_PACKAGES
+    )
+    .is_err());
+}
+
+// --- PE-03: one git tree, one source identity, whatever the checkout EOL ---
+
+fn crlf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &b in bytes {
+        if b == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// Rewrites every .rs file and every Cargo.toml in the fixture with CRLF line
+/// endings, as a native Windows \`* text=auto\` checkout does.
+fn convert_checkout_to_crlf(dir: &std::path::Path) {
+    for entry in fs::read_dir(dir).expect("read_dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            convert_checkout_to_crlf(&path);
+        } else if path.extension().is_some_and(|e| e == "rs" || e == "toml") {
+            let bytes = fs::read(&path).expect("read");
+            fs::write(&path, crlf(&bytes)).expect("write");
+        }
+    }
+}
+
+#[test]
+fn pe03_lf_and_crlf_checkouts_of_one_tree_share_the_source_identity() {
+    let lf = fixture_workspace("pe03_lf");
+    let crlf_ws = fixture_workspace("pe03_crlf");
+    fs::write(
+        lf.join("crates/smc-cli/src/lib.rs"),
+        b"pub fn cli() {\n    let s = r\"a\nb\";\n}\n",
+    )
+    .expect("w");
+    fs::write(
+        crlf_ws.join("crates/smc-cli/src/lib.rs"),
+        b"pub fn cli() {\n    let s = r\"a\nb\";\n}\n",
+    )
+    .expect("w");
+    convert_checkout_to_crlf(&crlf_ws);
+    assert_ne!(
+        fs::read(lf.join("crates/smc-cli/src/lib.rs")).expect("r"),
+        fs::read(crlf_ws.join("crates/smc-cli/src/lib.rs")).expect("r"),
+        "fixture must really differ in raw bytes"
+    );
+    assert_eq!(fixture_identity(&lf), fixture_identity(&crlf_ws));
+}
+
+#[test]
+fn pe03_meaningful_byte_changes_still_change_the_identity() {
+    let path = std::path::Path::new("x.rs");
+    let id = |b: &[u8]| build_script::identity_content(path, b.to_vec());
+    // CR LF folds to LF exactly as rustc does; nothing else is folded.
+    assert_eq!(id(b"a\r\nb"), id(b"a\nb"));
+    assert_ne!(id(b"a\rb"), id(b"a\nb"), "a lone CR is a real byte");
+    assert_ne!(id(b"a\r\r\nb"), id(b"a\nb"));
+    assert_ne!(id(b"a\nb"), id(b"a\n\nb"));
+    assert_ne!(id(b"a \nb"), id(b"a\nb"));
+    // Non-Rust, non-manifest inputs are never normalized.
+    let other = std::path::Path::new("x.md");
+    assert_eq!(
+        build_script::identity_content(other, b"a\r\nb".to_vec()),
+        b"a\r\nb".to_vec()
+    );
+    // End to end: a content change in a CRLF checkout changes the identity.
+    let ws = fixture_workspace("pe03_change");
+    convert_checkout_to_crlf(&ws);
+    let before = fixture_identity(&ws);
+    fs::write(
+        ws.join("src/bin/smc.rs"),
+        b"fn main() { /* changed */ }\r\n",
+    )
+    .expect("w");
+    assert_ne!(before, fixture_identity(&ws));
+}
+
+#[test]
+fn pe03_manifest_with_multiline_strings_is_hashed_raw() {
+    let manifest = std::path::Path::new("Cargo.toml");
+    let text = b"[package]\nname = \"x\"\ndescription = \"\"\"\nline\n\"\"\"\n";
+    assert_ne!(
+        build_script::identity_content(manifest, text.to_vec()),
+        build_script::identity_content(manifest, crlf(text)),
+        "CRLF inside a TOML multi-line string may be content: never folded"
+    );
+    let plain = b"[package]\nname = \"x\"\n";
+    assert_eq!(
+        build_script::identity_content(manifest, plain.to_vec()),
+        build_script::identity_content(manifest, crlf(plain))
+    );
+}
+
+#[test]
+fn pe03_lf_checkout_identity_is_unchanged_by_the_normalization() {
+    // For LF input the folded content is the raw content, so the hashes of
+    // existing LF (git-blob) checkouts do not move.
+    let ws = fixture_workspace("pe03_unchanged");
+    let mut raw = 0xcbf2_9ce4_8422_2325u64;
+    for (label, rel) in [
+        ("<workspace-root>/Cargo.toml", "Cargo.toml"),
+        ("<workspace-root>/src/bin/smc.rs", "src/bin/smc.rs"),
+        ("<workspace-root>/src/lib.rs", "src/lib.rs"),
+        ("smc-cli/Cargo.toml", "crates/smc-cli/Cargo.toml"),
+        ("smc-cli/src/lib.rs", "crates/smc-cli/src/lib.rs"),
+    ] {
+        build_script::mix_labeled(&mut raw, label, &fs::read(ws.join(rel)).expect("r"));
+    }
+    assert_eq!(fixture_identity(&ws), raw);
+}

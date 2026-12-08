@@ -4,17 +4,17 @@
 
 use sm_emit::{compile_program_to_semcode_with_options, CompileProfile, OptLevel};
 use sm_runtime_core::{ExecutionConfig, ExecutionContext, RuntimeQuotas};
-use sm_verify::verify_semcode_token;
+use sm_verify::verify_semcode_token_with_quotas;
 use sm_vm::run_verified_entry_semcode_with_config;
 
 fn compile_and_run_both(src: &str, max_steps: usize) {
     for opt in [OptLevel::O0, OptLevel::O1] {
         let bytes = compile_program_to_semcode_with_options(src, CompileProfile::Auto, opt)
             .unwrap_or_else(|e| panic!("compile {opt:?} failed: {e:?}"));
-        let token = verify_semcode_token(&bytes).expect("verify");
-        let entry = token.require_entry("main").expect("entry");
         let mut quotas = RuntimeQuotas::verified_local();
         quotas.max_steps = max_steps;
+        let token = verify_semcode_token_with_quotas(&bytes, quotas).expect("verify");
+        let entry = token.require_entry("main").expect("entry");
         let config = ExecutionConfig::new(ExecutionContext::VerifiedLocal, quotas);
         run_verified_entry_semcode_with_config(&entry, config)
             .unwrap_or_else(|e| panic!("run {opt:?} failed: {e:?}"));

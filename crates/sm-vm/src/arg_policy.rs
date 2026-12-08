@@ -224,6 +224,19 @@ impl ArgPolicy {
         out
     }
 
+    /// The maximum execution authority an adaptive or fixed policy can reach.
+    /// Verify against this ceiling before constructing an entry token.
+    pub(crate) fn hard_max_quotas(&self) -> Result<RuntimeQuotas, ArgPolicyError> {
+        self.validate()?;
+        Ok(RuntimeQuotas {
+            max_steps: to_usize(self.hard_max.steps)?,
+            max_calls: to_usize(self.hard_max.calls)?,
+            max_frames: to_usize(self.hard_max.frames)?,
+            max_stack_depth: to_usize(self.hard_max.stack_depth)?,
+            ..RuntimeQuotas::verified_local()
+        })
+    }
+
     pub fn execution_config(&self) -> Result<ExecutionConfig, ArgPolicyError> {
         self.validate()?;
         let base = RuntimeQuotas::verified_local();
@@ -551,9 +564,6 @@ mod tests {
     fn fixed_profiles_are_consumed_by_real_vm_execution() {
         let source = "fn value() -> i32 { return 7; } fn main() { return; }";
         let bytes = sm_emit::compile_program_to_semcode(source).expect("compile");
-        let verified = sm_verify::verify_semcode_token(&bytes).expect("verify");
-        let token = verified.require_entry("value").expect("entry");
-
         for policy in [
             ArgPolicy::god(),
             ArgPolicy::custom(
@@ -574,6 +584,12 @@ mod tests {
             )
             .expect("fixed custom policy"),
         ] {
+            let verified = sm_verify::verify_semcode_token_with_quotas(
+                &bytes,
+                policy.hard_max_quotas().expect("policy ceiling"),
+            )
+            .expect("explicit policy admission");
+            let token = verified.require_entry("value").expect("entry");
             let result = crate::run_verified_function_semcode_with_args_and_policy(
                 &token,
                 Vec::new(),

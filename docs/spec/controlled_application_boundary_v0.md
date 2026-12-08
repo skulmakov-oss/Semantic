@@ -51,6 +51,83 @@ SemCode capability bit, package declaration, or UI intent is never a grant.
   reparse points, and resolved root escape are denied.
 - Read targets must already exist. Write parents must already exist and resolve
   inside the root.
+- File reads and writes require a regular non-reparse file with exactly one
+  hard link, verified on the same opened handle used for data access. Even
+  multiple names wholly inside the root are rejected; the adapter cannot prove
+  that every name of a multiply linked object is inside the authorized root.
+  Existing files are not truncated until handle admission succeeds; absent
+  files are created exclusively. Windows alternate data streams are denied.
+  A file write is not atomic (B3-03, existing behaviour stated, not
+  changed): if writing fails after handle admission (for example a full
+  disk, a quota or a file-size limit), an exclusively created file may remain
+  empty or partially written, and an existing file may remain truncated or
+  partially written. The adapter does not remove or restore the entry by
+  name afterwards, because a name-based cleanup could remove or replace an
+  unrelated entry that was raced in. Publish-on-success creation and atomic
+  replacement change crash, inode and metadata semantics and are a separate
+  proposal (ADR-GM15-01), not part of this policy.
+- `path.inspect` observes name existence, not file-content admission. A true
+  result does not authorize a subsequent read or write.
+- Linux x86-64 and AArch64 candidate policy: the caller authorizes a directory
+  object at host construction. The adapter captures that object using a
+  non-following directory descriptor; later pathname replacement does not
+  transfer authority to another directory. Every application path lookup uses
+  kernel `openat2` relative to the captured descriptor, with beneath-root,
+  no-symlink, no-magic-link and no-mount-crossing resolution. Existing files
+  are inspected without data access and the identity (device, inode) of the
+  actual data handle must match the inspected object. Exclusive creation is
+  also root-relative. Kernel rejection or unavailable `openat2` (requires
+  Linux 5.6 or later and permitting syscall policy) fails closed; there is no
+  weaker path-based fallback. Root admission also rejects symlink ancestors.
+  These stricter restrictions are proposed for independent review and OWNER
+  acceptance; they can reject previously admitted symlink-containing root
+  paths or subordinate mounts.
+  Linux filesystem-semantics admission (GM-13/C13R candidate): descriptor
+  authority is claimed only when the admitted root descriptor's `fstatfs` type
+  is the EXT family magic (shared by ext2, ext3 and ext4; only ext4 has
+  execution evidence, and ext2/ext3 are not claimed as qualified) or tmpfs.
+  xfs, btrfs, f2fs and every other type are denied pending evidence. The
+  magic number selects a supported kernel filesystem driver; it does not by
+  itself prove object stability, and the guarantee holds only under trusted
+  native kernel syscall semantics. Translated syscall layers (for example
+  PRoot or user-mode emulation) are not qualified and are not detected; a
+  hostile host is outside the threat model. Network, translated and stacked
+  filesystems (9p/WSL drvfs, NFS, SMB/CIFS, FUSE, overlayfs) and any unknown
+  type can bind descriptors to pathnames, so for such a root every path
+  inspection, read, write and create fails closed as a host fault with an
+  explicit diagnostic; programs that use no file capability still run. An
+  error reading the filesystem type fails admission and is reported as itself
+  rather than as a link denial. The allowlist and this scoping require OWNER
+  acceptance (ADR-GM13-01/02).
+- Windows x86-64 candidate policy: admit a local fixed or removable drive
+  directory object by opening each root component without following reparse
+  points. For every application lookup, open literal single components via
+  `NtCreateFile` relative to the preceding directory handle, with
+  `OBJ_DONT_REPARSE` and `FILE_OPEN_REPARSE_POINT`; reject reparse metadata on
+  the returned handle. Root and intermediate directory handles exclude
+  `FILE_SHARE_DELETE`; an open data file retains the root and intermediate
+  handles until the operation is complete. Data handles also exclude shared
+  writes and deletes. File admission and link-count checks use the very handle
+  used for data access, before truncation. An absent leaf is created with
+  `FILE_CREATE` only after a not-found result; collisions and all other errors
+  fail closed. No absolute-path retry is used. UNC, network and drive-relative
+  roots, alternate streams, and trailing dot/space components are denied.
+  These stricter compatibility and concurrency restrictions require independent
+  review and OWNER acceptance. macOS retains the existing final-component
+  protection and needs equivalent descriptor-relative work.
+- Implementation limitation (open security work): this does not freeze the
+  namespace or establish an OS sandbox against a hostile host process.
+  Moving an already admitted root object preserves its authority; moving an
+  admitted descendant or creating another hard link after handle admission,
+  concurrent changes to file contents, and raced-in device objects are not
+  fully contained on all supported filesystems. On Windows, handle-relative
+  resolution and sharing restrictions block the tested root and intermediate
+  rename scenarios, but do not establish containment against arbitrary host
+  processes, drivers, mutable reparse metadata or concurrent hard-link
+  creation. On macOS ancestor-directory and root pathname replacement remain
+  uncontained. This is not an exemption
+  from the root-escape prohibition. Do not represent the adapter as a
+  hostile-host sandbox. Native qualification is required for each platform.
 - Text observations and writes are limited to 16 MiB per call. Path inputs are
   limited to 4096 UTF-8 bytes.
 - At least one host-bound observation must be captured before any stdout,
