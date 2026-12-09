@@ -581,6 +581,7 @@ fn b2_substituted_members_of_every_variant_are_revalidated() {
     );
     let deep = |n: usize| format!("{}i32{}", "Option(".repeat(n), ")".repeat(n));
     // The argument itself is within depth 8, the substituted Box argument is not.
+    // (Depth 6 now overflows the complete substituted member, see round 3.)
     reject(
         &format!(
             "{BOX}enum E<T> {{ Deep(Box(Option(T))), Empty, }}\nfn main() {{ let e: E({}) = E::Empty; return; }}\n",
@@ -590,7 +591,7 @@ fn b2_substituted_members_of_every_variant_are_revalidated() {
     );
     run_program(&format!(
         "{BOX}enum E<T> {{ Deep(Box(Option(T))), Empty, }}\nfn main() {{ let e: E({}) = E::Empty; let _ = e; return; }}\n",
-        deep(6)
+        deep(5)
     ));
     // The same checks apply to a generic function's specialization.
     reject(
@@ -886,5 +887,227 @@ fn generic_enum_scrutinee_use_after_payload_move_rejects() {
 "
         ),
         "use of partially moved value",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// NRF-6B review round 3 (Codex R2 findings B1-B3, M1, N-a, N-b, N-c).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r3_b1_cycles_found_after_an_ordinary_path_completes_reject() {
+    // A.first completes B before A.second reaches B again through Box(B).
+    for fields in [
+        "first: Option(B), second: Option(Box(B)),",
+        "second: Option(Box(B)), first: Option(B),",
+    ] {
+        reject(
+            &decl_only(&format!(
+                "record A {{ {fields} }}\nrecord B {{ back: Option(A), }}\n"
+            )),
+            "recursive generic type 'Box' is not supported",
+        );
+    }
+    // Ordinary-only cycles through an indirection keep their admission.
+    semcode(
+        &decl_only("record A { first: Option(B), }\nrecord B { back: Option(A), }\n"),
+        sm_ir::OptLevel::O0,
+    );
+}
+
+fn deep_option(n: usize) -> String {
+    format!("{}i32{}", "Option(".repeat(n), ")".repeat(n))
+}
+
+/// A full binary Result tree of `depth` levels: 2^depth - 1 nodes.
+fn result_tree(depth: usize) -> String {
+    if depth == 1 {
+        "i32".to_string()
+    } else {
+        let child = result_tree(depth - 1);
+        format!("Result({child}, {child})")
+    }
+}
+
+#[test]
+fn r3_b2_complete_substituted_members_are_measured() {
+    const DEEP: &str = "enum E<T> { Deep(Option(T)), Empty, }\n";
+    const WIDE: &str = "enum W<T> { Wide((T, T)), Empty, }\n";
+    const DEPTH: &str = "invalid substituted member type for generic type 'E': type depth exceeds 8";
+    const SIZE: &str = "invalid substituted member type for generic type 'W': type size exceeds 64 nodes";
+    // The argument has depth 8; the unused Deep payload has depth 9.
+    reject(
+        &format!(
+            "{DEEP}fn main() {{ let e: E({}) = E::Empty; let _ = e; return; }}\n",
+            deep_option(7)
+        ),
+        DEPTH,
+    );
+    run_program(&format!(
+        "{DEEP}fn main() {{ let e: E({}) = E::Empty; let _ = e; return; }}\n",
+        deep_option(6)
+    ));
+    // The argument has 63 nodes; the unused Wide payload has 127.
+    reject(
+        &format!(
+            "{WIDE}fn take(w: W({})) -> i32 {{ return 0; }}\nfn main() {{ return; }}\n",
+            result_tree(6)
+        ),
+        SIZE,
+    );
+    semcode(
+        &format!(
+            "{WIDE}fn take(w: W({})) -> i32 {{ return 0; }}\nfn main() {{ return; }}\n",
+            result_tree(5)
+        ),
+        sm_ir::OptLevel::O0,
+    );
+    // The same measurement applies through function specialization.
+    reject(
+        &format!(
+            "{DEEP}fn g<T>(x: T) -> E(T) {{ return E::Empty; }}\nfn k(v: {}) -> i32 {{ let e = g(v); let _ = e; return 0; }}\nfn main() {{ return; }}\n",
+            deep_option(7)
+        ),
+        DEPTH,
+    );
+    reject(
+        &format!(
+            "{WIDE}fn h<T>(x: T) -> W(T) {{ return W::Empty; }}\nfn k(v: {}) -> i32 {{ let w = h(v); let _ = w; return 0; }}\nfn main() {{ return; }}\n",
+            result_tree(6)
+        ),
+        SIZE,
+    );
+}
+
+/// `schema` schema fields, `traits` trait method signatures and `fns`
+/// function signatures, each naming a distinct Box(Ri) instance.
+fn mixed_roots(schema: usize, traits: usize, fns: usize) -> String {
+    use std::fmt::Write;
+    let total = schema + traits + fns;
+    let mut source = BOX.to_string();
+    for i in 0..total {
+        writeln!(source, "record R{i} {{ value: i32, }}").unwrap();
+    }
+    if schema > 0 {
+        source.push_str("schema Doc {\n");
+        for i in 0..schema {
+            writeln!(source, "    x{i}: Box(R{i}),").unwrap();
+        }
+        source.push_str("}\n");
+    }
+    if traits > 0 {
+        source.push_str("trait Tr {\n");
+        for i in schema..schema + traits {
+            writeln!(source, "    fn m{i}(self: Self, b: Box(R{i})) -> i32;").unwrap();
+        }
+        source.push_str("}\n");
+    }
+    for i in schema + traits..total {
+        writeln!(source, "fn take{i}(b: Box(R{i})) -> i32 {{ return 0; }}").unwrap();
+    }
+    source.push_str("fn main() {\n    return;\n}\n");
+    source
+}
+
+#[test]
+fn r3_b3_schema_fields_and_trait_signatures_count_toward_the_limit() {
+    semcode(&mixed_roots(64, 0, 0), sm_ir::OptLevel::O0);
+    reject(&mixed_roots(65, 0, 0), LIMIT);
+    semcode(&mixed_roots(0, 64, 0), sm_ir::OptLevel::O0);
+    reject(&mixed_roots(0, 65, 0), LIMIT);
+    semcode(&mixed_roots(30, 20, 14), sm_ir::OptLevel::O0);
+    reject(&mixed_roots(30, 20, 15), LIMIT);
+    reject(&mixed_roots(1, 1, 63), LIMIT);
+}
+
+#[test]
+fn r3_m1_tuple_and_closure_literals_defer_their_contextual_children() {
+    run_program(&format!(
+        "{MAYBE}
+record R<T> {{ pair: (Maybe(T), T), sample: T, }}
+fn first<T>(p: (Maybe(T), T)) -> T {{
+    let (m, x) = p;
+    return match m {{
+        Maybe::Some(y) => {{ y }}
+        Maybe::None => {{ x }}
+    }};
+}}
+fn apply<T>(x: T, f: Closure(i32 -> i32)) -> T {{
+    assert(f(1) == 2);
+    return x;
+}}
+fn main() {{
+    let r = R {{ pair: (Maybe::None, 1), sample: 1 }};
+    assert(r.sample == 1);
+    let q = R {{ sample: 2, pair: (Maybe::Some(3), 4) }};
+    assert(q.sample == 2);
+    assert(first((Maybe::None, 3)) == 3);
+    assert(apply(true, (n => n + 1)));
+    return;
+}}
+"
+    ));
+}
+
+#[test]
+fn r3_na_schema_field_applications_are_canonicalized() {
+    for (decls, field, diagnostic) in [
+        ("", "Nope(i32)", "unknown generic type 'Nope'"),
+        (
+            "record P { n: i32, }\n",
+            "P(i32)",
+            "type 'P' is not a generic record or enum and takes no type argument",
+        ),
+        (
+            BOX,
+            "Map(Box(i32), i32)",
+            "generic nominal types are not admitted as Map keys",
+        ),
+    ] {
+        reject(
+            &format!("{decls}schema Doc {{ x: {field}, }}\nfn main() {{ return; }}\n"),
+            diagnostic,
+        );
+        reject(
+            &format!("{decls}schema Doc {{ V {{ x: {field}, }}, }}\nfn main() {{ return; }}\n"),
+            diagnostic,
+        );
+    }
+}
+
+#[test]
+fn r3_nb_signature_only_enum_instance_matches_a_hand_monomorphised_twin() {
+    let generic = format!("{MAYBE}fn take(x: Maybe(i32)) -> i32 {{ return 0; }}\nfn main() {{ return; }}\n");
+    let instance = "__generic::Maybe::i32";
+    let twin_name = format!("Z{}", "z".repeat(instance.len() - 1));
+    let twin = format!(
+        "enum {twin_name} {{ Some(i32), None, }}\nfn take(x: {twin_name}) -> i32 {{ return 0; }}\nfn main() {{ return; }}\n"
+    );
+    for opt in [sm_ir::OptLevel::O0, sm_ir::OptLevel::O1] {
+        let mut generic_bytes = semcode(&generic, opt);
+        let twin_bytes = semcode(&twin, opt);
+        let mut replaced = 0;
+        while let Some(at) = generic_bytes
+            .windows(instance.len())
+            .position(|window| window == instance.as_bytes())
+        {
+            generic_bytes[at..at + instance.len()].copy_from_slice(twin_name.as_bytes());
+            replaced += 1;
+        }
+        assert!(replaced > 0, "the signature-only instance is described");
+        assert_eq!(generic_bytes, twin_bytes, "SemCode differs only in nominal names");
+    }
+}
+
+#[test]
+fn r3_nc_plain_template_parameter_local_annotations_stay_rejected() {
+    const P6: &str = "type variable 'T' is not admitted in the executable type-check path yet";
+    reject(
+        "fn f<T>(x: T) -> T { let y: T = x; return y; }\nfn main() { assert(f(1) == 1); return; }\n",
+        P6,
+    );
+    reject(
+        "fn f<T>(x: T) -> i32 { let s: Sequence(T) = [x]; return 0; }\nfn main() { assert(f(1) == 0); return; }\n",
+        P6,
     );
 }
