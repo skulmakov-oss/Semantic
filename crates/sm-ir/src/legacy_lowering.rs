@@ -1498,7 +1498,7 @@ fn lower_rustlike_program(
     let fn_table = build_fn_table(program)?;
     let record_table = build_record_table(program)?;
     let adt_table = build_adt_table(program)?;
-    let calls = type_check_program_with_generic_calls(program)?;
+    let (calls, admitted) = type_check_program_with_generic_calls(program)?;
     let record_table = canonicalize_record_field_types(&record_table, &adt_table, &program.arena)?;
     // The impl dispatch route has no executable method specialization.
     for imp in &program.impls.clone() {
@@ -1518,6 +1518,14 @@ fn lower_rustlike_program(
         substitution: None,
         nominals: Some(&nominals),
     };
+    // NRF-6B (Codex R2 N-b): every admitted enum instance is described, also
+    // one only a signature names, like its hand-monomorphised declaration.
+    for instance in admitted
+        .iter()
+        .filter(|ty| matches!(ty, Type::Applied(base, _) if adt_table.contains_key(base)))
+    {
+        generics.nominal_name(instance, &program.arena)?;
+    }
     let mut out = Vec::new();
     for f in program
         .functions

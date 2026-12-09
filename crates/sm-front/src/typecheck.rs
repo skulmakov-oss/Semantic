@@ -322,10 +322,12 @@ pub struct InferredGenericCall {
     pub type_argument: Type,
 }
 
+/// Also returns the admitted concrete generic record and enum instances
+/// (NRF-6B), so lowering describes every enum instance, used or not.
 #[doc(hidden)]
 pub fn type_check_program_with_generic_calls(
     p: &Program,
-) -> Result<BTreeMap<ExprId, InferredGenericCall>, FrontendError> {
+) -> Result<(BTreeMap<ExprId, InferredGenericCall>, Vec<Type>), FrontendError> {
     validate_executable_imports(p)?;
     let table = build_fn_table(p)?;
     let record_table = build_record_table(p)?;
@@ -389,8 +391,9 @@ pub fn type_check_program_with_generic_calls(
             )?;
         }
     }
-    admit_nominal_instances(p, &table, &record_table, &adt_table, &context)?;
-    Ok(context.generic_calls)
+    let instances =
+        admit_nominal_instances(p, &table, &record_table, &adt_table, &trait_table, &context)?;
+    Ok((context.generic_calls, instances))
 }
 
 pub fn derive_validation_plan_table(
@@ -16360,22 +16363,26 @@ fn mentions_applied(ty: &Type) -> bool {
     }
 }
 
-/// NRF-6B (Codex R1 B1-B3): admits the program's concrete generic nominal
-/// instance graph. It is collected from the checked signatures, annotations
-/// and expression types of ordinary functions and of every concrete generic
-/// function instantiation, together with every non-generic record and enum
-/// declaration, and walked through the substituted members of every field
-/// and every variant. Each instance is admitted once: its argument and every
-/// substituted member stay within the depth and node bounds, no substituted
-/// Map key is a generic instance, no concrete cycle passes through a generic
-/// instance, and at most 64 distinct instances exist.
+/// NRF-6B (Codex R1 B1-B3, R2 B1-B3): admits the program's concrete generic
+/// nominal instance graph and returns its generic instances in discovery
+/// order. It is collected from the checked signatures, annotations and
+/// expression types of ordinary functions and of every concrete generic
+/// function instantiation, from every schema field and concrete trait method
+/// signature type, and from every non-generic record and enum declaration,
+/// and walked through the substituted members of every field and every
+/// variant. Each instance is admitted once: its argument stays within the
+/// type-argument bounds, every complete substituted member stays within depth
+/// 8 and 64 nodes, no substituted Map key is a generic instance, no cyclic
+/// strongly connected component contains a generic instance, and at most 64
+/// distinct instances exist.
 fn admit_nominal_instances(
     program: &Program,
     table: &FnTable,
     record_table: &RecordTable,
     adt_table: &AdtTable,
+    trait_table: &TraitTable,
     context: &TypeCheckContext,
-) -> Result<(), FrontendError> {
+) -> Result<Vec<Type>, FrontendError> {
     let arena = &program.arena;
     let is_template = |name: &SymbolId| {
         table
@@ -16446,26 +16453,110 @@ fn admit_nominal_instances(
             ),
         }
     }
+    // Schema fields and trait method signatures are admitted type positions
+    // too (Codex R2 B3); a trait signature naming `Self` is concrete only in
+    // its conforming impl methods, which are checked functions.
+    for schema in &program.schemas {
+        let fields: Vec<&SchemaField> = match &schema.shape {
+            SchemaShape::Record(fields) => fields.iter().collect(),
+            SchemaShape::TaggedUnion(variants) => variants
+                .iter()
+                .flat_map(|variant| &variant.fields)
+                .collect(),
+        };
+        for field in fields {
+            seeds.push(canonicalize_declared_type(
+                &field.ty,
+                record_table,
+                adt_table,
+                arena,
+            )?);
+        }
+    }
+    for declaration in trait_table.values() {
+        for method in &declaration.methods {
+            let types = method.params.iter().map(|(_, ty)| ty).chain([&method.ret]);
+            seeds.extend(types.filter(|ty| !mentions_type_var(ty, true)).cloned());
+        }
+    }
     let mut graph = InstanceGraph {
         record_table,
         adt_table,
         arena,
-        active: Vec::new(),
-        visited: Vec::new(),
+        nodes: Vec::new(),
+        edges: Vec::new(),
         instances: 0,
     };
     for seed in &seeds {
-        graph.walk(seed)?;
+        graph.walk(seed, &mut Vec::new())?;
     }
-    Ok(())
+    graph.reject_generic_cycles()?;
+    Ok(graph
+        .nodes
+        .into_iter()
+        .filter(|node| matches!(node, Type::Applied(..)) && !mentions_type_var(node, true))
+        .collect())
 }
 
+/// Whether a type variable occurs in `ty`; with `through_applied` false, an
+/// occurrence inside the argument of an applied generic nominal does not count
+/// (Codex R2 N-c: only there may a local annotation name the template
+/// parameter).
+fn mentions_type_var(ty: &Type, through_applied: bool) -> bool {
+    let visit = |item: &Type| mentions_type_var(item, through_applied);
+    match ty {
+        Type::TypeVar(_) => true,
+        Type::Applied(_, item) => through_applied && visit(item),
+        Type::Measured(item, _) | Type::Option(item) => visit(item),
+        Type::Tuple(items) => items.iter().any(visit),
+        Type::Sequence(sequence) => visit(&sequence.item),
+        Type::Map(map) => visit(&map.key) || visit(&map.val),
+        Type::Closure(closure) => visit(&closure.param) || visit(&closure.ret),
+        Type::Result(ok_ty, err_ty) => visit(ok_ty) || visit(err_ty),
+        _ => false,
+    }
+}
+
+/// NRF-6B (Codex R2 B2): bounds one complete substituted member type of a
+/// generic instance to depth 8 and 64 nodes, over every type family and
+/// independently of the type-argument family check.
+fn measure_substituted_member(ty: &Type) -> Result<(), &'static str> {
+    fn visit(ty: &Type, depth: usize, remaining: &mut usize) -> Result<(), &'static str> {
+        if depth > MAX_GENERIC_TYPE_DEPTH {
+            return Err("type depth exceeds 8");
+        }
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or("type size exceeds 64 nodes")?;
+        let children: Vec<&Type> = match ty {
+            Type::Tuple(items) => items.iter().collect(),
+            Type::Sequence(sequence) => vec![sequence.item.as_ref()],
+            Type::Map(map) => vec![map.key.as_ref(), map.val.as_ref()],
+            Type::Closure(closure) => vec![closure.param.as_ref(), closure.ret.as_ref()],
+            Type::Applied(_, item) | Type::Measured(item, _) | Type::Option(item) => {
+                vec![item.as_ref()]
+            }
+            Type::Result(ok_ty, err_ty) => vec![ok_ty.as_ref(), err_ty.as_ref()],
+            _ => Vec::new(),
+        };
+        children
+            .into_iter()
+            .try_for_each(|child| visit(child, depth + 1, remaining))
+    }
+    let mut remaining = MAX_GENERIC_TYPE_NODES;
+    visit(ty, 1, &mut remaining)
+}
+
+/// NRF-6B (Codex R2 B1): the bounded concrete nominal graph. Its nodes are
+/// the concrete nominal identities in discovery order; an edge leads from a
+/// node to every identity its argument or a substituted member mentions,
+/// through any type constructor.
 struct InstanceGraph<'a> {
     record_table: &'a RecordTable,
     adt_table: &'a AdtTable,
     arena: &'a AstArena,
-    active: Vec<Type>,
-    visited: Vec<Type>,
+    nodes: Vec<Type>,
+    edges: Vec<Vec<usize>>,
     instances: usize,
 }
 
@@ -16478,57 +16569,49 @@ impl InstanceGraph<'_> {
         }
     }
 
-    fn walk(&mut self, ty: &Type) -> Result<(), FrontendError> {
+    /// Visits every nominal identity `ty` mentions and records it in `out`.
+    fn walk(&mut self, ty: &Type, out: &mut Vec<usize>) -> Result<(), FrontendError> {
         match ty {
-            Type::Applied(..) | Type::Record(_) | Type::Adt(_) => self.visit(ty),
-            Type::Tuple(items) => items.iter().try_for_each(|item| self.walk(item)),
-            Type::Sequence(sequence) => self.walk(&sequence.item),
+            Type::Applied(..) | Type::Record(_) | Type::Adt(_) => {
+                out.push(self.visit(ty)?);
+                Ok(())
+            }
+            Type::Tuple(items) => items.iter().try_for_each(|item| self.walk(item, out)),
+            Type::Sequence(sequence) => self.walk(&sequence.item, out),
             Type::Map(map) => {
                 if matches!(map.key.as_ref(), Type::Applied(..)) {
                     return Err(Self::error(
                         "generic nominal types are not admitted as Map keys".to_string(),
                     ));
                 }
-                self.walk(&map.key)?;
-                self.walk(&map.val)
+                self.walk(&map.key, out)?;
+                self.walk(&map.val, out)
             }
             Type::Closure(closure) => {
-                self.walk(&closure.param)?;
-                self.walk(&closure.ret)
+                self.walk(&closure.param, out)?;
+                self.walk(&closure.ret, out)
             }
-            Type::Measured(item, _) | Type::Option(item) => self.walk(item),
+            Type::Measured(item, _) | Type::Option(item) => self.walk(item, out),
             Type::Result(ok_ty, err_ty) => {
-                self.walk(ok_ty)?;
-                self.walk(err_ty)
+                self.walk(ok_ty, out)?;
+                self.walk(err_ty, out)
             }
             _ => Ok(()),
         }
     }
 
-    /// One concrete nominal identity: a declared record or enum, or a
-    /// generic instance.
-    fn visit(&mut self, ty: &Type) -> Result<(), FrontendError> {
-        if self.visited.contains(ty) {
-            return Ok(());
+    /// Adds one concrete nominal identity -- a declared record or enum, or a
+    /// generic instance -- and its outgoing edges, once.
+    fn visit(&mut self, ty: &Type) -> Result<usize, FrontendError> {
+        if let Some(index) = self.nodes.iter().position(|node| node == ty) {
+            return Ok(index);
         }
-        if let Some(start) = self.active.iter().position(|active| active == ty) {
-            // A cycle through declared non-generic nominals only keeps its
-            // pre-NRF-6B admission; one through a generic instance cannot be
-            // monomorphised.
-            return match self.active[start..].iter().find_map(|active| match active {
-                Type::Applied(base, _) => Some(*base),
-                _ => None,
-            }) {
-                Some(base) => Err(Self::error(format!(
-                    "recursive generic type '{}' is not supported",
-                    resolve_symbol_name(self.arena, base)?
-                ))),
-                None => Ok(()),
-            };
-        }
+        let index = self.nodes.len();
+        self.nodes.push(ty.clone());
+        self.edges.push(Vec::new());
         let (name, argument) = ty.nominal_parts().expect("visit takes a nominal type");
+        let label = resolve_symbol_name(self.arena, name)?;
         if let Some(argument) = argument {
-            let label = resolve_symbol_name(self.arena, name)?;
             validate_generic_argument(argument).map_err(|reason| {
                 Self::error(format!(
                     "invalid type argument for generic type '{label}': {reason}"
@@ -16554,11 +16637,11 @@ impl InstanceGraph<'_> {
                         .flat_map(|variant| &variant.payload)
                         .collect(),
                 ),
-                (None, None) => return Ok(()),
+                (None, None) => return Ok(index),
             };
-        self.active.push(ty.clone());
+        let mut out = Vec::new();
         if let Some(argument) = argument {
-            self.walk(argument)?;
+            self.walk(argument, &mut out)?;
         }
         for member in members {
             let member = instantiate_member_type(
@@ -16569,11 +16652,94 @@ impl InstanceGraph<'_> {
                 self.adt_table,
                 self.arena,
             )?;
-            self.walk(&member)?;
+            self.walk(&member, &mut out)?;
+            if argument.is_some() {
+                measure_substituted_member(&member).map_err(|reason| {
+                    Self::error(format!(
+                        "invalid substituted member type for generic type '{label}': {reason}"
+                    ))
+                })?;
+            }
         }
-        self.active.pop();
-        self.visited.push(ty.clone());
-        Ok(())
+        self.edges[index] = out;
+        Ok(index)
+    }
+
+    /// Rejects every cyclic strongly connected component that contains a
+    /// generic instance (Tarjan); cycles through declared non-generic
+    /// nominals only keep their pre-NRF-6B admission. The reported instance
+    /// is the earliest discovered one, so the diagnostic is deterministic.
+    fn reject_generic_cycles(&self) -> Result<(), FrontendError> {
+        struct Tarjan<'g> {
+            edges: &'g [Vec<usize>],
+            index: Vec<Option<usize>>,
+            low: Vec<usize>,
+            stack: Vec<usize>,
+            on_stack: Vec<bool>,
+            next: usize,
+            cyclic: Vec<usize>,
+        }
+        fn connect(t: &mut Tarjan<'_>, v: usize) {
+            t.index[v] = Some(t.next);
+            t.low[v] = t.next;
+            t.next += 1;
+            t.stack.push(v);
+            t.on_stack[v] = true;
+            let edges = t.edges;
+            for &w in &edges[v] {
+                match t.index[w] {
+                    None => {
+                        connect(t, w);
+                        t.low[v] = t.low[v].min(t.low[w]);
+                    }
+                    Some(index) if t.on_stack[w] => t.low[v] = t.low[v].min(index),
+                    Some(_) => {}
+                }
+            }
+            if Some(t.low[v]) == t.index[v] {
+                let mut component = Vec::new();
+                while let Some(w) = t.stack.pop() {
+                    t.on_stack[w] = false;
+                    component.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                if component.len() > 1 || edges[v].contains(&v) {
+                    t.cyclic.extend(component);
+                }
+            }
+        }
+        let count = self.nodes.len();
+        let mut tarjan = Tarjan {
+            edges: &self.edges,
+            index: vec![None; count],
+            low: vec![0; count],
+            stack: Vec::new(),
+            on_stack: vec![false; count],
+            next: 0,
+            cyclic: Vec::new(),
+        };
+        for v in 0..count {
+            if tarjan.index[v].is_none() {
+                connect(&mut tarjan, v);
+            }
+        }
+        let first = tarjan
+            .cyclic
+            .iter()
+            .filter_map(|&v| match &self.nodes[v] {
+                Type::Applied(base, _) => Some((v, *base)),
+                _ => None,
+            })
+            .min_by_key(|(v, _)| *v);
+        match first {
+            Some((_, base)) => Err(Self::error(format!(
+                "recursive generic type '{}' is not supported",
+                resolve_symbol_name(self.arena, base)?
+            ))),
+            None => Ok(()),
+        }
     }
 }
 
@@ -16653,6 +16819,8 @@ fn validate_record_shaped_schema(
                 resolve_symbol_name(arena, field.name)?
             ),
         )?;
+        // NRF-6B (Codex R2 N-a): resolves applied bases and the Map-key rule.
+        canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?;
     }
     Ok(())
 }
@@ -16787,6 +16955,7 @@ fn validate_tagged_union_schema(
                     resolve_symbol_name(arena, field.name)?
                 ),
             )?;
+            canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?;
         }
     }
     Ok(())
