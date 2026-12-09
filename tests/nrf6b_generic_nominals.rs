@@ -1805,3 +1805,126 @@ fn r7_instance_admission_does_not_expand_oversized_type_arguments() {
         "invalid executable type argument for generic function 'f6': type size exceeds 64 nodes",
     );
 }
+
+/// Codex R7 BLOCKER: `G0<T>` .. `G{count-1}<T>`, each with the member
+/// `G{i+1}((T, T))`, ending in `G{count}<T> { value: T }`, so every member
+/// doubles the type argument; then `items` and an empty `main`.
+fn doubling_members(count: usize, items: &str) -> String {
+    use std::fmt::Write;
+    let mut source = String::new();
+    for i in 0..count {
+        writeln!(source, "record G{i}<T> {{ next: G{}((T, T)), }}", i + 1).unwrap();
+    }
+    writeln!(source, "record G{count}<T> {{ value: T, }}").unwrap();
+    source.push_str(items);
+    source.push_str("fn main() {\n    return;\n}\n");
+    source
+}
+
+/// Type checks `source` on a thread and requires a result within 30 s.
+fn check_promptly(source: String, what: &str) -> Result<(), String> {
+    let program = sm_front::parse_program(&source).expect("parse");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(sm_front::type_check_program(&program).map_err(|e| e.message));
+    });
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap_or_else(|_| panic!("type checking {what} did not finish in 30 s"))
+}
+
+const G6_ARGUMENT: &str = "invalid type argument for generic type 'G6': type size exceeds 64 nodes";
+
+/// `count` chained field reads starting at `a`.
+fn nexts(count: usize) -> String {
+    format!("a{}", ".next".repeat(count))
+}
+
+/// Codex R7 BLOCKER: equality over a chain of distinct doubling identities
+/// rejects promptly at the first oversized argument (`G6`); the chain that
+/// stops just under the limit (`G5`, 63 argument nodes) is admitted.
+#[test]
+fn r8_equality_does_not_expand_oversized_identities() {
+    let same = "fn same(a: G0(i32), b: G0(i32)) -> bool {\n    return a == b;\n}\n";
+    assert_eq!(check_promptly(doubling_members(5, same), "G0..G5"), Ok(()));
+    for count in [6, 30] {
+        let checked = check_promptly(doubling_members(count, same), "the equality chain");
+        assert_eq!(checked, Err(G6_ARGUMENT.to_string()), "count: {count}");
+    }
+}
+
+/// Codex R7 BLOCKER: field access reaches the same choke point.
+#[test]
+fn r8_field_access_does_not_expand_oversized_identities() {
+    let deep = |count: usize| {
+        format!(
+            "fn deep(a: G0(i32)) -> bool {{\n    let x = {};\n    let _ = x;\n    return true;\n}}\n",
+            nexts(count)
+        )
+    };
+    assert_eq!(
+        check_promptly(doubling_members(5, &deep(5)), "G0..G5"),
+        Ok(())
+    );
+    let checked = check_promptly(doubling_members(30, &deep(30)), "the field chain");
+    assert_eq!(checked, Err(G6_ARGUMENT.to_string()));
+}
+
+/// Codex R7 BLOCKER: a generic function body and its call site reach the same
+/// choke point.
+#[test]
+fn r8_generic_calls_do_not_expand_oversized_identities() {
+    let dig = |count: usize| {
+        format!(
+            "fn dig<T>(a: G0(T)) -> bool {{\n    let x = {};\n    let _ = x;\n    return true;\n}}\nfn use_dig(a: G0(i32)) -> bool {{\n    return dig(a);\n}}\n",
+            nexts(count)
+        )
+    };
+    assert_eq!(
+        check_promptly(doubling_members(5, &dig(5)), "G0..G5"),
+        Ok(())
+    );
+    let checked = check_promptly(doubling_members(30, &dig(30)), "the generic chain");
+    assert_eq!(checked, Err(G6_ARGUMENT.to_string()));
+}
+
+/// Codex R7 MAJOR: a nested constructor in an opaque `T` slot infers its own
+/// parameter when a sibling inside it supplies the constraint, as a record
+/// literal and as a generic enum constructor.
+#[test]
+fn r8_m1_nested_constructor_in_opaque_slot_infers_itself() {
+    run_program(&format!(
+        "{MAYBE}record Inner<T> {{ pair: (Maybe(T), T), }}
+enum Wrap<T> {{ Both((Maybe(T), T)), Empty, }}
+record Outer<T> {{ nested: T, }}
+fn main() {{
+    let value = Outer {{ nested: Inner {{ pair: (Maybe::None, 1) }} }};
+    let typed: Outer(Inner(i32)) = value;
+    let _ = typed;
+    let wrapped = Outer {{ nested: Wrap::Both((Maybe::None, 1)) }};
+    let typed_wrap: Outer(Wrap(i32)) = wrapped;
+    let _ = typed_wrap;
+    return;
+}}
+"
+    ));
+}
+
+/// Codex R7 MAJOR negative control: a nested literal whose members are all
+/// contextual still leaves the outer argument unresolved.
+#[test]
+fn r8_m1_unresolved_nested_constructor_rejects() {
+    reject(
+        &format!(
+            "{MAYBE}record Inner<T> {{ pair: (Maybe(T), Maybe(T)), }}
+record Outer<T> {{ nested: T, }}
+fn main() {{
+    let value = Outer {{ nested: Inner {{ pair: (Maybe::None, Maybe::None) }} }};
+    let _ = value;
+    return;
+}}
+"
+        ),
+        "cannot infer type argument for generic record/enum",
+    );
+}
