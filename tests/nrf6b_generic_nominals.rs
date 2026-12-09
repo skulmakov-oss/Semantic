@@ -1142,7 +1142,11 @@ fn mixed_self_signatures(count: usize) -> String {
     }
     source.push_str("trait Tr {\n");
     for i in 0..count {
-        writeln!(source, "    fn m{i}(self: Self, x: (Self, Box(R{i}))) -> i32;").unwrap();
+        writeln!(
+            source,
+            "    fn m{i}(self: Self, x: (Self, Box(R{i}))) -> i32;"
+        )
+        .unwrap();
     }
     source.push_str("}\nfn main() {\n    return;\n}\n");
     source
@@ -1156,7 +1160,11 @@ fn uncalled_templates(count: usize) -> String {
         writeln!(source, "record R{i} {{ value: i32, }}").unwrap();
     }
     for i in 0..count {
-        writeln!(source, "fn g{i}<T>(x: (T, Box(R{i}))) -> i32 {{ return 0; }}").unwrap();
+        writeln!(
+            source,
+            "fn g{i}<T>(x: (T, Box(R{i}))) -> i32 {{ return 0; }}"
+        )
+        .unwrap();
     }
     source.push_str("fn main() {\n    return;\n}\n");
     source
@@ -1281,9 +1289,9 @@ fn r4_long_ordinary_chain_admits_on_a_small_stack() {
 /// renamed descriptor keeps its position in the name-sorted ADT0 table.
 fn order_preserving(renames: &[(&str, &str)]) -> bool {
     renames.iter().all(|(a, a_twin)| {
-        renames
-            .iter()
-            .all(|(b, b_twin)| a.as_bytes().cmp(b.as_bytes()) == a_twin.as_bytes().cmp(b_twin.as_bytes()))
+        renames.iter().all(|(b, b_twin)| {
+            a.as_bytes().cmp(b.as_bytes()) == a_twin.as_bytes().cmp(b_twin.as_bytes())
+        })
     })
 }
 
@@ -1298,8 +1306,16 @@ fn r4_byte_twins_require_an_order_preserving_rename() {
     let kept = format!("Z{}", "z".repeat(instance.len() - 1));
     let moved = format!("A{}", "a".repeat(instance.len() - 1));
     let builtins = [("Option", "Option"), ("Result", "Result")];
-    assert!(order_preserving(&[builtins[0], builtins[1], (instance, &kept)]));
-    assert!(!order_preserving(&[builtins[0], builtins[1], (instance, &moved)]));
+    assert!(order_preserving(&[
+        builtins[0],
+        builtins[1],
+        (instance, &kept)
+    ]));
+    assert!(!order_preserving(&[
+        builtins[0],
+        builtins[1],
+        (instance, &moved)
+    ]));
     let generic =
         format!("{MAYBE}fn take(x: Maybe(i32)) -> i32 {{ return 0; }}\nfn main() {{ return; }}\n");
     let twin = |name: &str| {
@@ -1325,7 +1341,11 @@ fn r4_byte_twins_require_an_order_preserving_rename() {
             assert_eq!(renamed.len(), twin_bytes.len());
             assert_eq!(renamed == twin_bytes, equal, "twin {name}");
             // The first occurrence is the ADT0 descriptor name.
-            assert_eq!(first(&renamed, name) == first(&twin_bytes, name), equal, "twin {name}");
+            assert_eq!(
+                first(&renamed, name) == first(&twin_bytes, name),
+                equal,
+                "twin {name}"
+            );
         }
     }
 }
