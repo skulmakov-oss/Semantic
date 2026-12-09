@@ -4400,13 +4400,11 @@ fn infer_expr_type_unrecorded(
                 let mut subst: BTreeMap<SymbolId, Type> = BTreeMap::new();
                 for (i, arg) in ordered_args.slots.iter().enumerate() {
                     // NRF-6B M1: an argument typed only by its expected type
-                    // (`Maybe::None`, `[]`) adds no constraint here; the
-                    // second pass checks it, in order, once the parameter is
-                    // bound by the other arguments.
-                    if needs_expected_type(*arg, arena, record_table, adt_table) {
-                        continue;
-                    }
-                    let at = infer_expr_type(
+                    // (`Maybe::None`, `[]`, a closure literal) adds no
+                    // constraint here; the second pass checks it, in order,
+                    // once the parameter is bound by the other arguments.
+                    gather_generic_constraints(
+                        &sig.params[i],
                         *arg,
                         arena,
                         env,
@@ -4416,8 +4414,8 @@ fn infer_expr_type_unrecorded(
                         ret_ty.clone(),
                         loop_stack,
                         impl_list,
+                        &mut subst,
                     )?;
-                    collect_generic_constraints(&sig.params[i], &at, arena, &mut subst)?;
                 }
                 // Every declared type parameter must have been bound by at
                 // least one argument -- the formal exit invariant: a
@@ -17804,10 +17802,11 @@ fn infer_record_literal_type(
     Ok(record_ty)
 }
 
-/// NRF-6B: whether \`expr\` can only be typed from its expected type, so
+/// NRF-6B: whether `expr` can only be typed from its expected type, so
 /// constraint gathering must not check it before the expected type is known:
-/// an empty sequence literal, \`map_empty()\`, or a generic record literal or
-/// enum constructor none of whose parameter-typed members types itself.
+/// an empty sequence literal, `map_empty()`, a closure literal, a tuple
+/// literal with such an item, or a generic record literal or enum constructor
+/// none of whose parameter-typed members types itself.
 fn needs_expected_type(
     expr: ExprId,
     arena: &AstArena,
@@ -17833,6 +17832,10 @@ fn needs_expected_type(
                     Ok("map_empty")
                 )
         }
+        Expr::Tuple(items) => items
+            .iter()
+            .any(|item| needs_expected_type(*item, arena, record_table, adt_table)),
+        Expr::Closure(_) => true,
         Expr::RecordLiteral(literal) => match record_table.get(&literal.name) {
             Some(record) if !record.type_params.is_empty() => !self_typed(
                 &mut literal.fields.iter().filter_map(|field| {
@@ -17861,6 +17864,61 @@ fn needs_expected_type(
         },
         _ => false,
     }
+}
+
+/// NRF-6B (Codex R2 M1): collects the constraints `value` adds to `subst`
+/// against its declared type, structurally: a tuple literal is gathered item
+/// by item, and an expression typed only by its expected type (see
+/// `needs_expected_type`) is deferred to the checking pass and adds none.
+#[allow(clippy::too_many_arguments)]
+fn gather_generic_constraints(
+    declared: &Type,
+    value: ExprId,
+    arena: &AstArena,
+    env: &mut ScopeEnv,
+    table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    ret_ty: Type,
+    loop_stack: &mut TypeCheckContext,
+    impl_list: &[ImplDecl],
+    subst: &mut BTreeMap<SymbolId, Type>,
+) -> Result<(), FrontendError> {
+    if let (Expr::Tuple(items), Type::Tuple(declared_items)) = (arena.expr(value), declared) {
+        if items.len() == declared_items.len() {
+            for (item, declared_item) in items.iter().zip(declared_items) {
+                gather_generic_constraints(
+                    declared_item,
+                    *item,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                    subst,
+                )?;
+            }
+            return Ok(());
+        }
+    }
+    if needs_expected_type(value, arena, record_table, adt_table) {
+        return Ok(());
+    }
+    let actual = infer_expr_type(
+        value,
+        arena,
+        env,
+        table,
+        record_table,
+        adt_table,
+        ret_ty,
+        loop_stack,
+        impl_list,
+    )?;
+    collect_generic_constraints(declared, &actual, arena, subst)
 }
 
 /// NRF-6B: checks one construction of the generic record or enum `base`
@@ -17913,24 +17971,22 @@ fn infer_generic_construction(
     // types itself, so the argument does not depend on member order.
     if !from_expected {
         for (generic, value, _) in &generic_members {
-            if substitute_type_variables(generic, &probe) == *generic
-                || needs_expected_type(*value, arena, record_table, adt_table)
-            {
+            if substitute_type_variables(generic, &probe) == *generic {
                 continue;
             }
-            let actual = infer_expr_type_with_expected(
+            gather_generic_constraints(
+                generic,
                 *value,
                 arena,
                 env,
                 table,
                 record_table,
                 adt_table,
-                None,
                 ret_ty.clone(),
                 loop_stack,
                 impl_list,
+                &mut subst,
             )?;
-            collect_generic_constraints(generic, &actual, arena, &mut subst)?;
         }
     }
     let argument = subst.remove(&parameter).ok_or_else(|| {
