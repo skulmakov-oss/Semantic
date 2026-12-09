@@ -41,8 +41,9 @@ parameter and are applied as `Name(Arg)` (see the nominal contract just
 before "Bounded executable generic functions"). Every earlier `1.2` program
 keeps its meaning; only declarations it rejected become admitted. The contract
 identifier stays `1.2` until the SSF-01 evidence map is bumped with it (the
-two must agree); the `1.3` identifier bump is a separate, owner-approved
-change.
+two must agree). The `1.3` identifier bump is pending OWNER approval; it is
+not approved by this change and needs a coordinated docs/roadmap update
+together with the SSF-01 evidence map.
 
 The evidence base commit above remains a behavioral-snapshot anchor for
 SSF-01's original gathering, not a claim that every currently-mapped test
@@ -396,8 +397,12 @@ every concrete cycle through a generic instance is rejected, through any
 composite: `record R { next: Option(Box(R)) }` (likewise through `Sequence`,
 `Map` values, `Result`, closure parameters and results, and nested
 applications) is rejected with "recursive generic type 'Box' is not
-supported". A cycle through non-generic declarations only keeps its earlier
-meaning.
+supported". The check rejects every cyclic strongly connected component of
+the concrete nominal graph that contains a generic instance, so a cycle is
+found however the declarations are ordered and whichever path reaches it
+first (`record A { first: Option(B), second: Option(Box(B)) }` with
+`record B { back: Option(A) }`). A cycle through non-generic declarations
+only keeps its earlier meaning.
 
 A generic nominal is applied in any type position with the existing
 application form, `Name(Arg)`, with exactly one argument. Applying an unknown
@@ -421,7 +426,10 @@ The argument is inferred from every member that types itself before any member
 is checked, so it does not depend on member order (`Bucket { items: [],
 sample: 1 }`), and a generic call's argument that is typed only by its
 expected type (`pick(1, Maybe::None)`) is checked after the other arguments
-bind the parameter.
+bind the parameter. Constraints are gathered structurally: a tuple literal
+contributes item by item, and a closure literal or an item typed only by its
+expected type contributes nothing until the argument is known
+(`R { pair: (Maybe::None, 1), sample: 1 }`).
 Generic functions specialize over applied types, so `fn get<T>(b: Box(T)) ->
 T` infers `T` from `Box(i32)`. Equality on an instance follows the existing
 record rule over its substituted field types. Applied types are not
@@ -429,20 +437,26 @@ admitted as Map keys ("generic nominal types are not admitted as Map keys").
 
 Type checking admits the program's whole concrete instance graph: the
 instances in the signatures, annotations and expression types of ordinary
-functions and of every generic function specialization, and, transitively,
-those in each instance's argument and substituted members. Every substituted
-field and every variant payload, used or not, is checked again after
-substitution: within type depth 8 and 64 nodes ("invalid type argument for
-generic type 'Box': type depth exceeds 8") and with no generic instance as a
-Map key. A program may use at most 64 distinct instances; the 65th is
+functions and of every generic function specialization, in schema fields
+(record-shaped and tagged-union), and in trait method signatures that do not
+name `Self`, and, transitively, those in each instance's argument and
+substituted members. Schema field types are resolved like every other
+declared type. Every substituted field and every variant payload, used or
+not, is checked again after substitution: each complete member type is
+within type depth 8 and 64 nodes ("invalid substituted member type for
+generic type 'E': type depth exceeds 8"; "... type size exceeds 64 nodes"),
+independently of the type-argument check, and no generic instance is a Map
+key. A program may use at most 64 distinct instances; the 65th is
 rejected ("generic nominal instance limit of 64 exceeded").
 
 Each instance lowers to a concrete nominal record or enum named
 `__generic::<Name>::<encoded argument>`, which no source name can spell. Instance order is deterministic, and the SemCode
 format, opcodes and header/revision selection are unchanged: a generic
 program selects the same header as its hand-monomorphised twin, and its
-bytes differ only in nominal names. Only instances that lowered code uses
-get ADT descriptors; a generic enum declaration has none of its own, so the
+bytes differ only in nominal names. Every admitted generic enum instance gets
+an ADT descriptor, including one that only a signature names, just as its
+hand-monomorphised declaration does; a generic enum declaration has none of
+its own, so the
 split IR route (`adt_descriptor_table(&program)`) rejects a program that
 declares one ("generic enum 'Maybe' has no ADT descriptor of its own; compile
 from source to describe its instances"). Swapping nominal declarations does
@@ -468,7 +482,9 @@ inferred arguments outside these families. A record's identity
 is its resolved declaration even when another record has identical fields.
 Type parameters can occur in checked parameter and result types and in
 values with inferred local types. Explicit local storage annotations remain
-subject to the concrete-storage rule below.
+subject to the concrete-storage rule below: `let y: T = x;` rejects. Only
+an annotation naming the type parameter inside an applied generic nominal,
+such as `let b: Box(T)`, is admitted (NRF-6B).
 
 A collection algorithm that needs equality or ordering can accept a typed
 `Closure((T, T) -> bool)` parameter. The caller supplies a closure with the
