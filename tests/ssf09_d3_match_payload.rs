@@ -383,7 +383,14 @@ fn d3_nominal_declaration_boundary_and_specialized_generic_match() {
         rejected(&with_main("enum O {\n    W(Zq),\n}\n", "")),
         "unknown record type 'Zq' in variant 'O::W' payload item 0"
     );
-    assert!(rejected(&with_main("enum G<X> {\n    W(X),\n}\n", "")).contains("generic enum 'G'"));
+    // NRF-6B: a one-parameter generic enum is admitted, its payload is
+    // substituted, and an unknown payload is still rejected at the
+    // declaration.
+    typechecks(&with_main(
+        "enum G<X> {\n    W(X),\n}\n",
+        &arm("G::W(3)", "G::W(v)", "            assert(v == 3);", "_"),
+    ));
+    assert!(rejected(&with_main("enum G<X> {\n    W(X),\n    V(Zq),\n}\n", "")).contains("Zq"));
     // The same match in a generic function survives concrete specialization.
     let src = with_main(
         &format!(

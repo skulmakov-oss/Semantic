@@ -503,3 +503,388 @@ fn main() {{
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// NRF-6B review round 2 (Codex R1 findings B1-B3, M1-M4, m1).
+// ---------------------------------------------------------------------------
+
+fn decl_only(decls: &str) -> String {
+    format!("{BOX}{MAYBE}{decls}fn main() {{ return; }}\n")
+}
+
+#[test]
+fn b1_concrete_cycles_through_generic_instances_reject() {
+    // Each composite the review named: Option, Sequence, Map values, Result,
+    // closure parameter and return, and a nested applied argument.
+    for member in [
+        "Option(Box(R))",
+        "Sequence(Box(R))",
+        "Map(i32, Box(R))",
+        "Result(Box(R), i32)",
+        "Result(i32, Box(R))",
+        "Closure(Box(R) -> i32)",
+        "Closure(i32 -> Box(R))",
+        "Option(Box(Maybe(R)))",
+        "Option(Box(Option(R)))",
+    ] {
+        reject(
+            &decl_only(&format!("record R {{ next: {member}, }}\n")),
+            "recursive generic type 'Box' is not supported",
+        );
+    }
+    // Without an indirection the declaration walk already owns the cycle.
+    reject(
+        &decl_only("record R { next: Box(Maybe(R)), }\n"),
+        "recursive field graph involving 'R'",
+    );
+    reject(
+        &decl_only("enum E { A(Option(Box(Holder))), B, }\nrecord Holder { e: E, }\n"),
+        "recursive generic type 'Box' is not supported",
+    );
+    // A cycle closing through two declarations and a generic enum instance.
+    reject(
+        &decl_only("record R { s: Option(Link), }\nrecord Link { m: Sequence(Maybe(R)), }\n"),
+        "recursive generic type 'Maybe' is not supported",
+    );
+}
+
+#[test]
+fn b1_finite_concrete_nesting_is_admitted() {
+    run_program(&format!(
+        "{BOX}{MAYBE}
+record Leaf {{ n: i32, }}
+record Holder {{ b: Option(Box(Leaf)), }}
+fn main() {{
+    let b: Box(Box(i32)) = Box {{ value: Box {{ value: 1 }} }};
+    assert(b.value.value == 1);
+    let m: Maybe(Maybe(Box(i32))) = Maybe::Some(Maybe::None);
+    assert(match m {{
+        Maybe::Some(_) => {{ true }}
+        Maybe::None => {{ false }}
+    }});
+    let h = Holder {{ b: Option::Some(Box {{ value: Leaf {{ n: 2 }} }}) }};
+    let _ = h;
+    return;
+}}
+"
+    ));
+}
+
+#[test]
+fn b2_substituted_members_of_every_variant_are_revalidated() {
+    // An unused variant's substituted payload introduces a generic Map key.
+    reject(
+        &format!(
+            "enum Dict<T> {{ Items(Map(T, i32)), Empty, }}\n{BOX}fn main() {{ let d: Dict(Box(i32)) = Dict::Empty; return; }}\n"
+        ),
+        "generic nominal types are not admitted as Map keys",
+    );
+    let deep = |n: usize| format!("{}i32{}", "Option(".repeat(n), ")".repeat(n));
+    // The argument itself is within depth 8, the substituted Box argument is not.
+    reject(
+        &format!(
+            "{BOX}enum E<T> {{ Deep(Box(Option(T))), Empty, }}\nfn main() {{ let e: E({}) = E::Empty; return; }}\n",
+            deep(7)
+        ),
+        "invalid type argument for generic type 'Box': type depth exceeds 8",
+    );
+    run_program(&format!(
+        "{BOX}enum E<T> {{ Deep(Box(Option(T))), Empty, }}\nfn main() {{ let e: E({}) = E::Empty; let _ = e; return; }}\n",
+        deep(6)
+    ));
+    // The same checks apply to a generic function's specialization.
+    reject(
+        &format!(
+            "{BOX}fn g<T>(x: T) -> Box(Option(T)) {{ return Box {{ value: Option::Some(x) }}; }}\nfn main() {{ let v: {} = Option::None; let b = g(v); let _ = b; return; }}\n",
+            deep(7)
+        ),
+        "invalid type argument for generic type 'Box': type depth exceeds 8",
+    );
+    reject(
+        &format!(
+            "enum Dict<T> {{ Items(Map(T, i32)), Empty, }}\n{BOX}fn none<T>(x: T) -> Dict(T) {{ return Dict::Empty; }}\nfn main() {{ let d = none(Box {{ value: 1 }}); let _ = d; return; }}\n"
+        ),
+        "generic nominal types are not admitted as Map keys",
+    );
+}
+
+/// `count` distinct records and one item per record built by \`item(i)\`.
+fn many(count: usize, decls: &str, item: impl Fn(usize) -> String, body: &str) -> String {
+    use std::fmt::Write;
+    let mut source = format!("{BOX}{PAIR}{decls}");
+    for i in 0..count {
+        writeln!(source, "record R{i} {{ value: i32, }}").unwrap();
+        writeln!(source, "{}", item(i)).unwrap();
+    }
+    writeln!(source, "fn main() {{\n{body}    return;\n}}").unwrap();
+    source
+}
+
+const LIMIT: &str = "generic nominal instance limit of 64 exceeded";
+
+#[test]
+fn b3_signature_only_instances_count_toward_the_limit() {
+    let sig = |i: usize| format!("fn take{i}(b: Box(R{i})) -> i32 {{ return 0; }}");
+    semcode(&many(64, "", sig, ""), sm_ir::OptLevel::O0);
+    reject(&many(65, "", sig, ""), LIMIT);
+}
+
+#[test]
+fn b3_nested_arguments_and_substituted_members_count_transitively() {
+    // Box(Pair(Ri)) is two instances.
+    let nested = |i: usize| format!("fn take{i}(b: Box(Pair(R{i}))) -> i32 {{ return 0; }}");
+    semcode(&many(32, "", nested, ""), sm_ir::OptLevel::O0);
+    reject(&many(33, "", nested, ""), LIMIT);
+    // Wrap(Ri) has the substituted member Box(Ri).
+    let wrap = "record Wrap<T> { inner: Box(T), }\n";
+    let member = |i: usize| format!("fn take{i}(w: Wrap(R{i})) -> i32 {{ return 0; }}");
+    semcode(&many(32, wrap, member, ""), sm_ir::OptLevel::O0);
+    reject(&many(33, wrap, member, ""), LIMIT);
+}
+
+#[test]
+fn b3_instances_in_specialized_bodies_count() {
+    let template =
+        "fn mk<T>(x: T, y: T) -> i32 { let b = Box { value: Pair { left: x, right: y } }; let _ = b; return 0; }\n";
+    let body = |count: usize| {
+        (0..count)
+            .map(|i| format!("    let _ = mk(R{i} {{ value: 0 }}, R{i} {{ value: 1 }});\n"))
+            .collect::<String>()
+    };
+    let none = |_: usize| String::new();
+    semcode(&many(32, template, none, &body(32)), sm_ir::OptLevel::O0);
+    reject(&many(33, template, none, &body(33)), LIMIT);
+}
+
+#[test]
+fn m1_constructor_inference_does_not_depend_on_member_order() {
+    run_program(&format!(
+        "{MAYBE}
+record Bucket<T> {{ items: Sequence(T), sample: T, }}
+record Tekcub<T> {{ sample: T, items: Sequence(T), }}
+fn main() {{
+    let b = Bucket {{ items: [], sample: 1 }};
+    assert(b.sample == 1 && len(b.items) == 0);
+    let c = Bucket {{ sample: 2, items: [] }};
+    assert(c.sample == 2);
+    let d = Tekcub {{ items: [], sample: true }};
+    assert(d.sample);
+    let e = Bucket {{ items: [Maybe::None], sample: Maybe::Some(3) }};
+    assert(len(e.items) == 1);
+    return;
+}}
+"
+    ));
+    reject(
+        &format!("{MAYBE}record Two<T> {{ a: Maybe(T), b: Sequence(T), }}\nfn main() {{ let t = Two {{ a: Maybe::None, b: [] }}; return; }}\n"),
+        "cannot infer type argument for generic record/enum 'Two'; annotate the expected type",
+    );
+}
+
+#[test]
+fn m1_generic_call_inference_does_not_depend_on_argument_order() {
+    run_program(&format!(
+        "{MAYBE}
+fn pick<T>(x: T, m: Maybe(T)) -> T {{
+    return match m {{
+        Maybe::Some(y) => {{ y }}
+        Maybe::None => {{ x }}
+    }};
+}}
+fn kcip<T>(m: Maybe(T), x: T) -> T {{
+    return match m {{
+        Maybe::Some(y) => {{ y }}
+        Maybe::None => {{ x }}
+    }};
+}}
+fn main() {{
+    assert(pick(1, Maybe::None) == 1);
+    assert(kcip(Maybe::None, 2) == 2);
+    assert(pick(1, Maybe::Some(5)) == 5);
+    assert(pick(\"a\", Maybe::None) == \"a\");
+    return;
+}}
+"
+    ));
+}
+
+#[test]
+fn m2_trait_self_substitution_recurses_through_applied_types() {
+    run_program(&format!(
+        "{BOX}
+trait Wrap {{ fn wrap(self: Self) -> Box(Self); }}
+record R {{ n: i32, }}
+impl Wrap for R {{ fn wrap(self: Self) -> Box(Self) {{ return Box {{ value: self }}; }} }}
+fn main() {{ return; }}
+"
+    ));
+    reject(
+        &format!(
+            "{BOX}
+trait Wrap {{ fn wrap(self: Self) -> Box(Self); }}
+record R {{ n: i32, }}
+record Other {{ n: i32, }}
+impl Wrap for R {{ fn wrap(self: Self) -> Box(Other) {{ return Box {{ value: Other {{ n: 1 }} }}; }} }}
+fn main() {{ return; }}
+"
+        ),
+        "impl method 'wrap' has return type",
+    );
+}
+
+#[test]
+fn m2_local_annotations_carry_the_template_parameter() {
+    run_program(&format!(
+        "{BOX}{MAYBE}
+fn rebox<T>(x: T) -> T {{
+    let b: Box(T) = Box {{ value: x }};
+    let m: Maybe(Box(T)) = Maybe::Some(b);
+    return match m {{
+        Maybe::Some(inner) => {{ inner.value }}
+        Maybe::None => {{ x }}
+    }};
+}}
+fn main() {{
+    assert(rebox(3) == 3);
+    assert(rebox(\"t\") == \"t\");
+    return;
+}}
+"
+    ));
+}
+
+const NOMINALS: [&str; 5] = [
+    "record Box<T> { value: T, }\n",
+    "record Pair<T> { left: T, right: T, }\n",
+    "enum Maybe<T> { Some(T), None, }\n",
+    "record Plain { n: i32, }\n",
+    "enum Shade { Light, Dark(i32), }\n",
+];
+
+const FUNCTIONS: &str = "fn get<T>(b: Box(T)) -> T { return b.value; }
+fn swap<T>(p: Pair(T)) -> Pair(T) { return Pair { left: p.right, right: p.left }; }
+fn or_else<T>(m: Maybe(T), d: T) -> T {
+    return match m {
+        Maybe::Some(x) => { x }
+        Maybe::None => { d }
+    };
+}
+fn plain_n(p: Plain) -> i32 { return p.n; }
+fn shade_n(s: Shade) -> i32 {
+    return match s {
+        Shade::Light => { 0 }
+        Shade::Dark(n) => { n }
+    };
+}
+fn main() {
+    assert(get(Box { value: 1 }) == 1);
+    assert(get(Box { value: \"g\" }) == \"g\");
+    assert(plain_n(get(Box { value: Plain { n: 4 } })) == 4);
+    assert(swap(Pair { left: 1, right: 2 }).left == 2);
+    assert(swap(Pair { left: true, right: false }).left == false);
+    assert(or_else(Maybe::Some(7), 0) == 7);
+    let fallback: Box(i32) = Box { value: 9 };
+    assert(get(or_else(Maybe::None, fallback)) == 9);
+    assert(shade_n(Shade::Dark(3)) == 3);
+    return;
+}
+";
+
+#[test]
+fn m3_nominal_declaration_order_does_not_change_bytes() {
+    let order = |indices: [usize; 5]| -> String { indices.iter().map(|i| NOMINALS[*i]).collect() };
+    let permutations = [
+        [4, 3, 2, 1, 0],
+        [2, 0, 4, 1, 3],
+        [3, 4, 0, 2, 1],
+        [1, 2, 3, 4, 0],
+    ];
+    for opt in [sm_ir::OptLevel::O0, sm_ir::OptLevel::O1] {
+        let source = format!("{}{FUNCTIONS}", order([0, 1, 2, 3, 4]));
+        let bytes = semcode(&source, opt);
+        assert_eq!(bytes, semcode(&source, opt));
+        for permutation in permutations {
+            let permuted = format!("{}{FUNCTIONS}", order(permutation));
+            assert_eq!(bytes, semcode(&permuted, opt), "{permutation:?}");
+            // Nominal declarations after the functions, function order kept.
+            let trailing = format!("{FUNCTIONS}{}", order(permutation));
+            assert_eq!(bytes, semcode(&trailing, opt), "trailing {permutation:?}");
+        }
+    }
+    run_program(&format!("{}{FUNCTIONS}", order([0, 1, 2, 3, 4])));
+}
+
+#[test]
+fn m4_split_ir_route_rejects_generic_enums_explicitly() {
+    let source =
+        format!("{MAYBE}fn main() {{ let m: Maybe(i32) = Maybe::Some(1); let _ = m; return; }}\n");
+    let program = sm_front::parse_program(&source).expect("parse");
+    let error = sm_ir::adt_descriptor_table(&program)
+        .expect_err("the split route has no descriptors for generic enum instances");
+    assert!(
+        matches!(error, sm_ir::CompilePipelineError::Frontend(_)),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains(
+            "generic enum 'Maybe' has no ADT descriptor of its own; compile from source to describe its instances"
+        ),
+        "{error}"
+    );
+    // The full source route keeps describing the instances it lowers.
+    semcode(&source, sm_ir::OptLevel::O0);
+    run_program(&source);
+    // Non-generic programs keep the split route.
+    let plain = sm_front::parse_program("enum E { A, B(i32), } fn main() { return; }").unwrap();
+    sm_ir::adt_descriptor_table(&plain).expect("non-generic enums keep the split route");
+    let records_only = sm_front::parse_program(&format!("{BOX}fn main() {{ return; }}")).unwrap();
+    sm_ir::adt_descriptor_table(&records_only).expect("generic records have no ADT descriptor");
+}
+
+#[test]
+fn m1_minor_zero_argument_application_and_profile_text() {
+    reject(
+        &format!("{BOX}fn f(b: Box()) -> i32 {{ return 0; }} fn main() {{ return; }}"),
+        "generic type 'Box' takes exactly one type argument, got 0",
+    );
+    let profile = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/spec/foundation_source_profile_v1.md"),
+    )
+    .expect("profile");
+    let profile = profile.split_whitespace().collect::<Vec<_>>().join(" ");
+    for diagnostic in [
+        "cannot infer type argument for generic record/enum 'Name'; annotate the expected type",
+        "generic type 'Box' takes exactly one type argument, got 2",
+        "generic type 'Box' takes exactly one type argument, got 0",
+        "generic nominal instance limit of 64 exceeded",
+        "generic nominal types are not admitted as Map keys",
+        "recursive generic type 'Box' is not supported",
+    ] {
+        assert!(
+            profile.contains(diagnostic),
+            "profile is missing {diagnostic:?}"
+        );
+    }
+    assert!(!profile.contains("generic record 'Name'; annotate"));
+}
+
+#[test]
+fn generic_enum_scrutinee_use_after_payload_move_rejects() {
+    reject(
+        &format!(
+            "{MAYBE}fn main() {{
+    let words: Sequence(text) = [\"a\"];
+    let m: Maybe(Sequence(text)) = Maybe::Some(words);
+    match m {{
+        Maybe::Some(w) => {{ assert(len(w) == 1); }}
+        Maybe::None => {{ }}
+    }}
+    let again = m;
+    let _ = again;
+    return;
+}}
+"
+        ),
+        "use of partially moved value",
+    );
+}
