@@ -389,6 +389,7 @@ pub fn type_check_program_with_generic_calls(
             )?;
         }
     }
+    admit_nominal_instances(p, &table, &record_table, &adt_table, &context)?;
     Ok(context.generic_calls)
 }
 
@@ -518,6 +519,10 @@ fn type_check_function_with_tables(
         arena,
         &func.type_params,
     )?;
+    for (_, ty) in &canonical_params {
+        loop_stack.note_nominal_type(ty);
+    }
+    loop_stack.note_nominal_type(&canonical_ret);
     for (name, ty) in &canonical_params {
         // Skip executable-type check for TypeVar — substitution happens at call site.
         if matches!(ty, Type::TypeVar(_)) && is_generic {
@@ -1054,9 +1059,20 @@ struct TypeCheckContext {
     caller_template: Option<SymbolId>,
     generic_calls: BTreeMap<ExprId, InferredGenericCall>,
     generic_call_checks: usize,
+    /// NRF-6B: every checked type that mentions a generic nominal instance,
+    /// with the template it was checked in (signatures, annotations and
+    /// expression results), deduplicated in first-seen order.
+    nominal_types: Vec<(Option<SymbolId>, Type)>,
 }
 
 impl TypeCheckContext {
+    fn note_nominal_type(&mut self, ty: &Type) {
+        let entry = (self.caller_template, ty.clone());
+        if mentions_applied(ty) && !self.nominal_types.contains(&entry) {
+            self.nominal_types.push(entry);
+        }
+    }
+
     fn snapshot_loop_edge_counts(&self) -> Vec<(usize, usize)> {
         self.loops
             .iter()
@@ -1743,6 +1759,14 @@ fn check_stmt(
             ty,
             value,
         } => {
+            // NRF-6B: a local annotation in a generic template may name the
+            // template's type parameter (`let b: Box(T) = ...`); lowering
+            // substitutes it per instance.
+            let template_params = loop_stack
+                .caller_template
+                .and_then(|template| table.get(&template))
+                .map(|sig| sig.type_params.clone())
+                .unwrap_or_default();
             if let Some(ann) = ty {
                 ensure_type_resolved(
                     ann,
@@ -1751,14 +1775,34 @@ fn check_stmt(
                     arena,
                     format!("let '{}'", resolve_symbol_name(arena, *name)?),
                 )?;
+                let probe: BTreeMap<SymbolId, Type> = template_params
+                    .iter()
+                    .map(|param| (*param, Type::Bool))
+                    .collect();
                 ensure_storage_type_supported(
-                    &canonicalize_declared_type(ann, record_table, adt_table, arena)?,
+                    &substitute_type_variables(
+                        &canonicalize_declared_type_generic(
+                            ann,
+                            record_table,
+                            adt_table,
+                            arena,
+                            &template_params,
+                        )?,
+                        &probe,
+                    ),
                     arena,
                     format!("let '{}'", resolve_symbol_name(arena, *name)?),
                 )?;
             }
             let final_ty = if let Some(ann) = ty {
-                let expected_ty = canonicalize_declared_type(ann, record_table, adt_table, arena)?;
+                let expected_ty = canonicalize_declared_type_generic(
+                    ann,
+                    record_table,
+                    adt_table,
+                    arena,
+                    &template_params,
+                )?;
+                loop_stack.note_nominal_type(&expected_ty);
                 let vt = infer_expr_type_with_expected(
                     *value,
                     arena,
@@ -3097,6 +3141,32 @@ fn infer_expr_type(
     loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
+    let ty = infer_expr_type_unrecorded(
+        expr_id,
+        arena,
+        env,
+        table,
+        record_table,
+        adt_table,
+        ret_ty,
+        loop_stack,
+        impl_list,
+    )?;
+    loop_stack.note_nominal_type(&ty);
+    Ok(ty)
+}
+
+fn infer_expr_type_unrecorded(
+    expr_id: ExprId,
+    arena: &AstArena,
+    env: &mut ScopeEnv,
+    table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    ret_ty: Type,
+    loop_stack: &mut TypeCheckContext,
+    impl_list: &[ImplDecl],
+) -> Result<Type, FrontendError> {
     // M9.9: path-aware read check. Extract the most specific path reachable
     // from this expression and verify it is available. Base expressions used
     // inside field/index helpers go through infer_expr_type_no_check, which
@@ -4326,6 +4396,13 @@ fn infer_expr_type(
                 // actually corresponds to.
                 let mut subst: BTreeMap<SymbolId, Type> = BTreeMap::new();
                 for (i, arg) in ordered_args.slots.iter().enumerate() {
+                    // NRF-6B M1: an argument typed only by its expected type
+                    // (`Maybe::None`, `[]`) adds no constraint here; the
+                    // second pass checks it, in order, once the parameter is
+                    // bound by the other arguments.
+                    if needs_expected_type(*arg, arena, record_table, adt_table) {
+                        continue;
+                    }
                     let at = infer_expr_type(
                         *arg,
                         arena,
@@ -5188,104 +5265,85 @@ mod tests {
         );
     }
 
-    // FA-02-018 / #1650: generic record/ADT declarations are rejected at
-    // the canonical owner boundary (build_record_table/build_adt_table),
-    // never merely tolerated until an unrelated later error happens to
-    // catch them. These are whole-program (type_check_program) regressions
-    // complementing the direct build_record_table/build_adt_table unit
-    // tests in lib.rs.
+    // NRF-6B (OWNER D-07) supersedes the FA-02-018 / #1650 zero-arity
+    // contract: a one-parameter generic record or enum is admitted, its
+    // instances substitute the argument into nested field and payload
+    // positions, and the parser keeps the raw declaration. The negatives
+    // (arity, unconstrained parameter, recursion, forbidden members) live in
+    // lib.rs and tests/nrf6b_generic_nominals.rs.
 
     #[test]
-    fn type_check_program_rejects_generic_record_declaration() {
+    fn type_check_program_admits_generic_record_declaration() {
         let src = r#"
             record Box<T> { value: T }
-            fn main() { return; }
+            fn main() {
+                let b: Box(i32) = Box { value: 1 };
+                let v: i32 = b.value;
+                let _ = v;
+                return;
+            }
         "#;
-        let err = typecheck_source(src)
-            .expect_err("a generic record declaration must not be admitted into Stable Foundation");
-        assert!(
-            err.message.contains("Box")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation"),
-            "unexpected error: {}",
-            err.message
-        );
-        // Owner-boundary proof: this must be #1650's declaration-admission
-        // diagnostic, not the old accidental construction-time failure
-        // (which never runs, because the declaration is rejected first).
-        assert!(
-            !err.message.contains("deferred to M9.1 Wave 2"),
-            "rejection must come from the owner boundary, not the old accidental \
-             construction-time TypeVar-canonicalization failure: {}",
-            err.message
-        );
+        typecheck_source(src).expect("a one-parameter generic record is admitted");
     }
 
     #[test]
-    fn type_check_program_rejects_generic_adt_declaration() {
+    fn type_check_program_admits_generic_adt_declaration() {
         let src = r#"
             enum Maybe<T> { Some(T), None }
-            fn main() { return; }
+            fn main() {
+                let m: Maybe(text) = Maybe::Some("x");
+                let n: Maybe(text) = Maybe::None;
+                let _ = n;
+                let v: text = match m {
+                    Maybe::Some(x) => { x }
+                    Maybe::None => { "none" }
+                };
+                let _ = v;
+                return;
+            }
         "#;
-        let err = typecheck_source(src)
-            .expect_err("a generic enum declaration must not be admitted into Stable Foundation");
-        assert!(
-            err.message.contains("Maybe")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation"),
-            "unexpected error: {}",
-            err.message
-        );
-        assert!(
-            !err.message.contains("deferred to M9.1 Wave 2"),
-            "rejection must come from the owner boundary, not the old accidental \
-             construction-time TypeVar-canonicalization failure: {}",
-            err.message
-        );
+        typecheck_source(src).expect("a one-parameter generic enum is admitted");
     }
 
     #[test]
-    fn type_check_program_rejects_generic_record_with_nested_typevar_field() {
-        // The rejection must fire on type_params alone, independent of how
-        // (or whether) T is actually used in field types -- proving it is
-        // the owner-layer declaration check, not something that happens to
-        // trip over a nested TypeVar during field canonicalization.
+    fn generic_record_substitutes_its_argument_into_a_nested_field() {
         let src = r#"
             record Box<T> { value: Option(T) }
-            fn main() { return; }
+            fn main() {
+                let b: Box(i32) = Box { value: Option::Some(1) };
+                let o: Option(i32) = b.value;
+                let _ = o;
+                return;
+            }
         "#;
-        let err = typecheck_source(src).expect_err(
-            "a generic record must reject regardless of nested field TypeVar positions",
-        );
-        assert!(
-            err.message.contains("Box")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation"),
-            "unexpected error: {}",
-            err.message
-        );
+        typecheck_source(src).expect("Box(i32).value is Option(i32)");
+        let wrong = r#"
+            record Box<T> { value: Option(T) }
+            fn main() {
+                let b: Box(i32) = Box { value: Option::Some(1) };
+                let o: Option(bool) = b.value;
+                let _ = o;
+                return;
+            }
+        "#;
+        typecheck_source(wrong)
+            .expect_err("the substituted field type is Option(i32), not Option(bool)");
     }
 
     #[test]
-    fn type_check_program_rejects_generic_adt_with_nested_typevar_payload() {
+    fn generic_adt_substitutes_its_argument_into_a_nested_payload() {
         let src = r#"
             enum Wrapper<T> { Boxed(Option(T)) }
-            fn main() { return; }
+            fn main() {
+                let w: Wrapper(u32) = Wrapper::Boxed(Option::None);
+                let o: Option(u32) = match w {
+                    Wrapper::Boxed(inner) => { inner }
+                };
+                let _ = o;
+                return;
+            }
         "#;
-        let err = typecheck_source(src).expect_err(
-            "a generic enum must reject regardless of nested payload TypeVar positions",
-        );
-        assert!(
-            err.message.contains("Wrapper")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation"),
-            "unexpected error: {}",
-            err.message
-        );
+        typecheck_source(src).expect("Wrapper(u32)::Boxed binds Option(u32)");
     }
 
     #[test]
@@ -5313,22 +5371,31 @@ mod tests {
     }
 
     #[test]
-    fn generic_record_syntax_still_parses_but_type_check_program_rejects() {
-        // Parser fidelity (Model B precedent from #1635/#1634): raw AST
-        // representation of `<T>` on a record/ADT is deliberately
-        // preserved (see generic_record_type_params_are_parsed_and_stored
-        // in parser.rs, unmodified); only canonical Stable Foundation
-        // admission is narrowed.
+    fn generic_record_syntax_parses_with_fidelity_and_type_check_program_admits_it() {
+        // Parser fidelity: the declaration keeps its raw type parameter, a
+        // member keeps the parameter as a TypeVar, and an application parses
+        // as Type::Applied with its one argument.
         let program = parse_program(
             r#"
                 record Box<T> { value: T }
+                fn f(b: Box(i32)) -> i32 { return b.value; }
                 fn main() { return; }
             "#,
         )
-        .expect("generic record syntax must still parse -- raw AST fidelity is preserved");
-        assert_eq!(program.records[0].type_params.len(), 1);
-        type_check_program(&program)
-            .expect_err("canonical admission must still reject the parsed generic declaration");
+        .expect("generic record syntax parses");
+        let record = &program.records[0];
+        assert_eq!(record.type_params.len(), 1);
+        assert_eq!(record.fields[0].ty, Type::TypeVar(record.type_params[0]));
+        let f = program
+            .functions
+            .iter()
+            .find(|f| program.arena.try_symbol_name(f.name) == Some("f"))
+            .expect("f");
+        assert_eq!(
+            f.params[0].1,
+            Type::Applied(record.name, Box::new(Type::I32))
+        );
+        type_check_program(&program).expect("canonical admission accepts the generic declaration");
     }
 
     // FA-02-016 / #1648 corrective: `type_check_function_with_table` accepts
@@ -15824,6 +15891,16 @@ fn substitute_trait_self_type(
             for_type,
             concrete_self,
         ))),
+        // NRF-6B: `Box(Self)` substitutes inside the applied argument.
+        Type::Applied(base, argument) => Type::Applied(
+            *base,
+            Box::new(substitute_trait_self_type(
+                argument.as_ref(),
+                self_type_var,
+                for_type,
+                concrete_self,
+            )),
+        ),
         Type::Result(ok_ty, err_ty) => Type::Result(
             Box::new(substitute_trait_self_type(
                 ok_ty.as_ref(),
@@ -16259,6 +16336,245 @@ fn declaration_reaches(
     members
         .into_iter()
         .any(|ty| reaches_nominal(ty, target, record_table, adt_table, seen))
+}
+
+/// NRF-6B: the most distinct generic record and enum instances one program
+/// may use.
+const MAX_NOMINAL_INSTANCES: usize = 64;
+/// NRF-6B: bounds the generic function instantiations this check expands; the
+/// lowering planner rejects a program with more.
+const MAX_CHECKED_FUNCTION_INSTANCES: usize = 64;
+
+fn mentions_applied(ty: &Type) -> bool {
+    match ty {
+        Type::Applied(..) => true,
+        Type::Tuple(items) => items.iter().any(mentions_applied),
+        Type::Sequence(sequence) => mentions_applied(&sequence.item),
+        Type::Map(map) => mentions_applied(&map.key) || mentions_applied(&map.val),
+        Type::Closure(closure) => {
+            mentions_applied(&closure.param) || mentions_applied(&closure.ret)
+        }
+        Type::Measured(item, _) | Type::Option(item) => mentions_applied(item),
+        Type::Result(ok_ty, err_ty) => mentions_applied(ok_ty) || mentions_applied(err_ty),
+        _ => false,
+    }
+}
+
+/// NRF-6B (Codex R1 B1-B3): admits the program's concrete generic nominal
+/// instance graph. It is collected from the checked signatures, annotations
+/// and expression types of ordinary functions and of every concrete generic
+/// function instantiation, together with every non-generic record and enum
+/// declaration, and walked through the substituted members of every field
+/// and every variant. Each instance is admitted once: its argument and every
+/// substituted member stay within the depth and node bounds, no substituted
+/// Map key is a generic instance, no concrete cycle passes through a generic
+/// instance, and at most 64 distinct instances exist.
+fn admit_nominal_instances(
+    program: &Program,
+    table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    context: &TypeCheckContext,
+) -> Result<(), FrontendError> {
+    let arena = &program.arena;
+    let is_template = |name: &SymbolId| {
+        table
+            .get(name)
+            .is_some_and(|sig| !sig.type_params.is_empty())
+    };
+    // Concrete instantiations of generic functions reachable from ordinary code.
+    let mut instantiations: Vec<(SymbolId, BTreeMap<SymbolId, Type>)> = Vec::new();
+    let mut pending: Vec<(Option<SymbolId>, BTreeMap<SymbolId, Type>, Vec<SymbolId>)> =
+        vec![(None, BTreeMap::new(), Vec::new())];
+    while let Some((caller, outer, active)) = pending.pop() {
+        for site in context.generic_calls.values() {
+            if site.caller_template != caller || !is_template(&site.callee) {
+                continue;
+            }
+            if active.contains(&site.callee)
+                || instantiations.len() >= MAX_CHECKED_FUNCTION_INSTANCES
+            {
+                // Recursive expansion and the specialization limit are
+                // rejected by the lowering planner.
+                continue;
+            }
+            let argument = substitute_type_variables(&site.type_argument, &outer);
+            let substitution = BTreeMap::from([(table[&site.callee].type_params[0], argument)]);
+            let instance = (site.callee, substitution.clone());
+            if instantiations.contains(&instance) {
+                continue;
+            }
+            instantiations.push(instance);
+            let mut callee_active = active.clone();
+            callee_active.push(site.callee);
+            pending.push((Some(site.callee), substitution, callee_active));
+        }
+    }
+    let mut seeds: Vec<Type> = Vec::new();
+    seeds.extend(
+        program
+            .records
+            .iter()
+            .filter(|record| record.type_params.is_empty())
+            .map(|record| Type::Record(record.name)),
+    );
+    seeds.extend(
+        program
+            .adts
+            .iter()
+            .filter(|adt| adt.type_params.is_empty())
+            .map(|adt| Type::Adt(adt.name)),
+    );
+    let constructions = context
+        .generic_calls
+        .values()
+        .filter(|site| !table.contains_key(&site.callee))
+        .map(|site| {
+            (
+                site.caller_template,
+                Type::Applied(site.callee, Box::new(site.type_argument.clone())),
+            )
+        });
+    for (template, ty) in context.nominal_types.iter().cloned().chain(constructions) {
+        match template {
+            None => seeds.push(ty),
+            Some(template) => seeds.extend(
+                instantiations
+                    .iter()
+                    .filter(|(function, _)| *function == template)
+                    .map(|(_, substitution)| substitute_type_variables(&ty, substitution)),
+            ),
+        }
+    }
+    let mut graph = InstanceGraph {
+        record_table,
+        adt_table,
+        arena,
+        active: Vec::new(),
+        visited: Vec::new(),
+        instances: 0,
+    };
+    for seed in &seeds {
+        graph.walk(seed)?;
+    }
+    Ok(())
+}
+
+struct InstanceGraph<'a> {
+    record_table: &'a RecordTable,
+    adt_table: &'a AdtTable,
+    arena: &'a AstArena,
+    active: Vec<Type>,
+    visited: Vec<Type>,
+    instances: usize,
+}
+
+impl InstanceGraph<'_> {
+    fn error(message: String) -> FrontendError {
+        FrontendError {
+            detail: None,
+            pos: 0,
+            message,
+        }
+    }
+
+    fn walk(&mut self, ty: &Type) -> Result<(), FrontendError> {
+        match ty {
+            Type::Applied(..) | Type::Record(_) | Type::Adt(_) => self.visit(ty),
+            Type::Tuple(items) => items.iter().try_for_each(|item| self.walk(item)),
+            Type::Sequence(sequence) => self.walk(&sequence.item),
+            Type::Map(map) => {
+                if matches!(map.key.as_ref(), Type::Applied(..)) {
+                    return Err(Self::error(
+                        "generic nominal types are not admitted as Map keys".to_string(),
+                    ));
+                }
+                self.walk(&map.key)?;
+                self.walk(&map.val)
+            }
+            Type::Closure(closure) => {
+                self.walk(&closure.param)?;
+                self.walk(&closure.ret)
+            }
+            Type::Measured(item, _) | Type::Option(item) => self.walk(item),
+            Type::Result(ok_ty, err_ty) => {
+                self.walk(ok_ty)?;
+                self.walk(err_ty)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// One concrete nominal identity: a declared record or enum, or a
+    /// generic instance.
+    fn visit(&mut self, ty: &Type) -> Result<(), FrontendError> {
+        if self.visited.contains(ty) {
+            return Ok(());
+        }
+        if let Some(start) = self.active.iter().position(|active| active == ty) {
+            // A cycle through declared non-generic nominals only keeps its
+            // pre-NRF-6B admission; one through a generic instance cannot be
+            // monomorphised.
+            return match self.active[start..].iter().find_map(|active| match active {
+                Type::Applied(base, _) => Some(*base),
+                _ => None,
+            }) {
+                Some(base) => Err(Self::error(format!(
+                    "recursive generic type '{}' is not supported",
+                    resolve_symbol_name(self.arena, base)?
+                ))),
+                None => Ok(()),
+            };
+        }
+        let (name, argument) = ty.nominal_parts().expect("visit takes a nominal type");
+        if let Some(argument) = argument {
+            let label = resolve_symbol_name(self.arena, name)?;
+            validate_generic_argument(argument).map_err(|reason| {
+                Self::error(format!(
+                    "invalid type argument for generic type '{label}': {reason}"
+                ))
+            })?;
+            self.instances += 1;
+            if self.instances > MAX_NOMINAL_INSTANCES {
+                return Err(Self::error(format!(
+                    "generic nominal instance limit of {MAX_NOMINAL_INSTANCES} exceeded"
+                )));
+            }
+        }
+        let (type_params, members): (&[SymbolId], Vec<&Type>) =
+            match (self.record_table.get(&name), self.adt_table.get(&name)) {
+                (Some(record), _) => (
+                    &record.type_params,
+                    record.fields.iter().map(|field| &field.ty).collect(),
+                ),
+                (None, Some(adt)) => (
+                    &adt.type_params,
+                    adt.variants
+                        .iter()
+                        .flat_map(|variant| &variant.payload)
+                        .collect(),
+                ),
+                (None, None) => return Ok(()),
+            };
+        self.active.push(ty.clone());
+        if let Some(argument) = argument {
+            self.walk(argument)?;
+        }
+        for member in members {
+            let member = instantiate_member_type(
+                member,
+                type_params,
+                ty,
+                self.record_table,
+                self.adt_table,
+                self.arena,
+            )?;
+            self.walk(&member)?;
+        }
+        self.active.pop();
+        self.visited.push(ty.clone());
+        Ok(())
+    }
 }
 
 fn validate_schema_declarations(
@@ -17319,6 +17635,65 @@ fn infer_record_literal_type(
     Ok(record_ty)
 }
 
+/// NRF-6B: whether \`expr\` can only be typed from its expected type, so
+/// constraint gathering must not check it before the expected type is known:
+/// an empty sequence literal, \`map_empty()\`, or a generic record literal or
+/// enum constructor none of whose parameter-typed members types itself.
+fn needs_expected_type(
+    expr: ExprId,
+    arena: &AstArena,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+) -> bool {
+    let self_typed = |members: &mut dyn Iterator<Item = (&Type, ExprId)>, params: &[SymbolId]| {
+        let probe: BTreeMap<SymbolId, Type> =
+            params.iter().map(|param| (*param, Type::Bool)).collect();
+        members
+            .filter(|(declared, _)| substitute_type_variables(declared, &probe) != **declared)
+            .any(|(_, value)| !needs_expected_type(value, arena, record_table, adt_table))
+    };
+    match arena.expr(expr) {
+        Expr::SequenceLiteral(sequence) => sequence
+            .items
+            .iter()
+            .all(|item| needs_expected_type(*item, arena, record_table, adt_table)),
+        Expr::Call(name, args) => {
+            args.is_empty()
+                && matches!(
+                    resolve_symbol_name(arena, *name).as_deref(),
+                    Ok("map_empty")
+                )
+        }
+        Expr::RecordLiteral(literal) => match record_table.get(&literal.name) {
+            Some(record) if !record.type_params.is_empty() => !self_typed(
+                &mut literal.fields.iter().filter_map(|field| {
+                    record
+                        .fields
+                        .iter()
+                        .find(|declared| declared.name == field.name)
+                        .map(|declared| (&declared.ty, field.value))
+                }),
+                &record.type_params,
+            ),
+            _ => false,
+        },
+        Expr::AdtCtor(ctor) => match adt_table.get(&ctor.adt_name) {
+            Some(adt) if !adt.type_params.is_empty() => {
+                let Some(variant) = adt.variants.iter().find(|v| v.name == ctor.variant_name)
+                else {
+                    return false;
+                };
+                !self_typed(
+                    &mut variant.payload.iter().zip(ctor.payload.iter().copied()),
+                    &adt.type_params,
+                )
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// NRF-6B: checks one construction of the generic record or enum `base`
 /// from its `(declared type, value, context)` members. The type argument
 /// comes from an expected instance of `base`, otherwise from the member
@@ -17354,7 +17729,7 @@ fn infer_generic_construction(
     }
     let from_expected = !subst.is_empty();
     let probe = BTreeMap::from([(parameter, Type::Bool)]);
-    let mut checked = Vec::with_capacity(members.len());
+    let mut generic_members = Vec::with_capacity(members.len());
     for (declared, value, context) in members {
         let generic = canonicalize_declared_type_generic(
             declared,
@@ -17363,24 +17738,31 @@ fn infer_generic_construction(
             arena,
             type_params,
         )?;
-        let known = subst.contains_key(&parameter)
-            || substitute_type_variables(&generic, &probe) == generic;
-        let actual = infer_expr_type_with_expected(
-            value,
-            arena,
-            env,
-            table,
-            record_table,
-            adt_table,
-            known.then(|| substitute_type_variables(&generic, &subst)),
-            ret_ty.clone(),
-            loop_stack,
-            impl_list,
-        )?;
-        if !from_expected {
-            collect_generic_constraints(&generic, &actual, arena, &mut subst)?;
+        generic_members.push((generic, value, context));
+    }
+    // M1: gather constraints first, from every parameter-typed member that
+    // types itself, so the argument does not depend on member order.
+    if !from_expected {
+        for (generic, value, _) in &generic_members {
+            if substitute_type_variables(generic, &probe) == *generic
+                || needs_expected_type(*value, arena, record_table, adt_table)
+            {
+                continue;
+            }
+            let actual = infer_expr_type_with_expected(
+                *value,
+                arena,
+                env,
+                table,
+                record_table,
+                adt_table,
+                None,
+                ret_ty.clone(),
+                loop_stack,
+                impl_list,
+            )?;
+            collect_generic_constraints(generic, &actual, arena, &mut subst)?;
         }
-        checked.push((generic, actual, value, context));
     }
     let argument = subst.remove(&parameter).ok_or_else(|| {
         error(format!(
@@ -17392,15 +17774,23 @@ fn infer_generic_construction(
             "invalid type argument for generic type '{name}': {reason}"
         ))
     })?;
+    // Then check every member in source order against its instance type.
     let instance = BTreeMap::from([(parameter, argument.clone())]);
-    for (generic, actual, value, context) in checked {
-        ensure_binding_value_type(
-            substitute_type_variables(&generic, &instance),
-            actual,
+    for (generic, value, context) in generic_members {
+        let expected_ty = substitute_type_variables(&generic, &instance);
+        let actual = infer_expr_type_with_expected(
             value,
             arena,
-            context,
+            env,
+            table,
+            record_table,
+            adt_table,
+            Some(expected_ty.clone()),
+            ret_ty.clone(),
+            loop_stack,
+            impl_list,
         )?;
+        ensure_binding_value_type(expected_ty, actual, value, arena, context)?;
     }
     let site = InferredGenericCall {
         caller_template: loop_stack.caller_template,
@@ -17780,6 +18170,34 @@ fn infer_adt_ctor_type(
 }
 
 fn infer_expr_type_with_expected(
+    expr_id: ExprId,
+    arena: &AstArena,
+    env: &mut ScopeEnv,
+    table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    expected: Option<Type>,
+    ret_ty: Type,
+    loop_stack: &mut TypeCheckContext,
+    impl_list: &[ImplDecl],
+) -> Result<Type, FrontendError> {
+    let ty = infer_expr_type_with_expected_unrecorded(
+        expr_id,
+        arena,
+        env,
+        table,
+        record_table,
+        adt_table,
+        expected,
+        ret_ty,
+        loop_stack,
+        impl_list,
+    )?;
+    loop_stack.note_nominal_type(&ty);
+    Ok(ty)
+}
+
+fn infer_expr_type_with_expected_unrecorded(
     expr_id: ExprId,
     arena: &AstArena,
     env: &mut ScopeEnv,

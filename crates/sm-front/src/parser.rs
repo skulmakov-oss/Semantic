@@ -3502,6 +3502,15 @@ impl<'a> Parser<'a> {
                     // NRF-6B: `Name(Arg)` applies a declared generic record or
                     // enum, extending the builtin `Foo(Args)` form above.
                     let pos = self.pos();
+                    if self.eat(TokenKind::RParen) {
+                        return Err(FrontendError {
+                            detail: None,
+                            pos,
+                            message: format!(
+                                "generic type '{t}' takes exactly one type argument, got 0"
+                            ),
+                        });
+                    }
                     let mut arguments = vec![self.parse_type()?];
                     while self.eat(TokenKind::Comma) {
                         arguments.push(self.parse_type()?);
