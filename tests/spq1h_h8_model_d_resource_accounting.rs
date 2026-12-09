@@ -3,7 +3,7 @@
 
 use sm_emit::{compile_program_to_semcode_with_options, CompileProfile, OptLevel};
 use sm_runtime_core::{ExecutionConfig, ExecutionContext, QuotaExceeded, QuotaKind, RuntimeQuotas};
-use sm_verify::verify_semcode_token;
+use sm_verify::verify_semcode_token_with_quotas;
 use sm_vm::{run_verified_entry_semcode_with_config, RuntimeError};
 
 fn compile(src: &str, opt: OptLevel) -> Vec<u8> {
@@ -15,7 +15,7 @@ fn run_with_step_limit(bytes: &[u8], max_steps: usize) -> Result<(), RuntimeErro
     let mut quotas = RuntimeQuotas::verified_local();
     quotas.max_steps = max_steps;
     let config = ExecutionConfig::new(ExecutionContext::VerifiedLocal, quotas);
-    let token = verify_semcode_token(bytes).expect("verify");
+    let token = verify_semcode_token_with_quotas(bytes, quotas).expect("verify");
     let entry = token.require_entry("main").expect("entry");
     run_verified_entry_semcode_with_config(&entry, config)
 }

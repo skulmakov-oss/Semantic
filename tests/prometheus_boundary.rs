@@ -9,15 +9,17 @@ fn run_token_first_with_host(
     host: &mut RecordingHostAbi,
     manifest: &CapabilityManifest,
 ) -> Result<(), RuntimeError> {
-    let token = sm_verify::verify_semcode_token(semcode).expect("token admission");
+    let config = semantic_language::runtime_core::ExecutionConfig::for_context(
+        semantic_language::runtime_core::ExecutionContext::KernelBound,
+    );
+    let token = sm_verify::verify_semcode_token_with_quotas(semcode, config.quotas)
+        .expect("token admission");
     let entry_token = token.require_entry("main").expect("entry resolution");
     sm_vm::run_verified_entry_semcode_with_host_and_capabilities_and_config(
         &entry_token,
         host,
         manifest,
-        semantic_language::runtime_core::ExecutionConfig::for_context(
-            semantic_language::runtime_core::ExecutionContext::KernelBound,
-        ),
+        config,
     )
 }
 

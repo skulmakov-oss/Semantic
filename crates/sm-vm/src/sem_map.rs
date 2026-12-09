@@ -30,10 +30,105 @@ type Link = Option<Arc<Node>>;
 #[derive(Clone)]
 struct Node {
     /// Shared so that copying a node on an update path never deep-copies a value.
-    entry: Arc<(MapKey, Value)>,
+    entry: Arc<Entry>,
     left: Link,
     right: Link,
     height: u8,
+}
+
+// The entry is the ownership boundary: both a whole-tree release and a
+// replacement can remove the last Arc to a binding. Keep the public SemMap
+// and Value carriers unchanged. Scalars use ordinary Rust destruction.
+struct Entry(MapKey, Value);
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        if matches!(
+            &self.1,
+            Value::Sequence(_)
+                | Value::Map(_)
+                | Value::Tuple(_)
+                | Value::Record(_)
+                | Value::Adt(_)
+                | Value::Closure(_)
+        ) {
+            retire_entry_value(std::mem::replace(&mut self.1, Value::Unit));
+        }
+    }
+}
+
+// An explicit worklist spans map nodes AND composite values. Do not call the
+// normal nested-map destructor from here: it would re-enter Entry::drop and
+// consume one host stack frame for each nested map. Transfer ownership only
+// from the last Arc owner; a surviving snapshot is neither traversed nor
+// mutated. The worklist retains owned siblings, not copies of their values.
+enum RetireWork {
+    Value(Value),
+    Node(Arc<Node>),
+    Children(std::vec::IntoIter<Value>),
+}
+
+fn retire_entry_value(value: Value) {
+    let mut pending = Vec::new();
+    let mut current = Some(RetireWork::Value(value));
+    while let Some(work) = current.take().or_else(|| pending.pop()) {
+        match work {
+            RetireWork::Node(node) => {
+                if let Some(Node {
+                    entry, left, right, ..
+                }) = Arc::into_inner(node)
+                {
+                    if let Some(right) = right {
+                        pending.push(RetireWork::Node(right));
+                    }
+                    if let Some(left) = left {
+                        pending.push(RetireWork::Node(left));
+                    }
+                    if let Some(mut entry) = Arc::into_inner(entry) {
+                        // The empty Entry is subsequently dropped without
+                        // re-entering retirement.
+                        current = Some(RetireWork::Value(std::mem::replace(
+                            &mut entry.1,
+                            Value::Unit,
+                        )));
+                    }
+                }
+            }
+            RetireWork::Children(mut iter) => {
+                if let Some(value) = iter.next() {
+                    if iter.len() != 0 {
+                        pending.push(RetireWork::Children(iter));
+                    }
+                    current = Some(RetireWork::Value(value));
+                }
+            }
+            RetireWork::Value(value) => {
+                let children = match value {
+                    Value::Sequence(items) => Arc::into_inner(items),
+                    Value::Tuple(items) => Some(items),
+                    Value::Record(record) => Some(record.slots),
+                    Value::Adt(adt) => Some(adt.payload),
+                    Value::Closure(closure) => Some(closure.captures),
+                    Value::Map(mut map) => {
+                        current = map.root.take().map(RetireWork::Node);
+                        None
+                    }
+                    Value::Text(_)
+                    | Value::Bytes(_)
+                    | Value::Quad(_)
+                    | Value::Bool(_)
+                    | Value::I32(_)
+                    | Value::F64(_)
+                    | Value::U32(_)
+                    | Value::Fx(_)
+                    | Value::Unit => None,
+                };
+                if let Some(children) = children.filter(|items| !items.is_empty()) {
+                    current = Some(RetireWork::Children(children.into_iter()));
+                }
+            }
+        }
+    }
 }
 
 fn height(link: &Link) -> u8 {
@@ -43,7 +138,7 @@ fn height(link: &Link) -> u8 {
 impl Node {
     fn leaf(key: MapKey, value: Value) -> Self {
         Self {
-            entry: Arc::new((key, value)),
+            entry: Arc::new(Entry(key, value)),
             left: None,
             right: None,
             height: 1,
@@ -150,7 +245,7 @@ fn insert(link: &mut Link, key: MapKey, value: Value) -> bool {
         Ordering::Less => insert(&mut node.left, key, value),
         Ordering::Greater => insert(&mut node.right, key, value),
         Ordering::Equal => {
-            node.entry = Arc::new((key, value));
+            node.entry = Arc::new(Entry(key, value));
             return false;
         }
     };
@@ -408,5 +503,148 @@ mod tests {
     fn deep_maps_drop_without_overflow() {
         let m: SemMap = (0..200_000).map(|i| (k(i), Value::I32(i))).collect();
         drop(m);
+    }
+
+    // These are owned Rust fixtures, not assertions about arbitrary guest shape
+    // admission. The same tests run against the predecessor and the candidate.
+    fn nested_map_fixture() -> (Value, std::sync::Weak<Vec<Value>>) {
+        let leaf = Arc::new(vec![Value::I32(73)]);
+        let weak = Arc::downgrade(&leaf);
+        let mut value = Value::Sequence(leaf);
+        for depth in 0..16384 {
+            value = match depth % 3 {
+                0 => Value::Map([(k(0), value)].into_iter().collect()),
+                1 => Value::Sequence(Arc::new(vec![value])),
+                _ => Value::Tuple(vec![value, Value::I32(17)]),
+            };
+        }
+        (value, weak)
+    }
+
+    #[test]
+    fn map_lifecycle_releases_nested_entry_on_replacement() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let (value, weak) = nested_map_fixture();
+                let mut map: SemMap = [(k(0), value), (k(1), Value::I32(19))]
+                    .into_iter()
+                    .collect();
+                assert_eq!(weak.strong_count(), 1);
+                map.insert(k(0), Value::I32(23));
+                assert_eq!(weak.strong_count(), 0);
+                assert_eq!(map.len(), 2);
+                assert_eq!(map.get(&k(0)), Some(&Value::I32(23)));
+                assert_eq!(map.get(&k(1)), Some(&Value::I32(19)));
+                map.check_invariants();
+            })
+            .expect("spawn lifecycle fixture")
+            .join()
+            .expect("retire old entry");
+    }
+
+    #[test]
+    fn map_lifecycle_releases_nested_entry_on_last_snapshot() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let (value, weak) = nested_map_fixture();
+                let mut map: SemMap = (1..64).map(|i| (k(i), Value::I32(i))).collect();
+                map.insert(k(0), value);
+                let snapshot = map.clone();
+                map.insert(k(0), Value::I32(23));
+                assert_eq!(weak.strong_count(), 1);
+                assert!(matches!(snapshot.get(&k(0)), Some(Value::Map(_))));
+                assert_eq!(map.get(&k(0)), Some(&Value::I32(23)));
+                map.check_invariants();
+                snapshot.check_invariants();
+                drop(snapshot);
+                assert_eq!(weak.strong_count(), 0);
+                assert_eq!(map.len(), 64);
+            })
+            .expect("spawn lifecycle fixture")
+            .join()
+            .expect("retire snapshot");
+    }
+
+    #[test]
+    fn map_lifecycle_concurrent_last_owner_releases_nested_entry() {
+        let (value, weak) = nested_map_fixture();
+        let map: SemMap = [(k(0), value)].into_iter().collect();
+        let other = map.clone();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let workers: Vec<_> = [map, other]
+            .into_iter()
+            .map(|owner| {
+                let barrier = barrier.clone();
+                std::thread::Builder::new()
+                    .stack_size(256 * 1024)
+                    .spawn(move || {
+                        barrier.wait();
+                        drop(owner);
+                    })
+                    .expect("spawn lifecycle fixture")
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("retire shared map owner");
+        }
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn map_lifecycle_retires_all_composite_families_and_shared_subtrees() {
+        use crate::semcode_vm::ClosureValue;
+        use sm_runtime_core::{AdtCarrier, RecordCarrier};
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let leaf = Arc::new(vec![Value::I32(41)]);
+                let leaf_weak = Arc::downgrade(&leaf);
+                let mut value = Value::Sequence(leaf);
+                for depth in 0..16384 {
+                    value = match depth % 6 {
+                        0 => Value::Map(
+                            [(k(0), Value::I32(0)), (k(1), value), (k(2), Value::I32(2))]
+                                .into_iter()
+                                .collect(),
+                        ),
+                        1 => Value::Sequence(Arc::new(vec![value])),
+                        2 => Value::Tuple(vec![Value::Unit, value]),
+                        3 => Value::Record(RecordCarrier {
+                            type_name: "R".into(),
+                            slots: vec![value],
+                        }),
+                        4 => Value::Adt(AdtCarrier {
+                            type_name: "A".into(),
+                            variant_name: "V".into(),
+                            tag: 0,
+                            payload: vec![value],
+                        }),
+                        _ => Value::Closure(ClosureValue {
+                            function_name: "f".into(),
+                            captures: vec![value],
+                        }),
+                    };
+                }
+                let shared = Arc::new(vec![value]);
+                let shared_weak = Arc::downgrade(&shared);
+                let mut map: SemMap = (0..64).map(|i| (k(i), Value::I32(i))).collect();
+                map.insert(k(1), Value::Sequence(shared.clone()));
+                map.insert(k(61), Value::Sequence(shared));
+                assert_eq!(shared_weak.strong_count(), 2);
+                map.insert(k(1), Value::I32(23));
+                assert_eq!(shared_weak.strong_count(), 1);
+                assert_eq!(leaf_weak.strong_count(), 1);
+                map.check_invariants();
+                assert_eq!(map.get(&k(1)), Some(&Value::I32(23)));
+                assert!(matches!(map.get(&k(61)), Some(Value::Sequence(_))));
+                drop(map);
+                assert_eq!(shared_weak.strong_count(), 0);
+                assert_eq!(leaf_weak.strong_count(), 0);
+            })
+            .expect("spawn mixed lifecycle fixture")
+            .join()
+            .expect("release composite families");
     }
 }

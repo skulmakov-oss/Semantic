@@ -4,7 +4,7 @@ use prom_cap::{ApplicationCapabilityProfile, CapabilityManifest};
 use sm_emit::{compile_program_to_semcode_with_options, CompileProfile, OptLevel};
 use sm_format::sha256::sha256_hex;
 use sm_runtime_core::{ExecutionConfig, ExecutionContext, QuotaKind, RuntimeQuotas};
-use sm_verify::verify_semcode_token;
+use sm_verify::{verify_semcode_token, verify_semcode_token_with_quotas};
 use sm_vm::arg_policy::{ArgBudgets, ArgPolicy, ArgResource};
 use sm_vm::{
     run_verified_entry_semcode_with_application_host_and_capabilities_and_config_metered,
@@ -206,9 +206,18 @@ fn structured_arg_policies_are_deterministic_and_bounded() {
         let bytes =
             compile_program_to_semcode_with_options(STRUCTURED, CompileProfile::RustLike, opt)
                 .expect("compile structured");
-        let token = verify_semcode_token(&bytes).expect("verify structured");
-        let entry = token.require_entry("structured").expect("structured entry");
-        let run = |policy| {
+        let run = |policy: ArgPolicy| {
+            let maximum = policy.hard_max();
+            let ceiling = RuntimeQuotas {
+                max_steps: usize::try_from(maximum.steps).expect("steps"),
+                max_calls: usize::try_from(maximum.calls).expect("calls"),
+                max_frames: usize::try_from(maximum.frames).expect("frames"),
+                max_stack_depth: usize::try_from(maximum.stack_depth).expect("stack depth"),
+                ..RuntimeQuotas::verified_local()
+            };
+            let token =
+                verify_semcode_token_with_quotas(&bytes, ceiling).expect("verify structured");
+            let entry = token.require_entry("structured").expect("structured entry");
             run_verified_function_semcode_with_args_and_policy_events(
                 &entry,
                 vec![Value::I32(8)],

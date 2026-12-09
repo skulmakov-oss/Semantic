@@ -81,6 +81,127 @@ pub enum Value {
     Unit,
 }
 
+// Private VM structural copy: inline carriers are copied in encoded order
+// without recursively invoking their derived Clone implementations. Sequence
+// and Map remain shared leaves; no traversal or copying of their contents.
+// The public Value::clone and the public carrier declarations are unchanged.
+// A single branch frame is inline; only nested branches allocate the worklist.
+enum InlineCloneKind<'a> {
+    Tuple,
+    Record(&'a str),
+    Adt(&'a str, &'a str, u16),
+    Closure(&'a str),
+}
+
+struct InlineCloneFrame<'a> {
+    kind: InlineCloneKind<'a>,
+    remaining: std::slice::Iter<'a, Value>,
+    copied: Vec<Value>,
+}
+
+impl<'a> InlineCloneFrame<'a> {
+    fn new(kind: InlineCloneKind<'a>, values: &'a [Value]) -> Self {
+        Self {
+            kind,
+            remaining: values.iter(),
+            copied: Vec::with_capacity(values.len()),
+        }
+    }
+
+    fn finish(self) -> Value {
+        match self.kind {
+            InlineCloneKind::Tuple => Value::Tuple(self.copied),
+            InlineCloneKind::Record(name) => Value::Record(RecordCarrier {
+                type_name: name.to_owned(),
+                slots: self.copied,
+            }),
+            InlineCloneKind::Adt(name, variant, tag) => Value::Adt(AdtCarrier {
+                type_name: name.to_owned(),
+                variant_name: variant.to_owned(),
+                tag,
+                payload: self.copied,
+            }),
+            InlineCloneKind::Closure(name) => Value::Closure(ClosureValue {
+                function_name: name.to_owned(),
+                captures: self.copied,
+            }),
+        }
+    }
+}
+
+enum ClonePart<'a> {
+    Leaf(Value),
+    Branch(InlineCloneFrame<'a>),
+}
+
+fn clone_part(value: &Value) -> ClonePart<'_> {
+    #[cfg(test)]
+    VM_TEST_CLONED_NODES.with(|c| c.set(c.get() + 1));
+    let leaf = match value {
+        Value::Tuple(items) => {
+            return ClonePart::Branch(InlineCloneFrame::new(InlineCloneKind::Tuple, items))
+        }
+        Value::Record(r) => {
+            return ClonePart::Branch(InlineCloneFrame::new(
+                InlineCloneKind::Record(&r.type_name),
+                &r.slots,
+            ))
+        }
+        Value::Adt(a) => {
+            return ClonePart::Branch(InlineCloneFrame::new(
+                InlineCloneKind::Adt(&a.type_name, &a.variant_name, a.tag),
+                &a.payload,
+            ))
+        }
+        Value::Closure(c) => {
+            return ClonePart::Branch(InlineCloneFrame::new(
+                InlineCloneKind::Closure(&c.function_name),
+                &c.captures,
+            ))
+        }
+        Value::Quad(x) => Value::Quad(*x),
+        Value::Bool(x) => Value::Bool(*x),
+        Value::Text(x) => Value::Text(x.clone()),
+        Value::Bytes(x) => Value::Bytes(x.clone()),
+        Value::Sequence(x) => Value::Sequence(Arc::clone(x)),
+        Value::Map(x) => Value::Map(x.clone()),
+        Value::I32(x) => Value::I32(*x),
+        Value::F64(x) => Value::F64(*x),
+        Value::U32(x) => Value::U32(*x),
+        Value::Fx(x) => Value::Fx(*x),
+        Value::Unit => Value::Unit,
+    };
+    ClonePart::Leaf(leaf)
+}
+
+fn clone_vm_value(value: &Value) -> Value {
+    let mut current = match clone_part(value) {
+        ClonePart::Leaf(value) => return value,
+        ClonePart::Branch(frame) => frame,
+    };
+    let mut pending = Vec::new();
+    loop {
+        if let Some(child) = current.remaining.next() {
+            match clone_part(child) {
+                ClonePart::Leaf(value) => current.copied.push(value),
+                ClonePart::Branch(frame) => {
+                    pending.push(current);
+                    current = frame;
+                }
+            }
+        } else {
+            let result = current.finish();
+            match pending.pop() {
+                Some(mut parent) => {
+                    parent.copied.push(result);
+                    current = parent;
+                }
+                None => return result,
+            }
+        }
+    }
+}
+
 /// SHF-P3 (#2037): the public runtime types must stay `Send + Sync` after the
 /// switch to shared sequence storage (`Arc`, never `Rc`). Compile-time only.
 #[allow(dead_code)]
@@ -90,6 +211,111 @@ fn assert_public_runtime_types_are_send_sync() {
     check::<ClosureValue>();
     check::<Frame>();
     check::<VM>();
+}
+
+// Copy-on-write for a sequence buffer that never invokes the derived, recursive
+// `Value::clone`. A shared buffer is copied element-wise through the iterative
+// `clone_vm_value` (Sequence/Map children stay shared leaves) and this owner is
+// released through `retire_value`; `Arc::make_mut` then only sees a unique
+// buffer and cannot clone. Logical Steps charging is unchanged.
+fn make_sequence_mut(items: &mut Arc<Vec<Value>>) -> &mut Vec<Value> {
+    if Arc::strong_count(items) > 1 {
+        let copied: Vec<Value> = items.iter().map(clone_vm_value).collect();
+        retire_value(Value::Sequence(std::mem::replace(items, Arc::new(copied))));
+    }
+    Arc::make_mut(items)
+}
+
+// Release VM-owned non-map containers without recursing through their
+// children on the host stack. A shared sequence relinquishes only this
+// owner; Arc::into_inner transfers children only to the last owner. Keep
+// the current iterator inline and suspend only nonempty ancestor iterators:
+// flat containers and single-child chains need no additional heap allocation.
+// A Map relinquishes its persistent tree; last-owner entry destruction in
+// sem_map handles nested map/value graphs. Values outside these explicit VM
+// sites and map entry ownership still use ordinary Rust destruction. This is
+// not a universal stack or host-memory bound for the public Value type.
+fn retire_value(mut value: Value) {
+    let mut siblings: Option<std::vec::IntoIter<Value>> = None;
+    let mut pending = Vec::new();
+    loop {
+        let children = match value {
+            Value::Sequence(items) => Arc::into_inner(items),
+            Value::Tuple(items) => Some(items),
+            Value::Record(record) => Some(record.slots),
+            Value::Adt(adt) => Some(adt.payload),
+            Value::Closure(closure) => Some(closure.captures),
+            Value::Map(map) => {
+                drop(map);
+                None
+            }
+            Value::Text(text) => {
+                drop(text);
+                None
+            }
+            Value::Bytes(bytes) => {
+                drop(bytes);
+                None
+            }
+            Value::Quad(_)
+            | Value::Bool(_)
+            | Value::I32(_)
+            | Value::F64(_)
+            | Value::U32(_)
+            | Value::Fx(_)
+            | Value::Unit => None,
+        };
+        if let Some(children) = children.filter(|items| !items.is_empty()) {
+            if let Some(previous) = siblings.take().filter(|iter| iter.len() != 0) {
+                pending.push(previous);
+            }
+            siblings = Some(children.into_iter());
+        }
+        loop {
+            if let Some(next) = siblings.as_mut().and_then(Iterator::next) {
+                value = next;
+                break;
+            }
+            siblings = pending.pop();
+            if siblings.is_none() {
+                return;
+            }
+        }
+    }
+}
+
+// Private owner for argument/operand vectors until ownership is transferred.
+// All early Result returns release collected values through the same VM
+// retirement path as registers and frames. No public Value Drop change.
+struct TemporaryValues(Vec<Value>);
+
+impl TemporaryValues {
+    fn into_values(mut self) -> Vec<Value> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for TemporaryValues {
+    fn drop(&mut self) {
+        for value in self.0.drain(..) {
+            retire_value(value);
+        }
+    }
+}
+
+fn retire_register(slot: RegisterSlot) {
+    if let RegisterSlot::Value(value) = slot {
+        retire_value(value);
+    }
+}
+
+fn retire_frame(frame: Frame) {
+    for slot in frame.regs {
+        retire_register(slot);
+    }
+    for (_, value) in frame.locals {
+        retire_value(value);
+    }
 }
 
 /// A single register slot.
@@ -260,6 +486,12 @@ thread_local! {
     static VM_TEST_E2_FIELD_MOVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static VM_TEST_E2_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static VM_TEST_SEQ_PUSH_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VM_TEST_SEQ_POP_COPIED_ELEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// GM-14 / VL-03: Value nodes produced by the VM structural copy (test builds only).
+    static VM_TEST_CLONED_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// GM-14 / VL-03: differential switch; disables only the constructor-restored plan.
+    static VM_TEST_DISABLE_CONSTRUCTOR_MOVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static VM_TEST_DISABLE_LIVENESS_MOVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -963,7 +1195,7 @@ pub fn run_verified_entry_semcode_with_host_and_capabilities_and_config<
     capabilities: &C,
     config: ExecutionConfig,
 ) -> Result<(), RuntimeError> {
-    let program = prepare_verified_execution(token)?;
+    let program = prepare_verified_execution(token, config.quotas)?;
     let mut vm = VM {
         functions: program.functions,
         callstack: Vec::new(),
@@ -979,7 +1211,7 @@ pub fn run_verified_entry_semcode_with_host_and_capabilities_and_config<
     push_frame(&mut vm, token.entry(), Vec::new(), None)?;
     let mut bridge = PrometheusVmHost { host, capabilities };
     let mut observation = HelloObservationRuntime::discard();
-    exec_loop(&mut vm, &mut bridge, &mut observation).map(|_| ())
+    exec_loop(&mut vm, &mut bridge, &mut observation).map(retire_value)
 }
 
 pub fn run_verified_entry_semcode_with_application_host_and_capabilities_and_config<
@@ -1037,7 +1269,7 @@ pub fn run_verified_entry_semcode_with_application_host_and_capabilities_and_con
     capabilities: &C,
     config: ExecutionConfig,
 ) -> MeteredRun {
-    let program = match prepare_verified_execution(token) {
+    let program = match prepare_verified_execution(token, config.quotas) {
         Ok(program) => program,
         Err(error) => {
             return MeteredRun {
@@ -1068,7 +1300,7 @@ pub fn run_verified_entry_semcode_with_application_host_and_capabilities_and_con
     };
     let result = push_frame(&mut vm, token.entry(), Vec::new(), None).and_then(|()| {
         let mut observation = HelloObservationRuntime::discard();
-        exec_loop(&mut vm, &mut bridge, &mut observation).map(|_| ())
+        exec_loop(&mut vm, &mut bridge, &mut observation).map(retire_value)
     });
     let counters = ExecutionCounters {
         steps: vm.steps,
@@ -1100,16 +1332,10 @@ pub fn run_verified_entry_semcode(
 pub fn run_verified_entry_semcode_collecting_hello_observations(
     token: &VerifiedEntrySemCode<'_, '_>,
 ) -> Result<Vec<HelloObservationEvent>, RuntimeError> {
-    let program = prepare_verified_execution(token)?;
-    let mut events = Vec::new();
-    let collected = run_vm_program_view_with_entry_and_config_with_observation_runtime(
-        program,
-        token.entry(),
+    run_verified_entry_semcode_collecting_hello_observations_with_config(
+        token,
         ExecutionConfig::for_context(ExecutionContext::VerifiedLocal),
-        HelloObservationRuntime::collect(&mut events),
-    )?;
-    debug_assert!(events.is_empty());
-    Ok(collected)
+    )
 }
 
 /// Canonical verified token execution path.
@@ -1121,7 +1347,7 @@ pub fn run_verified_entry_semcode_with_config(
     token: &VerifiedEntrySemCode<'_, '_>,
     config: ExecutionConfig,
 ) -> Result<(), RuntimeError> {
-    let program = prepare_verified_execution(token)?;
+    let program = prepare_verified_execution(token, config.quotas)?;
     run_vm_program_view_with_entry_and_config_with_observation_runtime(
         program,
         token.entry(),
@@ -1153,19 +1379,7 @@ pub fn run_verified_entry_semcode_collecting_hello_observations_with_config(
     token: &VerifiedEntrySemCode<'_, '_>,
     config: ExecutionConfig,
 ) -> Result<Vec<HelloObservationEvent>, RuntimeError> {
-    let admitted = token.admitted_quotas();
-    if !quotas_within_admitted(config.quotas, admitted) {
-        return Err(RuntimeError::VerifierRejected(RejectReport {
-            diagnostics: vec![sm_verify::VerificationDiagnostic {
-                code: sm_verify::VerificationCode::ResourceLimitExceeded,
-                function: Some(token.entry().to_string()),
-                offset: None,
-                message: "execution configuration widens quotas beyond verified token admission"
-                    .to_string(),
-            }],
-        }));
-    }
-    let program = prepare_verified_execution(token)?;
+    let program = prepare_verified_execution(token, config.quotas)?;
     let mut events = Vec::new();
     let collected = run_vm_program_view_with_entry_and_config_with_observation_runtime(
         program,
@@ -1202,7 +1416,7 @@ pub fn run_verified_function_semcode_with_args_and_config(
     args: Vec<Value>,
     config: ExecutionConfig,
 ) -> Result<Value, RuntimeError> {
-    let program = prepare_verified_execution(token)?;
+    let program = prepare_verified_execution(token, config.quotas)?;
     let func_name = token.entry();
     if !program.functions.contains_key(func_name) {
         return Err(RuntimeError::UnknownFunction(func_name.to_string()));
@@ -1471,7 +1685,10 @@ pub fn run_verified_function_semcode_with_args_and_policy(
         .map_err(|error| RuntimeError::BadFormat(format!("invalid ARG policy: {error:?}")))?;
     let governor = crate::arg_policy::AdaptiveGovernor::from_policy(&policy)
         .map_err(|error| RuntimeError::BadFormat(format!("invalid ARG policy: {error:?}")))?;
-    let program = prepare_verified_execution(token)?;
+    let ceiling = policy
+        .hard_max_quotas()
+        .map_err(|error| RuntimeError::BadFormat(format!("invalid ARG policy: {error:?}")))?;
+    let program = prepare_verified_execution(token, ceiling)?;
     let func_name = token.entry();
     if !program.functions.contains_key(func_name) {
         return Err(RuntimeError::UnknownFunction(func_name.to_string()));
@@ -1505,7 +1722,10 @@ pub fn run_verified_function_semcode_with_args_and_policy_events(
         .map_err(|error| RuntimeError::BadFormat(format!("invalid ARG policy: {error:?}")))?;
     let governor = crate::arg_policy::AdaptiveGovernor::from_policy(&policy)
         .map_err(|error| RuntimeError::BadFormat(format!("invalid ARG policy: {error:?}")))?;
-    let program = prepare_verified_execution(token)?;
+    let ceiling = policy
+        .hard_max_quotas()
+        .map_err(|error| RuntimeError::BadFormat(format!("invalid ARG policy: {error:?}")))?;
+    let program = prepare_verified_execution(token, ceiling)?;
     let func_name = token.entry();
     if !program.functions.contains_key(func_name) {
         return Err(RuntimeError::UnknownFunction(func_name.to_string()));
@@ -1541,7 +1761,7 @@ pub fn run_verified_entry_semcode_with_profile(
     token: &VerifiedEntrySemCode<'_, '_>,
     config: ExecutionConfig,
 ) -> Result<VmOpcodeProfile, RuntimeError> {
-    let program = prepare_verified_execution(token)?;
+    let program = prepare_verified_execution(token, config.quotas)?;
     let mut vm = VM {
         functions: program.functions,
         callstack: Vec::new(),
@@ -1565,7 +1785,12 @@ pub fn run_verified_entry_semcode_with_profile(
     };
     let mut observation = HelloObservationRuntime::discard();
     let mut profile = VmOpcodeProfile::default();
-    exec_loop_with_profile(&mut vm, &mut bridge, &mut observation, &mut profile)?;
+    retire_value(exec_loop_with_profile(
+        &mut vm,
+        &mut bridge,
+        &mut observation,
+        &mut profile,
+    )?);
     Ok(profile)
 }
 
@@ -1623,7 +1848,7 @@ fn run_vm_program_view_with_entry_and_config_with_observation_runtime<'a>(
     };
     push_frame(&mut vm, entry, Vec::new(), None)?;
     let mut host = UnavailableVmHost;
-    exec_loop(&mut vm, &mut host, &mut observation)?;
+    retire_value(exec_loop(&mut vm, &mut host, &mut observation)?);
     match observation.mode {
         HelloObservationMode::Discard => Ok(Vec::new()),
         HelloObservationMode::Collect(events) => Ok(std::mem::take(events)),
@@ -1736,9 +1961,38 @@ fn parse_semcode(bytes: &[u8]) -> Result<VmProgramView, RuntimeError> {
     build_vm_program_view_from_decoded(header, &decoded_functions)
 }
 
+/// Common admission continuity gate for every verified execution route.
+/// ARG callers pass the policy hard ceiling, not merely its initial budget.
 fn prepare_verified_execution(
     token: &VerifiedEntrySemCode<'_, '_>,
+    requested: RuntimeQuotas,
 ) -> Result<VmProgramView, RuntimeError> {
+    let admitted = token.admitted_quotas();
+    if !quotas_within_admitted(requested, admitted) {
+        return Err(RuntimeError::VerifierRejected(RejectReport {
+            diagnostics: vec![sm_verify::VerificationDiagnostic {
+                code: sm_verify::VerificationCode::ResourceLimitExceeded,
+                function: Some(token.entry().to_string()),
+                offset: None,
+                message: "execution configuration widens quotas beyond verified token admission"
+                    .to_string(),
+            }],
+        }));
+    }
+    // These two quotas are enforced statically by the verifier, not by
+    // runtime charging. A new static envelope requires fresh admission.
+    if requested.max_symbol_table != admitted.max_symbol_table
+        || requested.max_debug_symbols_per_function != admitted.max_debug_symbols_per_function
+    {
+        return Err(RuntimeError::VerifierRejected(RejectReport {
+            diagnostics: vec![sm_verify::VerificationDiagnostic {
+                code: sm_verify::VerificationCode::ResourceLimitExceeded,
+                function: Some(token.entry().to_string()),
+                offset: None,
+                message: "changed static symbol/debug quotas require fresh admission".to_string(),
+            }],
+        }));
+    }
     token
         .artifact()
         .with_decoded_envelopes(|header, decoded_functions| {
@@ -2658,7 +2912,16 @@ where
     // deep-cloning its `FunctionBytecode` on every instruction.
     let (functions, mut state) = split_vm(vm);
     let plan = ConsumptionPlan::build(functions);
-    exec_loop_on(&mut state, functions, &plan, host, observation, profile)
+    let result = exec_loop_on(&mut state, functions, &plan, host, observation, profile);
+    // Terminal failures do not expose frames to public callers. Release
+    // the retained frame-owned values here, without changing the error or
+    // the execution counters. This is not a recovery/resume path.
+    if result.is_err() {
+        while let Some(frame) = state.callstack.pop() {
+            retire_frame(frame);
+        }
+    }
+    result
 }
 
 /// SHF-RF Z2 (#2037): the mutable execution state of a `VM`, without its
@@ -2941,17 +3204,7 @@ where
                     srcs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
                 }
                 charge_materialization_work(vm, count, 0)?;
-                let mut items = Vec::with_capacity(count);
-                for (idx, &src) in srcs.iter().enumerate() {
-                    let is_last_use_in_instr = !srcs[idx + 1..].contains(&src);
-                    let v =
-                        if is_last_use_in_instr && dead_ops.is_some_and(|ops| ops.contains(&src)) {
-                            take_reg(vm, frame_idx, src)?
-                        } else {
-                            get_reg(vm, frame_idx, src)?
-                        };
-                    items.push(v);
-                }
+                let items = collect_register_values(vm, frame_idx, &srcs, dead_ops)?;
                 set_reg(vm, frame_idx, dst, Value::Sequence(Arc::new(items)))?;
                 next_pc = cur - f.instr_start;
             }
@@ -2965,17 +3218,7 @@ where
                 for _ in 0..count {
                     srcs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
                 }
-                let mut captures = Vec::with_capacity(count);
-                for (idx, &src) in srcs.iter().enumerate() {
-                    let is_last_use_in_instr = !srcs[idx + 1..].contains(&src);
-                    let v =
-                        if is_last_use_in_instr && dead_ops.is_some_and(|ops| ops.contains(&src)) {
-                            take_reg(vm, frame_idx, src)?
-                        } else {
-                            get_reg(vm, frame_idx, src)?
-                        };
-                    captures.push(v);
-                }
+                let captures = collect_register_values(vm, frame_idx, &srcs, dead_ops)?;
                 set_reg(
                     vm,
                     frame_idx,
@@ -2995,17 +3238,7 @@ where
                 for _ in 0..count {
                     srcs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
                 }
-                let mut items = Vec::with_capacity(count);
-                for (idx, &src) in srcs.iter().enumerate() {
-                    let is_last_use_in_instr = !srcs[idx + 1..].contains(&src);
-                    let v =
-                        if is_last_use_in_instr && dead_ops.is_some_and(|ops| ops.contains(&src)) {
-                            take_reg(vm, frame_idx, src)?
-                        } else {
-                            get_reg(vm, frame_idx, src)?
-                        };
-                    items.push(v);
-                }
+                let items = collect_register_values(vm, frame_idx, &srcs, dead_ops)?;
                 set_reg(vm, frame_idx, dst, Value::Tuple(items))?;
                 next_pc = cur - f.instr_start;
             }
@@ -3019,17 +3252,7 @@ where
                 for _ in 0..count {
                     srcs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
                 }
-                let mut slots = Vec::with_capacity(count);
-                for (idx, &src) in srcs.iter().enumerate() {
-                    let is_last_use_in_instr = !srcs[idx + 1..].contains(&src);
-                    let v =
-                        if is_last_use_in_instr && dead_ops.is_some_and(|ops| ops.contains(&src)) {
-                            take_reg(vm, frame_idx, src)?
-                        } else {
-                            get_reg(vm, frame_idx, src)?
-                        };
-                    slots.push(v);
-                }
+                let slots = collect_register_values(vm, frame_idx, &srcs, dead_ops)?;
                 set_reg(
                     vm,
                     frame_idx,
@@ -3051,17 +3274,7 @@ where
                 for _ in 0..count {
                     srcs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
                 }
-                let mut payload = Vec::with_capacity(count);
-                for (idx, &src) in srcs.iter().enumerate() {
-                    let is_last_use_in_instr = !srcs[idx + 1..].contains(&src);
-                    let v =
-                        if is_last_use_in_instr && dead_ops.is_some_and(|ops| ops.contains(&src)) {
-                            take_reg(vm, frame_idx, src)?
-                        } else {
-                            get_reg(vm, frame_idx, src)?
-                        };
-                    payload.push(v);
-                }
+                let payload = collect_register_values(vm, frame_idx, &srcs, dead_ops)?;
                 set_reg(
                     vm,
                     frame_idx,
@@ -3080,7 +3293,7 @@ where
                 let src = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let sid = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let expected_name = lookup_str(f, sid)?.to_string();
-                let adt = get_reg(vm, frame_idx, src)?;
+                let adt = get_reg_ref(vm, frame_idx, src)?;
                 let Value::Adt(adt) = adt else {
                     return Err(RuntimeError::TypeMismatchRuntime(
                         "ADT_TAG source must be enum".to_string(),
@@ -3101,7 +3314,7 @@ where
                 let sid = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let index = read_u16_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
                 let expected_name = lookup_str(f, sid)?.to_string();
-                let adt = get_reg(vm, frame_idx, src)?;
+                let adt = get_reg_ref(vm, frame_idx, src)?;
                 let Value::Adt(adt) = adt else {
                     return Err(RuntimeError::TypeMismatchRuntime(
                         "ADT_GET source must be enum".to_string(),
@@ -3113,7 +3326,7 @@ where
                         expected_name, adt.type_name
                     )));
                 }
-                let item = adt.payload.get(index).cloned().ok_or_else(|| {
+                let item = adt.payload.get(index).map(clone_vm_value).ok_or_else(|| {
                     RuntimeError::BadFormat(format!("adt-get index out of bounds: {}", index))
                 })?;
                 set_reg(vm, frame_idx, dst, item)?;
@@ -3181,7 +3394,10 @@ where
                                     frame.regs.get_mut(r_idx)
                                 {
                                     if r.type_name == expected_name && index < r.slots.len() {
-                                        r.slots[index] = Value::Unit;
+                                        retire_value(std::mem::replace(
+                                            &mut r.slots[index],
+                                            Value::Unit,
+                                        ));
                                     }
                                 }
                             }
@@ -3200,7 +3416,7 @@ where
                         let Value::Record(src_record) = get_reg_ref(vm, frame_idx, src)? else {
                             unreachable!("RECORD_GET source validated above");
                         };
-                        src_record.slots[index].clone()
+                        clone_vm_value(&src_record.slots[index])
                     }
                 };
                 set_reg(vm, frame_idx, dst, item)?;
@@ -3210,13 +3426,13 @@ where
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let src = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let index = read_u16_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
-                let tuple = get_reg(vm, frame_idx, src)?;
+                let tuple = get_reg_ref(vm, frame_idx, src)?;
                 let Value::Tuple(items) = tuple else {
                     return Err(RuntimeError::TypeMismatchRuntime(
                         "TUPLE_GET source must be tuple".to_string(),
                     ));
                 };
-                let item = items.get(index).cloned().ok_or_else(|| {
+                let item = items.get(index).map(clone_vm_value).ok_or_else(|| {
                     RuntimeError::BadFormat(format!("tuple-get index out of bounds: {}", index))
                 })?;
                 set_reg(vm, frame_idx, dst, item)?;
@@ -3226,7 +3442,7 @@ where
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let src = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let index_reg = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
-                let sequence = get_reg(vm, frame_idx, src)?;
+                let sequence = get_reg_ref(vm, frame_idx, src)?;
                 let Value::Sequence(items) = sequence else {
                     return Err(RuntimeError::TypeMismatchRuntime(
                         "SEQUENCE_GET source must be sequence".to_string(),
@@ -3238,19 +3454,22 @@ where
                         "SEQUENCE_GET index must be non-negative".to_string(),
                     ));
                 }
-                let item = items.get(index as usize).cloned().ok_or_else(|| {
-                    RuntimeError::TypeMismatchRuntime(format!(
-                        "SEQUENCE_GET index out of bounds: {}",
-                        index
-                    ))
-                })?;
+                let item = items
+                    .get(index as usize)
+                    .map(clone_vm_value)
+                    .ok_or_else(|| {
+                        RuntimeError::TypeMismatchRuntime(format!(
+                            "SEQUENCE_GET index out of bounds: {}",
+                            index
+                        ))
+                    })?;
                 set_reg(vm, frame_idx, dst, item)?;
                 next_pc = cur - f.instr_start;
             }
             Opcode::SequenceLen => {
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let src = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
-                let sequence = get_reg(vm, frame_idx, src)?;
+                let sequence = get_reg_ref(vm, frame_idx, src)?;
                 let Value::Sequence(items) = sequence else {
                     return Err(RuntimeError::TypeMismatchRuntime(
                         "SEQUENCE_LEN source must be sequence".to_string(),
@@ -3265,7 +3484,7 @@ where
             Opcode::SequenceIsEmpty => {
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let src = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
-                let sequence = get_reg(vm, frame_idx, src)?;
+                let sequence = get_reg_ref(vm, frame_idx, src)?;
                 let Value::Sequence(items) = sequence else {
                     return Err(RuntimeError::TypeMismatchRuntime(
                         "SEQUENCE_IS_EMPTY source must be sequence".to_string(),
@@ -3278,14 +3497,15 @@ where
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let seq_reg = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let val_reg = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
-                let sequence = get_reg(vm, frame_idx, seq_reg)?;
+                let sequence = get_reg_ref(vm, frame_idx, seq_reg)?;
                 let Value::Sequence(items) = sequence else {
                     return Err(RuntimeError::TypeMismatchRuntime(
                         "SEQUENCE_CONTAINS first argument must be sequence".to_string(),
                     ));
                 };
-                let search = get_reg(vm, frame_idx, val_reg)?;
-                set_reg(vm, frame_idx, dst, Value::Bool(items.contains(&search)))?;
+                let search = get_reg_ref(vm, frame_idx, val_reg)?;
+                let found = sequence_membership(items, search)?;
+                set_reg(vm, frame_idx, dst, Value::Bool(found))?;
                 next_pc = cur - f.instr_start;
             }
             Opcode::SequencePush => {
@@ -3322,7 +3542,7 @@ where
                 if Arc::strong_count(&new_items) > 1 {
                     vm_test_record_seq_push_clone();
                 }
-                Arc::make_mut(&mut new_items).push(new_val);
+                make_sequence_mut(&mut new_items).push(new_val);
                 set_reg(vm, frame_idx, dst, Value::Sequence(new_items))?;
                 next_pc = cur - f.instr_start;
             }
@@ -3346,15 +3566,20 @@ where
                 let new_val = get_reg(vm, frame_idx, val_reg)?;
                 let mut new_items = Vec::with_capacity(items.len() + 1);
                 new_items.push(new_val);
-                new_items.extend(Arc::unwrap_or_clone(items));
+                match Arc::try_unwrap(items) {
+                    Ok(owned) => new_items.extend(owned),
+                    Err(shared) => {
+                        new_items.extend(shared.iter().map(clone_vm_value));
+                        retire_value(Value::Sequence(shared));
+                    }
+                }
                 set_reg(vm, frame_idx, dst, Value::Sequence(Arc::new(new_items)))?;
                 next_pc = cur - f.instr_start;
             }
             Opcode::SequencePop => {
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let src = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
-                let sequence = get_reg(vm, frame_idx, src)?;
-                let Value::Sequence(items) = sequence else {
+                let Value::Sequence(items) = get_reg_ref(vm, frame_idx, src)? else {
                     return Err(RuntimeError::TypeMismatchRuntime(
                         "SEQUENCE_POP source must be sequence".to_string(),
                     ));
@@ -3364,8 +3589,28 @@ where
                         "SEQUENCE_POP source must be non-empty".to_string(),
                     ));
                 }
-                let mut new_items = items;
-                Arc::make_mut(&mut new_items).pop();
+                // The logical Steps contract is unchanged. A proven dead operand
+                // can be moved instead of cloning its Arc; a true alias still
+                // forces COW. The accumulator plan restores the consumed local.
+                let sequence = if plan.site(&func_name, pc) == Some(ConsumeSite::SequenceOperand)
+                    || plan
+                        .dead_operands_at(&func_name, pc)
+                        .is_some_and(|ops| ops.contains(&src))
+                {
+                    take_reg(vm, frame_idx, src)?
+                } else {
+                    get_reg(vm, frame_idx, src)?
+                };
+                let Value::Sequence(mut new_items) = sequence else {
+                    unreachable!("SEQUENCE_POP source validated above");
+                };
+                #[cfg(test)]
+                if Arc::strong_count(&new_items) > 1 {
+                    VM_TEST_SEQ_POP_COPIED_ELEMENTS.with(|c| c.set(c.get() + new_items.len()));
+                }
+                if let Some(removed) = make_sequence_mut(&mut new_items).pop() {
+                    retire_value(removed);
+                }
                 set_reg(vm, frame_idx, dst, Value::Sequence(new_items))?;
                 next_pc = cur - f.instr_start;
             }
@@ -3402,7 +3647,7 @@ where
                 };
                 let key = map_key_from_value(get_reg(vm, frame_idx, key_reg)?)?;
                 let result = match pairs.get(&key) {
-                    Some(v) => v.clone(),
+                    Some(v) => clone_vm_value(v),
                     None => get_reg(vm, frame_idx, default_reg)?,
                 };
                 set_reg(vm, frame_idx, dst, result)?;
@@ -3486,9 +3731,11 @@ where
                 };
                 // SHF-P3 / WP-P1-02B: an accepted accumulator or call-restored local
                 // move takes the local into the register; it is restored by the paired
-                // STORE_VAR. Same error if absent.
+                // STORE_VAR. A GM-15 liveness move takes a local that is dead on every
+                // CFG path after this load (no restore needed). Same error if absent.
                 let val = if plan.site(&func_name, pc) == Some(ConsumeSite::Local)
                     || plan.call_local_move_at(&func_name, pc) == Some(ConsumeSite::Local)
+                    || plan.liveness_move_at(&func_name, pc)
                 {
                     vm.callstack[frame_idx]
                         .locals
@@ -3498,7 +3745,7 @@ where
                     vm.callstack[frame_idx]
                         .locals
                         .get(&symbol)
-                        .cloned()
+                        .map(clone_vm_value)
                         .ok_or_else(unknown)?
                 };
                 set_reg(vm, frame_idx, dst, val)?;
@@ -3523,7 +3770,9 @@ where
                 // match started, using `pc` and `active_borrowed_paths` as
                 // they stood before this instruction's own write - commit
                 // unconditionally here.
-                vm.callstack[frame_idx].locals.insert(symbol, val);
+                if let Some(previous) = vm.callstack[frame_idx].locals.insert(symbol, val) {
+                    retire_value(previous);
+                }
                 // #1726 Checkpoint D3: activation happens strictly after the
                 // write above has committed, never before - this instruction
                 // (`pc`, captured at the top of the dispatch loop before any
@@ -3608,9 +3857,9 @@ where
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let lhs = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let rhs = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
-                let lv = get_reg(vm, frame_idx, lhs)?;
-                let rv = get_reg(vm, frame_idx, rhs)?;
-                let eq = value_eq(&lv, &rv)?;
+                let lv = get_reg_ref(vm, frame_idx, lhs)?;
+                let rv = get_reg_ref(vm, frame_idx, rhs)?;
+                let eq = value_eq(lv, rv)?;
                 let out = if opcode == Opcode::CmpEq { eq } else { !eq };
                 set_reg(vm, frame_idx, dst, Value::Bool(out))?;
                 next_pc = cur - f.instr_start;
@@ -3751,6 +4000,8 @@ where
                     let result = eval_map_builtin(vm, frame_idx, &callee, &registers[..argc])?;
                     if has_dst {
                         set_reg(vm, frame_idx, dst, result)?;
+                    } else {
+                        retire_value(result);
                     }
                     next_pc = cur - f.instr_start;
                 } else {
@@ -3763,16 +4014,9 @@ where
                     // `continue` past the post-dispatch E1 dead-operand cleanup, so clearing
                     // here drops the caller's Arc handle while the callee executes).
                     let dead_ops = plan.dead_operands_at(&func_name, pc);
-                    let mut args = Vec::with_capacity(argc);
-                    for (idx, &r) in arg_regs.iter().enumerate() {
-                        let is_last_use = !arg_regs[idx + 1..].contains(&r);
-                        let val = if is_last_use && dead_ops.is_some_and(|ops| ops.contains(&r)) {
-                            take_reg(vm, frame_idx, r)?
-                        } else {
-                            get_reg(vm, frame_idx, r)?
-                        };
-                        args.push(val);
-                    }
+                    let args = TemporaryValues(collect_register_values(
+                        vm, frame_idx, &arg_regs, dead_ops,
+                    )?);
                     if internal {
                         // Argument validation happens inside `push_frame` itself
                         // (#1773 / FA-09-005) - see `validate_call_arguments`'s
@@ -3782,15 +4026,17 @@ where
                             vm,
                             functions,
                             &callee,
-                            args,
+                            args.into_values(),
                             if has_dst { Some(dst) } else { None },
                         )?;
                         continue;
                     } else if let Some(result) =
-                        try_eval_builtin_call(Some(vm), host, observation, &callee, &args)?
+                        try_eval_builtin_call(vm, host, observation, &callee, &args.0)?
                     {
                         if has_dst {
                             set_reg(vm, frame_idx, dst, result)?;
+                        } else {
+                            retire_value(result);
                         }
                         next_pc = cur - f.instr_start;
                     } else {
@@ -3803,7 +4049,7 @@ where
                             vm,
                             functions,
                             &callee,
-                            args,
+                            args.into_values(),
                             if has_dst { Some(dst) } else { None },
                         )?;
                         continue;
@@ -3815,20 +4061,21 @@ where
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let closure_reg = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let arg_reg = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
-                let closure = get_reg(vm, frame_idx, closure_reg)?;
-                let Value::Closure(closure) = closure else {
+                let Value::Closure(closure) = get_reg_ref(vm, frame_idx, closure_reg)? else {
                     return Err(RuntimeError::TypeMismatchRuntime(
                         "CLOSURE_CALL source must be closure".to_string(),
                     ));
                 };
-                let mut args = closure.captures;
-                args.push(get_reg(vm, frame_idx, arg_reg)?);
+                let function_name = closure.function_name.clone();
+                let mut args =
+                    TemporaryValues(closure.captures.iter().map(clone_vm_value).collect());
+                args.0.push(get_reg(vm, frame_idx, arg_reg)?);
                 vm.callstack[frame_idx].pc = cur - f.instr_start;
                 push_frame_in(
                     vm,
                     functions,
-                    &closure.function_name,
-                    args,
+                    &function_name,
+                    args.into_values(),
                     if has_dst { Some(dst) } else { None },
                 )?;
                 continue;
@@ -3917,9 +4164,14 @@ where
                 };
                 let finished = vm.callstack.pop().ok_or(RuntimeError::StackUnderflow)?;
                 if let Some(caller) = vm.callstack.last_mut() {
-                    if let Some(dst) = finished.return_dst {
-                        write_reg(caller, dst as usize, ret_val, &vm.config.quotas)?;
-                    }
+                    let transfer = if let Some(dst) = finished.return_dst {
+                        write_reg(caller, dst as usize, ret_val, &vm.config.quotas)
+                    } else {
+                        retire_value(ret_val);
+                        Ok(())
+                    };
+                    retire_frame(finished);
+                    transfer?;
                 } else {
                     #[cfg(test)]
                     {
@@ -3931,6 +4183,7 @@ where
                             trap: None,
                         });
                     }
+                    retire_frame(finished);
                     return Ok(ret_val);
                 }
                 continue;
@@ -3943,7 +4196,10 @@ where
                 for &reg in dead_regs {
                     let r = reg as usize;
                     if r < frame.regs.len() {
-                        frame.regs[r] = RegisterSlot::Uninitialized;
+                        retire_register(std::mem::replace(
+                            &mut frame.regs[r],
+                            RegisterSlot::Uninitialized,
+                        ));
                     }
                 }
             }
@@ -4112,10 +4368,11 @@ fn push_frame_in(
     args: Vec<Value>,
     return_dst: Option<u16>,
 ) -> Result<(), RuntimeError> {
+    let args = TemporaryValues(args);
     let f = functions
         .get(func_name)
         .ok_or_else(|| RuntimeError::UnknownFunction(func_name.to_string()))?;
-    validate_call_arguments(func_name, f.signature.as_ref(), &args)?;
+    validate_call_arguments(func_name, f.signature.as_ref(), &args.0)?;
     let next_depth = vm.callstack.len() + 1;
     let prior_depth = vm
         .arg_governor
@@ -4137,7 +4394,7 @@ fn push_frame_in(
             other => other?,
         }
     }
-    let initial_reg_count = 16usize.max(args.len());
+    let initial_reg_count = 16usize.max(args.0.len());
     enforce_quota(&vm.config.quotas, QuotaKind::Registers, initial_reg_count)?;
     // #1759: the sole Calls choke point. `push_frame` is the single,
     // universal frame-construction path (root/entry and every nested
@@ -4169,7 +4426,7 @@ fn push_frame_in(
         }
     }
     let mut regs = vec![RegisterSlot::Uninitialized; initial_reg_count];
-    for (i, v) in args.into_iter().enumerate() {
+    for (i, v) in args.into_values().into_iter().enumerate() {
         regs[i] = RegisterSlot::Value(v);
     }
     // #1726 Checkpoint D3: `FrameEntry` Borrow paths are active from the
@@ -4279,7 +4536,7 @@ fn lookup_symbol(f: &FunctionBytecode, sid: u16) -> Result<SymbolId, RuntimeErro
 enum ConsumeSite {
     /// `LOAD_VAR rX, S` of an accepted accumulator triple: move `S` into `rX`.
     Local,
-    /// `SEQUENCE_PUSH rZ, rX, rV`: move the sequence out of `rX`.
+    /// `SEQUENCE_PUSH rZ, rX, rV` or `SEQUENCE_POP rZ, rX`: move the sequence out of `rX`.
     SequenceOperand,
     /// `STORE_VAR S, rZ`: move the result out of `rZ` back into `S`.
     StoreSource,
@@ -4298,6 +4555,8 @@ struct ConsumptionPlan {
     call_local_moves: HashMap<String, HashMap<usize, ConsumeSite>>,
     dead_operands: HashMap<String, HashMap<usize, Vec<u16>>>,
     field_moves: HashMap<String, HashMap<usize, FieldMoveSite>>,
+    /// GM-15: `LOAD_VAR` pcs whose local is dead afterwards on every CFG path.
+    liveness_moves: HashMap<String, HashSet<usize>>,
 }
 
 impl ConsumptionPlan {
@@ -4306,12 +4565,19 @@ impl ConsumptionPlan {
         let mut call_local_moves = HashMap::new();
         let mut dead_operands = HashMap::new();
         let mut field_moves = HashMap::new();
+        let mut liveness_moves = HashMap::new();
         for (name, f) in functions {
             let s = plan_function(f);
+            let fm = plan_record_field_consumption(f);
+            let mut cm = plan_call_local_moves(f);
+            plan_constructor_local_moves(f, &s, &fm, &mut cm);
+            let lm = plan_liveness_local_moves(f, &s, &fm, &cm);
+            if !lm.is_empty() {
+                liveness_moves.insert(name.clone(), lm);
+            }
             if !s.is_empty() {
                 sites.insert(name.clone(), s);
             }
-            let cm = plan_call_local_moves(f);
             if !cm.is_empty() {
                 call_local_moves.insert(name.clone(), cm);
             }
@@ -4319,7 +4585,6 @@ impl ConsumptionPlan {
             if !d.is_empty() {
                 dead_operands.insert(name.clone(), d);
             }
-            let fm = plan_record_field_consumption(f);
             if !fm.is_empty() {
                 field_moves.insert(name.clone(), fm);
             }
@@ -4329,6 +4594,7 @@ impl ConsumptionPlan {
             call_local_moves,
             dead_operands,
             field_moves,
+            liveness_moves,
         }
     }
 
@@ -4350,6 +4616,15 @@ impl ConsumptionPlan {
             .get(func)
             .and_then(|s| s.get(&pc))
             .copied()
+    }
+
+    #[inline]
+    fn liveness_move_at(&self, func: &str, pc: usize) -> bool {
+        !self.liveness_moves.is_empty()
+            && self
+                .liveness_moves
+                .get(func)
+                .is_some_and(|s| s.contains(&pc))
     }
 
     #[inline]
@@ -5006,6 +5281,310 @@ fn plan_call_local_moves(f: &FunctionBytecode) -> HashMap<usize, ConsumeSite> {
     sites
 }
 
+/// GM-14 / VL-03: straight-line constructor-restored local consumption
+/// (`n = Node { value: i, next: Option::Some(n) }`). When `LOAD_VAR r0, S` feeds a
+/// chain of `MAKE_TUPLE`/`MAKE_RECORD`/`MAKE_ADT` instructions - each chain
+/// register used exactly once, by the next link, and nowhere else in the
+/// function - whose final result is stored straight back by `STORE_VAR S`, the
+/// load moves `S` out of `frame.locals` instead of deep-copying it and the store
+/// moves the result in. Without this, every such assignment physically copies
+/// and then retires the whole previous value: O(size) work per Step.
+/// Barriers are those of WP-P1-02B: no jump, return or call between the load
+/// and the store, no jump target inside the range, no other load/store of `S`,
+/// no planned record-field move on `S`, `S` not a borrowed root, and no pc
+/// already claimed by another plan. A terminal error between the load and the
+/// store releases the frame (locals are not observable afterwards), so the
+/// move is unobservable. Steps and every other counter are unchanged.
+fn plan_constructor_local_moves(
+    f: &FunctionBytecode,
+    accumulator_sites: &HashMap<usize, ConsumeSite>,
+    field_moves: &HashMap<usize, FieldMoveSite>,
+    sites: &mut HashMap<usize, ConsumeSite>,
+) {
+    #[cfg(test)]
+    if VM_TEST_DISABLE_CONSTRUCTOR_MOVES.with(|c| c.get()) {
+        return;
+    }
+    let is_constructor = |op: Option<Opcode>| {
+        matches!(
+            op,
+            Some(Opcode::MakeTuple) | Some(Opcode::MakeRecord) | Some(Opcode::MakeAdt)
+        )
+    };
+    let mut instrs = Vec::new();
+    let Ok(mut jumps) = scan_function_bytecode(f, Some(&mut instrs)) else {
+        return;
+    };
+    if !instrs.iter().any(|i| is_constructor(i.opcode)) {
+        return;
+    }
+    jumps.sort_unstable();
+    let symbol_of =
+        |sid: Option<&u16>| sid.and_then(|sid| f.symbol_ids.get(*sid as usize).copied());
+    let borrowed_roots: HashSet<SymbolId> =
+        f.borrowed_paths.iter().map(|bp| bp.path.root).collect();
+    let jump_target_in = |lo: usize, hi: usize| {
+        let k = jumps.partition_point(|&t| t <= lo);
+        jumps.get(k).is_some_and(|&t| t <= hi)
+    };
+    let mut reg_pcs: HashMap<u16, Vec<usize>> = HashMap::new();
+    for ins in &instrs {
+        for &r in &ins.u16s {
+            reg_pcs.entry(r).or_default().push(ins.pc);
+        }
+    }
+    let used_elsewhere = |reg: u16, allowed: [usize; 2]| {
+        reg_pcs
+            .get(&reg)
+            .is_some_and(|pcs| pcs.iter().any(|pc| !allowed.contains(pc)))
+    };
+    let claimed = |sites: &HashMap<usize, ConsumeSite>, pc: usize| {
+        sites.contains_key(&pc) || accumulator_sites.contains_key(&pc)
+    };
+
+    for (ai, a) in instrs.iter().enumerate() {
+        if a.opcode != Some(Opcode::LoadVar) {
+            continue;
+        }
+        let (Some(&r0), Some(local)) = (a.u16s.first(), symbol_of(a.u16s.get(1))) else {
+            continue;
+        };
+        if borrowed_roots.contains(&local) {
+            continue;
+        }
+        let (mut reg, mut reg_def_pc, mut links) = (r0, a.pc, 0usize);
+        let mut store = None;
+        for p in &instrs[ai + 1..] {
+            let Some(op) = p.opcode else {
+                break;
+            };
+            if matches!(
+                op,
+                Opcode::Jmp | Opcode::JmpIf | Opcode::Ret | Opcode::Call | Opcode::ClosureCall
+            ) {
+                break;
+            }
+            if field_moves
+                .get(&p.pc)
+                .is_some_and(|site| site.local_symbol == local)
+            {
+                break;
+            }
+            if op == Opcode::LoadVar && symbol_of(p.u16s.get(1)) == Some(local) {
+                break;
+            }
+            if op == Opcode::StoreVar && symbol_of(p.u16s.first()) == Some(local) {
+                if links > 0 && p.u16s.get(1) == Some(&reg) {
+                    store = Some(p);
+                }
+                break;
+            }
+            let (def, uses) = operand_defs_uses(op, p);
+            let reads = uses.iter().filter(|&&u| u == reg).count();
+            if reads > 0 {
+                let Some(dst) = def.filter(|_| reads == 1 && is_constructor(Some(op))) else {
+                    break;
+                };
+                if dst == reg || used_elsewhere(reg, [reg_def_pc, p.pc]) {
+                    break;
+                }
+                (reg, reg_def_pc, links) = (dst, p.pc, links + 1);
+            } else if def == Some(reg) {
+                break;
+            }
+        }
+        let Some(c) = store else {
+            continue;
+        };
+        if jump_target_in(a.pc, c.pc)
+            || used_elsewhere(reg, [reg_def_pc, c.pc])
+            || claimed(sites, a.pc)
+            || claimed(sites, c.pc)
+        {
+            continue;
+        }
+        sites.insert(a.pc, ConsumeSite::Local);
+        sites.insert(c.pc, ConsumeSite::StoreSource);
+    }
+}
+
+/// GM-15: CFG local liveness for `LOAD_VAR r, S` (generalizes the GM-14
+/// constructor-restored chain). The load moves `S` out of `frame.locals`
+/// instead of deep-copying it when, on every CFG path after the load, `S` is
+/// redefined by `STORE_VAR S` before any read of `S` (another `LOAD_VAR S`
+/// or a planned record-field move on `S`), or the path ends in `RET`.
+/// Soundness rests on these facts of this VM: only `LOAD_VAR`, `STORE_VAR`
+/// and planned field moves touch `frame.locals`; host bridges receive values,
+/// never frames; a frame is retired on `RET` and every frame is retired on a
+/// terminal error without being exposed to public callers; Steps and
+/// materialization charges never depend on physical copies or Arc refcounts.
+/// `S` must not be a borrowed root. Any decode failure or unresolved jump
+/// target plans nothing. The register that receives the value keeps the
+/// ordinary register-liveness treatment, so a still-live register copy is
+/// still copied.
+fn plan_liveness_local_moves(
+    f: &FunctionBytecode,
+    accumulator_sites: &HashMap<usize, ConsumeSite>,
+    field_moves: &HashMap<usize, FieldMoveSite>,
+    restored_sites: &HashMap<usize, ConsumeSite>,
+) -> HashSet<usize> {
+    let mut moves = HashSet::new();
+    #[cfg(test)]
+    if VM_TEST_DISABLE_LIVENESS_MOVES.with(|c| c.get()) {
+        return moves;
+    }
+    let mut instrs = Vec::new();
+    if scan_function_bytecode(f, Some(&mut instrs)).is_err() {
+        return moves;
+    }
+    let symbol_of =
+        |sid: Option<&u16>| sid.and_then(|sid| f.symbol_ids.get(*sid as usize).copied());
+    let borrowed_roots: HashSet<SymbolId> =
+        f.borrowed_paths.iter().map(|bp| bp.path.root).collect();
+    let mut loads: HashMap<SymbolId, Vec<usize>> = HashMap::new();
+    for (idx, ins) in instrs.iter().enumerate() {
+        if ins.opcode == Some(Opcode::LoadVar) {
+            if let Some(s) = symbol_of(ins.u16s.get(1)) {
+                if !borrowed_roots.contains(&s) {
+                    loads.entry(s).or_default().push(idx);
+                }
+            }
+        }
+    }
+    if loads.is_empty() {
+        return moves;
+    }
+    // ponytail: O(instructions x loaded locals) per function; skip planning
+    // (ordinary copies) beyond this bound rather than spend unbounded setup time.
+    if instrs.len().saturating_mul(loads.len()) > 1 << 24 {
+        return moves;
+    }
+    let Some(successors) = field_move_successors(f, &instrs) else {
+        return moves;
+    };
+    let mut predecessors = vec![Vec::new(); instrs.len()];
+    for (idx, succ) in successors.iter().enumerate() {
+        for &s in succ {
+            predecessors[s].push(idx);
+        }
+    }
+    let mut live_in = vec![false; instrs.len()];
+    let mut pending = Vec::new();
+    for (local, load_idxs) in loads {
+        let reads = |idx: usize| {
+            let ins = &instrs[idx];
+            (ins.opcode == Some(Opcode::LoadVar) && symbol_of(ins.u16s.get(1)) == Some(local))
+                || field_moves
+                    .get(&ins.pc)
+                    .is_some_and(|site| site.local_symbol == local)
+        };
+        let kills = |idx: usize| {
+            let ins = &instrs[idx];
+            ins.opcode == Some(Opcode::StoreVar) && symbol_of(ins.u16s.first()) == Some(local)
+        };
+        pending.clear();
+        for (idx, live) in live_in.iter_mut().enumerate() {
+            *live = reads(idx);
+            if *live {
+                pending.push(idx);
+            }
+        }
+        while let Some(idx) = pending.pop() {
+            for &p in &predecessors[idx] {
+                if !live_in[p] && !kills(p) {
+                    live_in[p] = true;
+                    pending.push(p);
+                }
+            }
+        }
+        for idx in load_idxs {
+            let pc = instrs[idx].pc;
+            if restored_sites.contains_key(&pc) || accumulator_sites.contains_key(&pc) {
+                continue;
+            }
+            if successors[idx].iter().all(|&s| !live_in[s]) {
+                moves.insert(pc);
+            }
+        }
+    }
+    moves
+}
+
+/// Exact CFG successors for the already structurally scanned instruction stream.
+/// A failed decode or unresolved target cannot authorize a field move.
+fn field_move_successors(
+    f: &FunctionBytecode,
+    instrs: &[InstrOperands],
+) -> Option<Vec<Vec<usize>>> {
+    let pc_to_idx: HashMap<usize, usize> = instrs
+        .iter()
+        .enumerate()
+        .map(|(idx, ins)| (ins.pc, idx))
+        .collect();
+    let mut successors = Vec::with_capacity(instrs.len());
+    for (idx, ins) in instrs.iter().enumerate() {
+        let mut next = Vec::with_capacity(2);
+        match ins.opcode? {
+            Opcode::Ret => {}
+            Opcode::Jmp | Opcode::JmpIf => {
+                let conditional = ins.opcode == Some(Opcode::JmpIf);
+                let mut cur = f.instr_start + ins.pc + 1 + if conditional { 2 } else { 0 };
+                let target = read_u32_le(&f.code, &mut cur).ok()? as usize;
+                next.push(*pc_to_idx.get(&target)?);
+                if conditional && idx + 1 < instrs.len() {
+                    next.push(idx + 1);
+                }
+            }
+            _ if idx + 1 < instrs.len() => next.push(idx + 1),
+            _ => {}
+        }
+        successors.push(next);
+    }
+    Some(successors)
+}
+
+/// Once a snapshot field has been cleared, every reachable use of that
+/// register must be a projection of a different field, until a definite
+/// redefinition kills the old value on that path. Follow both forward and
+/// backward edges; instruction order is not execution order. Reads precede
+/// writes for instructions with overlapping source/destination registers.
+fn cleared_snapshot_field_is_unobservable(
+    instrs: &[InstrOperands],
+    successors: &[Vec<usize>],
+    def_uses: &[(Option<u16>, Vec<u16>)],
+    reg: u16,
+    field_idx: usize,
+    start: usize,
+) -> bool {
+    if start >= instrs.len() {
+        return true;
+    }
+    let mut visited = vec![false; instrs.len()];
+    let mut pending = vec![start];
+    while let Some(idx) = pending.pop() {
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let ins = &instrs[idx];
+        let (def, uses) = &def_uses[idx];
+        if uses.contains(&reg)
+            && !(ins.opcode == Some(Opcode::RecordGet)
+                && ins.u16s.get(1) == Some(&reg)
+                && ins
+                    .u16s
+                    .get(3)
+                    .is_some_and(|&field| usize::from(field) != field_idx))
+        {
+            return false;
+        }
+        if *def != Some(reg) {
+            pending.extend(successors[idx].iter().copied());
+        }
+    }
+    true
+}
+
 /// SHF-P2 / E2: Field-sensitive analysis for record field consumption from a local.
 fn plan_record_field_consumption(f: &FunctionBytecode) -> HashMap<usize, FieldMoveSite> {
     let mut sites = HashMap::new();
@@ -5017,6 +5596,17 @@ fn plan_record_field_consumption(f: &FunctionBytecode) -> HashMap<usize, FieldMo
         return sites;
     }
     jumps.sort_unstable();
+    let Some(successors) = field_move_successors(f, &instrs) else {
+        return sites;
+    };
+    let def_uses: Vec<_> = instrs
+        .iter()
+        .map(|ins| {
+            ins.opcode
+                .map(|op| operand_defs_uses(op, ins))
+                .unwrap_or((None, Vec::new()))
+        })
+        .collect();
 
     let symbol_of =
         |sid: Option<&u16>| sid.and_then(|sid| f.symbol_ids.get(*sid as usize).copied());
@@ -5166,6 +5756,7 @@ fn plan_record_field_consumption(f: &FunctionBytecode) -> HashMap<usize, FieldMo
         //    would observe Unit. Scan to verify no use reads field_idx.
         let mut safe_allowed = std::collections::BTreeSet::new();
         let mut all_definitions_safe = true;
+        let mut cleared_snapshots = Vec::new();
 
         for (reg, def_idx) in defs {
             // Verify reaching definition at instruction i if defined before i
@@ -5231,205 +5822,35 @@ fn plan_record_field_consumption(f: &FunctionBytecode) -> HashMap<usize, FieldMo
                 break;
             }
 
-            // Only registers defined before or at move site i hold the live snapshot in frame.regs at i
+            // Existing snapshots are cleared at i. A snapshot loaded from the
+            // temporarily cleared local after i is equally tainted, even
+            // though it is not in the runtime's allowed-register list.
             if def_idx <= i {
                 safe_allowed.insert(reg);
+                // RECORD_GET writes its destination after clearing snapshots.
+                if def_uses[i].0 != Some(reg) {
+                    cleared_snapshots.push((reg, i + 1));
+                }
+            } else {
+                cleared_snapshots.push((reg, def_idx + 1));
             }
         }
 
-        // CFG-aware liveness condition:
-        // For every register in safe_allowed that survives past the restoring STORE_VAR at si,
-        // verify via CFG backward dataflow liveness that it is NOT live across any CFG branch after si,
-        // OR that no instruction in the entire function reads field_idx from this register.
-        // If a register remains live at the exit of the straight-line block containing si,
-        // and control flow branches, we conservatively reject if the register could observe the cleared field.
-        let mut cfg_liveness_safe = true;
-        if all_definitions_safe {
-            // Build CFG blocks and compute backward live sets at si
-            let n = instrs.len();
-            let pc_to_idx: HashMap<usize, usize> = instrs
-                .iter()
-                .enumerate()
-                .map(|(idx, ins)| (ins.pc, idx))
-                .collect();
-            let mut is_leader = vec![false; n];
-            is_leader[0] = true;
-            for &target in &jumps {
-                if let Some(&idx) = pc_to_idx.get(&target) {
-                    is_leader[idx] = true;
-                }
-            }
-            for (idx, ins) in instrs.iter().enumerate() {
-                if matches!(
-                    ins.opcode,
-                    Some(Opcode::Jmp) | Some(Opcode::JmpIf) | Some(Opcode::Ret)
-                ) && idx + 1 < n
-                {
-                    is_leader[idx + 1] = true;
-                }
-            }
-            let mut block_starts = Vec::new();
-            for (idx, &leader) in is_leader.iter().enumerate() {
-                if leader {
-                    block_starts.push(idx);
-                }
-            }
-            let num_blocks = block_starts.len();
-            struct Bb {
-                start: usize,
-                end: usize,
-                successors: Vec<usize>,
-            }
-            let mut blocks = Vec::with_capacity(num_blocks);
-            for (b_idx, &start) in block_starts.iter().enumerate() {
-                let end = if b_idx + 1 < num_blocks {
-                    block_starts[b_idx + 1]
-                } else {
-                    n
-                };
-                blocks.push(Bb {
+        // A suffix scan, even combined with live-out at the restoring store,
+        // is insufficient: a live snapshot can reach an earlier instruction
+        // through a backedge. Prove unobservability from each actual taint
+        // point until a definite register redefinition on every path.
+        let cfg_liveness_safe = all_definitions_safe
+            && cleared_snapshots.iter().all(|&(reg, start)| {
+                cleared_snapshot_field_is_unobservable(
+                    &instrs,
+                    &successors,
+                    &def_uses,
+                    reg,
+                    field_idx,
                     start,
-                    end,
-                    successors: Vec::new(),
-                });
-            }
-            let mut instr_to_block = vec![0; n];
-            for (b_idx, b) in blocks.iter().enumerate() {
-                for slot in &mut instr_to_block[b.start..b.end] {
-                    *slot = b_idx;
-                }
-            }
-            for b in &mut blocks {
-                let last_i = b.end - 1;
-                let last_ins = &instrs[last_i];
-                match last_ins.opcode {
-                    Some(Opcode::Ret) => {}
-                    Some(Opcode::Jmp) => {
-                        let mut cur = f.instr_start + last_ins.pc + 1;
-                        if let Ok(addr) = read_u32_le(&f.code, &mut cur) {
-                            if let Some(&tgt_idx) = pc_to_idx.get(&(addr as usize)) {
-                                b.successors.push(instr_to_block[tgt_idx]);
-                            }
-                        }
-                    }
-                    Some(Opcode::JmpIf) => {
-                        let mut cur = f.instr_start + last_ins.pc + 1 + 2;
-                        if let Ok(addr) = read_u32_le(&f.code, &mut cur) {
-                            if let Some(&tgt_idx) = pc_to_idx.get(&(addr as usize)) {
-                                b.successors.push(instr_to_block[tgt_idx]);
-                            }
-                        }
-                        if last_i + 1 < n {
-                            b.successors.push(instr_to_block[last_i + 1]);
-                        }
-                    }
-                    _ => {
-                        if last_i + 1 < n {
-                            b.successors.push(instr_to_block[last_i + 1]);
-                        }
-                    }
-                }
-            }
-
-            let mut block_gen = vec![HashSet::new(); num_blocks];
-            let mut block_kill = vec![HashSet::new(); num_blocks];
-            for (b_idx, b) in blocks.iter().enumerate() {
-                for ins in &instrs[b.start..b.end] {
-                    let (d, u) = if let Some(op) = ins.opcode {
-                        operand_defs_uses(op, ins)
-                    } else {
-                        (None, Vec::new())
-                    };
-                    for r in u {
-                        if !block_kill[b_idx].contains(&r) {
-                            block_gen[b_idx].insert(r);
-                        }
-                    }
-                    if let Some(d) = d {
-                        block_kill[b_idx].insert(d);
-                    }
-                }
-            }
-
-            let mut block_in = vec![HashSet::new(); num_blocks];
-            let mut block_out = vec![HashSet::new(); num_blocks];
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for b_idx in (0..num_blocks).rev() {
-                    let mut new_out = HashSet::new();
-                    for &succ in &blocks[b_idx].successors {
-                        new_out.extend(&block_in[succ]);
-                    }
-                    let mut new_in = block_gen[b_idx].clone();
-                    for &r in &new_out {
-                        if !block_kill[b_idx].contains(&r) {
-                            new_in.insert(r);
-                        }
-                    }
-                    if new_out != block_out[b_idx] {
-                        block_out[b_idx] = new_out;
-                        changed = true;
-                    }
-                    if new_in != block_in[b_idx] {
-                        block_in[b_idx] = new_in;
-                        changed = true;
-                    }
-                }
-            }
-
-            // Compute live_out at instruction si
-            let si_block = instr_to_block[si];
-            let mut live_at_si = block_out[si_block].clone();
-            for idx in (si + 1..blocks[si_block].end).rev() {
-                let (d, u) = if let Some(op) = instrs[idx].opcode {
-                    operand_defs_uses(op, &instrs[idx])
-                } else {
-                    (None, Vec::new())
-                };
-                if let Some(d) = d {
-                    live_at_si.remove(&d);
-                }
-                for r in u {
-                    live_at_si.insert(r);
-                }
-            }
-
-            // For any register in safe_allowed that is live after si:
-            // Verify that NO reachable instruction in the function ever uses reg to read field_idx
-            // or perform an unproven operation.
-            for &reg in &safe_allowed {
-                if live_at_si.contains(&reg) {
-                    // Register is live beyond si. If there are branches/jumps in the function after si,
-                    // verify that across the ENTIRE rest of the function (after si), NO instruction
-                    // reads field_idx or uses reg in an unproven way, even if another branch redefined it!
-                    for scan_ins in instrs.iter().skip(si + 1) {
-                        let (_, scan_u) = if let Some(op) = scan_ins.opcode {
-                            operand_defs_uses(op, scan_ins)
-                        } else {
-                            (None, Vec::new())
-                        };
-                        if scan_u.contains(&reg) {
-                            if scan_ins.opcode == Some(Opcode::RecordGet)
-                                && scan_ins.u16s.get(1) == Some(&reg)
-                            {
-                                let f_idx = scan_ins.u16s.get(3).copied().unwrap_or(0) as usize;
-                                if f_idx == field_idx {
-                                    cfg_liveness_safe = false;
-                                    break;
-                                }
-                            } else {
-                                cfg_liveness_safe = false;
-                                break;
-                            }
-                        }
-                    }
-                    if !cfg_liveness_safe {
-                        break;
-                    }
-                }
-            }
-        }
+                )
+            });
 
         if all_definitions_safe && cfg_liveness_safe && safe_allowed.contains(&r_src) {
             let allowed_registers: Vec<u16> = safe_allowed.into_iter().collect();
@@ -5448,7 +5869,8 @@ fn plan_record_field_consumption(f: &FunctionBytecode) -> HashMap<usize, FieldMo
 }
 
 /// Accepts an accumulator triple
-///   a: `LOAD_VAR rX, S` ... b: `SEQUENCE_PUSH rZ, rX, rV`  c: `STORE_VAR S, rZ`
+///   a: `LOAD_VAR rX, S` ... b: `SEQUENCE_PUSH rZ, rX, rV` or
+///   `SEQUENCE_POP rZ, rX`  c: `STORE_VAR S, rZ`
 /// only when every condition holds (anything else keeps the copying path):
 ///  C1 `rX` appears as an operand in no instruction except `a` and `b`;
 ///  C2 `rZ` appears as an operand in no instruction except `b` and `c`;
@@ -5458,7 +5880,7 @@ fn plan_record_field_consumption(f: &FunctionBytecode) -> HashMap<usize, FieldMo
 ///  C4 no jump target `t` with `a < t <= c`: `b` and `c` only run right after `a`;
 ///  C5 no other `LOAD_VAR`/`STORE_VAR` of `S` strictly between `a` and `c`;
 ///  C6 no borrowed path of the function is rooted at `S`;
-///  and the registers do not overlap (`rX != rZ`, `rV` distinct from both).
+///  and the registers do not overlap (`rX != rZ`, push-only `rV` distinct from both).
 ///
 /// Complexity (SHF-P3-FIX1): one canonical decode, one pass building a register-use
 /// index, one sort of the jump targets and one forward pass that answers every
@@ -5471,11 +5893,10 @@ fn plan_function(f: &FunctionBytecode) -> HashMap<usize, ConsumeSite> {
     let Ok(mut jumps) = scan_function_bytecode(f, Some(&mut instrs)) else {
         return sites;
     };
-    // SHF-P3-FIX2: without a SEQUENCE_PUSH there is no candidate, so the loop
-    // below could never insert a site; skip building its indexes.
+    // No sequence update: the loop cannot insert a site; skip its indexes.
     if !instrs
         .iter()
-        .any(|i| i.opcode == Some(Opcode::SequencePush))
+        .any(|i| matches!(i.opcode, Some(Opcode::SequencePush | Opcode::SequencePop)))
     {
         return sites;
     }
@@ -5517,7 +5938,7 @@ fn plan_function(f: &FunctionBytecode) -> HashMap<usize, ConsumeSite> {
     let mut last_access_of: HashMap<SymbolId, usize> = HashMap::new();
     let mut last_barrier: Option<usize> = None;
     for (bi, b) in instrs.iter().enumerate() {
-        if b.opcode == Some(Opcode::SequencePush) {
+        if matches!(b.opcode, Some(Opcode::SequencePush | Opcode::SequencePop)) {
             if let Some(ai) = accept_candidate(
                 &instrs,
                 bi,
@@ -5572,8 +5993,10 @@ fn accept_candidate(
     borrowed_roots: &HashSet<SymbolId>,
 ) -> Option<usize> {
     let b = &instrs[bi];
-    let [rz, rx, rv] = b.u16s[..] else {
-        return None;
+    let (rz, rx, rv) = match (b.opcode, b.u16s.as_slice()) {
+        (Some(Opcode::SequencePush), &[rz, rx, rv]) => (rz, rx, Some(rv)),
+        (Some(Opcode::SequencePop), &[rz, rx]) => (rz, rx, None),
+        _ => return None,
     };
     let c = instrs.get(bi + 1)?;
     if c.opcode != Some(Opcode::StoreVar) || c.u16s.get(1) != Some(&rz) {
@@ -5586,8 +6009,7 @@ fn accept_candidate(
     let stored = symbol_of(c.u16s.first())?;
     let accepted = local == stored
         && rx != rz
-        && rv != rx
-        && rv != rz
+        && rv.is_none_or(|r| r != rx && r != rz)
         && !used_elsewhere(rx, [a.pc, b.pc])
         && !used_elsewhere(rz, [b.pc, c.pc])
         // C3: no barrier strictly between `a` and `b` (`a` itself is a LOAD_VAR).
@@ -5599,7 +6021,8 @@ fn accept_candidate(
     accepted.then_some(ai)
 }
 
-/// Pre-FIX1 planner, kept verbatim as the equivalence oracle for tests.
+/// Slow reference planner: original pre-FIX1 scan-based push oracle, extended
+/// independently to recognize pop triples for differential tests.
 #[cfg(test)]
 fn plan_function_reference(f: &FunctionBytecode) -> HashMap<usize, ConsumeSite> {
     let mut sites = HashMap::new();
@@ -5615,10 +6038,17 @@ fn plan_function_reference(f: &FunctionBytecode) -> HashMap<usize, ConsumeSite> 
             .any(|i| !allowed.contains(&i.pc) && i.u16s.contains(&reg))
     };
     for (bi, b) in instrs.iter().enumerate() {
-        if b.opcode != Some(Opcode::SequencePush) {
-            continue;
-        }
-        let [rz, rx, rv] = b.u16s[..] else { continue };
+        let (rz, rx, distinct_value) = match b.opcode {
+            Some(Opcode::SequencePush) => {
+                let [rz, rx, rv] = b.u16s[..] else { continue };
+                (rz, rx, rv != rx && rv != rz)
+            }
+            Some(Opcode::SequencePop) => {
+                let [rz, rx] = b.u16s[..] else { continue };
+                (rz, rx, true)
+            }
+            _ => continue,
+        };
         let Some(c) = instrs.get(bi + 1) else {
             continue;
         };
@@ -5637,8 +6067,7 @@ fn plan_function_reference(f: &FunctionBytecode) -> HashMap<usize, ConsumeSite> 
         };
         let accepted = local == stored
             && rx != rz
-            && rv != rx
-            && rv != rz
+            && distinct_value
             && !used_elsewhere(rx, [a.pc, b.pc])
             && !used_elsewhere(rz, [b.pc, c.pc])
             && !instrs[ai + 1..bi].iter().any(|i| {
@@ -5685,8 +6114,59 @@ fn take_reg(vm: &mut ExecState<'_>, frame_idx: usize, r: u16) -> Result<Value, R
     }
 }
 
+/// Collect operands in encoded order, moving a dead register only at its last
+/// occurrence in this instruction. This preserves duplicate operands and the
+/// first-error order of the original per-operand suffix scan.
+///
+/// Avoid quadratic scans of long argument/constructor lists: the ordered map
+/// indexes the last position of every eligible source in O((N+D) log(D+1))
+/// time and O(D) auxiliary space (N sources, D dead registers). The tiny-list
+/// path has a fixed bound of eight operands and avoids an extra allocation.
+/// Neither path changes the logical quota contract or grants a move that the
+/// liveness plan did not authorize.
+fn collect_register_values(
+    vm: &mut ExecState<'_>,
+    frame_idx: usize,
+    sources: &[u16],
+    dead_ops: Option<&[u16]>,
+) -> Result<Vec<Value>, RuntimeError> {
+    let mut values = TemporaryValues(Vec::with_capacity(sources.len()));
+    let Some(dead) = dead_ops.filter(|ops| !ops.is_empty()) else {
+        for &r in sources {
+            values.0.push(get_reg(vm, frame_idx, r)?);
+        }
+        return Ok(values.into_values());
+    };
+    if sources.len() <= 8 {
+        for (idx, &r) in sources.iter().enumerate() {
+            let value = if dead.contains(&r) && !sources[idx + 1..].contains(&r) {
+                take_reg(vm, frame_idx, r)?
+            } else {
+                get_reg(vm, frame_idx, r)?
+            };
+            values.0.push(value);
+        }
+    } else {
+        let mut last_uses: BTreeMap<u16, Option<usize>> = dead.iter().map(|&r| (r, None)).collect();
+        for (idx, &r) in sources.iter().enumerate() {
+            if let Some(last) = last_uses.get_mut(&r) {
+                *last = Some(idx);
+            }
+        }
+        for (idx, &r) in sources.iter().enumerate() {
+            let value = if last_uses.get(&r) == Some(&Some(idx)) {
+                take_reg(vm, frame_idx, r)?
+            } else {
+                get_reg(vm, frame_idx, r)?
+            };
+            values.0.push(value);
+        }
+    }
+    Ok(values.into_values())
+}
+
 fn get_reg(vm: &ExecState<'_>, frame_idx: usize, r: u16) -> Result<Value, RuntimeError> {
-    get_reg_ref(vm, frame_idx, r).cloned()
+    get_reg_ref(vm, frame_idx, r).map(clone_vm_value)
 }
 
 fn get_reg_ref<'a>(
@@ -5711,6 +6191,8 @@ fn get_reg_ref<'a>(
 fn set_reg(vm: &mut ExecState<'_>, frame_idx: usize, r: u16, v: Value) -> Result<(), RuntimeError> {
     if let Some(frame) = vm.callstack.get_mut(frame_idx) {
         write_reg(frame, r as usize, v, &vm.config.quotas)?;
+    } else {
+        retire_value(v);
     }
     Ok(())
 }
@@ -5723,10 +6205,16 @@ fn write_reg(
 ) -> Result<(), RuntimeError> {
     if frame.regs.len() <= r {
         let required = r + 1;
-        enforce_quota(quotas, QuotaKind::Registers, required)?;
+        if let Err(error) = enforce_quota(quotas, QuotaKind::Registers, required) {
+            retire_value(v);
+            return Err(error);
+        }
         frame.regs.resize(required, RegisterSlot::Uninitialized);
     }
-    frame.regs[r] = RegisterSlot::Value(v);
+    retire_register(std::mem::replace(
+        &mut frame.regs[r],
+        RegisterSlot::Value(v),
+    ));
     Ok(())
 }
 
@@ -6019,7 +6507,7 @@ fn eval_map_builtin(
     match name {
         "$map_record_contains" => Ok(Value::Bool(map.contains_key(&key))),
         "$map_record_get" => match map.get(&key) {
-            Some(value) => Ok(value.clone()),
+            Some(value) => Ok(clone_vm_value(value)),
             None => get_reg(vm, frame_idx, regs[2]),
         },
         "$map_record_set" => {
@@ -6315,84 +6803,227 @@ fn quad_truth_implies(a: QuadVal, b: QuadVal) -> QuadVal {
     quad_lane0_value(quad_lane0(a).map_implies(quad_lane0(b)))
 }
 
+#[cfg(test)]
+thread_local! {
+    static VM_TEST_EQUALITY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Identity is used only as an invocation-local memo key for live,
+// immutably borrowed containers. Pointer identity alone is NOT equality:
+// even a container compared with itself can contain NaN. Insert a pair only
+// after all of its children have compared equal.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum EqualityPair {
+    Sequence(*const Vec<Value>, *const Vec<Value>),
+    // Borrowed map wrapper identity; never a root/entry shortcut.
+    Map(*const SemMap, *const SemMap),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EqualityMode {
+    // The language's CmpEq/CmpNe contract rejects certain operand families.
+    Comparable,
+    // SequenceContains historically uses Value's structural PartialEq. It
+    // includes bytes, maps and closures, and unlike CmpEq mismatched types
+    // compare false instead of trapping. Do not conflate these contracts.
+    Membership,
+}
+
+type ValuePairs<'a> = std::iter::Zip<std::slice::Iter<'a, Value>, std::slice::Iter<'a, Value>>;
+type MapPairs<'a> = std::iter::Zip<SemMapIter<'a>, SemMapIter<'a>>;
+
+enum EqualityChildren<'a> {
+    Values(ValuePairs<'a>),
+    Map(MapPairs<'a>),
+}
+
+enum EqualityAdvance<'a> {
+    Pair(&'a Value, &'a Value),
+    Mismatch,
+    Finished,
+}
+
+struct EqualityFrame<'a> {
+    children: EqualityChildren<'a>,
+    pair: Option<EqualityPair>,
+}
+
+impl<'a> EqualityFrame<'a> {
+    fn new(left: &'a [Value], right: &'a [Value], pair: Option<EqualityPair>) -> Self {
+        Self {
+            children: EqualityChildren::Values(left.iter().zip(right)),
+            pair,
+        }
+    }
+
+    fn map(left: &'a SemMap, right: &'a SemMap, pair: EqualityPair) -> Self {
+        Self {
+            children: EqualityChildren::Map(left.iter().zip(right.iter())),
+            pair: Some(pair),
+        }
+    }
+
+    fn advance(&mut self) -> EqualityAdvance<'a> {
+        match &mut self.children {
+            EqualityChildren::Values(children) => match children.next() {
+                Some((a, b)) => EqualityAdvance::Pair(a, b),
+                None => EqualityAdvance::Finished,
+            },
+            EqualityChildren::Map(children) => match children.next() {
+                Some(((ak, a), (bk, b))) if ak == bk => EqualityAdvance::Pair(a, b),
+                Some(_) => EqualityAdvance::Mismatch,
+                None => EqualityAdvance::Finished,
+            },
+        }
+    }
+}
+
 fn value_eq(a: &Value, b: &Value) -> Result<bool, RuntimeError> {
-    match (a, b) {
-        (Value::Quad(x), Value::Quad(y)) => Ok(x == y),
-        (Value::Bool(x), Value::Bool(y)) => Ok(x == y),
-        (Value::Text(x), Value::Text(y)) => Ok(x == y),
-        (Value::Bytes(_), Value::Bytes(_)) => Err(RuntimeError::TypeMismatchRuntime(
-            "Bytes values are not comparable with CmpEq/CmpNe".to_string(),
-        )),
-        (Value::Sequence(xs), Value::Sequence(ys)) => {
-            if xs.len() != ys.len() {
+    compare_values(a, b, EqualityMode::Comparable)
+}
+
+fn sequence_membership(items: &[Value], search: &Value) -> Result<bool, RuntimeError> {
+    for item in items {
+        if compare_values(item, search, EqualityMode::Membership)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn compare_values(a: &Value, b: &Value, mode: EqualityMode) -> Result<bool, RuntimeError> {
+    // Iterative left-to-right DFS preserves the old short-circuit and error
+    // order without recursive comparison stack growth. Frames retain
+    // iterators rather than enqueueing every child of a wide container.
+    let mut frames = Vec::<EqualityFrame<'_>>::new();
+    let mut proven_equal = HashSet::<EqualityPair>::new();
+    let mut pending = Some((a, b));
+    loop {
+        if let Some((a, b)) = pending.take() {
+            #[cfg(test)]
+            VM_TEST_EQUALITY_VISITS.with(|c| c.set(c.get() + 1));
+            let equal = match (a, b) {
+                (Value::Quad(x), Value::Quad(y)) => x == y,
+                (Value::Bool(x), Value::Bool(y)) => x == y,
+                (Value::Text(x), Value::Text(y)) => x == y,
+                (Value::Bytes(x), Value::Bytes(y)) => {
+                    if mode == EqualityMode::Comparable {
+                        return Err(RuntimeError::TypeMismatchRuntime(
+                            "Bytes values are not comparable with CmpEq/CmpNe".to_string(),
+                        ));
+                    }
+                    x == y
+                }
+                (Value::Sequence(xs), Value::Sequence(ys)) => {
+                    if xs.len() != ys.len() {
+                        return Ok(false);
+                    }
+                    let key = EqualityPair::Sequence(Arc::as_ptr(xs), Arc::as_ptr(ys));
+                    if !xs.is_empty() && !proven_equal.contains(&key) {
+                        frames.push(EqualityFrame::new(xs, ys, Some(key)));
+                    }
+                    true
+                }
+                (Value::Map(xs), Value::Map(ys)) => {
+                    if mode == EqualityMode::Comparable {
+                        return Err(RuntimeError::TypeMismatchRuntime(
+                            "Map values are not comparable with == / !=".to_string(),
+                        ));
+                    }
+                    if xs.len() != ys.len() {
+                        return Ok(false);
+                    }
+                    if !xs.is_empty() {
+                        let key = EqualityPair::Map(std::ptr::from_ref(xs), std::ptr::from_ref(ys));
+                        if !proven_equal.contains(&key) {
+                            frames.push(EqualityFrame::map(xs, ys, key));
+                        }
+                    }
+                    true
+                }
+                (Value::Closure(xs), Value::Closure(ys)) => {
+                    if mode == EqualityMode::Comparable {
+                        return Err(RuntimeError::TypeMismatchRuntime(
+                            "closure values are not comparable with CmpEq/CmpNe".to_string(),
+                        ));
+                    }
+                    if xs.function_name != ys.function_name
+                        || xs.captures.len() != ys.captures.len()
+                    {
+                        return Ok(false);
+                    }
+                    frames.push(EqualityFrame::new(&xs.captures, &ys.captures, None));
+                    true
+                }
+                (Value::I32(x), Value::I32(y)) => x == y,
+                (Value::F64(x), Value::F64(y)) => x == y,
+                (Value::U32(x), Value::U32(y)) => x == y,
+                (Value::Fx(x), Value::Fx(y)) => x == y,
+                (Value::Tuple(xs), Value::Tuple(ys)) => {
+                    if xs.len() != ys.len() {
+                        return Ok(false);
+                    }
+                    frames.push(EqualityFrame::new(xs, ys, None));
+                    true
+                }
+                (Value::Record(xs), Value::Record(ys)) => {
+                    if xs.type_name != ys.type_name || xs.slots.len() != ys.slots.len() {
+                        return Ok(false);
+                    }
+                    frames.push(EqualityFrame::new(&xs.slots, &ys.slots, None));
+                    true
+                }
+                (Value::Adt(xs), Value::Adt(ys)) => {
+                    if xs.type_name != ys.type_name
+                        || xs.variant_name != ys.variant_name
+                        || xs.tag != ys.tag
+                        || xs.payload.len() != ys.payload.len()
+                    {
+                        return Ok(false);
+                    }
+                    frames.push(EqualityFrame::new(&xs.payload, &ys.payload, None));
+                    true
+                }
+                (Value::Unit, Value::Unit) => true,
+                _ => {
+                    if mode == EqualityMode::Comparable {
+                        return Err(RuntimeError::TypeMismatchRuntime(
+                            "CmpEq/CmpNe operands must have same runtime type".to_string(),
+                        ));
+                    }
+                    false
+                }
+            };
+            if !equal {
                 return Ok(false);
             }
-            for (x, y) in xs.iter().zip(ys.iter()) {
-                if !value_eq(x, y)? {
-                    return Ok(false);
+        }
+        // Only a frame whose complete child stream succeeded may enter the
+        // memo. No negative/partial/error result is cached; no state survives
+        // this comparison, and the hash table is never iterated for decisions.
+        while let Some(frame) = frames.last_mut() {
+            match frame.advance() {
+                EqualityAdvance::Pair(a, b) => {
+                    pending = Some((a, b));
+                    break;
+                }
+                EqualityAdvance::Mismatch => return Ok(false),
+                EqualityAdvance::Finished => {
+                    if let Some(key) = frame.pair {
+                        proven_equal.insert(key);
+                    }
+                    frames.pop();
                 }
             }
-            Ok(true)
         }
-        (Value::Map(_), Value::Map(_)) => Err(RuntimeError::TypeMismatchRuntime(
-            "Map values are not comparable with == / !=".to_string(),
-        )),
-        (Value::Closure(_), Value::Closure(_)) => Err(RuntimeError::TypeMismatchRuntime(
-            "closure values are not comparable with CmpEq/CmpNe".to_string(),
-        )),
-        (Value::I32(x), Value::I32(y)) => Ok(x == y),
-        (Value::F64(x), Value::F64(y)) => Ok(x == y),
-        (Value::U32(x), Value::U32(y)) => Ok(x == y),
-        (Value::Fx(x), Value::Fx(y)) => Ok(x == y),
-        (Value::Tuple(xs), Value::Tuple(ys)) => {
-            if xs.len() != ys.len() {
-                return Ok(false);
-            }
-            for (x, y) in xs.iter().zip(ys.iter()) {
-                if !value_eq(x, y)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+        if pending.is_none() {
+            return Ok(true);
         }
-        (Value::Record(xs), Value::Record(ys)) => {
-            if xs.type_name != ys.type_name {
-                return Ok(false);
-            }
-            if xs.slots.len() != ys.slots.len() {
-                return Ok(false);
-            }
-            for (x, y) in xs.slots.iter().zip(ys.slots.iter()) {
-                if !value_eq(x, y)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        (Value::Adt(xs), Value::Adt(ys)) => {
-            if xs.type_name != ys.type_name
-                || xs.variant_name != ys.variant_name
-                || xs.tag != ys.tag
-                || xs.payload.len() != ys.payload.len()
-            {
-                return Ok(false);
-            }
-            for (x, y) in xs.payload.iter().zip(ys.payload.iter()) {
-                if !value_eq(x, y)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        (Value::Unit, Value::Unit) => Ok(true),
-        _ => Err(RuntimeError::TypeMismatchRuntime(
-            "CmpEq/CmpNe operands must have same runtime type".to_string(),
-        )),
     }
 }
 
 fn try_eval_builtin_call<'a, H: VmHostBridge>(
-    vm: Option<&mut ExecState<'_>>,
+    vm: &mut ExecState<'_>,
     host: &mut H,
     observation: &mut HelloObservationRuntime<'a>,
     name: &str,
@@ -6494,7 +7125,7 @@ fn try_eval_builtin_call<'a, H: VmHostBridge>(
 /// (`docs/spec/compiler_text_v0.md` §6). All indices are UTF-8 byte offsets;
 /// `None` results are canonical `Option` values, identical to `MakeAdt`'s.
 fn eval_compiler_text_builtin(
-    vm: Option<&mut ExecState<'_>>,
+    vm: &mut ExecState<'_>,
     name: &str,
     args: &[Value],
 ) -> Result<Value, RuntimeError> {
@@ -6525,9 +7156,7 @@ fn eval_compiler_text_builtin(
                 && text.is_char_boundary(start)
                 && text.is_char_boundary(end);
             if valid {
-                if let Some(vm) = vm {
-                    charge_materialization_work(vm, end - start, 0)?;
-                }
+                charge_materialization_work(vm, end - start, 0)?;
             }
             option_value(valid.then(|| Value::Text(text[start..end].to_string())))
         }
@@ -6557,7 +7186,7 @@ fn eval_compiler_text_builtin(
 /// (`docs/spec/compiler_bytes_v0.md` §6). All indices are byte offsets;
 /// `None` results are canonical `Option` values, identical to `MakeAdt`'s.
 fn eval_compiler_bytes_builtin(
-    vm: Option<&mut ExecState<'_>>,
+    vm: &mut ExecState<'_>,
     name: &str,
     args: &[Value],
 ) -> Result<Value, RuntimeError> {
@@ -6581,9 +7210,7 @@ fn eval_compiler_bytes_builtin(
                     .checked_add(1)
                     .ok_or(RuntimeError::Trap(RuntimeTrap::ArithmeticOverflow))?;
                 let _ = next_len;
-                if let Some(vm) = vm {
-                    charge_materialization_work(vm, bytes.len(), 1)?;
-                }
+                charge_materialization_work(vm, bytes.len(), 1)?;
                 let mut new_bytes = bytes.to_vec();
                 new_bytes.push(val as u8);
                 Ok(option_value(Some(Value::Bytes(new_bytes))))
@@ -6600,9 +7227,7 @@ fn eval_compiler_bytes_builtin(
             let _combined_len = len_a
                 .checked_add(len_b)
                 .ok_or(RuntimeError::Trap(RuntimeTrap::ArithmeticOverflow))?;
-            if let Some(vm) = vm {
-                charge_materialization_work(vm, a.len(), b.len())?;
-            }
+            charge_materialization_work(vm, a.len(), b.len())?;
             let mut result = Vec::with_capacity(a.len() + b.len());
             result.extend_from_slice(a);
             result.extend_from_slice(b);
@@ -6623,9 +7248,7 @@ fn eval_compiler_bytes_builtin(
             let end = compiler_u32_arg(name, args, 2)? as usize;
             let valid = start <= end && end <= bytes.len();
             if valid {
-                if let Some(vm) = vm {
-                    charge_materialization_work(vm, end - start, 0)?;
-                }
+                charge_materialization_work(vm, end - start, 0)?;
             }
             Ok(option_value(
                 valid.then(|| Value::Bytes(bytes[start..end].to_vec())),
@@ -7294,6 +7917,576 @@ fn disasm_one(f: &FunctionBytecode, pc: usize) -> Result<(String, usize), Runtim
 
 #[cfg(test)]
 mod tests {
+
+    // GM-14 / VL-03: constructor-restored local moves. Differential against the
+    // same build with only this plan disabled (test switch): values, errors and
+    // Steps must be identical; only the physical copy work may differ.
+    mod gm14_vl03_constructor_local_move_tests {
+        use super::*;
+
+        const CHAIN: &str = r#"
+record Node {
+    value: i32,
+    next: Option(Node),
+}
+
+fn build(depth: i32) -> Node {
+    let mut n: Node = Node { value: 0, next: Option::None };
+    let mut i: i32 = 0;
+    while i < depth {
+        n = Node { value: i, next: Option::Some(n) };
+        i = i + 1;
+    }
+    return n;
+}
+
+fn keep_alias(depth: i32) -> Node {
+    let mut n: Node = Node { value: -1, next: Option::None };
+    let mut kept: Node = n;
+    let mut i: i32 = 0;
+    while i < depth {
+        n = Node { value: i, next: Option::Some(n) };
+        if i == 2 {
+            kept = n;
+        }
+        i = i + 1;
+    }
+    return Node { value: kept.value, next: Option::Some(kept) };
+}
+
+fn self_read(depth: i32) -> Node {
+    let mut n: Node = Node { value: 0, next: Option::None };
+    let mut i: i32 = 0;
+    while i < depth {
+        n = Node { value: n.value + 1, next: Option::Some(n) };
+        i = i + 1;
+    }
+    return n;
+}
+
+fn other_target(depth: i32) -> Node {
+    let mut n: Node = Node { value: 0, next: Option::None };
+    let mut m: Node = n;
+    let mut i: i32 = 0;
+    while i < depth {
+        m = Node { value: i, next: Option::Some(n) };
+        n = m;
+        i = i + 1;
+    }
+    return m;
+}
+
+fn build_then_trap(depth: i32) -> Node {
+    let n: Node = build(depth);
+    assert(n.value == -5);
+    return n;
+}
+
+fn main() {
+    return;
+}
+"#;
+
+        fn run(
+            entry: &str,
+            depth: i32,
+            max_steps: Option<usize>,
+            disable: bool,
+        ) -> (Result<Value, RuntimeError>, usize) {
+            let bytes = compile_program_to_semcode(CHAIN).expect("compile");
+            let token = sm_verify::verify_semcode_token(&bytes).expect("verify");
+            let entry = token.require_entry(entry).expect("entry");
+            let mut config = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+            if let Some(steps) = max_steps {
+                config.quotas.max_steps = steps;
+            }
+            VM_TEST_DISABLE_CONSTRUCTOR_MOVES.with(|c| c.set(disable));
+            // GM-15: the liveness plan also covers this chain; "disabled" keeps
+            // meaning C13 behaviour (no local move for the chain at all).
+            VM_TEST_DISABLE_LIVENESS_MOVES.with(|c| c.set(disable));
+            VM_TEST_CLONED_NODES.with(|c| c.set(0));
+            let result = run_verified_function_semcode_with_args_and_config(
+                &entry,
+                vec![Value::I32(depth)],
+                config,
+            );
+            let nodes = VM_TEST_CLONED_NODES.with(|c| c.get());
+            VM_TEST_DISABLE_CONSTRUCTOR_MOVES.with(|c| c.set(false));
+            VM_TEST_DISABLE_LIVENESS_MOVES.with(|c| c.set(false));
+            (result, nodes)
+        }
+
+        /// Smallest Steps budget that completes: equal in both modes means the
+        /// charged Steps are identical.
+        fn minimal_steps(entry: &str, depth: i32, disable: bool) -> usize {
+            // Budgets may only be tightened below the admitted quota.
+            let admitted = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal)
+                .quotas
+                .max_steps;
+            let (mut lo, mut hi) = (1usize, admitted);
+            assert!(
+                run(entry, depth, Some(hi), disable).0.is_ok(),
+                "{entry} {depth}"
+            );
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if run(entry, depth, Some(mid), disable).0.is_ok() {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            lo
+        }
+
+        #[test]
+        fn gm14_vl03_build_loop_copy_work_is_linear_with_the_plan_and_quadratic_without() {
+            let (planned_200, disabled_200) = (
+                run("build", 200, None, false).1,
+                run("build", 200, None, true).1,
+            );
+            let (planned_400, disabled_400) = (
+                run("build", 400, None, false).1,
+                run("build", 400, None, true).1,
+            );
+            // Red baseline (C13 behaviour): doubling depth roughly quadruples copying.
+            assert!(
+                disabled_400 * 10 > disabled_200 * 35,
+                "{disabled_200} -> {disabled_400}"
+            );
+            // GM-14: copying is linear and bounded by a small multiple of depth.
+            assert!(
+                planned_400 <= 2 * planned_200 + 8,
+                "{planned_200} -> {planned_400}"
+            );
+            assert!(planned_400 < 16 * 400, "{planned_400}");
+            assert!(
+                disabled_400 > 10 * planned_400,
+                "{planned_400} vs {disabled_400}"
+            );
+        }
+
+        #[test]
+        fn gm14_vl03_move_preserves_values_errors_and_steps() {
+            for entry in ["build", "keep_alias", "self_read", "other_target"] {
+                for depth in [0, 1, 3, 40] {
+                    let (planned, _) = run(entry, depth, None, false);
+                    let (disabled, _) = run(entry, depth, None, true);
+                    assert_eq!(
+                        planned.as_ref().ok(),
+                        disabled.as_ref().ok(),
+                        "{entry} {depth}"
+                    );
+                    assert!(planned.is_ok(), "{entry} {depth}: {planned:?}");
+                    assert_eq!(
+                        minimal_steps(entry, depth, false),
+                        minimal_steps(entry, depth, true),
+                        "{entry} {depth}: Steps must be unchanged"
+                    );
+                }
+            }
+            // Aliasing: the snapshot taken at i == 2 is unaffected by later moves.
+            let (kept, _) = run("keep_alias", 10, None, false);
+            let Ok(Value::Record(outer)) = kept else {
+                panic!("record expected");
+            };
+            assert_eq!(outer.slots[0], Value::I32(2));
+            // Terminal errors: identical error and identical quota trip points.
+            let (planned_trap, _) = run("build_then_trap", 30, None, false);
+            let (disabled_trap, _) = run("build_then_trap", 30, None, true);
+            assert_eq!(planned_trap.as_ref().err(), disabled_trap.as_ref().err());
+            assert!(matches!(
+                planned_trap,
+                Err(RuntimeError::Trap(RuntimeTrap::AssertionFailed))
+            ));
+            for budget in [5usize, 60, 200, 333] {
+                let (planned_quota, _) = run("build", 30, Some(budget), false);
+                let (disabled_quota, _) = run("build", 30, Some(budget), true);
+                assert_eq!(
+                    planned_quota.as_ref().err(),
+                    disabled_quota.as_ref().err(),
+                    "{budget}"
+                );
+                assert!(
+                    matches!(planned_quota, Err(RuntimeError::QuotaExceeded(_))),
+                    "{budget}"
+                );
+            }
+        }
+
+        #[test]
+        fn gm14_vl03_planner_claims_only_the_restored_constructor_chain() {
+            let bytes = compile_program_to_semcode(CHAIN).expect("compile");
+            let token = sm_verify::verify_semcode_token(&bytes).expect("verify");
+            let entry = token.require_entry("main").expect("entry");
+            let config = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+            let program = prepare_verified_execution(&entry, config.quotas).expect("prepare");
+            let plan = ConsumptionPlan::build(&program.functions);
+            let claimed = |name: &str| {
+                let mut kinds: Vec<_> = plan
+                    .call_local_moves
+                    .get(name)
+                    .map(|m| m.values().copied().collect())
+                    .unwrap_or_default();
+                kinds.sort_by_key(|k| *k as u8);
+                kinds
+            };
+            let pair = vec![ConsumeSite::Local, ConsumeSite::StoreSource];
+            assert_eq!(claimed("build"), pair);
+            assert_eq!(claimed("keep_alias"), pair);
+            // `n.value` reads S before the moved load; the moved load is the
+            // later one, so exactly one pair is still claimed.
+            assert_eq!(claimed("self_read"), pair);
+            // `m = Node{.., Some(n)}` stores to a different local: no claim.
+            assert!(claimed("other_target").is_empty());
+        }
+    }
+    mod gm15_liveness_local_move_tests {
+        use super::*;
+
+        const PROGRAM: &str = r#"
+record Node {
+    value: i32,
+    next: Option(Node),
+}
+
+fn other_target(depth: i32) -> Node {
+    let mut n: Node = Node { value: 0, next: Option::None };
+    let mut m: Node = n;
+    let mut i: i32 = 0;
+    while i < depth {
+        m = Node { value: i, next: Option::Some(n) };
+        n = m;
+        i = i + 1;
+    }
+    return m;
+}
+
+fn other_target_n(depth: i32) -> Node {
+    let mut n: Node = Node { value: 0, next: Option::None };
+    let mut m: Node = n;
+    let mut i: i32 = 0;
+    while i < depth {
+        m = Node { value: i, next: Option::Some(n) };
+        n = m;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn swap(depth: i32) -> Node {
+    let mut a: Node = Node { value: 0, next: Option::None };
+    let mut b: Node = Node { value: 1, next: Option::None };
+    let mut t: Node = a;
+    let mut i: i32 = 0;
+    while i < depth {
+        t = a;
+        a = b;
+        b = Node { value: i, next: Option::Some(t) };
+        i = i + 1;
+    }
+    return Node { value: a.value, next: Option::Some(b) };
+}
+
+fn conditional(depth: i32) -> Node {
+    let mut n: Node = Node { value: 0, next: Option::None };
+    let mut i: i32 = 0;
+    while i < depth {
+        if i % 3 == 0 {
+            n = Node { value: i, next: Option::Some(n) };
+        } else {
+            let m: Node = Node { value: 0 - i, next: Option::Some(n) };
+            n = m;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn live_snapshot(depth: i32) -> i32 {
+    let mut n: Node = Node { value: 7, next: Option::None };
+    let mut kept: Node = n;
+    let mut sum: i32 = 0;
+    let mut i: i32 = 0;
+    while i < depth {
+        kept = n;
+        n = Node { value: i, next: Option::Some(n) };
+        sum = sum + kept.value;
+        i = i + 1;
+    }
+    return sum + n.value + kept.value;
+}
+
+fn branch_live(depth: i32) -> i32 {
+    let mut n: Node = Node { value: 5, next: Option::None };
+    let mut m: Node = n;
+    let mut total: i32 = 0;
+    let mut i: i32 = 0;
+    while i < depth {
+        m = n;
+        if i % 2 == 1 {
+            total = total + n.value;
+        }
+        n = Node { value: i, next: Option::Some(m) };
+        i = i + 1;
+    }
+    return total + m.value;
+}
+
+fn loop_read(depth: i32) -> i32 {
+    let n: Node = Node { value: 3, next: Option::None };
+    let mut copy: Node = n;
+    let mut i: i32 = 0;
+    while i < depth {
+        copy = n;
+        i = i + 1;
+    }
+    return copy.value + n.value;
+}
+
+fn swap_then_trap(depth: i32) -> Node {
+    let n: Node = swap(depth);
+    assert(n.value == -5);
+    return n;
+}
+
+fn main() {
+    return;
+}
+"#;
+
+        /// 0: all plans; 1: GM-15 liveness off (C14 behaviour); 2: liveness and
+        /// GM-14 constructor plan off.
+        fn run(
+            entry: &str,
+            depth: i32,
+            max_steps: Option<usize>,
+            mode: u8,
+        ) -> (Result<Value, RuntimeError>, usize) {
+            let bytes = compile_program_to_semcode(PROGRAM).expect("compile");
+            let token = sm_verify::verify_semcode_token(&bytes).expect("verify");
+            let entry = token.require_entry(entry).expect("entry");
+            let mut config = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+            if let Some(steps) = max_steps {
+                config.quotas.max_steps = steps;
+            }
+            VM_TEST_DISABLE_LIVENESS_MOVES.with(|c| c.set(mode >= 1));
+            VM_TEST_DISABLE_CONSTRUCTOR_MOVES.with(|c| c.set(mode >= 2));
+            VM_TEST_CLONED_NODES.with(|c| c.set(0));
+            let result = run_verified_function_semcode_with_args_and_config(
+                &entry,
+                vec![Value::I32(depth)],
+                config,
+            );
+            let nodes = VM_TEST_CLONED_NODES.with(|c| c.get());
+            VM_TEST_DISABLE_LIVENESS_MOVES.with(|c| c.set(false));
+            VM_TEST_DISABLE_CONSTRUCTOR_MOVES.with(|c| c.set(false));
+            (result, nodes)
+        }
+
+        fn minimal_steps(entry: &str, depth: i32, mode: u8) -> usize {
+            let admitted = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal)
+                .quotas
+                .max_steps;
+            let (mut lo, mut hi) = (1usize, admitted);
+            assert!(
+                run(entry, depth, Some(hi), mode).0.is_ok(),
+                "{entry} {depth}"
+            );
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if run(entry, depth, Some(mid), mode).0.is_ok() {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            lo
+        }
+
+        fn liveness_pcs(entry_fn: &str) -> Vec<usize> {
+            let bytes = compile_program_to_semcode(PROGRAM).expect("compile");
+            let token = sm_verify::verify_semcode_token(&bytes).expect("verify");
+            let entry = token.require_entry("main").expect("entry");
+            let config = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+            let program = prepare_verified_execution(&entry, config.quotas).expect("prepare");
+            let plan = ConsumptionPlan::build(&program.functions);
+            let mut pcs: Vec<usize> = plan
+                .liveness_moves
+                .get(entry_fn)
+                .map(|s| s.iter().copied().collect())
+                .unwrap_or_default();
+            pcs.sort_unstable();
+            pcs
+        }
+
+        #[test]
+        fn gm15_residual_vl03_patterns_copy_linearly_with_liveness() {
+            for entry in ["other_target_n", "swap", "conditional"] {
+                let n200 = run(entry, 200, None, 0).1;
+                let n400 = run(entry, 400, None, 0).1;
+                let c14_200 = run(entry, 200, None, 1).1;
+                let c14_400 = run(entry, 400, None, 1).1;
+                let off_400 = run(entry, 400, None, 2).1;
+                // GM-15: bounded per-iteration copying (linear in depth).
+                assert!(n400 <= 2 * n200 + 16, "{entry}: {n200} -> {n400}");
+                assert!(n400 < 16 * 400, "{entry}: {n400}");
+                // No plan at all is quadratic.
+                assert!(off_400 > 10 * n400, "{entry}: {n400} vs {off_400}");
+                eprintln!("{entry}: gm15 {n200}->{n400} c14 {c14_200}->{c14_400} none {off_400}");
+            }
+            // Red baseline for patterns C14 did not cover: still quadratic in C14 mode.
+            // `other_target` returns `m`, so `m` is live after `n = m` on the loop-exit
+            // path: that copy is required (a recorded counterexample, not a move).
+            let ot_200 = run("other_target", 200, None, 0).1;
+            let ot_400 = run("other_target", 400, None, 0).1;
+            assert!(
+                ot_400 * 10 > ot_200 * 35,
+                "other_target: {ot_200} -> {ot_400}"
+            );
+            for entry in ["other_target_n", "swap"] {
+                let c14_200 = run(entry, 200, None, 1).1;
+                let c14_400 = run(entry, 400, None, 1).1;
+                assert!(
+                    c14_400 * 10 > c14_200 * 35,
+                    "{entry}: {c14_200} -> {c14_400}"
+                );
+            }
+        }
+
+        #[test]
+        fn gm15_liveness_preserves_values_errors_steps_and_quota_trips() {
+            for entry in [
+                "other_target",
+                "other_target_n",
+                "swap",
+                "conditional",
+                "live_snapshot",
+                "branch_live",
+                "loop_read",
+            ] {
+                for depth in [0, 1, 2, 3, 7, 40] {
+                    let results: Vec<_> = (0..3).map(|m| run(entry, depth, None, m).0).collect();
+                    assert!(results[0].is_ok(), "{entry} {depth}: {:?}", results[0]);
+                    assert_eq!(
+                        results[0].as_ref().ok(),
+                        results[1].as_ref().ok(),
+                        "{entry} {depth}"
+                    );
+                    assert_eq!(
+                        results[0].as_ref().ok(),
+                        results[2].as_ref().ok(),
+                        "{entry} {depth}"
+                    );
+                }
+                let steps: Vec<_> = (0..3).map(|m| minimal_steps(entry, 9, m)).collect();
+                assert_eq!(steps[0], steps[1], "{entry}: Steps must be unchanged");
+                assert_eq!(steps[0], steps[2], "{entry}: Steps must be unchanged");
+                for budget in [5usize, 40, 97, steps[0] - 1] {
+                    let errs: Vec<_> = (0..3).map(|m| run(entry, 9, Some(budget), m).0).collect();
+                    assert!(
+                        matches!(errs[0], Err(RuntimeError::QuotaExceeded(_))),
+                        "{entry} {budget}"
+                    );
+                    assert_eq!(
+                        errs[0].as_ref().err(),
+                        errs[1].as_ref().err(),
+                        "{entry} {budget}"
+                    );
+                    assert_eq!(
+                        errs[0].as_ref().err(),
+                        errs[2].as_ref().err(),
+                        "{entry} {budget}"
+                    );
+                }
+            }
+            let traps: Vec<_> = (0..3)
+                .map(|m| run("swap_then_trap", 30, None, m).0)
+                .collect();
+            assert!(matches!(
+                traps[0],
+                Err(RuntimeError::Trap(RuntimeTrap::AssertionFailed))
+            ));
+            assert_eq!(traps[0].as_ref().err(), traps[1].as_ref().err());
+            assert_eq!(traps[0].as_ref().err(), traps[2].as_ref().err());
+            // Exact expected values (independent of any plan).
+            assert_eq!(
+                run("live_snapshot", 4, None, 0).0.ok(),
+                Some(Value::I32(7 + 1 + 2 + 3 + 2))
+            );
+            assert_eq!(
+                run("branch_live", 4, None, 0).0.ok(),
+                Some(Value::I32(2 + 2))
+            );
+            assert_eq!(run("loop_read", 4, None, 0).0.ok(), Some(Value::I32(6)));
+        }
+
+        #[test]
+        fn gm15_still_live_values_are_never_moved() {
+            // Negative cases: the loaded local is read again on some path before
+            // any redefinition, so no LOAD_VAR of it may be planned.
+            let bytes = compile_program_to_semcode(PROGRAM).expect("compile");
+            let token = sm_verify::verify_semcode_token(&bytes).expect("verify");
+            let entry = token.require_entry("main").expect("entry");
+            let config = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+            let program = prepare_verified_execution(&entry, config.quotas).expect("prepare");
+            // Locals are emitted as `__sm_local_<k>_<name>`.
+            let is_local = |s: Result<&str, RuntimeError>, name: &str| {
+                s.is_ok_and(|s| s.starts_with("__sm_local_") && s.ends_with(&format!("_{name}")))
+            };
+            // pcs of "LOAD_VAR r, from; STORE_VAR to, r" (a plain local-to-local copy).
+            let copies = |func: &str, from: &str, to: &str| -> Vec<usize> {
+                let f = &program.functions[func];
+                let mut instrs = Vec::new();
+                scan_function_bytecode(f, Some(&mut instrs)).expect("scan");
+                instrs
+                    .windows(2)
+                    .filter(|w| {
+                        w[0].opcode == Some(Opcode::LoadVar)
+                            && is_local(lookup_str(f, w[0].u16s[1]), from)
+                            && w[1].opcode == Some(Opcode::StoreVar)
+                            && is_local(lookup_str(f, w[1].u16s[0]), to)
+                            && w[1].u16s[1] == w[0].u16s[0]
+                    })
+                    .map(|w| w[0].pc)
+                    .collect()
+            };
+            for (func, from, to) in [
+                ("live_snapshot", "n", "kept"),
+                ("branch_live", "n", "m"),
+                ("loop_read", "n", "copy"),
+                ("other_target", "m", "n"),
+            ] {
+                let loads = copies(func, from, to);
+                assert!(!loads.is_empty(), "{func}: {from} -> {to}");
+                for pc in loads {
+                    assert!(
+                        !liveness_pcs(func).contains(&pc),
+                        "{func}: {from} is still live after {to} = {from} @ {pc}"
+                    );
+                }
+            }
+            // Positive: the swap and the different-destination copies move.
+            let planned = liveness_pcs("swap");
+            for (from, to) in [("a", "t"), ("b", "a")] {
+                // The initializer copy (`let mut t = a`) must copy: `a` is read in the
+                // loop. The loop-body copy is the one that moves.
+                let loads = copies("swap", from, to);
+                let in_loop = *loads.iter().max().expect("copy");
+                assert!(
+                    planned.contains(&in_loop),
+                    "swap: {to} = {from}: {planned:?}"
+                );
+                if from == "a" {
+                    assert_eq!(loads.len(), 2);
+                    assert!(!planned.contains(&loads.iter().copied().min().unwrap()));
+                }
+            }
+            let loads = copies("other_target_n", "m", "n");
+            assert_eq!(loads.len(), 1);
+            assert!(liveness_pcs("other_target_n").contains(&loads[0]));
+        }
+    }
     use super::*;
     use crate::semcode_format::read_utf8;
     use sm_emit::{
@@ -7378,23 +8571,60 @@ mod tests {
                 .require_entry("main")
                 .unwrap_or_else(|err| panic!("{name}: entry resolution failed: {err:?}"));
 
-            vm_test_clear_terminal_observation();
-            let result = run_verified_entry_semcode_with_config(
-                &entry,
-                ExecutionConfig::for_context(ExecutionContext::VerifiedLocal),
+            let observe = |disable_liveness: bool| {
+                VM_TEST_DISABLE_LIVENESS_MOVES.with(|c| c.set(disable_liveness));
+                vm_test_clear_terminal_observation();
+                let result = run_verified_entry_semcode_with_config(
+                    &entry,
+                    ExecutionConfig::for_context(ExecutionContext::VerifiedLocal),
+                );
+                VM_TEST_DISABLE_LIVENESS_MOVES.with(|c| c.set(false));
+                match result {
+                    Ok(()) => vm_test_take_terminal_observation().unwrap_or(VmTestObservation {
+                        status: VmTestStatus::Failed,
+                        observable: None,
+                        trap: Some(format!("{name}: missing terminal observation")),
+                    }),
+                    Err(err) => VmTestObservation {
+                        status: VmTestStatus::Failed,
+                        observable: None,
+                        trap: Some(format!("{err}")),
+                    },
+                }
+            };
+            // GM-15: this harness also observes the entry frame's final locals,
+            // which no production caller can see (frames are retired on RET and
+            // on terminal errors). The liveness plan legitimately removes dead
+            // locals, so the full-locals observation is taken with that plan off,
+            // and the planned run must agree on status, return value and trap,
+            // and on every local it still holds.
+            let full = observe(true);
+            let planned = observe(false);
+            assert_eq!(
+                planned.status, full.status,
+                "{name}: status with liveness plan"
             );
-            match result {
-                Ok(()) => vm_test_take_terminal_observation().unwrap_or(VmTestObservation {
-                    status: VmTestStatus::Failed,
-                    observable: None,
-                    trap: Some(format!("{name}: missing terminal observation")),
-                }),
-                Err(err) => VmTestObservation {
-                    status: VmTestStatus::Failed,
-                    observable: None,
-                    trap: Some(format!("{err}")),
-                },
+            assert_eq!(planned.trap, full.trap, "{name}: trap with liveness plan");
+            match (&planned.observable, &full.observable) {
+                (Some(p), Some(f)) => {
+                    let (p_ret, p_locals) = p.split_once("; locals=").expect("planned split");
+                    let (f_ret, f_locals) = f.split_once("; locals=").expect("full split");
+                    assert_eq!(p_ret, f_ret, "{name}: return value with liveness plan");
+                    let f_entries: Vec<&str> = f_locals
+                        .trim_matches(|c| c == '[' || c == ']')
+                        .split(", ")
+                        .collect();
+                    for entry in p_locals
+                        .trim_matches(|c| c == '[' || c == ']')
+                        .split(", ")
+                        .filter(|e| !e.is_empty())
+                    {
+                        assert!(f_entries.contains(&entry), "{name}: {entry} not in {f}");
+                    }
+                }
+                (p, f) => assert_eq!(p, f, "{name}: observable with liveness plan"),
             }
+            full
         }
 
         fn canonicalize_terminal_observable(observable: &str, semantic_locals: &[&str]) -> String {
@@ -7593,6 +8823,129 @@ mod tests {
         let src = "fn main() { return; }";
         let bytes = compile_program_to_semcode(src).expect("compile");
         run_semcode(&bytes).expect("run");
+    }
+
+    #[test]
+    fn verified_entry_routes_share_nonwidening_admission_gate() {
+        let bytes = compile_program_to_semcode("fn main() { return; }").expect("compile");
+        let config = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+        let token = verify_semcode_token_with_quotas(&bytes, config.quotas).expect("verify");
+        let entry = token.require_entry("main").expect("entry");
+        let caps = prom_cap::CapabilityManifest::for_application_profile(
+            prom_cap::ApplicationCapabilityProfile::Pure,
+        );
+        let mut host = prom_abi::RecordingHostAbi::default();
+        let mut app_host = UnusedApplicationHost;
+        fn rejected<T>(result: Result<T, RuntimeError>) {
+            assert!(matches!(result, Err(RuntimeError::VerifierRejected(report))
+                if report.diagnostics.iter().any(|d| d.code == sm_verify::VerificationCode::ResourceLimitExceeded)));
+        }
+        let mutations: [fn(&mut RuntimeQuotas); 8] = [
+            |q| q.max_steps += 1,
+            |q| q.max_calls += 1,
+            |q| q.max_frames += 1,
+            |q| q.max_stack_depth += 1,
+            |q| q.max_registers += 1,
+            |q| q.max_effect_calls += 1,
+            |q| q.max_symbol_table += 1,
+            |q| q.max_debug_symbols_per_function += 1,
+        ];
+        for mutate in mutations {
+            let mut widened = config;
+            mutate(&mut widened.quotas);
+            rejected(run_verified_entry_semcode_with_config(&entry, widened));
+            rejected(
+                run_verified_entry_semcode_collecting_hello_observations_with_config(
+                    &entry, widened,
+                ),
+            );
+            rejected(run_verified_function_semcode_with_args_and_config(
+                &entry,
+                vec![],
+                widened,
+            ));
+            rejected(
+                run_verified_entry_semcode_with_host_and_capabilities_and_config(
+                    &entry, &mut host, &caps, widened,
+                ),
+            );
+            rejected(
+                run_verified_entry_semcode_with_application_host_and_capabilities_and_config(
+                    &entry,
+                    &mut app_host,
+                    &caps,
+                    widened,
+                ),
+            );
+            let metered = run_verified_entry_semcode_with_application_host_and_capabilities_and_config_metered(&entry, &mut app_host, &caps, widened);
+            rejected(metered.result);
+            assert!(metered.counters.is_none(), "rejected before VM creation");
+            #[cfg(feature = "vm-profile")]
+            rejected(run_verified_entry_semcode_with_profile(&entry, widened));
+        }
+        // Tighter execution budgets are enforced, while changed static
+        // admission-only limits require a fresh token rather than being ignored.
+        let mut tighter = config;
+        tighter.quotas.max_symbol_table -= 1;
+        rejected(run_verified_entry_semcode_with_config(&entry, tighter));
+        tighter = config;
+        tighter.quotas.max_debug_symbols_per_function -= 1;
+        rejected(run_verified_entry_semcode_with_config(&entry, tighter));
+        let mut admitted = config.quotas;
+        admitted.max_steps -= 1;
+        let small = verify_semcode_token_with_quotas(&bytes, admitted).expect("verify small");
+        let small_entry = small.require_entry("main").expect("entry small");
+        rejected(run_verified_entry_semcode(&small_entry));
+        rejected(run_verified_entry_semcode_collecting_hello_observations(
+            &small_entry,
+        ));
+        rejected(run_verified_function_semcode_with_args(
+            &small_entry,
+            vec![],
+        ));
+        assert!(host.reads.is_empty() && host.writes.is_empty() && host.pulses.is_empty());
+        run_verified_entry_semcode_with_config(&entry, config).expect("unchanged authority");
+    }
+
+    #[test]
+    fn arg_hard_ceiling_must_fit_admission_even_before_adaptive_growth() {
+        use crate::arg_policy::{ArgBudgets, ArgPolicy};
+        let bytes = compile_program_to_semcode("fn main() { return; }").expect("compile");
+        let quotas = RuntimeQuotas::verified_local();
+        let verified = verify_semcode_token_with_quotas(&bytes, quotas).expect("verify");
+        let entry = verified.require_entry("main").expect("entry");
+        let initial = ArgBudgets {
+            steps: 1,
+            calls: 1,
+            frames: 1,
+            stack_depth: 1,
+        };
+        let ceiling = ArgBudgets {
+            steps: quotas.max_steps as u64 + 1,
+            ..initial
+        };
+        let adaptive = ArgPolicy::custom(initial, ceiling, true, 1).expect("policy");
+        for policy in [adaptive, ArgPolicy::god()] {
+            assert!(matches!(
+                run_verified_function_semcode_with_args_and_policy(&entry, vec![], policy),
+                Err(RuntimeError::VerifierRejected(_))
+            ));
+            assert!(matches!(
+                run_verified_function_semcode_with_args_and_policy_events(&entry, vec![], policy),
+                Err(RuntimeError::VerifierRejected(_))
+            ));
+            let token = verify_semcode_token_with_quotas(
+                &bytes,
+                policy.hard_max_quotas().expect("ceiling"),
+            )
+            .expect("explicit admission");
+            let entry = token.require_entry("main").expect("entry");
+            assert_eq!(
+                run_verified_function_semcode_with_args_and_policy(&entry, vec![], policy)
+                    .expect("authorized policy"),
+                Value::Unit
+            );
+        }
     }
 
     #[test]
@@ -9954,7 +11307,7 @@ mod tests {
         let token = verify_semcode_token_with_quotas(&bytes, config.quotas)
             .expect("test program must admit");
         let entry_token = token.require_entry("main").expect("main entry");
-        let program = prepare_verified_execution(&entry_token).expect("prepare");
+        let program = prepare_verified_execution(&entry_token, config.quotas).expect("prepare");
         let mut vm = VM {
             functions: program.functions,
             callstack: Vec::new(),
@@ -11442,13 +12795,30 @@ mod tests {
         ));
     }
 
+    fn builtin_test_vm() -> VM {
+        VM {
+            functions: HashMap::new(),
+            callstack: Vec::new(),
+            config: ExecutionConfig::for_context(ExecutionContext::VerifiedLocal),
+            effect_calls: 0,
+            steps: 0,
+            calls: 0,
+            symbols: RuntimeSymbolTable::new(),
+            prng_state: 0,
+            peak_frames: 0,
+            arg_governor: None,
+        }
+    }
+
     #[test]
     fn vm_builtin_print_rejects_non_text_values_without_implicit_conversion() {
+        let mut vm = builtin_test_vm();
+        let (_, mut state) = split_vm(&mut vm);
         let mut observation = HelloObservationRuntime::discard();
 
         let mut host = UnavailableVmHost;
         let err = try_eval_builtin_call(
-            None,
+            &mut state,
             &mut host,
             &mut observation,
             "print",
@@ -11458,7 +12828,7 @@ mod tests {
         assert!(matches!(err, RuntimeError::TypeMismatchRuntime(_)));
 
         let err = try_eval_builtin_call(
-            None,
+            &mut state,
             &mut host,
             &mut observation,
             "print",
@@ -12522,7 +13892,7 @@ mod tests {
         let token = verify_semcode_token_with_quotas(&bytes, config.quotas)
             .expect("#1775 test program must admit");
         let entry_token = token.require_entry("main").expect("main entry");
-        let program = prepare_verified_execution(&entry_token).expect("prepare");
+        let program = prepare_verified_execution(&entry_token, config.quotas).expect("prepare");
         let mut vm = VM {
             functions: program.functions,
             callstack: Vec::new(),
@@ -12883,18 +14253,133 @@ mod tests {
 
     #[test]
     fn compiler_text_builtins_reject_wrong_runtime_families() {
-        let err = eval_compiler_text_builtin(None, "text_len", &[Value::U32(1)]).expect_err("u32");
+        let mut vm = builtin_test_vm();
+        let (_, mut state) = split_vm(&mut vm);
+        let err =
+            eval_compiler_text_builtin(&mut state, "text_len", &[Value::U32(1)]).expect_err("u32");
         assert!(matches!(err, RuntimeError::TypeMismatchRuntime(_)));
         let err = eval_compiler_text_builtin(
-            None,
+            &mut state,
             "text_byte_at",
             &[Value::Text("a".to_string()), Value::I32(0)],
         )
         .expect_err("i32 index");
         assert!(matches!(err, RuntimeError::TypeMismatchRuntime(_)));
-        let err = eval_compiler_text_builtin(None, "text_slice", &[Value::Text("a".to_string())])
-            .expect_err("arity");
+        let err =
+            eval_compiler_text_builtin(&mut state, "text_slice", &[Value::Text("a".to_string())])
+                .expect_err("arity");
         assert!(matches!(err, RuntimeError::TypeMismatchRuntime(_)));
+    }
+
+    #[test]
+    fn operand_collection_matches_original_order_moves_and_errors() {
+        // Independent reference: the original suffix-scan algorithm. Compare
+        // both result and every register after success or the first error.
+        fn reference(
+            vm: &mut ExecState<'_>,
+            sources: &[u16],
+            dead: Option<&[u16]>,
+        ) -> Result<Vec<Value>, RuntimeError> {
+            let mut values = Vec::new();
+            for (idx, &r) in sources.iter().enumerate() {
+                let value = if !sources[idx + 1..].contains(&r)
+                    && dead.is_some_and(|ops| ops.contains(&r))
+                {
+                    take_reg(vm, 0, r)?
+                } else {
+                    get_reg(vm, 0, r)?
+                };
+                values.push(value);
+            }
+            Ok(values)
+        }
+        let mut base = builtin_test_vm();
+        base.callstack.push(Frame {
+            pc: 0,
+            regs: (0..64)
+                .map(|r| RegisterSlot::Value(Value::Text(format!("value-{r}"))))
+                .collect(),
+            locals: HashMap::new(),
+            active_borrowed_paths: Vec::new(),
+            pending_site_borrows: Vec::new(),
+            func: "main".into(),
+            return_dst: None,
+        });
+        base.callstack[0].regs[63] = RegisterSlot::Uninitialized;
+        let all: Vec<u16> = (0..64).collect();
+        let even: Vec<u16> = (0..64).step_by(2).collect();
+        let mut cases = 0;
+        for n in [0usize, 1, 2, 7, 8, 9, 16, 32, 64, 128, 4096] {
+            for repeated in [false, true] {
+                let sources: Vec<u16> = (0..n)
+                    .map(|i| {
+                        if repeated {
+                            (i % 3) as u16
+                        } else {
+                            (i % 63) as u16
+                        }
+                    })
+                    .collect();
+                for dead in [None, Some(&[][..]), Some(&all[..]), Some(&even[..])] {
+                    for bad in [None, Some(63u16), Some(999u16)] {
+                        let mut inputs = sources.clone();
+                        if let Some(r) = bad {
+                            inputs.insert(inputs.len() / 2, r);
+                        }
+                        let mut old = base.clone();
+                        let mut new = base.clone();
+                        let (_, mut old_state) = split_vm(&mut old);
+                        let (_, mut new_state) = split_vm(&mut new);
+                        let expected = reference(&mut old_state, &inputs, dead);
+                        let actual = collect_register_values(&mut new_state, 0, &inputs, dead);
+                        assert_eq!(actual, expected, "n={n} repeated={repeated} bad={bad:?}");
+                        for r in 0..64 {
+                            assert_eq!(
+                                get_reg_ref(&new_state, 0, r),
+                                get_reg_ref(&old_state, 0, r),
+                                "register {r}, n={n}"
+                            );
+                        }
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 264);
+    }
+
+    #[test]
+    fn materializing_builtins_require_and_charge_live_vm_state() {
+        let mut vm = builtin_test_vm();
+        vm.config.quotas.max_steps = 7;
+        let (_, mut state) = split_vm(&mut vm);
+        let args = [
+            Value::Text("abcdef".to_string()),
+            Value::U32(1),
+            Value::U32(4),
+        ];
+        let result = eval_compiler_text_builtin(&mut state, "text_slice", &args).expect("slice");
+        assert_eq!(result, option_value(Some(Value::Text("bcd".to_string()))));
+        assert_eq!(*state.steps, 3);
+        let args = [Value::Bytes(vec![1, 2]), Value::Bytes(vec![3, 4])];
+        let result =
+            eval_compiler_bytes_builtin(&mut state, "bytes_extend", &args).expect("extend");
+        assert_eq!(result, Value::Bytes(vec![1, 2, 3, 4]));
+        assert_eq!(*state.steps, 7);
+        let err = eval_compiler_bytes_builtin(
+            &mut state,
+            "bytes_push",
+            &[Value::Bytes(vec![1]), Value::U32(2)],
+        )
+        .expect_err("must reject before materializing beyond budget");
+        assert!(matches!(
+            err,
+            RuntimeError::QuotaExceeded(QuotaExceeded {
+                kind: QuotaKind::Steps,
+                ..
+            })
+        ));
+        assert_eq!(*state.steps, 7, "failed charge must not mutate counter");
     }
 
     #[test]
@@ -13829,6 +15314,155 @@ mod tests {
             );
         }
 
+        // GodMode CR-04: test physical copy amplification independently of Steps.
+        // The assertions on source semantics and quota-boundary equivalence remain
+        // meaningful even when the optimizer declines a site.
+        #[test]
+        fn pop_accumulator_avoids_quadratic_copying() {
+            let src = "fn main() { let mut xs: Sequence(i32) = [1,2,3,4,5,6,7,8]; while len(xs) > 0 { xs = pop(xs); } assert(len(xs) == 0); return; }";
+            let bytes = compile(src);
+            assert!(verify_semcode_token(&bytes).is_ok());
+            VM_TEST_SEQ_POP_COPIED_ELEMENTS.with(|c| c.set(0));
+            let unplanned = run_with(&bytes, config(100_000), false);
+            let reference_copies = VM_TEST_SEQ_POP_COPIED_ELEMENTS.with(|c| c.get());
+            assert_eq!(unplanned.0, Ok(()));
+            assert_eq!(reference_copies, 36);
+            VM_TEST_SEQ_POP_COPIED_ELEMENTS.with(|c| c.set(0));
+            let planned = run_with(&bytes, config(100_000), true);
+            let planned_copies = VM_TEST_SEQ_POP_COPIED_ELEMENTS.with(|c| c.get());
+            assert_eq!(planned, unplanned);
+            assert_eq!(planned_copies, 0, "unnecessary physical sequence copies");
+            assert_eq!(assert_planners_agree(&bytes), 1);
+            assert_equivalent_under_every_steps_limit(src, true);
+        }
+
+        #[test]
+        fn pop_accumulator_preserves_true_alias_and_trap_boundaries() {
+            let src = "fn main() { let mut xs: Sequence(i32) = [1,2,3,4]; let alias: Sequence(i32) = xs; while len(xs) > 0 { xs = pop(xs); } assert(len(alias) == 4 && alias[3] == 4); assert(len(xs) == 0); return; }";
+            let bytes = compile(src);
+            assert!(verify_semcode_token(&bytes).is_ok());
+            VM_TEST_SEQ_POP_COPIED_ELEMENTS.with(|c| c.set(0));
+            assert_eq!(run_with(&bytes, config(100_000), true).0, Ok(()));
+            assert_eq!(
+                VM_TEST_SEQ_POP_COPIED_ELEMENTS.with(|c| c.get()),
+                4,
+                "a genuine alias requires one copy, later pops do not"
+            );
+            assert_equivalent_under_every_steps_limit(src, true);
+            assert_equivalent_under_every_steps_limit(
+                "fn main() { let mut xs: Sequence(i32) = []; xs = pop(xs); return; }",
+                false,
+            );
+        }
+
+        #[test]
+        fn pop_accumulator_scaling_matches_quadratic_reference() {
+            for n in [8usize, 16, 32, 64, 128] {
+                let values = (1..=n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+                let src = format!("fn main() {{ let mut xs: Sequence(i32) = [{values}]; while len(xs) > 0 {{ xs = pop(xs); }} assert(len(xs) == 0); return; }}");
+                let bytes = compile(&src);
+                assert!(verify_semcode_token(&bytes).is_ok());
+                assert_eq!(assert_planners_agree(&bytes), 1);
+                VM_TEST_SEQ_POP_COPIED_ELEMENTS.with(|c| c.set(0));
+                let reference = run_with(&bytes, config(100_000), false);
+                let reference_copies = VM_TEST_SEQ_POP_COPIED_ELEMENTS.with(|c| c.get());
+                assert_eq!(reference.0, Ok(()));
+                assert_eq!(reference_copies, n * (n + 1) / 2);
+                VM_TEST_SEQ_POP_COPIED_ELEMENTS.with(|c| c.set(0));
+                let candidate = run_with(&bytes, config(100_000), true);
+                let candidate_copies = VM_TEST_SEQ_POP_COPIED_ELEMENTS.with(|c| c.get());
+                assert_eq!(reference, candidate);
+                assert_eq!(candidate_copies, 0);
+                eprintln!("pop n={n} reference_copied_elements={reference_copies} planned_copied_elements={candidate_copies} steps={} calls={} frames={}", candidate.1, candidate.2, candidate.3);
+            }
+        }
+
+        #[test]
+        fn pop_accumulator_rejects_unsafe_control_flow_and_uses() {
+            use IrInstr as I;
+            let lv = |dst, n: &str| I::LoadVar {
+                dst,
+                name: n.to_string(),
+            };
+            let sv = |n: &str, src| I::StoreVar {
+                name: n.to_string(),
+                src,
+                activation_site: None,
+                write_site: None,
+            };
+            let pop = || I::SequencePop { dst: 102, src: 101 };
+            let cases = [
+                (vec![lv(101, "s"), pop(), sv("s", 102)], 1),
+                // Branch target inside the triple must prevent the local move.
+                (
+                    vec![
+                        lv(101, "s"),
+                        I::Label {
+                            name: "middle".into(),
+                        },
+                        pop(),
+                        sv("s", 102),
+                        I::JmpIf {
+                            cond: 3,
+                            label: "middle".into(),
+                        },
+                    ],
+                    0,
+                ),
+                // Another local access is observable before restoration.
+                (vec![lv(101, "s"), lv(103, "s"), pop(), sv("s", 102)], 0),
+                // A later use of the original register must not see a consumed value.
+                (
+                    vec![
+                        lv(101, "s"),
+                        pop(),
+                        sv("s", 102),
+                        I::SequenceLen { dst: 103, src: 101 },
+                    ],
+                    0,
+                ),
+                // Restoring another local is not an accumulator triple.
+                (vec![lv(101, "s"), pop(), sv("t", 102)], 0),
+                // Same destination and source is not accepted by this triple planner.
+                (
+                    vec![
+                        lv(101, "s"),
+                        I::SequencePop { dst: 101, src: 101 },
+                        sv("s", 101),
+                    ],
+                    0,
+                ),
+            ];
+            for (idx, (body, expected)) in cases.into_iter().enumerate() {
+                let mut code = vec![
+                    I::LoadI32 { dst: 1, val: 7 },
+                    I::MakeSequence {
+                        dst: 2,
+                        items: vec![1, 1],
+                    },
+                    sv("s", 2),
+                    I::LoadBool { dst: 3, val: false },
+                ];
+                code.extend(body);
+                code.push(I::Ret { src: None });
+                let bytes = ir_main(code).expect("emit");
+                assert!(
+                    verify_semcode_token(&bytes).is_ok(),
+                    "case {idx} not admitted"
+                );
+                assert_eq!(assert_planners_agree(&bytes), expected, "case {idx}");
+                let reference = run_with(&bytes, config(100_000), false);
+                assert_eq!(reference.0, Ok(()), "case {idx}");
+                for limit in 1..=reference.1 + 1 {
+                    assert_eq!(
+                        run_with(&bytes, config(limit), true),
+                        run_with(&bytes, config(limit), false),
+                        "case {idx}, limit {limit}"
+                    );
+                }
+            }
+        }
+
         #[test]
         fn returned_push_is_not_planned() {
             assert!(plan_sites("fn f(xs: Sequence(i32)) -> Sequence(i32) {\n    return push(xs, 1);\n}\nfn main() {\n    let a: Sequence(i32) = f([]);\n    assert(len(a) == 1);\n    return;\n}\n").is_empty());
@@ -13860,18 +15494,18 @@ mod tests {
             );
         }
 
-        /// SHF-P3-FIX2: a function without SEQUENCE_PUSH returns the empty plan
+        /// SHF-P3-FIX2: a function without a sequence update returns the empty plan
         /// before any index is built; every function's site map still equals the
         /// reference planner's, and admitted programs run identically planned and
         /// unplanned under every Steps limit.
         #[test]
-        fn functions_without_push_plan_empty_and_match_reference() {
-            let has_push = |f: &FunctionBytecode| {
+        fn functions_without_sequence_update_plan_empty_and_match_reference() {
+            let has_sequence_update = |f: &FunctionBytecode| {
                 let mut instrs = Vec::new();
                 scan_function_bytecode(f, Some(&mut instrs)).expect("decode");
                 instrs
                     .iter()
-                    .any(|i| i.opcode == Some(Opcode::SequencePush))
+                    .any(|i| matches!(i.opcode, Some(Opcode::SequencePush | Opcode::SequencePop)))
             };
             let check = |bytes: &[u8], expect_ok: bool| {
                 assert!(verify_semcode_token(bytes).is_ok(), "not admitted");
@@ -13883,8 +15517,11 @@ mod tests {
                         plan_function_reference(f),
                         "planners differ in {name}"
                     );
-                    if !has_push(f) {
-                        assert!(fast.is_empty(), "{name} has no push but planned sites");
+                    if !has_sequence_update(f) {
+                        assert!(
+                            fast.is_empty(),
+                            "{name} has no sequence update but planned sites"
+                        );
                     }
                 }
                 let full = run_with(bytes, config(10_000_000), false);
@@ -14705,6 +16342,160 @@ mod tests {
             );
         }
 
+        // An observer earlier in bytecode order is reached *after* the update.
+        // Cover both the original snapshot and a snapshot of the temporarily
+        // cleared local acquired after RECORD_GET. Refreshing the register at
+        // the observer is the positive control: that definition kills the old
+        // value and must not prevent a valid optimization.
+        fn field_snapshot_backedge_artifact(late_snapshot: bool, refresh: bool) -> Vec<u8> {
+            use IrInstr as I;
+            let mut instrs = vec![
+                I::LoadI32 { dst: 10, val: 42 },
+                I::MakeSequence {
+                    dst: 11,
+                    items: vec![10],
+                },
+                I::MakeRecord {
+                    dst: 12,
+                    name: "Rec".into(),
+                    items: vec![11, 10],
+                    write_site: None,
+                },
+                I::StoreVar {
+                    name: "s".into(),
+                    src: 12,
+                    activation_site: None,
+                    write_site: None,
+                },
+                I::Jmp {
+                    label: "update".into(),
+                },
+                I::Label {
+                    name: "observe".into(),
+                },
+            ];
+            if refresh {
+                instrs.push(I::LoadVar {
+                    dst: 7,
+                    name: "s".into(),
+                });
+            }
+            instrs.extend([
+                I::RecordGet {
+                    dst: 20,
+                    src: 7,
+                    record_name: "Rec".into(),
+                    index: 0,
+                },
+                I::SequenceLen { dst: 21, src: 20 },
+                I::LoadI32 {
+                    dst: 22,
+                    val: if refresh { 2 } else { 1 },
+                },
+                I::CmpEq {
+                    dst: 23,
+                    lhs: 21,
+                    rhs: 22,
+                },
+                I::Assert { cond: 23 },
+                I::Ret { src: None },
+                I::Label {
+                    name: "update".into(),
+                },
+                I::LoadVar {
+                    dst: if late_snapshot { 6 } else { 7 },
+                    name: "s".into(),
+                },
+                I::RecordGet {
+                    dst: 8,
+                    src: if late_snapshot { 6 } else { 7 },
+                    record_name: "Rec".into(),
+                    index: 0,
+                },
+            ]);
+            if late_snapshot {
+                instrs.push(I::LoadVar {
+                    dst: 7,
+                    name: "s".into(),
+                });
+            }
+            instrs.extend([
+                I::SequencePush {
+                    dst: 9,
+                    seq: 8,
+                    val: 10,
+                },
+                I::MakeRecord {
+                    dst: 13,
+                    name: "Rec".into(),
+                    items: vec![9, 10],
+                    write_site: None,
+                },
+                I::StoreVar {
+                    name: "s".into(),
+                    src: 13,
+                    activation_site: None,
+                    write_site: None,
+                },
+                I::Jmp {
+                    label: "observe".into(),
+                },
+            ]);
+            ir_main(instrs).expect("emit")
+        }
+
+        fn assert_backedge_snapshot_equivalence(late_snapshot: bool, refresh: bool) {
+            let bytes = field_snapshot_backedge_artifact(late_snapshot, refresh);
+            let token = verify_semcode_token(&bytes).expect("verifier must admit shaped CFG");
+            let entry = token.require_entry("main").expect("main");
+            let reference = run_with(&bytes, config(100), false);
+            assert_eq!(
+                reference.0,
+                Ok(()),
+                "reference execution must preserve snapshot"
+            );
+            vm_test_reset_e2_counters();
+            let actual = run_with(&bytes, config(100), true);
+            assert_eq!(
+                actual, reference,
+                "backedge must preserve observable snapshot semantics"
+            );
+            let (moves, _) = vm_test_get_e2_counters();
+            if refresh {
+                assert!(
+                    moves > 0,
+                    "a definite redefinition must permit the safe field move"
+                );
+            } else {
+                assert_eq!(moves, 0, "observable snapshots must not be cleared");
+            }
+            run_verified_entry_semcode_with_config(&entry, config(100))
+                .expect("canonical path preserves snapshot");
+            for limit in 1..=reference.1 + 1 {
+                assert_eq!(
+                    run_with(&bytes, config(limit), true),
+                    run_with(&bytes, config(limit), false),
+                    "budget {limit}"
+                );
+            }
+        }
+
+        #[test]
+        fn field_snapshot_live_on_backedge_must_preserve_original_field() {
+            assert_backedge_snapshot_equivalence(false, false);
+        }
+
+        #[test]
+        fn late_field_snapshot_live_on_backedge_must_preserve_original_field() {
+            assert_backedge_snapshot_equivalence(true, false);
+        }
+
+        #[test]
+        fn backedge_definite_redefinition_allows_safe_field_move() {
+            assert_backedge_snapshot_equivalence(false, true);
+            assert_backedge_snapshot_equivalence(true, true);
+        }
+
         #[test]
         #[ignore]
         fn benchmark_multi_field_state_scaling_sweep() {
@@ -14883,5 +16674,1086 @@ mod s15c2_strict_gate_tests {
         assert_eq!(runs, 1);
         assert!(outcome.execution_attempted());
         assert_eq!(outcome.into_result(), Err(StrictRunError::Runtime(trap)));
+    }
+}
+
+#[cfg(test)]
+mod godmode_equality_tests {
+    use super::*;
+    use sm_ir::{emit_ir_to_semcode, IrFunction, IrInstr as I};
+
+    // Independently allocated DAGs, sharing each child twice at every level.
+    // The ordinary verified token-first entry executes the admitted artifact.
+    fn artifact(depth: u16, equal: bool) -> Vec<u8> {
+        let mut instrs = vec![
+            I::LoadI32 { dst: 0, val: 7 },
+            I::LoadI32 {
+                dst: 1,
+                val: if equal { 7 } else { 8 },
+            },
+        ];
+        for level in 0..depth {
+            let left = level * 2;
+            let right = left + 1;
+            instrs.push(I::MakeSequence {
+                dst: left + 2,
+                items: vec![left, left],
+            });
+            instrs.push(I::MakeSequence {
+                dst: right + 2,
+                items: vec![right, right],
+            });
+        }
+        let lhs = depth * 2;
+        let rhs = lhs + 1;
+        let dst = rhs + 1;
+        instrs.push(if equal {
+            I::CmpEq { dst, lhs, rhs }
+        } else {
+            I::CmpNe { dst, lhs, rhs }
+        });
+        instrs.push(I::Assert { cond: dst });
+        instrs.push(I::Ret { src: None });
+        emit_ir_to_semcode(
+            &[IrFunction {
+                name: "main".to_string(),
+                instrs,
+                ownership_events: Vec::new(),
+                params: Vec::new(),
+            }],
+            false,
+        )
+        .expect("emit")
+    }
+
+    #[test]
+    fn shared_dag_equality_is_not_exponential() {
+        let mut observations = Vec::new();
+        for depth in [4u16, 8, 12, 16] {
+            let bytes = artifact(depth, true);
+            let token = verify_semcode_token(&bytes).expect("DAG artifact admitted");
+            let entry = token.require_entry("main").expect("main");
+            VM_TEST_EQUALITY_VISITS.with(|c| c.set(0));
+            run_verified_entry_semcode(&entry).expect("equality execution");
+            let visits = VM_TEST_EQUALITY_VISITS.with(|c| c.get());
+            eprintln!(
+                "depth={depth} expanded_visits={} actual_visits={visits}",
+                (1usize << (depth + 1)) - 1
+            );
+            observations.push((depth, visits));
+        }
+        for (depth, visits) in observations {
+            assert!(
+                visits <= usize::from(depth) * 2 + 1,
+                "repeated traversal: depth={depth} visits={visits}"
+            );
+        }
+    }
+    // The pre-change recursive definition is an oracle in test builds only.
+    fn reference_value_eq(a: &Value, b: &Value) -> Result<bool, RuntimeError> {
+        match (a, b) {
+            (Value::Quad(x), Value::Quad(y)) => Ok(x == y),
+            (Value::Bool(x), Value::Bool(y)) => Ok(x == y),
+            (Value::Text(x), Value::Text(y)) => Ok(x == y),
+            (Value::Bytes(_), Value::Bytes(_)) => Err(RuntimeError::TypeMismatchRuntime(
+                "Bytes values are not comparable with CmpEq/CmpNe".to_string(),
+            )),
+            (Value::Sequence(xs), Value::Sequence(ys)) => {
+                if xs.len() != ys.len() {
+                    return Ok(false);
+                }
+                for (x, y) in xs.iter().zip(ys.iter()) {
+                    if !reference_value_eq(x, y)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (Value::Map(_), Value::Map(_)) => Err(RuntimeError::TypeMismatchRuntime(
+                "Map values are not comparable with == / !=".to_string(),
+            )),
+            (Value::Closure(_), Value::Closure(_)) => Err(RuntimeError::TypeMismatchRuntime(
+                "closure values are not comparable with CmpEq/CmpNe".to_string(),
+            )),
+            (Value::I32(x), Value::I32(y)) => Ok(x == y),
+            (Value::F64(x), Value::F64(y)) => Ok(x == y),
+            (Value::U32(x), Value::U32(y)) => Ok(x == y),
+            (Value::Fx(x), Value::Fx(y)) => Ok(x == y),
+            (Value::Tuple(xs), Value::Tuple(ys)) => {
+                if xs.len() != ys.len() {
+                    return Ok(false);
+                }
+                for (x, y) in xs.iter().zip(ys.iter()) {
+                    if !reference_value_eq(x, y)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (Value::Record(xs), Value::Record(ys)) => {
+                if xs.type_name != ys.type_name {
+                    return Ok(false);
+                }
+                if xs.slots.len() != ys.slots.len() {
+                    return Ok(false);
+                }
+                for (x, y) in xs.slots.iter().zip(ys.slots.iter()) {
+                    if !reference_value_eq(x, y)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (Value::Adt(xs), Value::Adt(ys)) => {
+                if xs.type_name != ys.type_name
+                    || xs.variant_name != ys.variant_name
+                    || xs.tag != ys.tag
+                    || xs.payload.len() != ys.payload.len()
+                {
+                    return Ok(false);
+                }
+                for (x, y) in xs.payload.iter().zip(ys.payload.iter()) {
+                    if !reference_value_eq(x, y)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (Value::Unit, Value::Unit) => Ok(true),
+            _ => Err(RuntimeError::TypeMismatchRuntime(
+                "CmpEq/CmpNe operands must have same runtime type".to_string(),
+            )),
+        }
+    }
+
+    fn sequence(values: Vec<Value>) -> Value {
+        Value::Sequence(Arc::new(values))
+    }
+
+    #[test]
+    fn memoized_equality_preserves_legacy_results_and_error_order() {
+        let leaves = vec![
+            Value::Unit,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Quad(QuadVal::N),
+            Value::Quad(QuadVal::S),
+            Value::I32(0),
+            Value::I32(1),
+            Value::U32(0),
+            Value::Fx(-1),
+            Value::F64(f64::NAN),
+            Value::F64(-0.0),
+            Value::F64(0.0),
+            Value::F64(1.5),
+            Value::Text(String::new()),
+            Value::Text("é".into()),
+            Value::Bytes(vec![1]),
+            Value::Map(SemMap::new()),
+            Value::Closure(ClosureValue {
+                function_name: "f".into(),
+                captures: vec![],
+            }),
+        ];
+        let mut values = leaves.clone();
+        values.push(sequence(vec![]));
+        values.push(Value::Tuple(vec![]));
+        for leaf in &leaves {
+            let shared = sequence(vec![leaf.clone()]);
+            values.extend([
+                shared.clone(),
+                sequence(vec![shared.clone(), shared.clone()]),
+                Value::Tuple(vec![leaf.clone(), shared.clone()]),
+                Value::Record(RecordCarrier {
+                    type_name: "R".into(),
+                    slots: vec![leaf.clone(), shared.clone()],
+                }),
+                Value::Adt(AdtCarrier {
+                    type_name: "A".into(),
+                    variant_name: "V".into(),
+                    tag: 0,
+                    payload: vec![leaf.clone(), shared],
+                }),
+            ]);
+        }
+        values.extend([
+            sequence(vec![Value::I32(1), Value::Bytes(vec![])]),
+            sequence(vec![Value::I32(2), Value::Bytes(vec![])]),
+            sequence(vec![Value::Bytes(vec![]), Value::I32(1)]),
+            sequence(vec![Value::Bytes(vec![]), Value::I32(2)]),
+            Value::Record(RecordCarrier {
+                type_name: "Other".into(),
+                slots: vec![Value::Bytes(vec![])],
+            }),
+            Value::Adt(AdtCarrier {
+                type_name: "A".into(),
+                variant_name: "W".into(),
+                tag: 1,
+                payload: vec![Value::Bytes(vec![])],
+            }),
+        ]);
+        for (i, lhs) in values.iter().enumerate() {
+            for (j, rhs) in values.iter().enumerate() {
+                assert_eq!(
+                    value_eq(lhs, rhs),
+                    reference_value_eq(lhs, rhs),
+                    "oracle mismatch at {i},{j}"
+                );
+            }
+        }
+        eprintln!("differential_pairs={}", values.len() * values.len());
+    }
+
+    #[test]
+    fn pointer_identity_never_authorizes_equality_or_survives_an_operation() {
+        let nan = sequence(vec![Value::F64(f64::NAN)]);
+        assert_eq!(value_eq(&nan, &nan), Ok(false));
+        for leaf in [
+            Value::Bytes(vec![]),
+            Value::Map(SemMap::new()),
+            Value::Closure(ClosureValue {
+                function_name: "f".into(),
+                captures: vec![],
+            }),
+        ] {
+            let forbidden = sequence(vec![leaf]);
+            assert!(matches!(
+                value_eq(&forbidden, &forbidden),
+                Err(RuntimeError::TypeMismatchRuntime(_))
+            ));
+        }
+        let left = sequence(vec![Value::I32(1)]);
+        let mut right = left.clone();
+        assert_eq!(value_eq(&left, &right), Ok(true));
+        if let Value::Sequence(ref mut xs) = right {
+            Arc::make_mut(xs)[0] = Value::I32(2);
+        }
+        assert_eq!(value_eq(&left, &right), Ok(false));
+        // A memo keyed by only one side would incorrectly accept this pair.
+        let repeated = sequence(vec![left.clone(), left.clone()]);
+        let other = sequence(vec![left, right]);
+        assert_eq!(value_eq(&repeated, &other), Ok(false));
+    }
+
+    #[test]
+    fn verified_cmp_eq_ne_keep_exact_steps_limits() {
+        for depth in [4u16, 8, 12, 16] {
+            for equal in [true, false] {
+                let bytes = artifact(depth, equal);
+                let token = verify_semcode_token(&bytes).expect("verify");
+                let entry = token.require_entry("main").expect("entry");
+                let mut cfg = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+                let steps = 5 + 6 * usize::from(depth);
+                cfg.quotas.max_steps = steps;
+                run_verified_entry_semcode_with_config(&entry, cfg).expect("exact budget");
+                let mut short = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+                short.quotas.max_steps = steps - 1;
+                assert_eq!(
+                    run_verified_entry_semcode_with_config(&entry, short),
+                    Err(RuntimeError::QuotaExceeded(QuotaExceeded {
+                        kind: QuotaKind::Steps,
+                        limit: steps - 1,
+                        used: steps
+                    }))
+                );
+                eprintln!("depth={depth} equal={equal} exact_steps={steps}");
+            }
+        }
+    }
+
+    #[test]
+    fn deep_comparison_uses_explicit_frames_not_recursive_calls() {
+        // Retain each intermediate node and drop in reverse order. This
+        // isolates comparison from the separate unresolved recursive Drop issue.
+        let mut lhs = vec![Value::I32(7)];
+        let mut rhs = vec![Value::I32(7)];
+        for _ in 0..4096 {
+            lhs.push(sequence(vec![lhs.last().unwrap().clone()]));
+            rhs.push(sequence(vec![rhs.last().unwrap().clone()]));
+        }
+        VM_TEST_EQUALITY_VISITS.with(|c| c.set(0));
+        assert_eq!(value_eq(lhs.last().unwrap(), rhs.last().unwrap()), Ok(true));
+        assert_eq!(VM_TEST_EQUALITY_VISITS.with(|c| c.get()), 4097);
+        while lhs.pop().is_some() {}
+        while rhs.pop().is_some() {}
+    }
+    fn membership_artifact(depth: u16, present: bool) -> Vec<u8> {
+        let mut instrs = vec![
+            I::LoadI32 { dst: 0, val: 7 },
+            I::LoadI32 {
+                dst: 1,
+                val: if present { 7 } else { 8 },
+            },
+        ];
+        for level in 0..depth {
+            let lhs = level * 2;
+            let rhs = lhs + 1;
+            instrs.push(I::MakeSequence {
+                dst: lhs + 2,
+                items: vec![lhs, lhs],
+            });
+            instrs.push(I::MakeSequence {
+                dst: rhs + 2,
+                items: vec![rhs, rhs],
+            });
+        }
+        let lhs = depth * 2;
+        let rhs = lhs + 1;
+        let haystack = rhs + 1;
+        let dst = rhs + 2;
+        instrs.push(I::MakeSequence {
+            dst: haystack,
+            items: vec![lhs],
+        });
+        instrs.push(I::SequenceContains {
+            dst,
+            seq: haystack,
+            val: rhs,
+        });
+        if !present {
+            instrs.push(I::BoolNot {
+                dst: dst + 1,
+                src: dst,
+            });
+        }
+        instrs.push(I::Assert {
+            cond: dst + u16::from(!present),
+        });
+        instrs.push(I::Ret { src: None });
+        emit_ir_to_semcode(
+            &[IrFunction {
+                name: "main".into(),
+                instrs,
+                ownership_events: Vec::new(),
+                params: Vec::new(),
+            }],
+            false,
+        )
+        .expect("emit membership")
+    }
+
+    #[test]
+    fn sequence_contains_verified_bounded_measurement() {
+        // A bounded measurement, not a timing-dependent pass/fail gate.
+        for depth in [4u16, 8, 12, 16] {
+            for present in [true, false] {
+                let bytes = membership_artifact(depth, present);
+                let token = verify_semcode_token(&bytes).expect("membership admitted");
+                let entry = token.require_entry("main").expect("entry");
+                let steps = 7 + 6 * usize::from(depth) + usize::from(!present);
+                let mut cfg = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+                cfg.quotas.max_steps = steps;
+                run_verified_entry_semcode_with_config(&entry, cfg).expect("exact steps");
+                let mut short = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+                short.quotas.max_steps = steps - 1;
+                assert_eq!(
+                    run_verified_entry_semcode_with_config(&entry, short),
+                    Err(RuntimeError::QuotaExceeded(QuotaExceeded {
+                        kind: QuotaKind::Steps,
+                        limit: steps - 1,
+                        used: steps
+                    }))
+                );
+                let mut samples = Vec::new();
+                for _ in 0..9 {
+                    let start = std::time::Instant::now();
+                    run_verified_entry_semcode_with_config(&entry, cfg).expect("membership");
+                    samples.push(start.elapsed().as_nanos());
+                }
+                samples.sort_unstable();
+                eprintln!("depth={depth} present={present} exact_steps={steps} median_ns={} samples={samples:?}", samples[4]);
+            }
+        }
+    }
+    #[test]
+    fn membership_matches_derived_partial_eq_for_all_value_families() {
+        let leaves = vec![
+            Value::Quad(QuadVal::N),
+            Value::Quad(QuadVal::F),
+            Value::Quad(QuadVal::T),
+            Value::Quad(QuadVal::S),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Text("".into()),
+            Value::Text("é".into()),
+            Value::Bytes(vec![]),
+            Value::Bytes(vec![0, 255]),
+            Value::I32(1),
+            Value::I32(-1),
+            Value::U32(1),
+            Value::Fx(1),
+            Value::F64(f64::NAN),
+            Value::F64(-0.0),
+            Value::F64(0.0),
+            Value::F64(f64::INFINITY),
+            Value::Unit,
+            Value::Map(SemMap::new()),
+            Value::Closure(ClosureValue {
+                function_name: "f".into(),
+                captures: vec![],
+            }),
+            Value::Tuple(vec![]),
+            sequence(vec![]),
+        ];
+        let mut corpus = leaves.clone();
+        for leaf in &leaves {
+            let shared = sequence(vec![leaf.clone()]);
+            let map: SemMap = [
+                (MapKey::I32(1), shared.clone()),
+                (MapKey::I32(2), leaf.clone()),
+            ]
+            .into_iter()
+            .collect();
+            let map = Value::Map(map);
+            corpus.extend([
+                shared.clone(),
+                sequence(vec![shared.clone(), shared.clone()]),
+                Value::Tuple(vec![leaf.clone(), shared.clone()]),
+                Value::Record(RecordCarrier {
+                    type_name: "R".into(),
+                    slots: vec![leaf.clone(), shared.clone()],
+                }),
+                Value::Adt(AdtCarrier {
+                    type_name: "A".into(),
+                    variant_name: "V".into(),
+                    tag: 0,
+                    payload: vec![shared.clone(), leaf.clone()],
+                }),
+                Value::Closure(ClosureValue {
+                    function_name: "f".into(),
+                    captures: vec![shared.clone(), leaf.clone()],
+                }),
+                map.clone(),
+                sequence(vec![map.clone(), map]),
+            ]);
+        }
+        corpus.extend([
+            Value::Record(RecordCarrier {
+                type_name: "Other".into(),
+                slots: vec![Value::I32(1)],
+            }),
+            Value::Adt(AdtCarrier {
+                type_name: "A".into(),
+                variant_name: "V".into(),
+                tag: 1,
+                payload: vec![Value::I32(1)],
+            }),
+            Value::Adt(AdtCarrier {
+                type_name: "A".into(),
+                variant_name: "W".into(),
+                tag: 0,
+                payload: vec![Value::I32(1)],
+            }),
+            Value::Closure(ClosureValue {
+                function_name: "g".into(),
+                captures: vec![Value::I32(1)],
+            }),
+        ]);
+        for (i, lhs) in corpus.iter().enumerate() {
+            for (j, rhs) in corpus.iter().enumerate() {
+                let items = [lhs.clone()];
+                assert_eq!(
+                    sequence_membership(&items, rhs),
+                    Ok(items.contains(rhs)),
+                    "oracle mismatch {i},{j}"
+                );
+                let multiple = [Value::Bytes(vec![1]), lhs.clone(), rhs.clone()];
+                assert_eq!(
+                    sequence_membership(&multiple, rhs),
+                    Ok(multiple.contains(rhs)),
+                    "membership order {i},{j}"
+                );
+            }
+        }
+        assert_eq!(sequence_membership(&[], &Value::Unit), Ok(false));
+        eprintln!(
+            "membership_oracle_cases={}",
+            2 * corpus.len() * corpus.len()
+        );
+    }
+
+    #[test]
+    fn membership_memoizes_completed_sequence_and_map_pairs_only() {
+        for depth in [4u16, 8, 12, 16] {
+            let bytes = membership_artifact(depth, true);
+            let token = verify_semcode_token(&bytes).expect("verify");
+            let entry = token.require_entry("main").expect("entry");
+            VM_TEST_EQUALITY_VISITS.with(|c| c.set(0));
+            run_verified_entry_semcode(&entry).expect("execute");
+            assert_eq!(
+                VM_TEST_EQUALITY_VISITS.with(|c| c.get()),
+                2 * usize::from(depth) + 1
+            );
+        }
+        fn map_layer(v: &Value) -> Value {
+            Value::Map(
+                [(MapKey::I32(1), v.clone()), (MapKey::I32(2), v.clone())]
+                    .into_iter()
+                    .collect(),
+            )
+        }
+        let mut lhs = Value::I32(7);
+        let mut rhs = Value::I32(7);
+        for depth in 1..=16 {
+            lhs = map_layer(&lhs);
+            rhs = map_layer(&rhs);
+            VM_TEST_EQUALITY_VISITS.with(|c| c.set(0));
+            assert_eq!(sequence_membership(&[lhs.clone()], &rhs), Ok(true));
+            // Distinct borrowed map wrappers are separate keys, even if they
+            // share a root. Revisited entry references still collapse the DAG.
+            assert_eq!(VM_TEST_EQUALITY_VISITS.with(|c| c.get()), 4 * depth - 1);
+        }
+        let nan = map_layer(&Value::F64(f64::NAN));
+        assert_eq!(
+            sequence_membership(std::slice::from_ref(&nan), &nan),
+            Ok(false)
+        );
+        let mut changed = lhs.clone();
+        if let Value::Map(ref mut map) = changed {
+            map.insert(MapKey::I32(2), Value::Unit);
+        }
+        assert_eq!(sequence_membership(&[lhs.clone()], &changed), Ok(false));
+        let a = sequence(vec![lhs.clone(), lhs.clone()]);
+        let b = sequence(vec![lhs, changed]);
+        assert_eq!(sequence_membership(&[a], &b), Ok(false));
+    }
+
+    #[test]
+    fn membership_map_content_not_tree_shape_or_pointer_identity() {
+        let pairs = [
+            (MapKey::I32(1), Value::Bytes(vec![7])),
+            (MapKey::I32(2), Value::F64(-0.0)),
+            (MapKey::I32(3), Value::Unit),
+            (MapKey::I32(4), Value::Text("v".into())),
+        ];
+        let a: SemMap = pairs.clone().into_iter().collect();
+        let b: SemMap = pairs.clone().into_iter().rev().collect();
+        assert_ne!(a.root_key(), b.root_key());
+        assert_eq!(
+            sequence_membership(&[Value::Map(a.clone())], &Value::Map(b.clone())),
+            Ok(true)
+        );
+        let mut other = b;
+        other.insert(MapKey::I32(2), Value::F64(0.0));
+        assert_eq!(
+            sequence_membership(&[Value::Map(a.clone())], &Value::Map(other.clone())),
+            Ok(true)
+        );
+        other.insert(MapKey::I32(5), Value::Unit);
+        assert_eq!(
+            sequence_membership(&[Value::Map(a)], &Value::Map(other)),
+            Ok(false)
+        );
+        let x: SemMap = [(MapKey::I32(1), Value::Unit)].into_iter().collect();
+        let y: SemMap = [(MapKey::I32(2), Value::Unit)].into_iter().collect();
+        assert_eq!(
+            sequence_membership(&[Value::Map(x)], &Value::Map(y)),
+            Ok(false)
+        );
+    }
+    // A small, explicit host-stack budget makes this a lifecycle test rather
+    // than a test of the machine's default stack reservation. No guest program
+    // or resource quota is changed by the fixture.
+    #[test]
+    fn lifecycle_register_replacement_releases_deep_owned_values() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let leaf = Arc::new(vec![Value::I32(7)]);
+                let weak = Arc::downgrade(&leaf);
+                let mut value = Value::Sequence(leaf);
+                for depth in 0..16384 {
+                    value = match depth % 5 {
+                        0 => Value::Sequence(Arc::new(vec![value])),
+                        1 => Value::Tuple(vec![value, Value::I32(1)]),
+                        2 => Value::Record(RecordCarrier {
+                            type_name: "R".into(),
+                            slots: vec![value],
+                        }),
+                        3 => Value::Adt(AdtCarrier {
+                            type_name: "A".into(),
+                            variant_name: "V".into(),
+                            tag: 0,
+                            payload: vec![value],
+                        }),
+                        _ => Value::Closure(ClosureValue {
+                            function_name: "f".into(),
+                            captures: vec![value],
+                        }),
+                    };
+                }
+                let mut frame = Frame {
+                    pc: 0,
+                    regs: vec![RegisterSlot::Uninitialized],
+                    locals: HashMap::new(),
+                    active_borrowed_paths: Vec::new(),
+                    pending_site_borrows: Vec::new(),
+                    func: "fixture".into(),
+                    return_dst: None,
+                };
+                let config = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+                write_reg(&mut frame, 0, value, &config.quotas).expect("write");
+                assert_eq!(weak.strong_count(), 1);
+                write_reg(&mut frame, 0, Value::I32(11), &config.quotas).expect("replace");
+                assert_eq!(weak.strong_count(), 0, "owned leaf must be released");
+                assert!(matches!(frame.regs[0], RegisterSlot::Value(Value::I32(11))));
+            })
+            .expect("start bounded-stack lifecycle test")
+            .join()
+            .expect("lifecycle test completed");
+    }
+
+    #[test]
+    fn lifecycle_shared_sequence_preserves_surviving_owner_and_releases_last() {
+        let leaf = Arc::new(vec![Value::I32(19)]);
+        let leaf_weak = Arc::downgrade(&leaf);
+        let shared = Arc::new(vec![Value::Sequence(leaf), Value::Text("kept".into())]);
+        let shared_weak = Arc::downgrade(&shared);
+        let other = shared.clone();
+        retire_value(Value::Tuple(vec![Value::Sequence(shared), Value::Unit]));
+        assert_eq!(shared_weak.strong_count(), 1);
+        assert_eq!(leaf_weak.strong_count(), 1);
+        assert_eq!(other[1], Value::Text("kept".into()));
+        retire_value(Value::Sequence(other));
+        assert_eq!(shared_weak.strong_count(), 0);
+        assert_eq!(leaf_weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn lifecycle_frame_release_handles_aliases_in_registers_and_locals() {
+        let leaf = Arc::new(vec![Value::I32(23)]);
+        let weak = Arc::downgrade(&leaf);
+        let frame = Frame {
+            pc: 0,
+            regs: vec![
+                RegisterSlot::Value(Value::Sequence(leaf.clone())),
+                RegisterSlot::Uninitialized,
+                RegisterSlot::Value(Value::Tuple(vec![Value::Sequence(leaf.clone())])),
+            ],
+            locals: [(SymbolId::new(0), Value::Sequence(leaf))]
+                .into_iter()
+                .collect(),
+            active_borrowed_paths: Vec::new(),
+            pending_site_borrows: Vec::new(),
+            func: "fixture".into(),
+            return_dst: None,
+        };
+        assert_eq!(weak.strong_count(), 3);
+        retire_frame(frame);
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn lifecycle_rejected_register_write_preserves_existing_value() {
+        let original = Arc::new(vec![Value::I32(2)]);
+        let original_weak = Arc::downgrade(&original);
+        let rejected = Arc::new(vec![Value::I32(3)]);
+        let rejected_weak = Arc::downgrade(&rejected);
+        let mut frame = Frame {
+            pc: 0,
+            regs: vec![RegisterSlot::Value(Value::Sequence(original))],
+            locals: HashMap::new(),
+            active_borrowed_paths: Vec::new(),
+            pending_site_borrows: Vec::new(),
+            func: "fixture".into(),
+            return_dst: None,
+        };
+        let mut config = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+        config.quotas.max_registers = 1;
+        let result = write_reg(&mut frame, 1, Value::Sequence(rejected), &config.quotas);
+        assert!(matches!(
+            result,
+            Err(RuntimeError::QuotaExceeded(QuotaExceeded {
+                kind: QuotaKind::Registers,
+                limit: 1,
+                used: 2,
+            }))
+        ));
+        assert_eq!(frame.regs.len(), 1);
+        assert_eq!(original_weak.strong_count(), 1);
+        assert_eq!(rejected_weak.strong_count(), 0);
+        retire_frame(frame);
+        assert_eq!(original_weak.strong_count(), 0);
+    }
+    #[test]
+    fn lifecycle_terminal_paths_release_frame_values_and_preserve_counters() {
+        let bytes = sm_emit::compile_program_to_semcode("fn main() { return; }").expect("compile");
+        for max_steps in [0, 1] {
+            let mut config = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+            config.quotas.max_steps = max_steps;
+            let token = verify_semcode_token_with_quotas(&bytes, config.quotas).expect("verify");
+            let entry = token.require_entry("main").expect("entry");
+            let program = prepare_verified_execution(&entry, config.quotas).expect("prepare");
+            let mut vm = VM {
+                functions: program.functions,
+                callstack: Vec::new(),
+                config,
+                effect_calls: 0,
+                steps: 0,
+                calls: 0,
+                symbols: program.runtime_symbols,
+                prng_state: 0,
+                peak_frames: 0,
+                arg_governor: None,
+            };
+            push_frame(&mut vm, "main", Vec::new(), None).expect("frame");
+            // Inject a host-owned fixture into an otherwise unused register.
+            // This tests the terminal cleanup path, not source-language
+            // admissibility of arbitrary recursive Value shapes.
+            let leaf = Arc::new(vec![Value::I32(29)]);
+            let weak = Arc::downgrade(&leaf);
+            write_reg(
+                &mut vm.callstack[0],
+                15,
+                Value::Sequence(leaf),
+                &vm.config.quotas,
+            )
+            .expect("fixture register");
+            let mut host = UnavailableVmHost;
+            let mut observation = HelloObservationRuntime::discard();
+            let result = exec_loop(&mut vm, &mut host, &mut observation);
+            if max_steps == 0 {
+                assert!(matches!(
+                    result,
+                    Err(RuntimeError::QuotaExceeded(QuotaExceeded {
+                        kind: QuotaKind::Steps,
+                        limit: 0,
+                        used: 1,
+                    }))
+                ));
+                assert_eq!(vm.steps, 0);
+            } else {
+                assert_eq!(result, Ok(Value::Unit));
+                assert_eq!(vm.steps, 1);
+            }
+            assert_eq!(vm.calls, 0);
+            assert_eq!(vm.effect_calls, 0);
+            assert_eq!(vm.peak_frames, 1);
+            assert!(vm.callstack.is_empty());
+            assert_eq!(weak.strong_count(), 0);
+        }
+    }
+
+    #[test]
+    fn lifecycle_concurrent_retirement_releases_shared_buffer_exactly_once() {
+        let leaf = Arc::new(vec![Value::I32(31)]);
+        let leaf_weak = Arc::downgrade(&leaf);
+        let mut value = Value::Sequence(leaf);
+        for _ in 0..1024 {
+            value = Value::Sequence(Arc::new(vec![value]));
+        }
+        let Value::Sequence(shared) = value else {
+            unreachable!()
+        };
+        let shared_weak = Arc::downgrade(&shared);
+        let other = shared.clone();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b = barrier.clone();
+        let first = std::thread::spawn(move || {
+            b.wait();
+            retire_value(Value::Sequence(shared));
+        });
+        barrier.wait();
+        retire_value(Value::Sequence(other));
+        first.join().expect("retire shared owner");
+        assert_eq!(shared_weak.strong_count(), 0);
+        assert_eq!(leaf_weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn lifecycle_register_replacement_retires_mixed_map_values() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let leaf = Arc::new(vec![Value::I32(37)]);
+                let weak = Arc::downgrade(&leaf);
+                let mut value = Value::Sequence(leaf);
+                for _ in 0..16384 {
+                    value = Value::Map([(MapKey::I32(0), value)].into_iter().collect());
+                }
+                let mut frame = Frame {
+                    pc: 0,
+                    regs: vec![RegisterSlot::Uninitialized],
+                    locals: HashMap::new(),
+                    active_borrowed_paths: Vec::new(),
+                    pending_site_borrows: Vec::new(),
+                    func: "fixture".into(),
+                    return_dst: None,
+                };
+                let config = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+                write_reg(&mut frame, 0, Value::Tuple(vec![value]), &config.quotas).expect("write");
+                assert_eq!(weak.strong_count(), 1);
+                write_reg(&mut frame, 0, Value::I32(11), &config.quotas).expect("replace");
+                assert_eq!(weak.strong_count(), 0);
+                assert!(matches!(frame.regs[0], RegisterSlot::Value(Value::I32(11))));
+            })
+            .expect("spawn mixed VM lifecycle fixture")
+            .join()
+            .expect("retire map from register");
+    }
+
+    fn structural_clone_fixture_vm() -> VM {
+        VM {
+            functions: HashMap::new(),
+            callstack: Vec::new(),
+            config: ExecutionConfig::for_context(ExecutionContext::VerifiedLocal),
+            effect_calls: 0,
+            steps: 0,
+            calls: 0,
+            symbols: RuntimeSymbolTable::new(),
+            prng_state: 0,
+            peak_frames: 0,
+            arg_governor: None,
+        }
+    }
+
+    #[test]
+    fn structural_clone_register_deep_inline_graph() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let leaf = Arc::new(vec![Value::I32(71)]);
+                let weak = Arc::downgrade(&leaf);
+                let mut value = Value::Sequence(leaf);
+                for depth in 0..16384 {
+                    value = match depth % 4 {
+                        0 => Value::Tuple(vec![Value::I32(depth), value]),
+                        1 => Value::Record(RecordCarrier {
+                            type_name: "R".into(),
+                            slots: vec![value, Value::I32(depth)],
+                        }),
+                        2 => Value::Adt(AdtCarrier {
+                            type_name: "A".into(),
+                            variant_name: "V".into(),
+                            tag: 7,
+                            payload: vec![Value::I32(depth), value],
+                        }),
+                        _ => Value::Closure(ClosureValue {
+                            function_name: "f".into(),
+                            captures: vec![value, Value::I32(depth)],
+                        }),
+                    };
+                }
+                let mut vm = structural_clone_fixture_vm();
+                vm.callstack.push(Frame {
+                    pc: 0,
+                    regs: vec![RegisterSlot::Value(value)],
+                    locals: HashMap::new(),
+                    active_borrowed_paths: vec![],
+                    pending_site_borrows: vec![],
+                    func: "fixture".into(),
+                    return_dst: None,
+                });
+                let cloned = {
+                    let (_, state) = split_vm(&mut vm);
+                    get_reg(&state, 0, 0).expect("clone register")
+                };
+                assert_eq!(weak.strong_count(), 2);
+                let mut cursor = &cloned;
+                for depth in (0..16384).rev() {
+                    cursor = match cursor {
+                        Value::Tuple(items) if depth % 4 == 0 => {
+                            assert_eq!(items.len(), 2);
+                            assert_eq!(items[0], Value::I32(depth));
+                            &items[1]
+                        }
+                        Value::Record(r) if depth % 4 == 1 => {
+                            assert_eq!(r.type_name, "R");
+                            assert_eq!(r.slots.len(), 2);
+                            assert_eq!(r.slots[1], Value::I32(depth));
+                            &r.slots[0]
+                        }
+                        Value::Adt(a) if depth % 4 == 2 => {
+                            assert_eq!((&*a.type_name, &*a.variant_name, a.tag), ("A", "V", 7));
+                            assert_eq!(a.payload.len(), 2);
+                            assert_eq!(a.payload[0], Value::I32(depth));
+                            &a.payload[1]
+                        }
+                        Value::Closure(c) if depth % 4 == 3 => {
+                            assert_eq!(c.function_name, "f");
+                            assert_eq!(c.captures.len(), 2);
+                            assert_eq!(c.captures[1], Value::I32(depth));
+                            &c.captures[0]
+                        }
+                        _ => panic!("wrong inline variant at depth {depth}"),
+                    };
+                }
+                assert!(
+                    matches!(cursor, Value::Sequence(items) if items.as_slice() == [Value::I32(71)])
+                );
+                retire_value(cloned);
+                assert_eq!(weak.strong_count(), 1);
+                retire_frame(vm.callstack.pop().expect("frame"));
+                assert_eq!(weak.strong_count(), 0);
+            })
+            .expect("spawn clone fixture")
+            .join()
+            .expect("clone fixture completes");
+    }
+
+    #[test]
+    fn structural_clone_register_matches_derived_and_preserves_sharing() {
+        let sequence = Arc::new(vec![Value::Text("shared".into())]);
+        let map: SemMap = [(MapKey::I32(1), Value::Sequence(sequence.clone()))]
+            .into_iter()
+            .collect();
+        let original = Value::Tuple(vec![
+            Value::Quad(QuadVal::S),
+            Value::Bool(true),
+            Value::Text("text".into()),
+            Value::Bytes(vec![0, 255]),
+            Value::Sequence(sequence.clone()),
+            Value::Map(map),
+            Value::Closure(ClosureValue {
+                function_name: "empty".into(),
+                captures: vec![],
+            }),
+            Value::I32(-7),
+            Value::F64(-0.0),
+            Value::U32(9),
+            Value::Fx(-13),
+            Value::Tuple(vec![]),
+            Value::Record(RecordCarrier {
+                type_name: "R".into(),
+                slots: vec![],
+            }),
+            Value::Adt(AdtCarrier {
+                type_name: "A".into(),
+                variant_name: "V".into(),
+                tag: 42,
+                payload: vec![Value::Sequence(sequence.clone()), Value::Unit],
+            }),
+            Value::Unit,
+        ]);
+        let expected = original.clone();
+        let mut vm = structural_clone_fixture_vm();
+        vm.callstack.push(Frame {
+            pc: 0,
+            regs: vec![RegisterSlot::Value(original)],
+            locals: HashMap::new(),
+            active_borrowed_paths: vec![],
+            pending_site_borrows: vec![],
+            func: "fixture".into(),
+            return_dst: None,
+        });
+        let cloned = {
+            let (_, state) = split_vm(&mut vm);
+            get_reg(&state, 0, 0).expect("clone")
+        };
+        assert_eq!(cloned, expected);
+        let Value::Tuple(items) = &cloned else {
+            panic!("tuple")
+        };
+        assert!(matches!(&items[4], Value::Sequence(s) if Arc::ptr_eq(s, &sequence)));
+        let Value::Map(map) = &items[5] else {
+            panic!("map")
+        };
+        assert!(
+            matches!(map.get(&MapKey::I32(1)), Some(Value::Sequence(s)) if Arc::ptr_eq(s, &sequence))
+        );
+        let Value::F64(f) = &items[8] else {
+            panic!("float")
+        };
+        assert_eq!(f.to_bits(), (-0.0f64).to_bits());
+        retire_value(cloned);
+        retire_value(expected);
+        retire_frame(vm.callstack.pop().expect("frame"));
+        assert_eq!(Arc::strong_count(&sequence), 1);
+    }
+
+    // Host-side fixture for ordinary ownership cleanup. This does not assert
+    // that an arbitrary nested value is constructible by verified guest code.
+    fn temporary_lifecycle_fixture() -> (Value, std::sync::Weak<Vec<Value>>) {
+        let leaf = Arc::new(vec![Value::I32(41)]);
+        let weak = Arc::downgrade(&leaf);
+        let mut value = Value::Sequence(leaf);
+        for depth in 0..16384 {
+            value = match depth % 4 {
+                0 => Value::Tuple(vec![value]),
+                1 => Value::Record(RecordCarrier {
+                    type_name: "R".into(),
+                    slots: vec![value],
+                }),
+                2 => Value::Adt(AdtCarrier {
+                    type_name: "A".into(),
+                    variant_name: "V".into(),
+                    tag: 0,
+                    payload: vec![value],
+                }),
+                _ => Value::Closure(ClosureValue {
+                    function_name: "fixture".into(),
+                    captures: vec![value],
+                }),
+            };
+        }
+        (value, weak)
+    }
+
+    #[test]
+    fn temporary_lifecycle_rejected_frame_releases_owned_arguments() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let (value, weak) = temporary_lifecycle_fixture();
+                let mut vm = structural_clone_fixture_vm();
+                let result = push_frame(&mut vm, "missing", vec![value], None);
+                assert_eq!(result, Err(RuntimeError::UnknownFunction("missing".into())));
+                assert_eq!(weak.strong_count(), 0);
+                assert!(vm.callstack.is_empty());
+                assert_eq!(
+                    (vm.steps, vm.calls, vm.peak_frames, vm.effect_calls),
+                    (0, 0, 0, 0)
+                );
+            })
+            .expect("spawn cleanup fixture")
+            .join()
+            .expect("rejected frame cleanup");
+    }
+
+    #[test]
+    fn temporary_lifecycle_partial_operand_collection_preserves_first_error() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                for dead in [false, true] {
+                    for long in [false, true] {
+                        let (value, weak) = temporary_lifecycle_fixture();
+                        let mut vm = structural_clone_fixture_vm();
+                        vm.callstack.push(Frame {
+                            pc: 0,
+                            regs: vec![RegisterSlot::Value(value), RegisterSlot::Uninitialized],
+                            locals: HashMap::new(),
+                            active_borrowed_paths: Vec::new(),
+                            pending_site_borrows: Vec::new(),
+                            func: "fixture".into(),
+                            return_dst: None,
+                        });
+                        let mut sources = vec![0; if long { 9 } else { 1 }];
+                        sources.push(1);
+                        sources.push(99);
+                        let (_, mut state) = split_vm(&mut vm);
+                        let result = collect_register_values(
+                            &mut state,
+                            0,
+                            &sources,
+                            if dead { Some(&[0][..]) } else { None },
+                        );
+                        assert_eq!(
+                            result,
+                            Err(RuntimeError::BadFormat("read uninitialized reg r1".into()))
+                        );
+                        assert_eq!(weak.strong_count(), if dead { 0 } else { 1 });
+                        assert_eq!(
+                            matches!(state.callstack[0].regs[0], RegisterSlot::Uninitialized),
+                            dead
+                        );
+                        retire_frame(vm.callstack.pop().expect("frame"));
+                        assert_eq!(weak.strong_count(), 0);
+                    }
+                }
+            })
+            .expect("spawn cleanup fixture")
+            .join()
+            .expect("partial collection cleanup");
     }
 }

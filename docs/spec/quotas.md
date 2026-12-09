@@ -301,6 +301,21 @@ Frozen and implemented (#1762, FA-08-004,
   `docs/spec/audit.md`'s "Effective Quota Provenance Rule" for the archive
   wire-format consequence.
 
+## Verified Token Quota Continuity
+
+Every token-first VM entry uses the exact admitted artifact and entry. A
+requested execution quota may not exceed its admitted quota in any dimension.
+A changed static symbol-table or debug-symbol limit requires fresh verifier
+admission, including when the new limit is smaller; these limits are not
+runtime fuel. Runtime fuel may be reduced within the admitted envelope.
+Explicit custom envelopes remain supported by admitting the artifact against
+the intended envelope before execution, not by widening an existing token.
+
+ARG fixed and adaptive policies are subject to the same boundary. Admission
+must cover the policy's hard maximum (not only its initial allocation), with
+checked conversion to the runtime quota representation. Explicit policy
+selection does not grant permission to exceed a previously admitted token.
+
 ## Enforcement Rule
 
 Quota enforcement happens at runtime for the resources the VM cannot prove

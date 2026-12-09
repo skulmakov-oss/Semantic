@@ -3,9 +3,18 @@
 //!
 //! - `SM_COMPILER_SOURCE_HASH` — a fail-closed fingerprint of everything that
 //!   determines `smc check`'s semantic behavior (parse, typecheck, lowering,
-//!   verification, execution): the content of every crate in `smc-cli`'s
-//!   local semantic dependency closure (`Cargo.toml` + optional `build.rs` +
-//!   `src/**/*.rs`).
+//!   verification, execution): the content of every crate in the local
+//!   dependency closure of the shipped `smc` binary's package (the workspace
+//!   root package `semantic_language`, whose `src/bin/smc.rs` holds `main` and
+//!   the 7hell dispatcher) and of `smc-cli` (`Cargo.toml` + optional
+//!   `build.rs` + `src/**/*.rs` per package). Root-package files are labelled
+//!   `<workspace-root>/...`; Cargo package names cannot contain `<`, so these
+//!   labels can never collide with a `crates/<name>/...` label (PE-01).
+//!
+//! Identity scopes are deliberately separate: this is *source* identity only.
+//! Feature configuration is `SM_ENABLED_FEATURES`; the toolchain, target,
+//! profile, resolved external dependencies (`Cargo.lock`) and the binary bytes
+//! are bound by provenance records outside the binary, not by this hash.
 //! - `SM_ENABLED_FEATURES` — the Cargo feature flags this specific build of
 //!   `smc-cli` was compiled with, since those change lowering/verification
 //!   behavior independently of source content.
@@ -51,16 +60,10 @@
 //! `Cargo.lock` is used *only* to discover which local crates exist and how
 //! they depend on each other - never hashed as content. That local-crate
 //! shape is itself fully determined by tracked, committed `Cargo.toml`
-//! files, so deriving it from `Cargo.lock` is deterministic. But `Cargo.lock`
-//! is listed in this repository's own `.gitignore` (not committed at all),
-//! so its *external*-dependency versions/checksums are independently
-//! resolved per checkout and are not guaranteed identical for two checkouts
-//! of the same commit - confirmed empirically: two fresh worktrees of one
-//! identical commit resolved different patch versions for several transitive
-//! dependencies. Hashing the raw file would make this identity spuriously
-//! diverge across otherwise-identical checkouts, which is exactly the
-//! failure mode the checkout-independence requirement rules out. See
-//! "Inputs deliberately NOT included" below.
+//! files, so deriving it from `Cargo.lock` is deterministic. `Cargo.lock` is
+//! tracked (see `.gitignore`), but its content is dependency-resolution
+//! identity, not source identity; provenance records bind its SHA-256
+//! separately. See "Inputs deliberately NOT included" below.
 //!
 //! # Path identity policy
 //!
@@ -78,23 +81,16 @@
 //! # Inputs deliberately NOT included, and why
 //!
 //! - `Cargo.lock`'s own content (versions/checksums of *external*
-//!   dependencies): gitignored in this repository (see above), so it is not
-//!   a reproducible, checkout-independent input - two checkouts of the
-//!   identical commit can and do resolve different external-dependency
-//!   versions. This project does not otherwise pin/commit exact external
-//!   dependency versions across checkouts or CI runs, so a compiled-behavior
-//!   change from external-dependency drift is a pre-existing, accepted
-//!   property of how this project already builds, not something this
-//!   identity repair introduces or is positioned to fix without imposing a
-//!   new, unrelated pinning policy on the whole workspace.
-//! - Workspace-root `Cargo.toml` (`[workspace.dependencies]`, `[profile.*]`,
-//!   `members`): `[profile.dev]`/`[profile.release]` here only set
-//!   `opt-level`/`debug`/`lto`/`codegen-units`/`panic`/`strip`, none of which
-//!   change a safe-Rust semantic checker's pass/fail output; neither profile
-//!   overrides `overflow-checks`, so it keeps tracking
-//!   `cfg!(debug_assertions)`, which `current_feature_hash()` already folds
-//!   in. `[workspace.dependencies]`/`members` only affect resolution, i.e.
-//!   flow into `Cargo.lock`, already excluded above for the same reason.
+//!   dependencies): dependency-resolution identity, bound separately by
+//!   provenance records (SHA-256 of the lock file used with `--locked`), so
+//!   source identity and resolution identity are never conflated.
+//! - Non-`.rs` files read by `include_str!`/`include_bytes!`: every such use
+//!   in the closure is test-only (`cfg(test)` modules or `tests/`), so it
+//!   cannot change the shipped binary. A production use would have to be
+//!   added to this closure explicitly.
+//! - The workspace-root `Cargo.toml` *is* included since PE-01 (it is the
+//!   `smc` binary's own package manifest: features, bins, dependencies,
+//!   profiles).
 //! - Other crates' `build.rs`: still included, defensively, per-closure-
 //!   member (see `hash_optional_file` below) even though `smc-cli`'s is
 //!   currently the only `build.rs` in the workspace.
@@ -125,6 +121,32 @@ fn run() -> Result<(), String> {
         .ok_or_else(|| "crates/ has no workspace-root parent".to_string())?
         .to_path_buf();
 
+    let hash = source_identity(&workspace_root, &crates_dir, IDENTITY_ENTRY_PACKAGES)?;
+    println!("cargo:rustc-env=SM_COMPILER_SOURCE_HASH={:016x}", hash);
+    println!("cargo:rustc-env=SM_ENABLED_FEATURES={}", enabled_features());
+    println!(
+        "cargo:rustc-env=SM_COMPILER_TARGET={}",
+        std::env::var("TARGET").unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// The workspace-root package: it owns the shipped `smc` binary
+/// (`src/bin/smc.rs`) and lives at the workspace root, not under `crates/`.
+pub(crate) const ROOT_PACKAGE: &str = "semantic_language";
+/// Label prefix for root-package files. `<` cannot occur in a Cargo package
+/// name, so no `crates/<name>/...` label can start with it.
+pub(crate) const ROOT_PACKAGE_LABEL: &str = "<workspace-root>";
+/// Packages whose local dependency closures form the source identity.
+pub(crate) const IDENTITY_ENTRY_PACKAGES: &[&str] = &[ROOT_PACKAGE, "smc-cli"];
+
+/// Source identity of the union of the entry packages' local dependency
+/// closures, in sorted package order. Fails closed on any unreadable input.
+pub(crate) fn source_identity(
+    workspace_root: &Path,
+    crates_dir: &Path,
+    entries: &[&str],
+) -> Result<u64, String> {
     let lock_path = workspace_root.join("Cargo.lock");
     let lock_bytes = read_lock_file(&lock_path)?;
     println!("cargo:rerun-if-changed={}", lock_path.display());
@@ -135,23 +157,26 @@ fn run() -> Result<(), String> {
         )
     })?;
     let lock_graph = parse_cargo_lock(lock_text)?;
-    let closure = discover_local_dependency_closure(&lock_graph, "smc-cli")?;
+    let mut closure = BTreeSet::new();
+    for entry in entries {
+        closure.extend(discover_local_dependency_closure(&lock_graph, entry)?);
+    }
 
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-
     for crate_name in &closure {
-        let crate_dir = crates_dir.join(crate_name);
-        hash_file(&crates_dir, &crate_dir.join("Cargo.toml"), &mut hash)?;
-        hash_optional_file(&crates_dir, &crate_dir.join("build.rs"), &mut hash)?;
-        hash_dir(&crates_dir, &crate_dir.join("src"), &mut hash)?;
+        if crate_name == ROOT_PACKAGE {
+            let label = (workspace_root, ROOT_PACKAGE_LABEL);
+            hash_file_labeled(label, &workspace_root.join("Cargo.toml"), &mut hash)?;
+            hash_optional_file_labeled(label, &workspace_root.join("build.rs"), &mut hash)?;
+            hash_dir_labeled(label, &workspace_root.join("src"), &mut hash)?;
+        } else {
+            let crate_dir = crates_dir.join(crate_name);
+            hash_file(crates_dir, &crate_dir.join("Cargo.toml"), &mut hash)?;
+            hash_optional_file(crates_dir, &crate_dir.join("build.rs"), &mut hash)?;
+            hash_dir(crates_dir, &crate_dir.join("src"), &mut hash)?;
+        }
     }
-    println!("cargo:rustc-env=SM_COMPILER_SOURCE_HASH={:016x}", hash);
-    println!("cargo:rustc-env=SM_ENABLED_FEATURES={}", enabled_features());
-    println!(
-        "cargo:rustc-env=SM_COMPILER_TARGET={}",
-        std::env::var("TARGET").unwrap_or_default()
-    );
-    Ok(())
+    Ok(hash)
 }
 
 /// Reads the workspace `Cargo.lock`. An unreadable/missing lock file fails
@@ -296,6 +321,21 @@ pub(crate) fn discover_local_dependency_closure(
 /// enumeration error, fails the build rather than silently contributing
 /// nothing to the identity.
 pub(crate) fn hash_dir(crates_dir: &Path, dir: &Path, hash: &mut u64) -> Result<(), String> {
+    hash_dir_labeled((crates_dir, ""), dir, hash)
+}
+
+/// A label root and an optional label prefix (empty for `crates/`-relative
+/// labels, `ROOT_PACKAGE_LABEL` for workspace-root-package files).
+pub(crate) type LabelRoot<'a> = (&'a Path, &'a str);
+
+pub(crate) fn hash_dir_labeled(
+    label: LabelRoot<'_>,
+    dir: &Path,
+    hash: &mut u64,
+) -> Result<(), String> {
+    // Directory watch: cargo rescans it, so an added file (e.g. a new
+    // auto-discovered src/bin target) also reruns this script.
+    println!("cargo:rerun-if-changed={}", dir.display());
     let read_dir = fs::read_dir(dir).map_err(|e| {
         format!(
             "cannot read compiler-source directory '{}': {e}",
@@ -322,9 +362,9 @@ pub(crate) fn hash_dir(crates_dir: &Path, dir: &Path, hash: &mut u64) -> Result<
         })?;
         let path = entry.path();
         if file_type.is_dir() {
-            hash_dir(crates_dir, &path, hash)?;
+            hash_dir_labeled(label, &path, hash)?;
         } else if path.extension().is_some_and(|ext| ext == "rs") {
-            hash_file(crates_dir, &path, hash)?;
+            hash_file_labeled(label, &path, hash)?;
         }
     }
     Ok(())
@@ -345,9 +385,17 @@ pub(crate) fn hash_optional_file(
     path: &Path,
     hash: &mut u64,
 ) -> Result<(), String> {
+    hash_optional_file_labeled((crates_dir, ""), path, hash)
+}
+
+pub(crate) fn hash_optional_file_labeled(
+    label: LabelRoot<'_>,
+    path: &Path,
+    hash: &mut u64,
+) -> Result<(), String> {
     println!("cargo:rerun-if-changed={}", path.display());
     match path.try_exists() {
-        Ok(true) => hash_file(crates_dir, path, hash),
+        Ok(true) => hash_file_labeled(label, path, hash),
         Ok(false) => Ok(()),
         Err(e) => Err(format!(
             "cannot determine whether optional compiler-identity input '{}' exists: {e}",
@@ -362,6 +410,14 @@ pub(crate) fn hash_optional_file(
 /// watching it for changes would make the identity incomplete without any
 /// visible signal.
 pub(crate) fn hash_file(root: &Path, path: &Path, hash: &mut u64) -> Result<(), String> {
+    hash_file_labeled((root, ""), path, hash)
+}
+
+pub(crate) fn hash_file_labeled(
+    (root, prefix): LabelRoot<'_>,
+    path: &Path,
+    hash: &mut u64,
+) -> Result<(), String> {
     println!("cargo:rerun-if-changed={}", path.display());
     let bytes = fs::read(path).map_err(|e| {
         format!(
@@ -369,9 +425,65 @@ pub(crate) fn hash_file(root: &Path, path: &Path, hash: &mut u64) -> Result<(), 
             path.display()
         )
     })?;
-    let label = repository_relative_identity_path(root, path)?;
-    mix_labeled(hash, &label, &bytes);
+    let relative = repository_relative_identity_path(root, path)?;
+    let label = if prefix.is_empty() {
+        relative
+    } else {
+        format!("{prefix}/{relative}")
+    };
+    mix_labeled(hash, &label, &identity_content(path, bytes));
     Ok(())
+}
+
+/// PE-03: the content that identifies a source input, independent of the
+/// checkout's line-ending conversion (`.gitattributes` has `* text=auto`, so
+/// a native Windows checkout writes CRLF where the git blob has LF).
+///
+/// Only conversions that the consuming tool itself defines as meaningless
+/// are folded, and nothing else:
+/// - `.rs`: rustc replaces every CR LF pair with LF before lexing (Rust
+///   Reference, "Input format"), so CR LF and LF sources compile identically,
+///   raw string literals included. A lone CR is kept (rustc keeps it too).
+///   A file read raw by `include_str!`/`include_bytes!` is not normalized
+///   by rustc; the closure has no production use of those (see above).
+/// - `Cargo.toml`: TOML treats CR LF and LF alike as a newline except inside
+///   multi-line strings, so the manifest is folded only when it contains no
+///   `"""` or `'''`; otherwise its raw bytes are hashed (fail-safe: an EOL
+///   difference then still changes the identity, it is never hidden).
+///
+/// An LF checkout hashes exactly the bytes it hashed before this change, so
+/// existing fingerprints of LF (git-blob) checkouts are unchanged.
+pub(crate) fn identity_content(path: &Path, bytes: Vec<u8>) -> Vec<u8> {
+    let rust_source = path.extension().is_some_and(|ext| ext == "rs");
+    let plain_manifest = path.file_name().is_some_and(|name| name == "Cargo.toml")
+        && !contains(&bytes, b"\"\"\"")
+        && !contains(&bytes, b"'''");
+    if rust_source || plain_manifest {
+        fold_crlf(bytes)
+    } else {
+        bytes
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Replaces each CR LF pair with LF; every other byte, including a lone CR,
+/// is kept.
+pub(crate) fn fold_crlf(bytes: Vec<u8>) -> Vec<u8> {
+    if !contains(&bytes, b"\r\n") {
+        return bytes;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut iter = bytes.iter().peekable();
+    while let Some(&b) = iter.next() {
+        if b == b'\r' && iter.peek() == Some(&&b'\n') {
+            continue;
+        }
+        out.push(b);
+    }
+    out
 }
 
 /// `path` relative to `root`, using `/` as the separator regardless of host
