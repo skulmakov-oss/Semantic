@@ -933,8 +933,10 @@ fn result_tree(depth: usize) -> String {
 fn r3_b2_complete_substituted_members_are_measured() {
     const DEEP: &str = "enum E<T> { Deep(Option(T)), Empty, }\n";
     const WIDE: &str = "enum W<T> { Wide((T, T)), Empty, }\n";
-    const DEPTH: &str = "invalid substituted member type for generic type 'E': type depth exceeds 8";
-    const SIZE: &str = "invalid substituted member type for generic type 'W': type size exceeds 64 nodes";
+    const DEPTH: &str =
+        "invalid substituted member type for generic type 'E': type depth exceeds 8";
+    const SIZE: &str =
+        "invalid substituted member type for generic type 'W': type size exceeds 64 nodes";
     // The argument has depth 8; the unused Deep payload has depth 9.
     reject(
         &format!(
@@ -1077,7 +1079,8 @@ fn r3_na_schema_field_applications_are_canonicalized() {
 
 #[test]
 fn r3_nb_signature_only_enum_instance_matches_a_hand_monomorphised_twin() {
-    let generic = format!("{MAYBE}fn take(x: Maybe(i32)) -> i32 {{ return 0; }}\nfn main() {{ return; }}\n");
+    let generic =
+        format!("{MAYBE}fn take(x: Maybe(i32)) -> i32 {{ return 0; }}\nfn main() {{ return; }}\n");
     let instance = "__generic::Maybe::i32";
     let twin_name = format!("Z{}", "z".repeat(instance.len() - 1));
     let twin = format!(
@@ -1095,7 +1098,10 @@ fn r3_nb_signature_only_enum_instance_matches_a_hand_monomorphised_twin() {
             replaced += 1;
         }
         assert!(replaced > 0, "the signature-only instance is described");
-        assert_eq!(generic_bytes, twin_bytes, "SemCode differs only in nominal names");
+        assert_eq!(
+            generic_bytes, twin_bytes,
+            "SemCode differs only in nominal names"
+        );
     }
 }
 
