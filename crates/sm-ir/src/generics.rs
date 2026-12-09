@@ -1,4 +1,5 @@
 use crate::semcode_decode::MAX_STRING_LEN;
+use sm_front::types::substitute_generic_type;
 use sm_front::{
     resolve_symbol_name, substitute_type_variables, validate_generic_argument, AdtDecl, AstArena,
     ExprId, FnSig, FnTable, FrontendError, InferredGenericCall, Program, SequenceCollectionFamily,
@@ -31,10 +32,10 @@ pub(super) struct GenericContext<'a> {
 
 impl GenericContext<'_> {
     /// `ty` with the current instance's type parameter substituted.
-    pub fn concrete(&self, ty: &Type) -> Type {
+    pub fn concrete(&self, ty: &Type, arena: &AstArena) -> Result<Type, FrontendError> {
         match self.substitution {
-            Some(substitution) => substitute_type_variables(ty, substitution),
-            None => ty.clone(),
+            Some(substitution) => substitute_generic_type(ty, substitution, arena),
+            None => Ok(ty.clone()),
         }
     }
 
@@ -59,13 +60,13 @@ impl GenericContext<'_> {
                     "generic call has no checked type argument".into(),
                 )
             })?;
-        let argument = specialize_argument(site, self.substitution);
+        let argument = specialize_argument(site, self.substitution, arena)?;
         let symbol = instance_symbol(name, &argument, arena, expr)?;
         let substitution = substitution_for(&signature, argument);
         for parameter in &mut signature.params {
-            *parameter = substitute_type_variables(parameter, &substitution);
+            *parameter = substitute_generic_type(parameter, &substitution, arena)?;
         }
-        signature.ret = substitute_type_variables(&signature.ret, &substitution);
+        signature.ret = substitute_generic_type(&signature.ret, &substitution, arena)?;
         Ok((symbol, signature))
     }
 
@@ -90,7 +91,7 @@ impl GenericContext<'_> {
             })?;
         Ok(Type::Applied(
             base,
-            Box::new(specialize_argument(site, self.substitution)),
+            Box::new(specialize_argument(site, self.substitution, arena)?),
         ))
     }
 
@@ -151,10 +152,14 @@ pub(super) fn declare_enum_instances(program: &mut Program, nominals: &NominalIn
     program.adts.extend(instances);
 }
 
-fn specialize_argument(site: &InferredGenericCall, outer: Option<&Substitution>) -> Type {
+fn specialize_argument(
+    site: &InferredGenericCall,
+    outer: Option<&Substitution>,
+    arena: &AstArena,
+) -> Result<Type, FrontendError> {
     match outer {
-        Some(substitution) => substitute_type_variables(&site.type_argument, substitution),
-        None => site.type_argument.clone(),
+        Some(substitution) => substitute_generic_type(&site.type_argument, substitution, arena),
+        None => Ok(site.type_argument.clone()),
     }
 }
 
@@ -252,7 +257,7 @@ impl Planner<'_> {
                     ),
                 ));
             }
-            let argument = specialize_argument(site, outer);
+            let argument = specialize_argument(site, outer, self.arena)?;
             let symbol = instance_symbol(site.callee, &argument, self.arena, expr)?;
             if !state.names.insert(symbol.clone()) {
                 continue;

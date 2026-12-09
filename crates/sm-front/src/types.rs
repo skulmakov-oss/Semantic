@@ -117,13 +117,48 @@ pub fn instantiate_member_type(
                 arena,
                 type_params,
             )?;
-            Ok(crate::typecheck::substitute_type_variables(
+            substitute_generic_type(
                 &generic,
                 &BTreeMap::from([(*parameter, argument.as_ref().clone())]),
-            ))
+                arena,
+            )
         }
         _ => crate::canonicalize_declared_type(declared, record_table, adt_table, arena),
     }
+}
+
+/// NRF-6B (Codex R7): the one choke point for a substitution that can produce
+/// an applied generic nominal identity (member instantiation, generic calls,
+/// construction checking, specialization and lowering). Every applied
+/// argument in `ty` is bounded as substituted -- depth 8, 64 nodes -- before
+/// anything is built, cloned or formatted; an oversized one rejects with the
+/// type-argument diagnostic, so a chain of doubling members stops at the first
+/// oversized identity instead of growing exponentially.
+#[cfg(any(feature = "alloc", feature = "std"))]
+pub fn substitute_generic_type(
+    ty: &Type,
+    subst: &BTreeMap<SymbolId, Type>,
+    arena: &AstArena,
+) -> Result<Type, FrontendError> {
+    let mut pending = vec![ty];
+    while let Some(node) = pending.pop() {
+        if let Type::Applied(base, argument) = node {
+            crate::typecheck::measure_substituted_argument(argument, subst).map_err(|reason| {
+                match crate::resolve_symbol_name(arena, *base) {
+                    Ok(name) => FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "invalid type argument for generic type '{name}': {reason}"
+                        ),
+                    },
+                    Err(error) => error,
+                }
+            })?;
+        }
+        pending.extend(crate::typecheck::type_children(node).into_iter().rev());
+    }
+    Ok(crate::typecheck::substitute_type_variables(ty, subst))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

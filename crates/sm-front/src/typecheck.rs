@@ -1,9 +1,9 @@
 #![allow(clippy::too_many_arguments)] // Internal typechecker helpers carry explicit semantic context
 
 use crate::types::{
-    instantiate_member_type, AdtCtorExpr, AdtMatchPattern, AdtPatternItem, BindingPlan,
-    BindingPlanItem, CaptureMode, MatchPattern, NumericLiteral, PathAvailability, PatternPath,
-    RecordPatternTarget, ScrutineeUse,
+    instantiate_member_type, substitute_generic_type, AdtCtorExpr, AdtMatchPattern, AdtPatternItem,
+    BindingPlan, BindingPlanItem, CaptureMode, MatchPattern, NumericLiteral, PathAvailability,
+    PatternPath, RecordPatternTarget, ScrutineeUse,
 };
 use crate::*;
 use alloc::boxed::Box;
@@ -4581,9 +4581,9 @@ fn infer_expr_type_unrecorded(
                 let concrete_params: Vec<Type> = sig
                     .params
                     .iter()
-                    .map(|p| substitute_type_variables(p, &subst))
-                    .collect();
-                let concrete_ret = substitute_type_variables(&sig.ret, &subst);
+                    .map(|p| substitute_generic_type(p, &subst, arena))
+                    .collect::<Result<_, _>>()?;
+                let concrete_ret = substitute_generic_type(&sig.ret, &subst, arena)?;
                 // Second pass: check every argument against its concrete type.
                 for (i, arg) in ordered_args.slots.iter().enumerate() {
                     let expected_ty = concrete_params[i].clone();
@@ -16479,7 +16479,10 @@ fn admit_nominal_instances(
                 // rejected by the lowering planner.
                 continue;
             }
-            let argument = substitute_type_variables(&site.type_argument, &outer);
+            let Ok(argument) = substitute_generic_type(&site.type_argument, &outer, arena) else {
+                // Codex R7: an oversized applied argument stops here too.
+                continue;
+            };
             if validate_generic_argument(&argument).is_err() {
                 // Codex R6: an oversized argument is rejected by the lowering
                 // planner too; expanding it would let the arguments grow
@@ -16529,12 +16532,12 @@ fn admit_nominal_instances(
                 // Codex R3 B: concrete subtrees are admitted even when the
                 // template is never instantiated.
                 concrete_subtrees(&ty, &mut seeds);
-                seeds.extend(
-                    instantiations
-                        .iter()
-                        .filter(|(function, _)| *function == template)
-                        .map(|(_, substitution)| substitute_type_variables(&ty, substitution)),
-                );
+                for (_, substitution) in instantiations
+                    .iter()
+                    .filter(|(function, _)| *function == template)
+                {
+                    seeds.push(substitute_generic_type(&ty, substitution, arena)?);
+                }
             }
         }
     }
@@ -16642,7 +16645,7 @@ fn mentions_type_var(ty: &Type, through_applied: bool) -> bool {
 }
 
 /// The component types of one type constructor, left to right.
-fn type_children(ty: &Type) -> Vec<&Type> {
+pub(crate) fn type_children(ty: &Type) -> Vec<&Type> {
     match ty {
         Type::Tuple(items) => items.iter().collect(),
         Type::Sequence(sequence) => vec![sequence.item.as_ref()],
@@ -16673,7 +16676,29 @@ fn concrete_subtrees(ty: &Type, out: &mut Vec<Type>) {
 /// generic instance to depth 8 and 64 nodes, over every type family and
 /// independently of the type-argument family check.
 fn measure_substituted_member(ty: &Type) -> Result<(), &'static str> {
-    fn visit(ty: &Type, depth: usize, remaining: &mut usize) -> Result<(), &'static str> {
+    measure_substituted_argument(ty, &BTreeMap::new())
+}
+
+/// NRF-6B (Codex R7): bounds `ty` as it reads once `subst` is applied, to
+/// depth 8 and 64 nodes, without building it: a substituted parameter is
+/// measured in place of its occurrence and the walk stops at the first limit,
+/// so the cost is bounded whatever the substituted size.
+pub(crate) fn measure_substituted_argument(
+    ty: &Type,
+    subst: &BTreeMap<SymbolId, Type>,
+) -> Result<(), &'static str> {
+    fn visit(
+        ty: &Type,
+        subst: Option<&BTreeMap<SymbolId, Type>>,
+        depth: usize,
+        remaining: &mut usize,
+    ) -> Result<(), &'static str> {
+        if let (Some(map), Type::TypeVar(id)) = (subst, ty) {
+            if let Some(value) = map.get(id) {
+                // A substituted value is not substituted again.
+                return visit(value, None, depth, remaining);
+            }
+        }
         if depth > MAX_GENERIC_TYPE_DEPTH {
             return Err("type depth exceeds 8");
         }
@@ -16682,10 +16707,10 @@ fn measure_substituted_member(ty: &Type) -> Result<(), &'static str> {
             .ok_or("type size exceeds 64 nodes")?;
         type_children(ty)
             .into_iter()
-            .try_for_each(|child| visit(child, depth + 1, remaining))
+            .try_for_each(|child| visit(child, subst, depth + 1, remaining))
     }
     let mut remaining = MAX_GENERIC_TYPE_NODES;
-    visit(ty, 1, &mut remaining)
+    visit(ty, Some(subst), 1, &mut remaining)
 }
 
 /// NRF-6B (Codex R2 B1): the bounded concrete nominal graph. Its nodes are
@@ -18011,12 +18036,15 @@ fn needs_expected_type(
     record_table: &RecordTable,
     adt_table: &AdtTable,
 ) -> bool {
+    // Codex R7 MAJOR: a member supplies its own parameter structurally, as
+    // constraint gathering would see it, so a contextual item beside a typed
+    // sibling inside the same literal does not hide the sibling.
     let self_typed = |members: &mut dyn Iterator<Item = (&Type, ExprId)>, params: &[SymbolId]| {
         let probe: BTreeMap<SymbolId, Type> =
             params.iter().map(|param| (*param, Type::Bool)).collect();
-        members
-            .filter(|(declared, _)| substitute_type_variables(declared, &probe) != **declared)
-            .any(|(_, value)| !needs_expected_type(value, arena, record_table, adt_table))
+        Iterator::any(&mut { members }, |(declared, value)| {
+            supplies_constraint(declared, value, &probe, arena, record_table, adt_table)
+        })
     };
     match arena.expr(expr) {
         // Codex R6: sequence inference types the first item without context
@@ -18077,6 +18105,53 @@ fn needs_expected_type(
             _ => false,
         },
         _ => false,
+    }
+}
+
+/// NRF-6B (Codex R7 MAJOR): whether gathering `value` against the declared
+/// member type `declared` binds one of the parameters in `probe`: tuple and
+/// sequence literals and `Option`/`Result` constructors are followed into
+/// their parts, any other expression supplies a constraint when it types
+/// itself (see `needs_expected_type`).
+fn supplies_constraint(
+    declared: &Type,
+    value: ExprId,
+    probe: &BTreeMap<SymbolId, Type>,
+    arena: &AstArena,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+) -> bool {
+    if substitute_type_variables(declared, probe) == *declared {
+        return false;
+    }
+    let part = |declared: &Type, value: ExprId| {
+        supplies_constraint(declared, value, probe, arena, record_table, adt_table)
+    };
+    match (arena.expr(value), declared) {
+        (Expr::Tuple(items), Type::Tuple(declared_items))
+            if items.len() == declared_items.len() =>
+        {
+            items
+                .iter()
+                .zip(declared_items)
+                .any(|(item, declared_item)| part(declared_item, *item))
+        }
+        (Expr::SequenceLiteral(sequence), Type::Sequence(declared_sequence)) => sequence
+            .items
+            .iter()
+            .any(|item| part(&declared_sequence.item, *item)),
+        (Expr::AdtCtor(ctor), Type::Option(_) | Type::Result(..)) => match (
+            resolve_symbol_name(arena, ctor.adt_name),
+            resolve_symbol_name(arena, ctor.variant_name),
+            declared,
+            ctor.payload.as_slice(),
+        ) {
+            (Ok("Option"), Ok("Some"), Type::Option(item), [payload])
+            | (Ok("Result"), Ok("Ok"), Type::Result(item, _), [payload])
+            | (Ok("Result"), Ok("Err"), Type::Result(_, item), [payload]) => part(item, *payload),
+            _ => !needs_expected_type(value, arena, record_table, adt_table),
+        },
+        _ => !needs_expected_type(value, arena, record_table, adt_table),
     }
 }
 
@@ -18348,7 +18423,11 @@ fn infer_generic_construction(
     // Then check every member in source order against its instance type.
     let instance = BTreeMap::from([(parameter, argument.clone())]);
     for (generic, value, context) in generic_members {
-        let expected_ty = substitute_type_variables(&generic, &instance);
+        let expected_ty =
+            substitute_generic_type(&generic, &instance, arena).map_err(|error| FrontendError {
+                pos: arena.expr_anchor(value).unwrap_or(0),
+                ..error
+            })?;
         let actual = infer_expr_type_with_expected(
             value,
             arena,

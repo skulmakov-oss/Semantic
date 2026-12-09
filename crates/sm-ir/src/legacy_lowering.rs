@@ -17,13 +17,11 @@ use crate::semcode_format::{
     WRITE_EXECUTION_MODE_MAKE_RECORD_SITE, WRITE_EXECUTION_MODE_STORE_VAR_SITE,
 };
 use sm_front::types::{
-    instantiate_member_type, AdtCtorExpr, ClosureCapturePolicy, ClosureLiteral, ClosureType,
-    ClosureValueFamily, IfLetExpr, MatchExprArm, MatchPattern, NumericLiteral, RecordPatternItem,
-    RecordPatternTarget, SequenceCollectionFamily, SequenceType,
+    instantiate_member_type, substitute_generic_type, AdtCtorExpr, ClosureCapturePolicy,
+    ClosureLiteral, ClosureType, ClosureValueFamily, IfLetExpr, MatchExprArm, MatchPattern,
+    NumericLiteral, RecordPatternItem, RecordPatternTarget, SequenceCollectionFamily, SequenceType,
 };
-use sm_front::{
-    substitute_type_variables, CallArg, InferredGenericCall, LoopExpr, TuplePatternItem,
-};
+use sm_front::{CallArg, InferredGenericCall, LoopExpr, TuplePatternItem};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -930,7 +928,12 @@ fn canonical_annotation(
     // NRF-6B: a local annotation in a generic template (`let b: Box(T)`) is
     // made concrete with the current instance's substitution.
     ty.map(|ann| {
-        canonicalize_declared_type(&generics.concrete(ann), record_table, adt_table, arena)
+        canonicalize_declared_type(
+            &generics.concrete(ann, arena)?,
+            record_table,
+            adt_table,
+            arena,
+        )
     })
     .transpose()
 }
@@ -1574,9 +1577,10 @@ fn lower_rustlike_program(
         function.type_params.clear();
         function.trait_bounds.clear();
         for (_, ty) in &mut function.params {
-            *ty = substitute_type_variables(ty, &instance.substitution);
+            *ty = substitute_generic_type(ty, &instance.substitution, &program.arena)?;
         }
-        function.ret = substitute_type_variables(&function.ret, &instance.substitution);
+        function.ret =
+            substitute_generic_type(&function.ret, &instance.substitution, &program.arena)?;
         let lowered = lower_function_to_ir_with_tables(
             &function,
             &program.arena,
