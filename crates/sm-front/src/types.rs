@@ -27,6 +27,10 @@ pub enum Type {
     Result(Box<Type>, Box<Type>),
     Record(SymbolId),
     Adt(SymbolId),
+    /// NRF-6B: a declared generic record or enum (`Name(Arg)`) applied to
+    /// its one type argument. Identity is structural: the declaration and the
+    /// exact argument.
+    Applied(SymbolId, Box<Type>),
     Unit,
     /// Type variable introduced by a generic parameter list.
     ///
@@ -62,6 +66,7 @@ impl Type {
             // TypeVar is an owner-layer marker. Unit erasure is identity
             // since monomorphisation has not yet substituted the variable.
             Type::TypeVar(_) => self.clone(),
+            Type::Applied(base, argument) => Type::Applied(*base, Box::new(argument.erase_units())),
             _ => self.clone(),
         }
     }
@@ -75,6 +80,49 @@ impl Type {
 
     pub fn is_core_numeric_scalar(&self) -> bool {
         matches!(self, Type::I32 | Type::U32 | Type::Fx | Type::F64)
+    }
+
+    /// The declaration symbol of a record, enum or applied generic nominal
+    /// type, with the applied type argument when there is one.
+    pub fn nominal_parts(&self) -> Option<(SymbolId, Option<&Type>)> {
+        match self {
+            Type::Record(name) | Type::Adt(name) => Some((*name, None)),
+            Type::Applied(name, argument) => Some((*name, Some(argument))),
+            _ => None,
+        }
+    }
+}
+
+/// NRF-6B: the canonical type of a declared record field or enum payload item
+/// (`declared`, from the declaration with `type_params`) as a member of the
+/// nominal type `owner`. For an applied generic instance the declaration's
+/// type parameter is replaced by the instance's type argument. Every
+/// record/enum member lookup resolves through here, so a generic declaration
+/// is only ever observed instantiated.
+#[cfg(any(feature = "alloc", feature = "std"))]
+pub fn instantiate_member_type(
+    declared: &Type,
+    type_params: &[SymbolId],
+    owner: &Type,
+    record_table: &crate::RecordTable,
+    adt_table: &crate::AdtTable,
+    arena: &AstArena,
+) -> Result<Type, FrontendError> {
+    match (owner, type_params) {
+        (Type::Applied(_, argument), [parameter]) => {
+            let generic = crate::canonicalize_declared_type_generic(
+                declared,
+                record_table,
+                adt_table,
+                arena,
+                type_params,
+            )?;
+            Ok(crate::typecheck::substitute_type_variables(
+                &generic,
+                &BTreeMap::from([(*parameter, argument.as_ref().clone())]),
+            ))
+        }
+        _ => crate::canonicalize_declared_type(declared, record_table, adt_table, arena),
     }
 }
 

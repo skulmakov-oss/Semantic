@@ -1,9 +1,10 @@
 use crate::semcode_decode::MAX_STRING_LEN;
 use sm_front::{
-    resolve_symbol_name, substitute_type_variables, validate_generic_argument, AstArena, ExprId,
-    FnSig, FnTable, FrontendError, InferredGenericCall, Program, SequenceCollectionFamily,
+    resolve_symbol_name, substitute_type_variables, validate_generic_argument, AdtDecl, AstArena,
+    ExprId, FnSig, FnTable, FrontendError, InferredGenericCall, Program, SequenceCollectionFamily,
     SymbolId, Type,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_INSTANCES: usize = 64;
@@ -11,6 +12,9 @@ pub(super) const MAX_INSTANCE_INSTRUCTIONS: usize = 65_536;
 
 type Substitution = BTreeMap<SymbolId, Type>;
 type CallSites = BTreeMap<ExprId, InferredGenericCall>;
+/// NRF-6B: the generic record and enum instances lowered so far, by SemCode
+/// name, with their declaration.
+pub(super) type NominalInstances = BTreeMap<String, SymbolId>;
 
 pub(super) struct Instance {
     pub function: SymbolId,
@@ -22,6 +26,7 @@ pub(super) struct Instance {
 pub(super) struct GenericContext<'a> {
     pub calls: Option<&'a CallSites>,
     pub substitution: Option<&'a Substitution>,
+    pub nominals: Option<&'a RefCell<NominalInstances>>,
 }
 
 impl GenericContext<'_> {
@@ -55,6 +60,98 @@ impl GenericContext<'_> {
         signature.ret = substitute_type_variables(&signature.ret, &substitution);
         Ok((symbol, signature))
     }
+
+    /// NRF-6B: the checked instance type of the generic record literal or
+    /// enum constructor `expr` of `base`, concrete in the current instance.
+    pub fn construction_type(
+        &self,
+        expr: ExprId,
+        base: SymbolId,
+        arena: &AstArena,
+    ) -> Result<Type, FrontendError> {
+        let site = self
+            .calls
+            .and_then(|calls| calls.get(&expr))
+            .filter(|site| site.callee == base)
+            .ok_or_else(|| {
+                diagnostic(
+                    arena,
+                    expr,
+                    "generic construction has no checked type argument".into(),
+                )
+            })?;
+        Ok(Type::Applied(
+            base,
+            Box::new(specialize_argument(site, self.substitution)),
+        ))
+    }
+
+    /// NRF-6B: the SemCode name of a record or enum type. A generic instance
+    /// is the concrete nominal `__generic::<Name>::<argument>` and is recorded.
+    pub fn nominal_name(&self, ty: &Type, arena: &AstArena) -> Result<String, FrontendError> {
+        let (base, argument) = ty.nominal_parts().ok_or_else(|| FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!("expected a record or enum type in lowering, got {ty:?}"),
+        })?;
+        let name = resolve_symbol_name(arena, base)?;
+        let Some(argument) = argument else {
+            return Ok(name.to_string());
+        };
+        let mut symbol = format!("__generic::{name}::");
+        validate_generic_argument(argument)
+            .and_then(|()| encode_type(argument, arena, &mut symbol))
+            .map_err(|reason| FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!("invalid type argument for generic type '{name}': {reason}"),
+            })?;
+        if symbol.len() > MAX_STRING_LEN {
+            return Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!(
+                    "symbol for generic type '{name}' exceeds {MAX_STRING_LEN} UTF-8 bytes"
+                ),
+            });
+        }
+        if let Some(nominals) = self.nominals {
+            nominals.borrow_mut().insert(symbol.clone(), base);
+        }
+        Ok(symbol)
+    }
+}
+
+/// NRF-6B: declares each lowered generic enum instance as the concrete enum
+/// it denotes, so the program's enum declarations stay the only ADT
+/// descriptor authority. Descriptors need only names and payload arities.
+pub(super) fn declare_enum_instances(program: &mut Program, nominals: &NominalInstances) {
+    let instances: Vec<AdtDecl> = nominals
+        .iter()
+        .filter_map(|(name, base)| {
+            let adt = program.adts.iter().find(|adt| adt.name == *base)?;
+            Some((name, adt.variants.clone()))
+        })
+        .map(|(name, variants)| AdtDecl {
+            name: program.arena.intern_symbol(name),
+            type_params: Vec::new(),
+            variants,
+        })
+        .collect();
+    program.adts.extend(instances);
+}
+
+/// NRF-6B: rejects a program whose lowering produced more than 64 distinct
+/// generic record and enum instances.
+pub(super) fn check_nominal_instances(nominals: &NominalInstances) -> Result<(), FrontendError> {
+    if nominals.len() > MAX_INSTANCES {
+        return Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!("generic nominal instance limit of {MAX_INSTANCES} exceeded"),
+        });
+    }
+    Ok(())
 }
 
 fn specialize_argument(site: &InferredGenericCall, outer: Option<&Substitution>) -> Type {
@@ -103,7 +200,12 @@ pub(super) fn plan_instances(
         }
     }
     let mut dependencies = BTreeMap::<_, Vec<_>>::new();
-    for (&expr, site) in calls {
+    // Generic record literals and enum constructors share the checked site map;
+    // they instantiate nominal types, not functions.
+    for (&expr, site) in calls
+        .iter()
+        .filter(|(_, site)| signatures.contains_key(&site.callee))
+    {
         dependencies
             .entry(site.caller_template)
             .or_default()
@@ -244,6 +346,17 @@ fn encode_type(ty: &Type, arena: &AstArena, name: &mut String) -> Result<(), &'s
             encode_type(ok, arena, name)?;
             name.push(',');
             encode_type(err, arena, name)?;
+            ")"
+        }
+        Type::Applied(base, argument) => {
+            name.push_str("applied(");
+            name.push_str(
+                arena
+                    .try_symbol_name(*base)
+                    .ok_or("unresolved generic nominal")?,
+            );
+            name.push(',');
+            encode_type(argument, arena, name)?;
             ")"
         }
         Type::Tuple(items) => {

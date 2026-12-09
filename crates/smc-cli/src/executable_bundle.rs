@@ -908,6 +908,11 @@ fn render_type(arena: &AstArena, ty: &Type) -> String {
         Type::Record(name) | Type::Adt(name) | Type::TypeVar(name) => {
             arena.symbol_name(*name).to_string()
         }
+        Type::Applied(name, argument) => format!(
+            "{}({})",
+            arena.symbol_name(*name),
+            render_type(arena, argument)
+        ),
         Type::Unit => "()".to_string(),
     }
 }

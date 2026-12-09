@@ -282,6 +282,11 @@ fn display_generated_api_type(ty: &Type, arena: &AstArena) -> Result<String, Fro
             display_generated_api_type(err_ty, arena)?
         ),
         Type::Record(name) | Type::Adt(name) => resolve_symbol_name(arena, *name)?.to_string(),
+        Type::Applied(name, argument) => format!(
+            "{}({})",
+            resolve_symbol_name(arena, *name)?,
+            display_generated_api_type(argument, arena)?
+        ),
         Type::Unit => "()".to_string(),
         Type::TypeVar(_) => {
             return Err(FrontendError::policy_violation(

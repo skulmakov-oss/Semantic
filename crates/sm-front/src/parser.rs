@@ -3498,6 +3498,25 @@ impl<'a> Parser<'a> {
                 // rather than a nominal Record reference.
                 if self.type_param_scope.contains(&record_name) {
                     Type::TypeVar(record_name)
+                } else if self.eat(TokenKind::LParen) {
+                    // NRF-6B: `Name(Arg)` applies a declared generic record or
+                    // enum, extending the builtin `Foo(Args)` form above.
+                    let pos = self.pos();
+                    let mut arguments = vec![self.parse_type()?];
+                    while self.eat(TokenKind::Comma) {
+                        arguments.push(self.parse_type()?);
+                    }
+                    self.expect(TokenKind::RParen, "expected ')' after type argument")?;
+                    let [argument] =
+                        <[Type; 1]>::try_from(arguments).map_err(|arguments| FrontendError {
+                            detail: None,
+                            pos,
+                            message: format!(
+                                "generic type '{t}' takes exactly one type argument, got {}",
+                                arguments.len()
+                            ),
+                        })?;
+                    Type::Applied(record_name, Box::new(argument))
                 } else {
                     Type::Record(record_name)
                 }

@@ -1,5 +1,8 @@
 use super::*;
-use crate::generics::{plan_instances, GenericContext, MAX_INSTANCE_INSTRUCTIONS};
+use crate::generics::{
+    check_nominal_instances, declare_enum_instances, plan_instances, GenericContext,
+    NominalInstances, MAX_INSTANCE_INSTRUCTIONS,
+};
 use crate::semcode_decode::{MAX_FUNCTIONS, MAX_SIGNATURE_PARAMETERS_PER_FUNCTION};
 use crate::semcode_format::{
     header_spec_from_magic, structural_map_builtin_arity, write_f64_le, write_i32_le, write_u16_le,
@@ -14,14 +17,15 @@ use crate::semcode_format::{
     WRITE_EXECUTION_MODE_MAKE_RECORD_SITE, WRITE_EXECUTION_MODE_STORE_VAR_SITE,
 };
 use sm_front::types::{
-    AdtCtorExpr, ClosureCapturePolicy, ClosureLiteral, ClosureType, ClosureValueFamily, IfLetExpr,
-    MatchExprArm, MatchPattern, NumericLiteral, RecordPatternItem, RecordPatternTarget,
-    SequenceCollectionFamily, SequenceType,
+    instantiate_member_type, AdtCtorExpr, ClosureCapturePolicy, ClosureLiteral, ClosureType,
+    ClosureValueFamily, IfLetExpr, MatchExprArm, MatchPattern, NumericLiteral, RecordPatternItem,
+    RecordPatternTarget, SequenceCollectionFamily, SequenceType,
 };
 use sm_front::{
     substitute_type_variables, type_check_program_with_generic_calls, CallArg, LoopExpr,
     TuplePatternItem,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -646,7 +650,10 @@ pub struct IrFunction {
 /// arms exist only for exhaustiveness and return a descriptive error rather
 /// than `unreachable!()`, matching this codebase's "no fallback" discipline
 /// if that invariant is ever violated.
-fn callable_family_for_type(ty: &Type) -> Result<CallableValueFamily, CompilePipelineError> {
+fn callable_family_for_type(
+    ty: &Type,
+    record_table: &RecordTable,
+) -> Result<CallableValueFamily, CompilePipelineError> {
     match ty {
         Type::Quad => Ok(CallableValueFamily::Quad),
         Type::Bool => Ok(CallableValueFamily::Bool),
@@ -663,7 +670,7 @@ fn callable_family_for_type(ty: &Type) -> Result<CallableValueFamily, CompilePip
         // to i32/u32/f64/fx bases; `erase_units()` strips it recursively;
         // `legacy_lowering` has zero `Type::Measured`-specific handling
         // anywhere else) - the runtime family is the erased base's family.
-        Type::Measured(base, _) => callable_family_for_type(base),
+        Type::Measured(base, _) => callable_family_for_type(base, record_table),
         Type::Tuple(_) => Ok(CallableValueFamily::Tuple),
         // #1773: both lower via `IrInstr::AdtTag`, the same instruction
         // `Type::Adt` uses (legacy_lowering.rs match arms grouping
@@ -673,6 +680,11 @@ fn callable_family_for_type(ty: &Type) -> Result<CallableValueFamily, CompilePip
         Type::Result(_, _) => Ok(CallableValueFamily::Adt),
         Type::Record(_) => Ok(CallableValueFamily::Record),
         Type::Adt(_) => Ok(CallableValueFamily::Adt),
+        // NRF-6B: an applied instance has its declaration's runtime family.
+        Type::Applied(name, _) if record_table.contains_key(name) => {
+            Ok(CallableValueFamily::Record)
+        }
+        Type::Applied(..) => Ok(CallableValueFamily::Adt),
         Type::Unit => Ok(CallableValueFamily::Unit),
         Type::QVec(_) => Err(CompilePipelineError::Frontend(FrontendError {
             detail: None,
@@ -929,7 +941,12 @@ fn canonicalize_record_field_types(
     arena: &AstArena,
 ) -> Result<RecordTable, FrontendError> {
     let mut canonical = record_table.clone();
-    for record in canonical.values_mut() {
+    // NRF-6B: generic declarations keep their declared member types; each
+    // instance resolves them through `instantiate_member_type`.
+    for record in canonical
+        .values_mut()
+        .filter(|record| record.type_params.is_empty())
+    {
         for field in &mut record.fields {
             field.ty = canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?;
         }
@@ -1029,7 +1046,7 @@ fn lower_function_to_ir_with_tables_mode(
     // lowering boundary that previously discarded `func.params` entirely.
     let signature_params = canonical_params
         .iter()
-        .map(|(_, ty)| callable_family_for_type(ty))
+        .map(|(_, ty)| callable_family_for_type(ty, record_table))
         .collect::<Result<Vec<_>, CompilePipelineError>>()?;
     let canonical_ret = canonicalize_declared_type(&func.ret, record_table, adt_table, arena)?;
     let mut env = ScopeEnv::with_params(&canonical_params);
@@ -1163,7 +1180,7 @@ fn lower_function_to_ir_with_tables_mode(
         let params = pending
             .param_types
             .iter()
-            .map(callable_family_for_type)
+            .map(|ty| callable_family_for_type(ty, record_table))
             .collect::<Result<Vec<_>, CompilePipelineError>>()?;
         lifted.push(IrFunction {
             name: pending.name,
@@ -1464,10 +1481,19 @@ fn lower_rustlike_program_to_ir(
     mut program: Program,
     opt: OptLevel,
 ) -> Result<Vec<IrFunction>, CompilePipelineError> {
-    let fn_table = build_fn_table(&program)?;
-    let record_table = build_record_table(&program)?;
-    let adt_table = build_adt_table(&program)?;
-    let calls = type_check_program_with_generic_calls(&program)?;
+    lower_rustlike_program(&mut program, opt).map(|(funcs, _)| funcs)
+}
+
+/// `lower_rustlike_program_to_ir`, also returning the generic record and
+/// enum instances (NRF-6B) the lowered functions use.
+fn lower_rustlike_program(
+    program: &mut Program,
+    opt: OptLevel,
+) -> Result<(Vec<IrFunction>, NominalInstances), CompilePipelineError> {
+    let fn_table = build_fn_table(program)?;
+    let record_table = build_record_table(program)?;
+    let adt_table = build_adt_table(program)?;
+    let calls = type_check_program_with_generic_calls(program)?;
     let record_table = canonicalize_record_field_types(&record_table, &adt_table, &program.arena)?;
     // The impl dispatch route has no executable method specialization.
     for imp in &program.impls.clone() {
@@ -1480,10 +1506,12 @@ fn lower_rustlike_program_to_ir(
             }
         }
     }
-    let instances = plan_instances(&program, &fn_table, &calls)?;
+    let instances = plan_instances(program, &fn_table, &calls)?;
+    let nominals = RefCell::new(NominalInstances::new());
     let generics = GenericContext {
         calls: Some(&calls),
         substitution: None,
+        nominals: Some(&nominals),
     };
     let mut out = Vec::new();
     for f in program
@@ -1566,10 +1594,11 @@ fn lower_rustlike_program_to_ir(
         out.push(lowered.primary);
         out.extend(lowered.lifted);
     }
+    check_nominal_instances(&nominals.borrow())?;
     if matches!(opt, OptLevel::O1) {
         run_pipeline_opt_passes(&mut out)?;
     }
-    Ok(out)
+    Ok((out, nominals.into_inner()))
 }
 
 /// O1 step of the lowering pipeline. Optimizer failures are internal compiler
@@ -1773,16 +1802,18 @@ pub fn compile_program_to_semcode_with_options_debug(
     }
     // SSF-09 D2-2: the ADT0 table comes from the program's own enum
     // declarations (plus the built-ins), never from the emitted instructions.
-    // Lowering errors keep precedence over descriptor-table errors.
+    // NRF-6B: the generic enum instances lowering produced are declared as
+    // the concrete enums they denote. Lowering errors keep precedence over
+    // descriptor-table errors.
     let (funcs, adt_descriptors) = compile_rustlike_program(
         input,
         profile,
         opt,
         &ParserProfile::foundation_default(),
-        |program, opt| {
-            let adt_descriptors = adt_descriptor_table(&program);
-            let funcs = lower_rustlike_program_to_ir(program, opt)?;
-            Ok((funcs, adt_descriptors?))
+        |mut program, opt| {
+            let (funcs, nominals) = lower_rustlike_program(&mut program, opt)?;
+            declare_enum_instances(&mut program, &nominals);
+            Ok((funcs, adt_descriptor_table(&program)?))
         },
     )?;
     let ir = ImmutableIrProgram::from_vec(funcs);
@@ -4223,6 +4254,12 @@ fn lower_expr_with_expected(
                         resolve_symbol_name(arena, record_literal.name)?
                     ),
                 })?;
+            let generics = closure_state.generics;
+            let record_ty = if record.type_params.is_empty() {
+                Type::Record(record_literal.name)
+            } else {
+                generics.construction_type(expr_id, record_literal.name, arena)?
+            };
             // #2120: same reservation and reclamation as the literal-only
             // `SequenceLiteral` arm above.
             let reserved_dst = if closure_state.reclaim_literal_aggregate_registers
@@ -4242,7 +4279,16 @@ fn lower_expr_with_expected(
                     .fields
                     .iter()
                     .find(|decl_field| decl_field.name == field.name)
-                    .map(|decl_field| decl_field.ty.clone())
+                    .map(|decl_field| {
+                        instantiate_member_type(
+                            &decl_field.ty,
+                            &record.type_params,
+                            &record_ty,
+                            record_table,
+                            adt_table,
+                            arena,
+                        )
+                    })
                     .ok_or(FrontendError {
                         detail: None,
                         pos: 0,
@@ -4251,7 +4297,7 @@ fn lower_expr_with_expected(
                             resolve_symbol_name(arena, record_literal.name)?,
                             resolve_symbol_name(arena, field.name)?
                         ),
-                    })?;
+                    })??;
                 let (reg, _) = lower_expr_with_expected(
                     field.value,
                     arena,
@@ -4292,14 +4338,14 @@ fn lower_expr_with_expected(
             };
             out.push(IrInstr::MakeRecord {
                 dst,
-                name: resolve_symbol_name(arena, record_literal.name)?.to_string(),
+                name: generics.nominal_name(&record_ty, arena)?,
                 items: ordered_regs,
                 write_site: None,
             });
             if reserved_dst.is_some() {
                 *next = reclaim_from;
             }
-            Ok((dst, Type::Record(record_literal.name)))
+            Ok((dst, record_ty))
         }
         Expr::RecordField(field_expr) => {
             let (src, base_ty) = lower_expr(
@@ -4317,7 +4363,7 @@ fn lower_expr_with_expected(
                 ownership_events,
                 lowered_locals,
             )?;
-            let Type::Record(record_name) = base_ty else {
+            let (Type::Record(record_name) | Type::Applied(record_name, _)) = base_ty else {
                 return Err(FrontendError {
                     detail: None,
                     pos: 0,
@@ -4354,14 +4400,24 @@ fn lower_expr_with_expected(
             out.push(IrInstr::RecordGet {
                 dst,
                 src,
-                record_name: resolve_symbol_name(arena, record_name)?.to_string(),
+                record_name: closure_state.generics.nominal_name(&base_ty, arena)?,
                 index: u16::try_from(index).map_err(|_| FrontendError {
                     detail: None,
                     pos: 0,
                     message: "record field slot index exceeds v0 limit".to_string(),
                 })?,
             });
-            Ok((dst, field.ty.clone()))
+            Ok((
+                dst,
+                instantiate_member_type(
+                    &field.ty,
+                    &record.type_params,
+                    &base_ty,
+                    record_table,
+                    adt_table,
+                    arena,
+                )?,
+            ))
         }
         Expr::SequenceIndex(index_expr) => {
             let (src, base_ty) = lower_expr(
@@ -4439,7 +4495,7 @@ fn lower_expr_with_expected(
                 ownership_events,
                 lowered_locals,
             )?;
-            let Type::Record(record_name) = base_ty else {
+            let (Type::Record(record_name) | Type::Applied(record_name, _)) = base_ty else {
                 return Err(FrontendError {
                     detail: None,
                     pos: 0,
@@ -4471,7 +4527,16 @@ fn lower_expr_with_expected(
                     .fields
                     .iter()
                     .find(|decl_field| decl_field.name == field.name)
-                    .map(|decl_field| decl_field.ty.clone())
+                    .map(|decl_field| {
+                        instantiate_member_type(
+                            &decl_field.ty,
+                            &record.type_params,
+                            &base_ty,
+                            record_table,
+                            adt_table,
+                            arena,
+                        )
+                    })
                     .ok_or(FrontendError {
                         detail: None,
                         pos: 0,
@@ -4480,7 +4545,7 @@ fn lower_expr_with_expected(
                             resolve_symbol_name(arena, record_name)?,
                             resolve_symbol_name(arena, field.name)?
                         ),
-                    })?;
+                    })??;
                 let (reg, _) = lower_expr_with_expected(
                     field.value,
                     arena,
@@ -4519,7 +4584,7 @@ fn lower_expr_with_expected(
                 out.push(IrInstr::RecordGet {
                     dst: reg,
                     src: base_reg,
-                    record_name: resolve_symbol_name(arena, record_name)?.to_string(),
+                    record_name: closure_state.generics.nominal_name(&base_ty, arena)?,
                     index: u16::try_from(index).map_err(|_| FrontendError {
                         detail: None,
                         pos: 0,
@@ -4560,13 +4625,14 @@ fn lower_expr_with_expected(
             let dst = alloc(next)?;
             out.push(IrInstr::MakeRecord {
                 dst,
-                name: resolve_symbol_name(arena, record_name)?.to_string(),
+                name: closure_state.generics.nominal_name(&base_ty, arena)?,
                 items: ordered_regs,
                 write_site,
             });
-            Ok((dst, Type::Record(record_name)))
+            Ok((dst, base_ty))
         }
         Expr::AdtCtor(ctor_expr) => lower_adt_ctor_expr(
+            expr_id,
             ctor_expr,
             arena,
             next,
@@ -6459,9 +6525,10 @@ fn bind_record_items(
     lowered_locals: &mut LoweredLocalEnv,
     env: &mut ScopeEnv,
     record_table: &RecordTable,
-    _adt_table: &AdtTable,
+    adt_table: &AdtTable,
+    generics: GenericContext<'_>,
 ) -> Result<(), FrontendError> {
-    if *record_ty != Type::Record(record_name) {
+    if !matches!(record_ty, Type::Record(name) | Type::Applied(name, _) if *name == record_name) {
         return Err(FrontendError {
             detail: None,
             pos: 0,
@@ -6495,6 +6562,14 @@ fn bind_record_items(
                     resolve_symbol_name(arena, item.field)?
                 ),
             })?;
+        let field_ty = instantiate_member_type(
+            &field.ty,
+            &record.type_params,
+            record_ty,
+            record_table,
+            adt_table,
+            arena,
+        )?;
         let reg = alloc(next)?;
         let index = u16::try_from(index).map_err(|_| FrontendError {
             detail: None,
@@ -6504,7 +6579,7 @@ fn bind_record_items(
         out.push(IrInstr::RecordGet {
             dst: reg,
             src: record_reg,
-            record_name: resolve_symbol_name(arena, record_name)?.to_string(),
+            record_name: generics.nominal_name(record_ty, arena)?,
             index,
         });
         match item.target {
@@ -6512,7 +6587,7 @@ fn bind_record_items(
                 name: target,
                 capture,
             } => {
-                env.insert(target, field.ty.clone());
+                env.insert(target, field_ty);
                 let activation_site =
                     if capture == sm_front::types::CaptureMode::Borrow && record_path.is_some() {
                         Some(lowered_locals.fresh_activation_site()?)
@@ -6575,7 +6650,7 @@ fn bind_let_else_record_items(
     ret_ty: Type,
     closure_state: &mut ClosureLoweringState,
 ) -> Result<(), FrontendError> {
-    if *record_ty != Type::Record(record_name) {
+    if !matches!(record_ty, Type::Record(name) | Type::Applied(name, _) if *name == record_name) {
         return Err(FrontendError {
             detail: None,
             pos: 0,
@@ -6612,6 +6687,14 @@ fn bind_let_else_record_items(
                     resolve_symbol_name(arena, item.field)?
                 ),
             })?;
+        let field_ty = instantiate_member_type(
+            &field.ty,
+            &record.type_params,
+            record_ty,
+            record_table,
+            adt_table,
+            arena,
+        )?;
         let reg = alloc(next)?;
         let index = u16::try_from(index).map_err(|_| FrontendError {
             detail: None,
@@ -6621,7 +6704,7 @@ fn bind_let_else_record_items(
         out.push(IrInstr::RecordGet {
             dst: reg,
             src: record_reg,
-            record_name: resolve_symbol_name(arena, record_name)?.to_string(),
+            record_name: closure_state.generics.nominal_name(record_ty, arena)?,
             index,
         });
         match item.target {
@@ -6635,7 +6718,7 @@ fn bind_let_else_record_items(
                     } else {
                         None
                     };
-                deferred_binds.push((target, reg, field.ty.clone(), activation_site));
+                deferred_binds.push((target, reg, field_ty, activation_site));
                 if capture == sm_front::types::CaptureMode::Borrow {
                     if let Some(record_path) = record_path {
                         ownership_events.push(OwnershipPathEvent {
@@ -6650,13 +6733,13 @@ fn bind_let_else_record_items(
             RecordPatternTarget::Discard => {}
             RecordPatternTarget::QuadLiteral(pat) => {
                 saw_refutable_item = true;
-                if field.ty != Type::Quad {
+                if field_ty != Type::Quad {
                     return Err(FrontendError {
                         detail: None,
                         pos: 0,
                         message: format!(
                             "record let-else literal pattern requires quad field, got {:?}",
-                            field.ty
+                            field_ty
                         ),
                     });
                 }
@@ -7850,6 +7933,7 @@ fn lower_stmt(
                 env,
                 record_table,
                 adt_table,
+                ctx.closure_state.generics,
             )
         }
         Stmt::LetElseRecord {
@@ -8490,6 +8574,7 @@ fn lower_stmt(
                 scr_ty,
                 Type::Quad
                     | Type::Adt(_)
+                    | Type::Applied(..)
                     | Type::Option(_)
                     | Type::Result(_, _)
                     | Type::I32
@@ -8509,6 +8594,7 @@ fn lower_stmt(
                     arms.iter().map(|arm| (&arm.pat, arm.guard)),
                     arena,
                     adt_table,
+                    ctx.closure_state.generics,
                 )? {
                     Some((family_label, missing)) if !missing.is_empty() => {
                         return Err(non_exhaustive_match_error(&family_label, &missing, false)?)
@@ -8762,14 +8848,19 @@ fn lower_stmt(
                         join_reached |= ctx.jump_to_join_unless_returned(&end_label);
                     }
                 }
-                Type::Adt(_) | Type::Option(_) | Type::Result(_, _) => {
-                    let family = resolve_match_family_for_lowering(&scr_ty, arena, adt_table)?
-                        .expect("sum scrutinee family should resolve");
+                Type::Adt(_) | Type::Applied(..) | Type::Option(_) | Type::Result(_, _) => {
+                    let family = resolve_match_family_for_lowering(
+                        &scr_ty,
+                        arena,
+                        adt_table,
+                        ctx.closure_state.generics,
+                    )?
+                    .expect("sum scrutinee family should resolve");
                     let scr_tag_reg = alloc(&mut ctx.next_reg)?;
                     ctx.instrs.push(IrInstr::AdtTag {
                         dst: scr_tag_reg,
                         src: scr_reg,
-                        adt_name: family.family_name.clone(),
+                        adt_name: family.adt_name.clone(),
                     });
                     let resolved_patterns = arms
                         .iter()
@@ -8780,6 +8871,7 @@ fn lower_stmt(
                                 arena,
                                 record_table,
                                 adt_table,
+                                ctx.closure_state.generics,
                             )
                         })
                         .collect::<Result<Vec<_>, _>>()?;
@@ -9118,6 +9210,7 @@ fn lower_value_block_expr(
                     &mut block_env,
                     record_table,
                     adt_table,
+                    closure_state.generics,
                 )?;
             }
             Stmt::LetElseRecord { .. } => {
@@ -9222,6 +9315,7 @@ fn lower_value_block_expr(
 }
 
 fn lower_adt_ctor_expr(
+    expr_id: ExprId,
     ctor_expr: &AdtCtorExpr,
     arena: &AstArena,
     next: &mut u16,
@@ -9291,10 +9385,22 @@ fn lower_adt_ctor_expr(
         });
     }
 
+    let generics = closure_state.generics;
+    let adt_ty = if adt.type_params.is_empty() {
+        Type::Adt(ctor_expr.adt_name)
+    } else {
+        generics.construction_type(expr_id, ctor_expr.adt_name, arena)?
+    };
     let mut regs = Vec::with_capacity(ctor_expr.payload.len());
     for (payload_expr, declared_expected) in ctor_expr.payload.iter().zip(variant.payload.iter()) {
-        let expected_ty =
-            canonicalize_declared_type(declared_expected, record_table, adt_table, arena)?;
+        let expected_ty = instantiate_member_type(
+            declared_expected,
+            &adt.type_params,
+            &adt_ty,
+            record_table,
+            adt_table,
+            arena,
+        )?;
         let (reg, actual_ty) = lower_expr_with_expected(
             *payload_expr,
             arena,
@@ -9330,7 +9436,7 @@ fn lower_adt_ctor_expr(
     let dst = alloc(next)?;
     out.push(IrInstr::MakeAdt {
         dst,
-        adt_name: resolve_symbol_name(arena, ctor_expr.adt_name)?.to_string(),
+        adt_name: generics.nominal_name(&adt_ty, arena)?,
         variant_name: resolve_symbol_name(arena, ctor_expr.variant_name)?.to_string(),
         tag: u16::try_from(tag).map_err(|_| FrontendError {
             detail: None,
@@ -9339,7 +9445,7 @@ fn lower_adt_ctor_expr(
         })?,
         items: regs,
     });
-    Ok((dst, Type::Adt(ctor_expr.adt_name)))
+    Ok((dst, adt_ty))
 }
 
 fn lower_std_form_ctor_expr(
@@ -9548,8 +9654,12 @@ struct LoweredMatchFamilyVariant {
 #[derive(Debug, Clone)]
 struct LoweredMatchFamily {
     family_name: String,
+    /// NRF-6B: the SemCode ADT name; an applied generic enum's instance name.
+    adt_name: String,
     display_label: String,
     variants: Vec<LoweredMatchFamilyVariant>,
+    /// The declaration's type parameters, substituted in variant payloads.
+    type_params: Vec<SymbolId>,
 }
 
 fn expect_quad_match_pattern(pat: &MatchPattern) -> Result<QuadVal, FrontendError> {
@@ -9631,9 +9741,10 @@ fn resolve_match_family_for_lowering(
     scrutinee_ty: &Type,
     arena: &AstArena,
     adt_table: &AdtTable,
+    generics: GenericContext<'_>,
 ) -> Result<Option<LoweredMatchFamily>, FrontendError> {
     match scrutinee_ty {
-        Type::Adt(adt_name) => {
+        Type::Adt(adt_name) | Type::Applied(adt_name, _) => {
             let adt = adt_table.get(adt_name).ok_or(FrontendError {
                 detail: None,
                 pos: 0,
@@ -9658,11 +9769,15 @@ fn resolve_match_family_for_lowering(
             Ok(Some(LoweredMatchFamily {
                 display_label: format!("enum '{}'", family_name),
                 family_name,
+                adt_name: generics.nominal_name(scrutinee_ty, arena)?,
                 variants,
+                type_params: adt.type_params.clone(),
             }))
         }
         Type::Option(item_ty) => Ok(Some(LoweredMatchFamily {
             family_name: "Option".to_string(),
+            adt_name: "Option".to_string(),
+            type_params: Vec::new(),
             display_label: "Option(T)".to_string(),
             variants: vec![
                 LoweredMatchFamilyVariant {
@@ -9679,6 +9794,8 @@ fn resolve_match_family_for_lowering(
         })),
         Type::Result(ok_ty, err_ty) => Ok(Some(LoweredMatchFamily {
             family_name: "Result".to_string(),
+            adt_name: "Result".to_string(),
+            type_params: Vec::new(),
             display_label: "Result(T, E)".to_string(),
             variants: vec![
                 LoweredMatchFamilyVariant {
@@ -9703,9 +9820,10 @@ fn resolve_sum_match_pattern_for_lowering(
     arena: &AstArena,
     record_table: &RecordTable,
     adt_table: &AdtTable,
+    generics: GenericContext<'_>,
 ) -> Result<LoweredAdtMatchPattern, FrontendError> {
     let MatchPattern::Adt(adt_pat) = pat else {
-        let family = resolve_match_family_for_lowering(scrutinee_ty, arena, adt_table)?
+        let family = resolve_match_family_for_lowering(scrutinee_ty, arena, adt_table, generics)?
             .expect("non-quad match family should resolve");
         return Err(FrontendError {
             detail: None,
@@ -9716,7 +9834,8 @@ fn resolve_sum_match_pattern_for_lowering(
             ),
         });
     };
-    let Some(family) = resolve_match_family_for_lowering(scrutinee_ty, arena, adt_table)? else {
+    let Some(family) = resolve_match_family_for_lowering(scrutinee_ty, arena, adt_table, generics)?
+    else {
         return Err(FrontendError {
             detail: None,
             pos: 0,
@@ -9764,7 +9883,14 @@ fn resolve_sum_match_pattern_for_lowering(
     let mut bindings = Vec::new();
     for (index, (item, declared_ty)) in adt_pat.items.iter().zip(variant.payload.iter()).enumerate()
     {
-        let payload_ty = canonicalize_declared_type(declared_ty, record_table, adt_table, arena)?;
+        let payload_ty = instantiate_member_type(
+            declared_ty,
+            &family.type_params,
+            scrutinee_ty,
+            record_table,
+            adt_table,
+            arena,
+        )?;
         if let sm_front::types::AdtPatternItem::Bind { name, .. } = item {
             bindings.push(LoweredAdtMatchBinding {
                 name: *name,
@@ -9779,7 +9905,7 @@ fn resolve_sum_match_pattern_for_lowering(
     }
 
     Ok(LoweredAdtMatchPattern {
-        adt_name: family.family_name,
+        adt_name: family.adt_name,
         tag: variant.tag,
         bindings,
     })
@@ -9818,8 +9944,10 @@ fn missing_exhaustive_sum_variants<'a>(
     patterns: impl IntoIterator<Item = (&'a MatchPattern, Option<ExprId>)>,
     arena: &AstArena,
     adt_table: &AdtTable,
+    generics: GenericContext<'_>,
 ) -> Result<Option<(String, Vec<String>)>, FrontendError> {
-    let Some(family) = resolve_match_family_for_lowering(scrutinee_ty, arena, adt_table)? else {
+    let Some(family) = resolve_match_family_for_lowering(scrutinee_ty, arena, adt_table, generics)?
+    else {
         return Ok(None);
     };
 
@@ -10512,6 +10640,7 @@ fn lower_loop_expr_stmt(
                 scr_ty,
                 Type::Quad
                     | Type::Adt(_)
+                    | Type::Applied(..)
                     | Type::Option(_)
                     | Type::Result(_, _)
                     | Type::I32
@@ -10531,6 +10660,7 @@ fn lower_loop_expr_stmt(
                     arms.iter().map(|arm| (&arm.pat, arm.guard)),
                     arena,
                     adt_table,
+                    closure_state.generics,
                 )? {
                     Some((family_label, missing)) if !missing.is_empty() => {
                         return Err(non_exhaustive_match_error(&family_label, &missing, false)?)
@@ -10752,14 +10882,19 @@ fn lower_loop_expr_stmt(
                         });
                     }
                 }
-                Type::Adt(_) | Type::Option(_) | Type::Result(_, _) => {
-                    let family = resolve_match_family_for_lowering(&scr_ty, arena, adt_table)?
-                        .expect("sum scrutinee family should resolve");
+                Type::Adt(_) | Type::Applied(..) | Type::Option(_) | Type::Result(_, _) => {
+                    let family = resolve_match_family_for_lowering(
+                        &scr_ty,
+                        arena,
+                        adt_table,
+                        closure_state.generics,
+                    )?
+                    .expect("sum scrutinee family should resolve");
                     let scr_tag_reg = alloc(next)?;
                     out.push(IrInstr::AdtTag {
                         dst: scr_tag_reg,
                         src: scr_reg,
-                        adt_name: family.family_name.clone(),
+                        adt_name: family.adt_name.clone(),
                     });
                     let resolved_patterns = arms
                         .iter()
@@ -10770,6 +10905,7 @@ fn lower_loop_expr_stmt(
                                 arena,
                                 record_table,
                                 adt_table,
+                                closure_state.generics,
                             )
                         })
                         .collect::<Result<Vec<_>, _>>()?;
@@ -11010,7 +11146,13 @@ fn lower_match_expr(
     )?;
     if !matches!(
         scr_ty,
-        Type::Quad | Type::Adt(_) | Type::Option(_) | Type::Result(_, _) | Type::I32 | Type::U32
+        Type::Quad
+            | Type::Adt(_)
+            | Type::Applied(..)
+            | Type::Option(_)
+            | Type::Result(_, _)
+            | Type::I32
+            | Type::U32
     ) {
         return Err(FrontendError {
             detail: None,
@@ -11027,6 +11169,7 @@ fn lower_match_expr(
             match_expr.arms.iter().map(|arm| (&arm.pat, arm.guard)),
             arena,
             adt_table,
+            closure_state.generics,
         )? {
             Some((family_label, missing)) if !missing.is_empty() => {
                 return Err(non_exhaustive_match_error(&family_label, &missing, true)?)
@@ -11284,14 +11427,19 @@ fn lower_match_expr(
                 });
             }
         }
-        Type::Adt(_) | Type::Option(_) | Type::Result(_, _) => {
-            let family = resolve_match_family_for_lowering(&scr_ty, arena, adt_table)?
-                .expect("sum scrutinee family should resolve");
+        Type::Adt(_) | Type::Applied(..) | Type::Option(_) | Type::Result(_, _) => {
+            let family = resolve_match_family_for_lowering(
+                &scr_ty,
+                arena,
+                adt_table,
+                closure_state.generics,
+            )?
+            .expect("sum scrutinee family should resolve");
             let scr_tag_reg = alloc(next)?;
             out.push(IrInstr::AdtTag {
                 dst: scr_tag_reg,
                 src: scr_reg,
-                adt_name: family.family_name.clone(),
+                adt_name: family.adt_name.clone(),
             });
             let resolved_patterns = match_expr
                 .arms
@@ -11303,6 +11451,7 @@ fn lower_match_expr(
                         arena,
                         record_table,
                         adt_table,
+                        closure_state.generics,
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
