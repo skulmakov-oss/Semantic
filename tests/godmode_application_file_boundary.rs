@@ -12,7 +12,13 @@ struct Scratch {
 }
 impl Scratch {
     fn new() -> Self {
-        let outer = std::env::temp_dir().join(format!(
+        // macOS caps Unix socket paths at 104 bytes and its per-user TMPDIR is long.
+        let base = if cfg!(target_os = "macos") {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let outer = base.join(format!(
             "semantic-file-object-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
