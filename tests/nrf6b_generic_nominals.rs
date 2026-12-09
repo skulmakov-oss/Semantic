@@ -1928,3 +1928,90 @@ fn main() {{
         "cannot infer type argument for generic record/enum",
     );
 }
+
+/// Codex R8 MAJOR: in an opaque `T` slot, a nested literal that supplies its
+/// parameter only through a matching applied record literal (or a matching
+/// generic enum constructor) still types itself, at any depth: the constraint
+/// classifier and the gatherer decompose members through one routine.
+#[test]
+fn r9_m1_matching_applied_literal_in_opaque_slot_infers_itself() {
+    run_program(&format!(
+        "{MAYBE}record Child<T> {{ value: T, }}
+record Inner<T> {{ child: Child((Maybe(T), T)), }}
+record Deep<T> {{ inner: Inner(T), }}
+enum Wrap<T> {{ Both((Maybe(T), T)), Empty, }}
+record Holder<T> {{ wrap: Wrap(T), }}
+record Outer<T> {{ nested: T, }}
+fn main() {{
+    let x = Outer {{
+        nested: Inner {{ child: Child {{ value: (Maybe::None, 1) }} }},
+    }};
+    let typed: Outer(Inner(i32)) = x;
+    let _ = typed;
+    let deeper = Outer {{
+        nested: Deep {{ inner: Inner {{ child: Child {{ value: (Maybe::None, 1) }} }} }},
+    }};
+    let typed_deeper: Outer(Deep(i32)) = deeper;
+    let _ = typed_deeper;
+    let held = Outer {{ nested: Holder {{ wrap: Wrap::Both((Maybe::None, 1)) }} }};
+    let typed_held: Outer(Holder(i32)) = held;
+    let _ = typed_held;
+    return;
+}}
+"
+    ));
+}
+
+/// Codex R8 MAJOR negative control: through the same matching record layers,
+/// an all-contextual innermost literal leaves the outer argument unresolved.
+#[test]
+fn r9_m1_all_contextual_matching_literal_rejects() {
+    reject(
+        &format!(
+            "{MAYBE}record Child<T> {{ value: T, }}
+record Inner<T> {{ child: Child((Maybe(T), Maybe(T))), }}
+record Outer<T> {{ nested: T, }}
+fn main() {{
+    let x = Outer {{
+        nested: Inner {{ child: Child {{ value: (Maybe::None, Maybe::None) }} }},
+    }};
+    let _ = x;
+    return;
+}}
+"
+        ),
+        "cannot infer type argument for generic record/enum",
+    );
+}
+
+/// Codex R8 MAJOR: applied type syntax in a trait or impl signature is
+/// resolved by the single-function API too, with no generic nominal declared:
+/// an unknown base and an ordinary record base reject on both APIs.
+#[test]
+fn r9_single_function_api_resolves_applied_signature_syntax() {
+    let main = "fn main() {\n    return;\n}\n";
+    both_apis_reject(
+        &format!("trait Tr {{ fn m(self: Self, x: Missing(i32)) -> i32; }}\n{main}"),
+        "unknown generic type 'Missing'",
+    );
+    both_apis_reject(
+        &format!(
+            "record Plain {{ n: i32, }}\ntrait Tr {{ fn m(self: Self, x: Plain(i32)) -> i32; }}\n{main}"
+        ),
+        "type 'Plain' is not a generic record or enum",
+    );
+    both_apis_reject(
+        &format!(
+            "record Host {{ n: i32, }}
+trait Tr {{ fn m(self: Self) -> i32; }}
+impl Tr for Host {{
+    fn m(self: Self) -> i32 {{
+        let x: Missing(i32) = missing;
+        return 0;
+    }}
+}}
+{main}"
+        ),
+        "Missing",
+    );
+}
