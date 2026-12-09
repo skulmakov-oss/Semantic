@@ -427,9 +427,13 @@ is checked, so it does not depend on member order (`Bucket { items: [],
 sample: 1 }`), and a generic call's argument that is typed only by its
 expected type (`pick(1, Maybe::None)`) is checked after the other arguments
 bind the parameter. Constraints are gathered structurally: a tuple literal
-contributes item by item, and a closure literal or an item typed only by its
-expected type contributes nothing until the argument is known
-(`R { pair: (Maybe::None, 1), sample: 1 }`).
+contributes item by item, a sequence literal item by item, and an
+`Option::Some`, `Result::Ok`/`Result::Err` or generic enum constructor
+payload by payload; a closure literal or an item typed only by its expected
+type contributes nothing until the argument is known
+(`R { pair: (Maybe::None, 1), sample: 1 }`,
+`R { wrapped: Option::Some(Maybe::None), sample: 1 }`, `[(Maybe::None, 1)]`
+for a `Sequence((Maybe(T), T))` member).
 Generic functions specialize over applied types, so `fn get<T>(b: Box(T)) ->
 T` infers `T` from `Box(i32)`. Equality on an instance follows the existing
 record rule over its substituted field types. Applied types are not
@@ -438,9 +442,13 @@ admitted as Map keys ("generic nominal types are not admitted as Map keys").
 Type checking admits the program's whole concrete instance graph: the
 instances in the signatures, annotations and expression types of ordinary
 functions and of every generic function specialization, in schema fields
-(record-shaped and tagged-union), and in trait method signatures that do not
-name `Self`, and, transitively, those in each instance's argument and
-substituted members. Schema field types are resolved like every other
+(record-shaped and tagged-union), and in trait method signatures, and,
+transitively, those in each instance's argument and substituted members. In a
+trait method signature and in a generic function, called or not, every
+already-concrete subtree is admitted (`Box(R)` in `(Self, Box(R))` or
+`(T, Box(R))`); only an instance whose own argument names `Self` or a type
+parameter waits for the impl method or the specialization. The
+single-function entry point (`type_check_function`) admits the same graph. Schema field types are resolved like every other
 declared type. Every substituted field and every variant payload, used or
 not, is checked again after substitution: each complete member type is
 within type depth 8 and 64 nodes ("invalid substituted member type for
@@ -453,7 +461,12 @@ Each instance lowers to a concrete nominal record or enum named
 `__generic::<Name>::<encoded argument>`, which no source name can spell. Instance order is deterministic, and the SemCode
 format, opcodes and header/revision selection are unchanged: a generic
 program selects the same header as its hand-monomorphised twin, and its
-bytes differ only in nominal names. Every admitted generic enum instance gets
+bytes differ only in nominal names. This byte-equivalence guarantee is stated
+under an order-preserving renaming (pending OWNER ratification): each twin
+name compares with every other ADT descriptor name, including the built-in
+`Option` and `Result`, as the instance name does. `ADT0` lists descriptors
+in ascending name-byte order and that wire order is unchanged, so a twin name
+that sorts differently moves its descriptor within `ADT0`. Every admitted generic enum instance gets
 an ADT descriptor, including one that only a signature names, just as its
 hand-monomorphised declaration does; a generic enum declaration has none of
 its own, so the
