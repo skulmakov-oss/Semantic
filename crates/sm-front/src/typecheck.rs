@@ -1763,13 +1763,31 @@ fn check_stmt(
             value,
         } => {
             // NRF-6B: a local annotation in a generic template may name the
-            // template's type parameter (`let b: Box(T) = ...`); lowering
-            // substitutes it per instance.
-            let template_params = loop_stack
-                .caller_template
-                .and_then(|template| table.get(&template))
-                .map(|sig| sig.type_params.clone())
-                .unwrap_or_default();
+            // template's type parameter inside an applied nominal
+            // (`let b: Box(T) = ...`); lowering substitutes it per instance.
+            // Anywhere else the P6 concrete-storage rule still rejects it
+            // (Codex R2 N-c).
+            let template_params = match ty {
+                Some(ann) if !mentions_type_var(ann, false) => loop_stack
+                    .caller_template
+                    .and_then(|template| table.get(&template))
+                    .map(|sig| sig.type_params.clone())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let canonical_annotation = |ann: &Type| {
+                if template_params.is_empty() {
+                    canonicalize_declared_type(ann, record_table, adt_table, arena)
+                } else {
+                    canonicalize_declared_type_generic(
+                        ann,
+                        record_table,
+                        adt_table,
+                        arena,
+                        &template_params,
+                    )
+                }
+            };
             if let Some(ann) = ty {
                 ensure_type_resolved(
                     ann,
@@ -1783,28 +1801,13 @@ fn check_stmt(
                     .map(|param| (*param, Type::Bool))
                     .collect();
                 ensure_storage_type_supported(
-                    &substitute_type_variables(
-                        &canonicalize_declared_type_generic(
-                            ann,
-                            record_table,
-                            adt_table,
-                            arena,
-                            &template_params,
-                        )?,
-                        &probe,
-                    ),
+                    &substitute_type_variables(&canonical_annotation(ann)?, &probe),
                     arena,
                     format!("let '{}'", resolve_symbol_name(arena, *name)?),
                 )?;
             }
             let final_ty = if let Some(ann) = ty {
-                let expected_ty = canonicalize_declared_type_generic(
-                    ann,
-                    record_table,
-                    adt_table,
-                    arena,
-                    &template_params,
-                )?;
+                let expected_ty = canonical_annotation(ann)?;
                 loop_stack.note_nominal_type(&expected_ty);
                 let vt = infer_expr_type_with_expected(
                     *value,
