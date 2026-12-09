@@ -22,8 +22,7 @@ use sm_front::types::{
     RecordPatternTarget, SequenceCollectionFamily, SequenceType,
 };
 use sm_front::{
-    substitute_type_variables, type_check_program_with_generic_calls, CallArg, LoopExpr,
-    TuplePatternItem,
+    substitute_type_variables, CallArg, InferredGenericCall, LoopExpr, TuplePatternItem,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1498,7 +1497,7 @@ fn lower_rustlike_program(
     let fn_table = build_fn_table(program)?;
     let record_table = build_record_table(program)?;
     let adt_table = build_adt_table(program)?;
-    let (calls, admitted) = type_check_program_with_generic_calls(program)?;
+    let (calls, admitted) = InferredGenericCall::check_program_with_instances(program)?;
     let record_table = canonicalize_record_field_types(&record_table, &adt_table, &program.arena)?;
     // The impl dispatch route has no executable method specialization.
     for imp in &program.impls.clone() {
