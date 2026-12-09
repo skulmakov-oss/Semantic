@@ -1523,3 +1523,123 @@ fn r5_pure_p6_calls_keep_baseline_admission() {
     let error = sm_front::type_check_program(&program).expect_err("pick(1, []) was admitted");
     assert_eq!(error.message, EMPTY);
 }
+
+/// `count` records R0..R{count - 1}, each linking to the next only through a
+/// direct application `Box(R{i + 1})`, ending in a scalar record; with
+/// `equality`, a function also compares two R0 values.
+fn direct_application_chain(count: usize, equality: bool) -> String {
+    use std::fmt::Write;
+    let mut source = BOX.to_string();
+    for i in 0..count {
+        writeln!(source, "record R{i} {{ next: Box(R{}), }}", i + 1).unwrap();
+    }
+    writeln!(source, "record R{count} {{ value: i32, }}").unwrap();
+    if equality {
+        source.push_str("fn same(a: R0, b: R0) -> bool {\n    return a == b;\n}\n");
+    }
+    source.push_str("fn main() {\n    return;\n}\n");
+    source
+}
+
+/// Codex R5 BLOCKER: a 2000-declaration chain of direct applications reaches
+/// the instance limit on a 256 KiB stack, so neither the declaration cycle
+/// walk nor the equality walk recurses per declaration before the cap.
+#[test]
+fn r6_direct_application_chain_reaches_the_limit_on_a_small_stack() {
+    for equality in [false, true] {
+        let program =
+            sm_front::parse_program(&direct_application_chain(2000, equality)).expect("parse");
+        let checked = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || sm_front::type_check_program(&program).map_err(|e| e.message))
+            .expect("spawn")
+            .join()
+            .expect("type checking completes on a small stack");
+        assert_eq!(checked, Err(LIMIT.to_string()), "equality: {equality}");
+    }
+    // Control: a short chain is admitted, comparison included.
+    semcode(&direct_application_chain(8, true), sm_ir::OptLevel::O0);
+}
+
+/// `count` config schema fields, each naming a distinct Box(Ri) instance; no
+/// function is declared.
+fn schema_only_roots(count: usize) -> String {
+    use std::fmt::Write;
+    let mut source = BOX.to_string();
+    for i in 0..count {
+        writeln!(source, "record R{i} {{ value: i32, }}").unwrap();
+    }
+    source.push_str("config schema Doc {\n");
+    for i in 0..count {
+        writeln!(source, "    x{i}: Box(R{i}),").unwrap();
+    }
+    source.push_str("}\n");
+    source
+}
+
+/// Codex R5 MAJOR: the config contract builder runs the declaration-root
+/// instance admission before it returns validation plans.
+#[test]
+fn r6_config_contract_build_runs_the_instance_admission() {
+    const DEEP: &str = "enum E<T> { Deep(Option(T)), Empty, }\n";
+    const DEPTH: &str =
+        "invalid substituted member type for generic type 'E': type depth exceeds 8";
+    smc_cli::build_config_contract(&schema_only_roots(64)).expect("64 instances build");
+    let error = smc_cli::build_config_contract(&schema_only_roots(65))
+        .map(|_| ())
+        .expect_err("65 instances built a contract");
+    assert!(error.message.contains(LIMIT), "{}", error.message);
+    // The argument has depth 8; the unused Deep payload has depth 9.
+    let deep = |n: usize| {
+        format!(
+            "{DEEP}config schema Doc {{\n    e: E({}),\n}}\n",
+            deep_option(n)
+        )
+    };
+    smc_cli::build_config_contract(&deep(6)).expect("depth 8 member builds");
+    let error = smc_cli::build_config_contract(&deep(7))
+        .map(|_| ())
+        .expect_err("depth 9 member built");
+    assert!(error.message.contains(DEPTH), "{}", error.message);
+}
+
+/// Codex R5 MAJOR: a nested generic record literal in an opaque `T` slot is
+/// checked once a sibling binds `T`, in either field order.
+#[test]
+fn r6_m1_opaque_slot_defers_contextual_wrapper_constructors() {
+    run_program(&format!(
+        "{MAYBE}
+record Inner<U> {{ wrapped: Option(Maybe(U)), }}
+record Outer<T> {{ nested: T, sample: T, }}
+fn main() {{
+    let typed: Inner(i32) = Inner {{ wrapped: Option::None }};
+    let a = Outer {{ nested: Inner {{ wrapped: Option::Some(Maybe::None) }}, sample: typed }};
+    let _ = a;
+    let typed2: Inner(i32) = Inner {{ wrapped: Option::None }};
+    let b = Outer {{ sample: typed2, nested: Inner {{ wrapped: Option::Some(Maybe::None) }} }};
+    let _ = b;
+    return;
+}}
+"
+    ));
+}
+
+/// Codex R5 MAJOR: without generic nominal declarations the single-function
+/// API keeps its f9db74b6 behaviour and does not check impl bodies.
+#[test]
+fn r6_single_function_api_keeps_the_baseline_without_generic_nominals() {
+    let source = "record Host { n: i32, }
+trait Tr { fn m(self: Self) -> i32; }
+impl Tr for Host {
+    fn m(self: Self) -> i32 {
+        return missing;
+    }
+}
+fn main() {
+    return;
+}
+";
+    let program = sm_front::parse_program(source).expect("parse");
+    sm_front::type_check_function(&program).expect("the impl body is not checked here");
+    sm_front::type_check_program(&program).expect_err("the whole program checks the impl body");
+}
