@@ -426,11 +426,14 @@ The argument is inferred from every member that types itself before any member
 is checked, so it does not depend on member order (`Bucket { items: [],
 sample: 1 }`), and a generic call's argument that is typed only by its
 expected type (`pick(1, Maybe::None)`) is checked after the other arguments
-bind the parameter. Constraints are gathered structurally: a tuple literal
+bind the parameter; in a call any of whose parameters names an applied
+generic nominal this holds in every slot, a bare `T` included
+(`pick(Maybe::None, witness)` with `witness: Box(T)`). Constraints are gathered structurally: a tuple literal
 contributes item by item, a sequence literal item by item, and an
 `Option::Some`, `Result::Ok`/`Result::Err` or generic enum constructor
-payload by payload; a closure literal or an item typed only by its expected
-type contributes nothing until the argument is known
+payload by payload; a closure literal, an item typed only by its expected
+type, or, outside a sequence-shaped slot, a sequence literal whose first item
+is such an item contributes nothing until the argument is known
 (`R { pair: (Maybe::None, 1), sample: 1 }`,
 `R { wrapped: Option::Some(Maybe::None), sample: 1 }`, `[(Maybe::None, 1)]`
 for a `Sequence((Maybe(T), T))` member).
@@ -447,7 +450,11 @@ transitively, those in each instance's argument and substituted members. In a
 trait method signature and in a generic function, called or not, every
 already-concrete subtree is admitted (`Box(R)` in `(Self, Box(R))` or
 `(T, Box(R))`); only an instance whose own argument names `Self` or a type
-parameter waits for the impl method or the specialization. The
+parameter waits for the impl method or the specialization, and a type in a
+generic function that names the type parameter is admitted in every
+reachable specialization (`Option(Map(T, i32))` with `T = Box(i32)` is a
+rejected Map key). A generic function argument that exceeds the type-argument
+bounds is not specialized further; compilation rejects it. The
 single-function entry point (`type_check_function`) admits the same graph. Schema field types are resolved like every other
 declared type. Every substituted field and every variant payload, used or
 not, is checked again after substitution: each complete member type is
