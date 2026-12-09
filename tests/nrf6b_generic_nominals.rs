@@ -1040,21 +1040,22 @@ fn first<T>(p: (Maybe(T), T)) -> T {{
         Maybe::None => {{ x }}
     }};
 }}
-fn apply<T>(x: T, f: Closure(i32 -> i32)) -> T {{
-    assert(f(1) == 2);
-    return x;
-}}
 fn main() {{
     let r = R {{ pair: (Maybe::None, 1), sample: 1 }};
     assert(r.sample == 1);
     let q = R {{ sample: 2, pair: (Maybe::Some(3), 4) }};
     assert(q.sample == 2);
     assert(first((Maybe::None, 3)) == 3);
-    assert(apply(true, (n => n + 1)));
     return;
 }}
 "
     ));
+    // Codex R4: `apply` names no applied generic nominal, so the closure
+    // literal keeps its baseline (f9db74b6) rejection without context.
+    reject(
+        "fn apply<T>(x: T, f: Closure(i32 -> i32)) -> T { assert(f(1) == 2); return x; }\nfn main() { assert(apply(true, (n => n + 1))); return; }\n",
+        "closure literals currently require contextual Closure(T -> U) type in M8.4 Wave 2",
+    );
 }
 
 #[test]
@@ -1365,4 +1366,160 @@ fn r4_generic_calls_helper_keeps_its_call_only_contract() {
         sm_front::InferredGenericCall::check_program_with_instances(&program).expect("check");
     assert_eq!(sites.len(), 2, "the call and the Box construction");
     assert_eq!(instances.len(), 1, "Box(i32)");
+}
+
+// ---------------------------------------------------------------------------
+// NRF-6B review round 5 (Codex R4 findings).
+// ---------------------------------------------------------------------------
+
+/// An unused generic record (or enum) whose members hold `count` concrete Box(Ri).
+fn unused_holder(count: usize, record: bool) -> String {
+    use std::fmt::Write;
+    let mut source = BOX.to_string();
+    for i in 0..count {
+        writeln!(source, "record R{i} {{ value: i32, }}").unwrap();
+    }
+    // A declaration takes at most 65 members, so the Box(Ri) come in pairs.
+    let pair = |j: usize| {
+        (2 * j..count.min(2 * j + 2))
+            .map(|i| format!("Box(R{i})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if record {
+        source.push_str("record Holding<T> {\n    sample: T,\n");
+        for j in 0..count.div_ceil(2) {
+            let items = pair(j);
+            let ty = if items.contains(',') {
+                format!("({items})")
+            } else {
+                items
+            };
+            writeln!(source, "    f{j}: {ty},").unwrap();
+        }
+    } else {
+        source.push_str("enum Holding<T> {\n    Sample(T),\n");
+        for j in 0..count.div_ceil(2) {
+            writeln!(source, "    V{j}({}),", pair(j)).unwrap();
+        }
+    }
+    source.push_str("}\nfn main() {\n    return;\n}\n");
+    source
+}
+
+#[test]
+fn r5_b_concrete_members_of_unused_generic_declarations_are_admitted() {
+    const DEEP: &str = "enum E<T> { Deep(Option(T)), Empty, }\n";
+    const DEPTH: &str =
+        "invalid substituted member type for generic type 'E': type depth exceeds 8";
+    for record in [true, false] {
+        semcode(&unused_holder(64, record), sm_ir::OptLevel::O0);
+        reject(&unused_holder(65, record), LIMIT);
+    }
+    let in_record = |n: usize| {
+        format!(
+            "{DEEP}record Holding<T> {{ sample: T, e: E({}), }}\nfn main() {{ return; }}\n",
+            deep_option(n)
+        )
+    };
+    reject(&in_record(7), DEPTH);
+    semcode(&in_record(6), sm_ir::OptLevel::O0);
+    let in_enum = |n: usize| {
+        format!(
+            "{DEEP}enum Holding<T> {{ Sample(T), Inner(E({})), }}\nfn main() {{ return; }}\n",
+            deep_option(n)
+        )
+    };
+    reject(&in_enum(7), DEPTH);
+    semcode(&in_enum(6), sm_ir::OptLevel::O0);
+}
+
+/// Control (Codex R4): a generic declaration at the front of a
+/// 2000-declaration ordinary chain is admitted on a 256 KiB stack too, so
+/// the declaration reachability walk does not recurse per declaration.
+#[test]
+fn r5_generic_declaration_at_the_front_of_a_long_chain_admits_on_a_small_stack() {
+    use std::fmt::Write;
+    const CHAIN: usize = 2000;
+    let mut source = BOX.to_string();
+    source.push_str("record Start<T> { value: T, next: Option(R0), }\n");
+    for i in 0..CHAIN {
+        writeln!(source, "record R{i} {{ next: Option(R{}), }}", i + 1).unwrap();
+    }
+    writeln!(source, "record R{CHAIN} {{ far: Box(i32), }}").unwrap();
+    source.push_str("fn main() {\n    return;\n}\n");
+    let program = sm_front::parse_program(&source).expect("parse");
+    let checked = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || sm_front::type_check_program(&program).map_err(|e| e.message))
+        .expect("spawn")
+        .join()
+        .expect("type checking completes on a small stack");
+    assert_eq!(checked, Ok(()));
+}
+
+#[test]
+fn r5_m1_constraints_gather_through_nested_record_literals() {
+    run_program(&format!(
+        "{MAYBE}
+record Inner<U> {{ wrapped: Option(Maybe(U)), }}
+record Outer<T> {{ nested: Inner(T), sample: T, }}
+record Tin<U> {{ pair: (U, Maybe(U)), }}
+record Tout<T> {{ nested: Tin(T), }}
+fn main() {{
+    let a = Outer {{ nested: Inner {{ wrapped: Option::Some(Maybe::None) }}, sample: 1 }};
+    assert(a.sample == 1);
+    let b = Outer {{ sample: 2, nested: Inner {{ wrapped: Option::Some(Maybe::None) }} }};
+    assert(b.sample == 2);
+    let c = Tout {{ nested: Tin {{ pair: (3, Maybe::None) }} }};
+    let (n, m) = c.nested.pair;
+    assert(n == 3);
+    let _ = m;
+    return;
+}}
+"
+    ));
+}
+
+/// One top-level main and a conforming impl method whose body annotates
+/// `count` distinct Box(Ri) locals.
+fn impl_method_annotations(count: usize) -> String {
+    use std::fmt::Write;
+    let mut source = BOX.to_string();
+    for i in 0..count {
+        writeln!(source, "record R{i} {{ value: i32, }}").unwrap();
+    }
+    source.push_str("record Host { n: i32, }\ntrait Tr { fn m(self: Self) -> i32; }\n");
+    source.push_str("impl Tr for Host {\n    fn m(self: Self) -> i32 {\n");
+    for i in 0..count {
+        writeln!(
+            source,
+            "        let b{i}: Box(R{i}) = Box {{ value: R{i} {{ value: 0 }} }};\n        let _ = b{i};"
+        )
+        .unwrap();
+    }
+    source.push_str("        return self.n;\n    }\n}\nfn main() {\n    return;\n}\n");
+    source
+}
+
+#[test]
+fn r5_single_function_api_collects_impl_method_roots() {
+    both_apis_reject(&impl_method_annotations(65), LIMIT);
+    let admitted = sm_front::parse_program(&impl_method_annotations(64)).expect("parse");
+    sm_front::type_check_program(&admitted).expect("64 instances, whole program");
+    sm_front::type_check_function(&admitted).expect("64 instances, single function");
+}
+
+/// Codex R4: a generic call with no applied generic nominal keeps its
+/// baseline (f9db74b6) admission; an argument typed only by its expected
+/// type still rejects there.
+#[test]
+fn r5_pure_p6_calls_keep_baseline_admission() {
+    const EMPTY: &str =
+        "empty ordered sequence literal currently requires contextual Sequence(type) in M8.3 Wave 2";
+    let source = "fn pick<T>(sample: T, xs: Sequence(T)) -> T { return sample; }\nfn main() { assert(pick(1, []) == 1); return; }\n";
+    reject(source, EMPTY);
+    let program = sm_front::parse_program(source).expect("parse");
+    let error = sm_front::type_check_program(&program).expect_err("pick(1, []) was admitted");
+    assert_eq!(error.message, EMPTY);
 }

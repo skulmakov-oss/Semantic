@@ -249,9 +249,10 @@ fn lift_literal_to_expected_type(
 /// rules, never hardcoded to empty.
 ///
 /// This does not make the two public APIs semantically identical:
-/// `type_check_function` does not build or validate trait/impl coherence and
-/// intentionally checks the function with an empty validated impl context
-/// (`impl_list` is always `&[]` here). Therefore checks that require impl
+/// `type_check_function` does not validate trait/impl coherence and
+/// intentionally checks the function, and the impl methods whose types the
+/// generic nominal instance admission collects, with an empty validated impl
+/// context (`impl_list` is always `&[]` here). Therefore checks that require impl
 /// evidence -- such as a self-referential call inside the checked function's
 /// own body that needs trait-bound satisfaction -- may fail closed here even
 /// when a fully validated `type_check_program` context could prove them. A
@@ -279,16 +280,16 @@ pub fn type_check_function(program: &Program) -> Result<(), FrontendError> {
     // canonicalize, silently discarding metadata a self-referential call
     // would have needed), rather than honestly preserving or explicitly
     // rejecting generic metadata. impl_list stays empty deliberately below:
-    // this single-function API never builds or validates a TraitTable, so
-    // it has no coherence/conformance-checked impls to use for bound
-    // satisfaction -- reading program.impls unchecked here would let an
-    // unvalidated impl silently "prove" a bound the canonical path never
-    // confirmed. A generic function's own declaration/body is unaffected
+    // this single-function API never validates trait coherence or impl
+    // conformance, so it has no checked impls to use for bound satisfaction
+    // -- reading program.impls unchecked here would let an unvalidated impl
+    // silently "prove" a bound the canonical path never confirmed. A generic function's own declaration/body is unaffected
     // either way (bounds are consulted only at call sites); a
     // self-referential call requiring bound satisfaction fails closed
-    // through the existing empty-impl_list path instead. NRF-6B (Codex R3):
-    // the concrete generic nominal instances are admitted exactly as in
-    // type_check_program; the trait table is built only for its method
+    // through the existing empty-impl_list path instead. NRF-6B (Codex R3,
+    // R4): the concrete generic nominal instances are admitted exactly as in
+    // type_check_program, so the impl methods are checked as roots too, with
+    // the same empty impl_list; the trait table is built only for its method
     // signature types, never to prove a bound.
     let record_table = build_record_table(program)?;
     let adt_table = build_adt_table(program)?;
@@ -310,6 +311,17 @@ pub fn type_check_function(program: &Program) -> Result<(), FrontendError> {
         &[],
         &mut context,
     )?;
+    for method in program.impls.iter().flat_map(|imp| &imp.methods) {
+        type_check_function_with_tables(
+            method,
+            &program.arena,
+            &table,
+            &record_table,
+            &adt_table,
+            &[],
+            &mut context,
+        )?;
+    }
     admit_nominal_instances(
         program,
         &table,
@@ -3095,9 +3107,9 @@ fn collect_generic_constraints(
             Ok(())
         }
         // Leaves for generic-constraint purposes: no TypeVar can occur
-        // inside them, so there is nothing to bind. Record/Adt are nominal
-        // leaves specifically because they carry no applied type arguments
-        // (#1650 remains the separate, unimplemented gap for that). Final
+        // inside them, so there is nothing to bind. A plain Record/Adt is a
+        // non-generic nominal leaf; an applied generic record or enum
+        // (NRF-6B) binds through its argument in the Applied arm above. Final
         // shape/value compatibility for every leaf family remains the
         // existing canonical second-pass checker's responsibility.
         Type::Quad
@@ -4440,10 +4452,28 @@ fn infer_expr_type_unrecorded(
                 // actually corresponds to.
                 let mut subst: BTreeMap<SymbolId, Type> = BTreeMap::new();
                 for (i, arg) in ordered_args.slots.iter().enumerate() {
-                    // NRF-6B M1: an argument typed only by its expected type
-                    // (`Maybe::None`, `[]`, a closure literal) adds no
+                    // NRF-6B M1: against a parameter that mentions an applied
+                    // generic nominal, an argument typed only by its expected
+                    // type (`Maybe::None`, `[]`, a closure literal) adds no
                     // constraint here; the second pass checks it, in order,
-                    // once the parameter is bound by the other arguments.
+                    // once the parameter is bound by the other arguments. Any
+                    // other argument keeps the baseline P6 first pass, which
+                    // checks it without context (Codex R4).
+                    if !mentions_applied(&sig.params[i]) {
+                        let at = infer_expr_type(
+                            *arg,
+                            arena,
+                            env,
+                            table,
+                            record_table,
+                            adt_table,
+                            ret_ty.clone(),
+                            loop_stack,
+                            impl_list,
+                        )?;
+                        collect_generic_constraints(&sig.params[i], &at, arena, &mut subst)?;
+                        continue;
+                    }
                     gather_generic_constraints(
                         &sig.params[i],
                         *arg,
@@ -16263,13 +16293,7 @@ fn validate_generic_member(
     if type_params.is_empty() {
         return Ok(declared.clone());
     }
-    if reaches_nominal(
-        declared,
-        owner,
-        record_table,
-        adt_table,
-        &mut BTreeSet::new(),
-    ) {
+    if reaches_nominal(declared, owner, record_table, adt_table) {
         return Err(FrontendError {
             detail: None,
             pos: 0,
@@ -16315,69 +16339,36 @@ fn ensure_type_parameter_constrained<'a>(
 
 /// NRF-6B: whether `ty` reaches the declaration `target` through any type
 /// constructor, applied argument or nominal member, directly or transitively.
+/// The walk uses an explicit work stack, so a long chain of declarations
+/// cannot exhaust the compiler stack (Codex R4).
 fn reaches_nominal(
     ty: &Type,
     target: SymbolId,
     record_table: &RecordTable,
     adt_table: &AdtTable,
-    seen: &mut BTreeSet<SymbolId>,
 ) -> bool {
-    let children: Vec<&Type> = match ty {
-        Type::Record(name) | Type::Adt(name) => {
-            return *name == target
-                || declaration_reaches(*name, target, record_table, adt_table, seen)
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![ty];
+    while let Some(ty) = pending.pop() {
+        if let Some((name, _)) = ty.nominal_parts() {
+            if name == target {
+                return true;
+            }
+            if seen.insert(name) {
+                match (record_table.get(&name), adt_table.get(&name)) {
+                    (Some(record), _) => {
+                        pending.extend(record.fields.iter().map(|field| &field.ty))
+                    }
+                    (None, Some(adt)) => {
+                        pending.extend(adt.variants.iter().flat_map(|variant| &variant.payload))
+                    }
+                    (None, None) => {}
+                }
+            }
         }
-        Type::Applied(name, argument) => {
-            return *name == target
-                || reaches_nominal(argument, target, record_table, adt_table, seen)
-                || declaration_reaches(*name, target, record_table, adt_table, seen)
-        }
-        Type::Tuple(items) => items.iter().collect(),
-        Type::Sequence(sequence) => vec![sequence.item.as_ref()],
-        Type::Map(map) => vec![map.key.as_ref(), map.val.as_ref()],
-        Type::Closure(closure) => vec![closure.param.as_ref(), closure.ret.as_ref()],
-        Type::Measured(item, _) | Type::Option(item) => vec![item.as_ref()],
-        Type::Result(ok_ty, err_ty) => vec![ok_ty.as_ref(), err_ty.as_ref()],
-        Type::Quad
-        | Type::QVec(_)
-        | Type::Bool
-        | Type::Text
-        | Type::Bytes
-        | Type::I32
-        | Type::U32
-        | Type::Fx
-        | Type::F64
-        | Type::RangeI32
-        | Type::Unit
-        | Type::TypeVar(_) => Vec::new(),
-    };
-    children
-        .into_iter()
-        .any(|child| reaches_nominal(child, target, record_table, adt_table, seen))
-}
-
-fn declaration_reaches(
-    name: SymbolId,
-    target: SymbolId,
-    record_table: &RecordTable,
-    adt_table: &AdtTable,
-    seen: &mut BTreeSet<SymbolId>,
-) -> bool {
-    if !seen.insert(name) {
-        return false;
+        pending.extend(type_children(ty));
     }
-    let members: Vec<&Type> = match (record_table.get(&name), adt_table.get(&name)) {
-        (Some(record), _) => record.fields.iter().map(|field| &field.ty).collect(),
-        (None, Some(adt)) => adt
-            .variants
-            .iter()
-            .flat_map(|variant| &variant.payload)
-            .collect(),
-        (None, None) => Vec::new(),
-    };
-    members
-        .into_iter()
-        .any(|ty| reaches_nominal(ty, target, record_table, adt_table, seen))
+    false
 }
 
 /// NRF-6B: the most distinct generic record and enum instances one program
@@ -16407,9 +16398,9 @@ fn mentions_applied(ty: &Type) -> bool {
 /// order. It is collected from the checked signatures, annotations and
 /// expression types of ordinary functions and of every concrete generic
 /// function instantiation, from every schema field, from the concrete subtrees
-/// of every trait method signature type and of every type checked in a
-/// generic function, called or not, and from every non-generic record and
-/// enum declaration,
+/// of every trait method signature type, of every type checked in a generic
+/// function, called or not, and of every generic record field and enum payload
+/// item, used or not, and from every non-generic record and enum declaration,
 /// and walked through the substituted members of every field and every
 /// variant. Each instance is admitted once: its argument stays within the
 /// type-argument bounds, every complete substituted member stays within depth
@@ -16498,6 +16489,42 @@ fn admit_nominal_instances(
                 );
             }
         }
+    }
+    // Codex R4 B: the concrete subtrees of every generic record field and enum
+    // payload item are admitted too, used or not, as for uncalled templates.
+    let generic_members = program
+        .records
+        .iter()
+        .filter(|record| !record.type_params.is_empty())
+        .flat_map(|record| {
+            record
+                .fields
+                .iter()
+                .map(move |field| (&record.type_params, &field.ty))
+        })
+        .chain(
+            program
+                .adts
+                .iter()
+                .filter(|adt| !adt.type_params.is_empty())
+                .flat_map(|adt| {
+                    adt.variants
+                        .iter()
+                        .flat_map(|variant| &variant.payload)
+                        .map(move |item| (&adt.type_params, item))
+                }),
+        );
+    for (type_params, member) in generic_members {
+        concrete_subtrees(
+            &canonicalize_declared_type_generic(
+                member,
+                record_table,
+                adt_table,
+                arena,
+                type_params,
+            )?,
+            &mut seeds,
+        );
     }
     // Schema fields and trait method signatures are admitted type positions
     // too (Codex R2 B3); in a trait signature only an identity whose own
@@ -17988,7 +18015,8 @@ fn needs_expected_type(
 
 /// NRF-6B (Codex R2 M1): collects the constraints `value` adds to `subst`
 /// against its declared type, structurally: a tuple literal is gathered item
-/// by item, and an expression typed only by its expected type (see
+/// by item, a sequence literal, a supported constructor or a matching generic
+/// record literal member by member, and an expression typed only by its expected type (see
 /// `needs_expected_type`) is deferred to the checking pass and adds none.
 #[allow(clippy::too_many_arguments)]
 fn gather_generic_constraints(
@@ -18034,6 +18062,11 @@ fn gather_generic_constraints(
                 .map(|item| (declared_sequence.item.as_ref().clone(), *item))
                 .collect(),
         ),
+        // Codex R4 M1: a matching generic record literal is gathered through
+        // its instantiated fields.
+        (Expr::RecordLiteral(literal), Type::Applied(base, _)) if *base == literal.name => {
+            record_literal_member_types(literal, declared, arena, record_table, adt_table)?
+        }
         (Expr::AdtCtor(ctor), _) => {
             constructor_payload_types(ctor, declared, arena, record_table, adt_table)?
                 .filter(|payload| payload.len() == ctor.payload.len())
@@ -18079,6 +18112,39 @@ fn gather_generic_constraints(
         impl_list,
     )?;
     collect_generic_constraints(declared, &actual, arena, subst)
+}
+
+/// NRF-6B (Codex R4 M1): the instantiated field types of the generic record
+/// literal `literal` as a value of `declared`, with each field's value; `None`
+/// when a literal field is not declared, so checking reports it.
+fn record_literal_member_types(
+    literal: &RecordLiteralExpr,
+    declared: &Type,
+    arena: &AstArena,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+) -> Result<Option<Vec<(Type, ExprId)>>, FrontendError> {
+    let Some(record) = record_table.get(&literal.name) else {
+        return Ok(None);
+    };
+    let mut members = Vec::with_capacity(literal.fields.len());
+    for field in &literal.fields {
+        let Some(declared_field) = record.fields.iter().find(|d| d.name == field.name) else {
+            return Ok(None);
+        };
+        members.push((
+            instantiate_member_type(
+                &declared_field.ty,
+                &record.type_params,
+                declared,
+                record_table,
+                adt_table,
+                arena,
+            )?,
+            field.value,
+        ));
+    }
+    Ok(Some(members))
 }
 
 /// NRF-6B (Codex R3 M1): the declared payload types of `ctor` as a value of
