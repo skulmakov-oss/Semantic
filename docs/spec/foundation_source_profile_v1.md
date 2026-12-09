@@ -1,7 +1,7 @@
-# Semantic Foundation Source Profile 1.3
+# Semantic Foundation Source Profile 1.2
 
 Status: stable-candidate source contract; not published stable
-Contract identifier: `semantic.foundation.source/1.3`
+Contract identifier: `semantic.foundation.source/1.2`
 Evidence base: `main` at `4de0b6eb1cd5d8e5dc37989e9b9b95a5a8e07e57`
 Parser acceptance envelope: `semantic.foundation` profile version `1.0`
 
@@ -35,11 +35,14 @@ into either correct behavior or a clean deterministic rejection):
   the Included executable surface under `1.1` either; this only moves the
   rejection earlier and makes its diagnostic uniform.
 
-Version `1.3` is a backward-compatible minor addition to
-`semantic.foundation.source/1.2` (NRF-6B, OWNER D-07): records and enums may
-declare one type parameter and are applied as `Name(Arg)` (see the nominal
-contract just before "Bounded executable generic functions"). Every `1.2` program
-keeps its meaning; only declarations `1.2` rejected become admitted.
+NRF-6B (OWNER D-07) adds a backward-compatible surface to
+`semantic.foundation.source/1.2`: records and enums may declare one type
+parameter and are applied as `Name(Arg)` (see the nominal contract just
+before "Bounded executable generic functions"). Every earlier `1.2` program
+keeps its meaning; only declarations it rejected become admitted. The contract
+identifier stays `1.2` until the SSF-01 evidence map is bumped with it (the
+two must agree); the `1.3` identifier bump is a separate, owner-approved
+change.
 
 The evidence base commit above remains a behavioral-snapshot anchor for
 SSF-01's original gathering, not a claim that every currently-mapped test
@@ -63,7 +66,7 @@ executable qualification != published stable
 Only forms listed as **Included** below belong to this contract. A form marked
 **Experimental** may still be accepted by current-main tooling, but receives no
 Foundation compatibility promise. A form marked **Deferred** is owned by a
-later phase or roadmap and is not required for Foundation Source 1.3.
+later phase or roadmap and is not required for Foundation Source 1.2.
 
 The Rust-like surface is the only executable profile governed here. Logos
 remains a separate experimental declarative profile pending SSF-02.
@@ -380,8 +383,7 @@ separate, later authority described above (`build_record_table`/
 gap where a *bound specifically* went from recognized to discarded to a
 successful, weaker AST.
 
-Records and enums may declare at most one type parameter (NRF-6B, version
-`1.3`): `record Name<T> { f: T, ... }` and `enum Name<T> { A(T), B }`. A
+Records and enums may declare at most one type parameter (NRF-6B): `record Name<T> { f: T, ... }` and `enum Name<T> { A(T), B }`. A
 declaration with two or more parameters is rejected ("generic record 'Pair'
 declares 2 type parameters; first-wave generic definitions admit at most
 one"), and the parameter must occur in at least one field or payload type
@@ -389,13 +391,20 @@ one"), and the parameter must occur in at least one field or payload type
 constrains its type parameter"; enums say "no payload type"). A generic
 declaration whose member types reach the declaration itself, directly or
 through other nominals, is rejected ("recursive generic type 'List' is not
-supported"); nesting distinct instances such as `Box(Box(i32))` is admitted.
+supported"). Finite concrete nesting such as `Box(Box(i32))` is admitted, but
+every concrete cycle through a generic instance is rejected, through any
+composite: `record R { next: Option(Box(R)) }` (likewise through `Sequence`,
+`Map` values, `Result`, closure parameters and results, and nested
+applications) is rejected with "recursive generic type 'Box' is not
+supported". A cycle through non-generic declarations only keeps its earlier
+meaning.
 
 A generic nominal is applied in any type position with the existing
 application form, `Name(Arg)`, with exactly one argument. Applying an unknown
 name ("unknown generic type 'Nope'"), a non-generic name ("type 'R' is not a
 generic record or enum and takes no type argument") or the wrong number of
-arguments ("generic type 'Box' takes exactly one type argument, got 2"), or
+arguments ("generic type 'Box' takes exactly one type argument, got 2";
+`Box()` says "generic type 'Box' takes exactly one type argument, got 0"), or
 writing a generic name bare ("generic type 'Box' requires one type
 argument"), is rejected. The argument follows the executable generic family
 below, extended with admitted generic instances, within type depth 8 and 64
@@ -407,20 +416,37 @@ Construction and patterns keep their existing spellings (`Name { f: e }`,
 `Name::A(e)`, `Name::B`, `match`, destructuring, `with` updates). The type
 argument comes from the expected type, otherwise from the field or payload
 expressions; if it is still unresolved, construction is rejected ("cannot
-infer type argument for generic record 'Name'; annotate the expected type").
+infer type argument for generic record/enum 'Name'; annotate the expected type").
+The argument is inferred from every member that types itself before any member
+is checked, so it does not depend on member order (`Bucket { items: [],
+sample: 1 }`), and a generic call's argument that is typed only by its
+expected type (`pick(1, Maybe::None)`) is checked after the other arguments
+bind the parameter.
 Generic functions specialize over applied types, so `fn get<T>(b: Box(T)) ->
 T` infers `T` from `Box(i32)`. Equality on an instance follows the existing
 record rule over its substituted field types. Applied types are not
 admitted as Map keys ("generic nominal types are not admitted as Map keys").
 
+Type checking admits the program's whole concrete instance graph: the
+instances in the signatures, annotations and expression types of ordinary
+functions and of every generic function specialization, and, transitively,
+those in each instance's argument and substituted members. Every substituted
+field and every variant payload, used or not, is checked again after
+substitution: within type depth 8 and 64 nodes ("invalid type argument for
+generic type 'Box': type depth exceeds 8") and with no generic instance as a
+Map key. A program may use at most 64 distinct instances; the 65th is
+rejected ("generic nominal instance limit of 64 exceeded").
+
 Each instance lowers to a concrete nominal record or enum named
-`__generic::<Name>::<encoded argument>`, which no source name can spell. A
-program may use at most 64 distinct instances ("generic nominal instance
-limit of 64 exceeded"). Instance order is deterministic, and the SemCode
+`__generic::<Name>::<encoded argument>`, which no source name can spell. Instance order is deterministic, and the SemCode
 format, opcodes and header/revision selection are unchanged: a generic
 program selects the same header as its hand-monomorphised twin, and its
 bytes differ only in nominal names. Only instances that lowered code uses
-get ADT descriptors; a generic enum declaration has none of its own.
+get ADT descriptors; a generic enum declaration has none of its own, so the
+split IR route (`adt_descriptor_table(&program)`) rejects a program that
+declares one ("generic enum 'Maybe' has no ADT descriptor of its own; compile
+from source to describe its instances"). Swapping nominal declarations does
+not change the emitted bytes; ordinary function order is kept as written.
 
 ### Bounded executable generic functions (#2119 P6)
 
