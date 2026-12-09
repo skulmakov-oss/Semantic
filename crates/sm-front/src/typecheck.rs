@@ -301,15 +301,13 @@ pub fn type_check_function(program: &Program) -> Result<(), FrontendError> {
     validate_record_declarations(program, &record_table, &adt_table)?;
     validate_adt_declarations(program, &record_table, &adt_table)?;
     validate_schema_declarations(program, &schema_table, &record_table, &adt_table)?;
-    // NRF-6B (Codex R5): without a generic record or enum declaration no
-    // generic nominal instance exists, so the f9db74b6 path is kept exactly:
-    // only the selected function is checked, never an impl body.
-    let generic_nominals = program
-        .records
-        .iter()
-        .any(|record| !record.type_params.is_empty())
-        || program.adts.iter().any(|adt| !adt.type_params.is_empty());
-    if !generic_nominals {
+    // NRF-6B (Codex R5, R8): a source with no applied type syntax anywhere
+    // has no generic nominal instance, so the f9db74b6 path is kept exactly:
+    // only the selected function is checked, never an impl body. Any applied
+    // syntax -- even with no generic declaration -- takes the admission path
+    // below, which resolves trait signatures (build_trait_table), impl
+    // methods and every other root through the canonical resolver.
+    if !mentions_applied_type_syntax(program) {
         return type_check_function_with_tables(
             func,
             &program.arena,
@@ -351,6 +349,80 @@ pub fn type_check_function(program: &Program) -> Result<(), FrontendError> {
         &context,
     )
     .map(|_| ())
+}
+
+/// NRF-6B (Codex R8 MAJOR): whether any type written in `program` -- a
+/// function, impl method or trait signature, a record field, enum payload or
+/// schema field, a local or closure annotation -- contains `Name(Arg)`.
+fn mentions_applied_type_syntax(program: &Program) -> bool {
+    let arena = &program.arena;
+    let signatures = program
+        .functions
+        .iter()
+        .chain(program.impls.iter().flat_map(|imp| &imp.methods))
+        .flat_map(|function| {
+            function
+                .params
+                .iter()
+                .map(|(_, ty)| ty)
+                .chain([&function.ret])
+        });
+    let traits = program
+        .traits
+        .iter()
+        .flat_map(|declaration| &declaration.methods)
+        .flat_map(|method| method.params.iter().map(|(_, ty)| ty).chain([&method.ret]));
+    let fields = program
+        .records
+        .iter()
+        .flat_map(|record| &record.fields)
+        .map(|field| &field.ty);
+    let payloads = program
+        .adts
+        .iter()
+        .flat_map(|adt| &adt.variants)
+        .flat_map(|variant| &variant.payload);
+    let schema_fields = program
+        .schemas
+        .iter()
+        .flat_map(|schema| match &schema.shape {
+            SchemaShape::Record(fields) => fields.iter().collect::<Vec<_>>(),
+            SchemaShape::TaggedUnion(variants) => variants
+                .iter()
+                .flat_map(|variant| &variant.fields)
+                .collect(),
+        })
+        .map(|field| &field.ty);
+    let statements = (0..arena.stmt_count()).filter_map(|id| match arena.stmt(StmtId(id as u32)) {
+        Stmt::Const { ty, .. }
+        | Stmt::Let { ty, .. }
+        | Stmt::LetTuple { ty, .. }
+        | Stmt::LetElseTuple { ty, .. }
+        | Stmt::Discard { ty, .. } => ty.as_ref(),
+        _ => None,
+    });
+    let closures = (0..arena.expr_count())
+        .filter_map(|id| match arena.expr(ExprId(id as u32)) {
+            Expr::Closure(closure) => Some([closure.param_ty.as_ref(), closure.ret_ty.as_ref()]),
+            _ => None,
+        })
+        .flatten()
+        .flatten();
+    let mut pending: Vec<&Type> = signatures
+        .chain(traits)
+        .chain(fields)
+        .chain(payloads)
+        .chain(schema_fields)
+        .chain(statements)
+        .chain(closures)
+        .collect();
+    while let Some(ty) = pending.pop() {
+        if matches!(ty, Type::Applied(..)) {
+            return true;
+        }
+        pending.extend(type_children(ty));
+    }
+    false
 }
 
 pub fn type_check_program(p: &Program) -> Result<(), FrontendError> {
@@ -18109,10 +18181,10 @@ fn needs_expected_type(
 }
 
 /// NRF-6B (Codex R7 MAJOR): whether gathering `value` against the declared
-/// member type `declared` binds one of the parameters in `probe`: tuple and
-/// sequence literals and `Option`/`Result` constructors are followed into
-/// their parts, any other expression supplies a constraint when it types
-/// itself (see `needs_expected_type`).
+/// member type `declared` binds one of the parameters in `probe`: whatever
+/// `structural_members` decomposes (as gathering does) is followed into its
+/// parts, any other expression supplies a constraint when it types itself (see
+/// `needs_expected_type`).
 fn supplies_constraint(
     declared: &Type,
     value: ExprId,
@@ -18124,35 +18196,67 @@ fn supplies_constraint(
     if substitute_type_variables(declared, probe) == *declared {
         return false;
     }
-    let part = |declared: &Type, value: ExprId| {
-        supplies_constraint(declared, value, probe, arena, record_table, adt_table)
-    };
-    match (arena.expr(value), declared) {
+    // Codex R8 MAJOR: decomposed exactly as gathering decomposes it.
+    match structural_members(declared, value, arena, record_table, adt_table) {
+        Ok(Some(members)) => members.iter().any(|(declared, value)| {
+            supplies_constraint(declared, *value, probe, arena, record_table, adt_table)
+        }),
+        _ => !needs_expected_type(value, arena, record_table, adt_table),
+    }
+}
+
+/// NRF-6B (Codex R8 MAJOR): the one structural decomposition shared by
+/// constraint gathering and the constraint classifier (`supplies_constraint`):
+/// the `(declared member type, value)` parts of `value` as a value of
+/// `declared` -- a tuple literal of the same length item by item, a sequence
+/// literal item by item, a matching applied generic record literal through its
+/// instantiated fields, and an `Option`, `Result` or matching generic enum
+/// constructor through its declared payload; `None` for anything else.
+fn structural_members(
+    declared: &Type,
+    value: ExprId,
+    arena: &AstArena,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+) -> Result<Option<Vec<(Type, ExprId)>>, FrontendError> {
+    Ok(match (arena.expr(value), declared) {
         (Expr::Tuple(items), Type::Tuple(declared_items))
             if items.len() == declared_items.len() =>
         {
-            items
-                .iter()
-                .zip(declared_items)
-                .any(|(item, declared_item)| part(declared_item, *item))
+            Some(
+                declared_items
+                    .iter()
+                    .cloned()
+                    .zip(items.iter().copied())
+                    .collect(),
+            )
         }
-        (Expr::SequenceLiteral(sequence), Type::Sequence(declared_sequence)) => sequence
-            .items
-            .iter()
-            .any(|item| part(&declared_sequence.item, *item)),
-        (Expr::AdtCtor(ctor), Type::Option(_) | Type::Result(..)) => match (
-            resolve_symbol_name(arena, ctor.adt_name),
-            resolve_symbol_name(arena, ctor.variant_name),
-            declared,
-            ctor.payload.as_slice(),
-        ) {
-            (Ok("Option"), Ok("Some"), Type::Option(item), [payload])
-            | (Ok("Result"), Ok("Ok"), Type::Result(item, _), [payload])
-            | (Ok("Result"), Ok("Err"), Type::Result(_, item), [payload]) => part(item, *payload),
-            _ => !needs_expected_type(value, arena, record_table, adt_table),
-        },
-        _ => !needs_expected_type(value, arena, record_table, adt_table),
-    }
+        // Codex R3 M1: sequence items and supported wrapper constructor
+        // payloads are decomposed against their declared item and payload types.
+        (Expr::SequenceLiteral(sequence), Type::Sequence(declared_sequence)) => Some(
+            sequence
+                .items
+                .iter()
+                .map(|item| (declared_sequence.item.as_ref().clone(), *item))
+                .collect(),
+        ),
+        // Codex R4 M1: a matching generic record literal is decomposed through
+        // its instantiated fields.
+        (Expr::RecordLiteral(literal), Type::Applied(base, _)) if *base == literal.name => {
+            record_literal_member_types(literal, declared, arena, record_table, adt_table)?
+        }
+        (Expr::AdtCtor(ctor), _) => {
+            constructor_payload_types(ctor, declared, arena, record_table, adt_table)?
+                .filter(|payload| payload.len() == ctor.payload.len())
+                .map(|payload| {
+                    payload
+                        .into_iter()
+                        .zip(ctor.payload.iter().copied())
+                        .collect()
+                })
+        }
+        _ => None,
+    })
 }
 
 /// NRF-6B (Codex R2 M1): collects the constraints `value` adds to `subst`
@@ -18174,53 +18278,7 @@ fn gather_generic_constraints(
     impl_list: &[ImplDecl],
     subst: &mut BTreeMap<SymbolId, Type>,
 ) -> Result<(), FrontendError> {
-    if let (Expr::Tuple(items), Type::Tuple(declared_items)) = (arena.expr(value), declared) {
-        if items.len() == declared_items.len() {
-            for (item, declared_item) in items.iter().zip(declared_items) {
-                gather_generic_constraints(
-                    declared_item,
-                    *item,
-                    arena,
-                    env,
-                    table,
-                    record_table,
-                    adt_table,
-                    ret_ty.clone(),
-                    loop_stack,
-                    impl_list,
-                    subst,
-                )?;
-            }
-            return Ok(());
-        }
-    }
-    // Codex R3 M1: sequence items and supported wrapper constructor payloads
-    // are gathered against their declared item and payload types too.
-    let parts: Option<Vec<(Type, ExprId)>> = match (arena.expr(value), declared) {
-        (Expr::SequenceLiteral(sequence), Type::Sequence(declared_sequence)) => Some(
-            sequence
-                .items
-                .iter()
-                .map(|item| (declared_sequence.item.as_ref().clone(), *item))
-                .collect(),
-        ),
-        // Codex R4 M1: a matching generic record literal is gathered through
-        // its instantiated fields.
-        (Expr::RecordLiteral(literal), Type::Applied(base, _)) if *base == literal.name => {
-            record_literal_member_types(literal, declared, arena, record_table, adt_table)?
-        }
-        (Expr::AdtCtor(ctor), _) => {
-            constructor_payload_types(ctor, declared, arena, record_table, adt_table)?
-                .filter(|payload| payload.len() == ctor.payload.len())
-                .map(|payload| {
-                    payload
-                        .into_iter()
-                        .zip(ctor.payload.iter().copied())
-                        .collect()
-                })
-        }
-        _ => None,
-    };
+    let parts = structural_members(declared, value, arena, record_table, adt_table)?;
     if let Some(parts) = parts {
         for (declared_part, part) in parts {
             gather_generic_constraints(
