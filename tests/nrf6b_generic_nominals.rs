@@ -462,6 +462,12 @@ fn semcode_format_matches_a_hand_monomorphised_twin() {
         .map(|name| format!("Z{}", "z".repeat(name.len() - 1)))
         .collect();
     let (twin_box, twin_maybe) = (&twins[0], &twins[1]);
+    assert!(order_preserving(&[
+        ("Option", "Option"),
+        ("Result", "Result"),
+        (instances[0], twin_box),
+        (instances[1], twin_maybe),
+    ]));
     let twin = format!(
         "record {twin_box} {{ value: i32, }}
 enum {twin_maybe} {{ Some(i32), None, }}
@@ -1083,6 +1089,11 @@ fn r3_nb_signature_only_enum_instance_matches_a_hand_monomorphised_twin() {
         format!("{MAYBE}fn take(x: Maybe(i32)) -> i32 {{ return 0; }}\nfn main() {{ return; }}\n");
     let instance = "__generic::Maybe::i32";
     let twin_name = format!("Z{}", "z".repeat(instance.len() - 1));
+    assert!(order_preserving(&[
+        ("Option", "Option"),
+        ("Result", "Result"),
+        (instance, &twin_name),
+    ]));
     let twin = format!(
         "enum {twin_name} {{ Some(i32), None, }}\nfn take(x: {twin_name}) -> i32 {{ return 0; }}\nfn main() {{ return; }}\n"
     );
@@ -1116,4 +1127,205 @@ fn r3_nc_plain_template_parameter_local_annotations_stay_rejected() {
         "fn f<T>(x: T) -> i32 { let s: Sequence(T) = [x]; return 0; }\nfn main() { assert(f(1) == 0); return; }\n",
         P6,
     );
+}
+
+// ---------------------------------------------------------------------------
+// NRF-6B review round 4 (Codex R3 findings).
+// ---------------------------------------------------------------------------
+
+/// `count` trait methods, each mixing `Self` with a distinct concrete Box(Ri).
+fn mixed_self_signatures(count: usize) -> String {
+    use std::fmt::Write;
+    let mut source = BOX.to_string();
+    for i in 0..count {
+        writeln!(source, "record R{i} {{ value: i32, }}").unwrap();
+    }
+    source.push_str("trait Tr {\n");
+    for i in 0..count {
+        writeln!(source, "    fn m{i}(self: Self, x: (Self, Box(R{i}))) -> i32;").unwrap();
+    }
+    source.push_str("}\nfn main() {\n    return;\n}\n");
+    source
+}
+
+/// `count` uncalled templates, each mixing `T` with a distinct concrete Box(Ri).
+fn uncalled_templates(count: usize) -> String {
+    use std::fmt::Write;
+    let mut source = BOX.to_string();
+    for i in 0..count {
+        writeln!(source, "record R{i} {{ value: i32, }}").unwrap();
+    }
+    for i in 0..count {
+        writeln!(source, "fn g{i}<T>(x: (T, Box(R{i}))) -> i32 {{ return 0; }}").unwrap();
+    }
+    source.push_str("fn main() {\n    return;\n}\n");
+    source
+}
+
+#[test]
+fn r4_b_concrete_subtrees_of_mixed_signatures_are_admitted() {
+    const DEEP: &str = "enum E<T> { Deep(Option(T)), Empty, }\n";
+    const DEPTH: &str =
+        "invalid substituted member type for generic type 'E': type depth exceeds 8";
+    semcode(&mixed_self_signatures(64), sm_ir::OptLevel::O0);
+    reject(&mixed_self_signatures(65), LIMIT);
+    semcode(&uncalled_templates(64), sm_ir::OptLevel::O0);
+    reject(&uncalled_templates(65), LIMIT);
+    let in_trait = |n: usize| {
+        format!(
+            "{DEEP}trait Tr {{ fn m(self: Self, x: (Self, E({}))) -> i32; }}\nfn main() {{ return; }}\n",
+            deep_option(n)
+        )
+    };
+    reject(&in_trait(7), DEPTH);
+    semcode(&in_trait(6), sm_ir::OptLevel::O0);
+    let in_template = |n: usize| {
+        format!(
+            "{DEEP}fn g<T>(x: (T, E({}))) -> i32 {{ return 0; }}\nfn main() {{ return; }}\n",
+            deep_option(n)
+        )
+    };
+    reject(&in_template(7), DEPTH);
+    semcode(&in_template(6), sm_ir::OptLevel::O0);
+}
+
+#[test]
+fn r4_m1_constraints_gather_through_option_and_sequence_items() {
+    run_program(&format!(
+        "{MAYBE}
+record R<T> {{ wrapped: Option(Maybe(T)), sample: T, }}
+record S<T> {{ items: Sequence((Maybe(T), T)), tag: bool, }}
+fn main() {{
+    let a = R {{ wrapped: Option::Some(Maybe::None), sample: 1 }};
+    assert(a.sample == 1);
+    let b = R {{ sample: 2, wrapped: Option::Some(Maybe::None) }};
+    assert(b.sample == 2);
+    let c = S {{ items: [(Maybe::None, 3)], tag: true }};
+    assert(len(c.items) == 1 && c.tag);
+    let d = S {{ tag: false, items: [(Maybe::None, 4)] }};
+    assert(len(d.items) == 1 && !d.tag);
+    return;
+}}
+"
+    ));
+}
+
+#[test]
+fn r4_m1_constraints_gather_through_result_and_generic_enum_constructors() {
+    run_program(&format!(
+        "{MAYBE}
+record W<T> {{ ok: Result((Maybe(T), T), bool), tag: bool, }}
+record V<T> {{ inner: Maybe((Maybe(T), T)), tag: bool, }}
+fn main() {{
+    let a = W {{ ok: Result::Ok((Maybe::None, 5)), tag: true }};
+    assert(a.tag);
+    let b = W {{ tag: false, ok: Result::Ok((Maybe::None, 6)) }};
+    assert(!b.tag);
+    let c = V {{ inner: Maybe::Some((Maybe::None, 7)), tag: true }};
+    assert(c.tag);
+    let d = V {{ tag: false, inner: Maybe::Some((Maybe::None, 8)) }};
+    assert(!d.tag);
+    return;
+}}
+"
+    ));
+}
+
+/// The whole-program and the single-function frontend APIs both reject
+/// `source` with `diagnostic`.
+fn both_apis_reject(source: &str, diagnostic: &str) {
+    let program = sm_front::parse_program(source).expect("parse");
+    let whole = sm_front::type_check_program(&program).expect_err("type_check_program admitted it");
+    assert!(whole.message.contains(diagnostic), "{}", whole.message);
+    let single =
+        sm_front::type_check_function(&program).expect_err("type_check_function admitted it");
+    assert!(single.message.contains(diagnostic), "{}", single.message);
+}
+
+#[test]
+fn r4_single_function_api_runs_the_same_instance_admission() {
+    both_apis_reject(&mixed_roots(65, 0, 0), LIMIT);
+    both_apis_reject(
+        &decl_only("record A { first: Option(B), second: Option(Box(B)), }\nrecord B { back: Option(A), }\n"),
+        "recursive generic type 'Box' is not supported",
+    );
+    let admitted = sm_front::parse_program(&mixed_roots(64, 0, 0)).expect("parse");
+    sm_front::type_check_program(&admitted).expect("64 instances, whole program");
+    sm_front::type_check_function(&admitted).expect("64 instances, single function");
+}
+
+/// Control (Codex R3): a 2000-declaration ordinary chain with a generic
+/// instance at its far end is admitted on a 256 KiB stack, so neither the
+/// graph construction nor the cycle check recurses per declaration.
+#[test]
+fn r4_long_ordinary_chain_admits_on_a_small_stack() {
+    use std::fmt::Write;
+    const CHAIN: usize = 2000;
+    let mut source = BOX.to_string();
+    for i in 0..CHAIN {
+        writeln!(source, "record R{i} {{ next: Option(R{}), }}", i + 1).unwrap();
+    }
+    writeln!(source, "record R{CHAIN} {{ far: Box(i32), }}").unwrap();
+    source.push_str("fn main() {\n    return;\n}\n");
+    let program = sm_front::parse_program(&source).expect("parse");
+    let checked = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || sm_front::type_check_program(&program).map_err(|e| e.message))
+        .expect("spawn")
+        .join()
+        .expect("type checking completes on a small stack");
+    assert_eq!(checked, Ok(()));
+}
+
+/// Every name pair compares the same way before and after renaming, so each
+/// renamed descriptor keeps its position in the name-sorted ADT0 table.
+fn order_preserving(renames: &[(&str, &str)]) -> bool {
+    renames.iter().all(|(a, a_twin)| {
+        renames
+            .iter()
+            .all(|(b, b_twin)| a.as_bytes().cmp(b.as_bytes()) == a_twin.as_bytes().cmp(b_twin.as_bytes()))
+    })
+}
+
+/// Codex R3: raw byte equivalence with a hand-monomorphised twin is stated
+/// under an order-preserving rename (pending OWNER ratification). ADT0 sorts
+/// descriptors by name bytes and the wire order is unchanged, so an
+/// equal-length twin name that sorts before the built-in Option and Result
+/// (where the instance name sorts after them) moves its descriptor.
+#[test]
+fn r4_byte_twins_require_an_order_preserving_rename() {
+    let instance = "__generic::Maybe::i32";
+    let kept = format!("Z{}", "z".repeat(instance.len() - 1));
+    let moved = format!("A{}", "a".repeat(instance.len() - 1));
+    let builtins = [("Option", "Option"), ("Result", "Result")];
+    assert!(order_preserving(&[builtins[0], builtins[1], (instance, &kept)]));
+    assert!(!order_preserving(&[builtins[0], builtins[1], (instance, &moved)]));
+    let generic =
+        format!("{MAYBE}fn take(x: Maybe(i32)) -> i32 {{ return 0; }}\nfn main() {{ return; }}\n");
+    let twin = |name: &str| {
+        format!("enum {name} {{ Some(i32), None, }}\nfn take(x: {name}) -> i32 {{ return 0; }}\nfn main() {{ return; }}\n")
+    };
+    let first = |bytes: &[u8], name: &str| {
+        bytes
+            .windows(name.len())
+            .position(|window| window == name.as_bytes())
+            .expect("name is emitted")
+    };
+    for opt in [sm_ir::OptLevel::O0, sm_ir::OptLevel::O1] {
+        let generic_bytes = semcode(&generic, opt);
+        for (name, equal) in [(&kept, true), (&moved, false)] {
+            let mut renamed = generic_bytes.clone();
+            while let Some(at) = renamed
+                .windows(instance.len())
+                .position(|window| window == instance.as_bytes())
+            {
+                renamed[at..at + instance.len()].copy_from_slice(name.as_bytes());
+            }
+            let twin_bytes = semcode(&twin(name), opt);
+            assert_eq!(renamed.len(), twin_bytes.len());
+            assert_eq!(renamed == twin_bytes, equal, "twin {name}");
+            // The first occurrence is the ADT0 descriptor name.
+            assert_eq!(first(&renamed, name) == first(&twin_bytes, name), equal, "twin {name}");
+        }
+    }
 }
