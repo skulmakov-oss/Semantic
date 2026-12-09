@@ -1643,3 +1643,165 @@ fn main() {
     sm_front::type_check_function(&program).expect("the impl body is not checked here");
     sm_front::type_check_program(&program).expect_err("the whole program checks the impl body");
 }
+
+/// `count` records R0..R{count - 1}, each with two fields of type
+/// `Box(R{i + 1})`, ending in a scalar record, and a function comparing two
+/// R0 values: the members share every subtree, so an unshared equality walk
+/// is exponential in `count`.
+fn shared_member_chain(count: usize) -> String {
+    use std::fmt::Write;
+    let mut source = BOX.to_string();
+    for i in 0..count {
+        writeln!(
+            source,
+            "record R{i} {{ left: Box(R{n}), right: Box(R{n}), }}",
+            n = i + 1
+        )
+        .unwrap();
+    }
+    writeln!(source, "record R{count} {{ value: i32, }}").unwrap();
+    source.push_str("fn same(a: R0, b: R0) -> bool {\n    return a == b;\n}\n");
+    source.push_str("fn main() {\n    return;\n}\n");
+    source
+}
+
+/// Codex R6 BLOCKER: equality over shared members finishes quickly on both
+/// sides of the instance limit; 65 instances give the limit diagnostic.
+#[test]
+fn r7_equality_over_shared_members_is_not_exponential() {
+    for (count, expected) in [(64, Ok(())), (65, Err(LIMIT.to_string()))] {
+        let program = sm_front::parse_program(&shared_member_chain(count)).expect("parse");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(sm_front::type_check_program(&program).map_err(|e| e.message));
+        });
+        let checked = receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("type checking {count} instances did not finish in 30 s"));
+        assert_eq!(checked, expected, "count: {count}");
+    }
+}
+
+/// Codex R6 MAJOR: a template type that acquires an applied Map key only
+/// through substitution is rejected by the frontend and by compilation alike.
+#[test]
+fn r7_substituted_signature_map_key_rejects_on_every_route() {
+    const MAP_KEY: &str = "generic nominal types are not admitted as Map keys";
+    let source = format!(
+        "{BOX}fn leaf<T>(x: T) -> Option(Map(T, i32)) {{
+    return Option::None;
+}}
+fn relay<T>(x: T) -> i32 {{
+    let _ = leaf(x);
+    return 0;
+}}
+fn main() {{
+    let b: Box(i32) = Box {{ value: 1 }};
+    assert(relay(b) == 0);
+    return;
+}}
+"
+    );
+    let program = sm_front::parse_program(&source).expect("parse");
+    let error = sm_front::type_check_program(&program).expect_err("type_check_program admitted it");
+    assert!(error.message.contains(MAP_KEY), "{}", error.message);
+    reject(&source, MAP_KEY);
+}
+
+/// Codex R6 MAJOR: a bare `T` slot is checked in context when another slot of
+/// the call names an applied generic nominal, in both parameter orders.
+#[test]
+fn r7_m1_applied_slot_gives_context_to_bare_slots() {
+    for signature in [
+        "fn pick<T>(x: T, witness: Box(T)) -> T { return x; }",
+        "fn pick<T>(witness: Box(T), x: T) -> T { return x; }",
+    ] {
+        let call = if signature.contains("(x: T") {
+            "pick(Maybe::None, witness)"
+        } else {
+            "pick(witness, Maybe::None)"
+        };
+        run_program(&format!(
+            "{BOX}{MAYBE}{signature}
+fn main() {{
+    let witness: Box(Maybe(i32)) = Box {{ value: Maybe::Some(1) }};
+    let picked = {call};
+    let _ = picked;
+    return;
+}}
+"
+        ));
+    }
+}
+
+/// Codex R6 MAJOR: a sequence literal in an opaque `T` slot whose first item
+/// needs context is checked once a sibling binds `T`, in either field order.
+#[test]
+fn r7_m1_opaque_slot_sequence_follows_first_item_inference() {
+    run_program(&format!(
+        "{MAYBE}
+record Outer<T> {{ nested: T, sample: T, }}
+fn main() {{
+    let sample: Sequence(Maybe(i32)) = [Maybe::Some(2)];
+    let a = Outer {{ nested: [Maybe::None, Maybe::Some(1)], sample: sample }};
+    let _ = a;
+    let sample2: Sequence(Maybe(i32)) = [Maybe::Some(2)];
+    let b = Outer {{ sample: sample2, nested: [Maybe::None, Maybe::Some(1)] }};
+    let _ = b;
+    return;
+}}
+"
+    ));
+}
+
+/// `count` generic functions, each passing a pair of its argument to the
+/// next, so the substituted type argument doubles at every step; with
+/// `nominal`, the program also declares and uses a generic record.
+fn doubling_chain(count: usize, nominal: bool) -> String {
+    use std::fmt::Write;
+    let mut source = if nominal {
+        BOX.to_string()
+    } else {
+        String::new()
+    };
+    for i in 0..count {
+        writeln!(
+            source,
+            "fn f{i}<T>(x: T) -> i32 {{ return f{}((x, x)); }}",
+            i + 1
+        )
+        .unwrap();
+    }
+    writeln!(source, "fn f{count}<T>(x: T) -> i32 {{ return 0; }}").unwrap();
+    source.push_str("fn main() {\n");
+    if nominal {
+        source.push_str("    let b: Box(i32) = Box { value: 1 };\n    let _ = b;\n");
+    }
+    source.push_str("    assert(f0(1) == 0);\n    return;\n}\n");
+    source
+}
+
+/// Codex R6 audit: instance admission does not substitute exponentially large
+/// type arguments before the limits run; an argument the lowering planner
+/// rejects is not expanded further, and type checking keeps its baseline
+/// (f9db74b6) result.
+#[test]
+fn r7_instance_admission_does_not_expand_oversized_type_arguments() {
+    for nominal in [false, true] {
+        let program = sm_front::parse_program(&doubling_chain(40, nominal)).expect("parse");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(sm_front::type_check_program(&program).map_err(|e| e.message));
+        });
+        let checked = receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|_| {
+                panic!("type checking did not finish in 30 s (nominal: {nominal})")
+            });
+        assert_eq!(checked, Ok(()), "nominal: {nominal}");
+    }
+    reject_compile(
+        &doubling_chain(40, true),
+        "invalid executable type argument for generic function 'f6': type size exceeds 64 nodes",
+    );
+}
