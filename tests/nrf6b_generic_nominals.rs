@@ -1194,15 +1194,15 @@ fn r4_m1_constraints_gather_through_option_and_sequence_items() {
     run_program(&format!(
         "{MAYBE}
 record R<T> {{ wrapped: Option(Maybe(T)), sample: T, }}
-record S<T> {{ items: Sequence((Maybe(T), T)), tag: bool, }}
+record L<T> {{ items: Sequence((Maybe(T), T)), tag: bool, }}
 fn main() {{
     let a = R {{ wrapped: Option::Some(Maybe::None), sample: 1 }};
     assert(a.sample == 1);
     let b = R {{ sample: 2, wrapped: Option::Some(Maybe::None) }};
     assert(b.sample == 2);
-    let c = S {{ items: [(Maybe::None, 3)], tag: true }};
+    let c = L {{ items: [(Maybe::None, 3)], tag: true }};
     assert(len(c.items) == 1 && c.tag);
-    let d = S {{ tag: false, items: [(Maybe::None, 4)] }};
+    let d = L {{ tag: false, items: [(Maybe::None, 4)] }};
     assert(len(d.items) == 1 && !d.tag);
     return;
 }}
@@ -1328,4 +1328,21 @@ fn r4_byte_twins_require_an_order_preserving_rename() {
             assert_eq!(first(&renamed, name) == first(&twin_bytes, name), equal, "twin {name}");
         }
     }
+}
+
+/// Codex R3 minor: the doc-hidden helper keeps its call-only map; the checked
+/// constructions and the admitted instances come from a separate helper.
+#[test]
+fn r4_generic_calls_helper_keeps_its_call_only_contract() {
+    let program = sm_front::parse_program(&format!(
+        "{BOX}fn id<T>(x: T) -> T {{ return x; }}\nfn main() {{ let b = Box {{ value: id(1) }}; assert(b.value == 1); return; }}\n"
+    ))
+    .expect("parse");
+    let calls: std::collections::BTreeMap<_, sm_front::InferredGenericCall> =
+        sm_front::type_check_program_with_generic_calls(&program).expect("check");
+    assert_eq!(calls.len(), 1, "only the call to id is a generic call");
+    let (sites, instances) =
+        sm_front::InferredGenericCall::check_program_with_instances(&program).expect("check");
+    assert_eq!(sites.len(), 2, "the call and the Box construction");
+    assert_eq!(instances.len(), 1, "Box(i32)");
 }
