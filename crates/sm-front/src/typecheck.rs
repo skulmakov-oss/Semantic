@@ -1147,15 +1147,21 @@ struct TypeCheckContext {
     generic_calls: BTreeMap<ExprId, InferredGenericCall>,
     generic_call_checks: usize,
     /// NRF-6B: every checked type that mentions a generic nominal instance,
-    /// with the template it was checked in (signatures, annotations and
-    /// expression results), deduplicated in first-seen order.
+    /// or in a template the type parameter (Codex R6), with the template it
+    /// was checked in (signatures, annotations and expression results),
+    /// deduplicated in first-seen order.
     nominal_types: Vec<(Option<SymbolId>, Type)>,
 }
 
 impl TypeCheckContext {
     fn note_nominal_type(&mut self, ty: &Type) {
         let entry = (self.caller_template, ty.clone());
-        if mentions_applied(ty) && !self.nominal_types.contains(&entry) {
+        // Codex R6: in a template, a type that mentions the type parameter
+        // can acquire a generic nominal instance through substitution
+        // (`Option(Map(T, i32))` with `T = Box(i32)`), so it is kept too.
+        let may_mention_applied =
+            mentions_applied(ty) || (self.caller_template.is_some() && mentions_type_var(ty, true));
+        if may_mention_applied && !self.nominal_types.contains(&entry) {
             self.nominal_types.push(entry);
         }
     }
@@ -4485,15 +4491,17 @@ fn infer_expr_type_unrecorded(
                 // cannot desync inference from the ABI-bound parameter it
                 // actually corresponds to.
                 let mut subst: BTreeMap<SymbolId, Type> = BTreeMap::new();
+                let contextual = sig.params.iter().any(mentions_applied);
                 for (i, arg) in ordered_args.slots.iter().enumerate() {
-                    // NRF-6B M1: against a parameter that mentions an applied
-                    // generic nominal, an argument typed only by its expected
-                    // type (`Maybe::None`, `[]`, a closure literal) adds no
-                    // constraint here; the second pass checks it, in order,
-                    // once the parameter is bound by the other arguments. Any
-                    // other argument keeps the baseline P6 first pass, which
-                    // checks it without context (Codex R4).
-                    if !mentions_applied(&sig.params[i]) {
+                    // NRF-6B M1: in a call any of whose parameters mentions
+                    // an applied generic nominal (Codex R6: in every slot, a
+                    // bare `T` included), an argument typed only by its
+                    // expected type (`Maybe::None`, `[]`, a closure literal)
+                    // adds no constraint here; the second pass checks it, in
+                    // order, once the parameter is bound by the other
+                    // arguments. Any other call keeps the baseline P6 first
+                    // pass, which checks it without context (Codex R4).
+                    if !contextual {
                         let at = infer_expr_type(
                             *arg,
                             arena,
@@ -16472,6 +16480,12 @@ fn admit_nominal_instances(
                 continue;
             }
             let argument = substitute_type_variables(&site.type_argument, &outer);
+            if validate_generic_argument(&argument).is_err() {
+                // Codex R6: an oversized argument is rejected by the lowering
+                // planner too; expanding it would let the arguments grow
+                // exponentially along a call chain before any limit runs.
+                continue;
+            }
             let substitution = BTreeMap::from([(table[&site.callee].type_params[0], argument)]);
             let instance = (site.callee, substitution.clone());
             if instantiations.contains(&instance) {
@@ -17647,14 +17661,18 @@ fn supports_stable_equality_type(
         /// A field of the applied record instance `.2`, instantiated when
         /// it is reached.
         Member(&'a Type, &'a [SymbolId], Type),
-        /// The record leaves the active path.
-        Leave(SymbolId),
+        /// The record identity leaves the active path, its walk complete.
+        Leave(String),
     }
     // Codex R5: an explicit work stack, so comparing values of a long chain
     // of declarations cannot exhaust the compiler stack before the generic
     // instance limit runs. A record reached again on its own path is a
-    // recursive record and does not compare.
+    // recursive record and does not compare. Codex R6: a record identity
+    // (keyed by its `Debug` rendering, as in `InstanceGraph`) whose walk
+    // completed is not walked again, so members that share subtrees cost
+    // linear, not exponential, work.
     let mut active = BTreeSet::new();
+    let mut done = BTreeSet::new();
     let mut pending = vec![Step::Visit(ty.clone())];
     while let Some(step) = pending.pop() {
         let ty = match step {
@@ -17673,10 +17691,21 @@ fn supports_stable_equality_type(
                 adt_table,
                 arena,
             )?,
-            Step::Leave(name) => {
-                active.remove(&name);
+            Step::Leave(key) => {
+                active.remove(&key);
+                done.insert(key);
                 continue;
             }
+        };
+        let key = match &ty {
+            Type::Record(_) | Type::Applied(..) => {
+                let key = format!("{ty:?}");
+                if done.contains(&key) {
+                    continue;
+                }
+                Some(key)
+            }
+            _ => None,
         };
         match &ty {
             Type::Quad
@@ -17697,7 +17726,8 @@ fn supports_stable_equality_type(
                 pending.push(Step::Visit(ok_ty.as_ref().clone()));
             }
             Type::Record(name) => {
-                if !active.insert(*name) {
+                let key = key.expect("a record identity has a key");
+                if !active.insert(key.clone()) {
                     return Ok(false);
                 }
                 let record = record_table.get(name).ok_or(FrontendError {
@@ -17705,7 +17735,7 @@ fn supports_stable_equality_type(
                     pos: 0,
                     message: "record equality subset references unknown record type".to_string(),
                 })?;
-                pending.push(Step::Leave(*name));
+                pending.push(Step::Leave(key));
                 pending.extend(
                     record
                         .fields
@@ -17720,6 +17750,11 @@ fn supports_stable_equality_type(
                 let Some(record) = record_table.get(name) else {
                     return Ok(false);
                 };
+                let key = key.expect("a record identity has a key");
+                if !active.insert(key.clone()) {
+                    return Ok(false);
+                }
+                pending.push(Step::Leave(key));
                 pending.extend(
                     record
                         .fields
@@ -17966,7 +18001,7 @@ fn infer_record_literal_type(
 
 /// NRF-6B: whether `expr` can only be typed from its expected type, so
 /// constraint gathering must not check it before the expected type is known:
-/// an empty sequence literal, `map_empty()`, a closure literal, a tuple
+/// a sequence literal that is empty or whose first item is such an expression, `map_empty()`, a closure literal, a tuple
 /// literal with such an item, `Option::None`, a `Result` constructor,
 /// `Option::Some` of such a payload, or a generic record literal or enum
 /// constructor none of whose parameter-typed members types itself.
@@ -17984,10 +18019,12 @@ fn needs_expected_type(
             .any(|(_, value)| !needs_expected_type(value, arena, record_table, adt_table))
     };
     match arena.expr(expr) {
+        // Codex R6: sequence inference types the first item without context
+        // and the rest against it, so only the first item decides.
         Expr::SequenceLiteral(sequence) => sequence
             .items
-            .iter()
-            .all(|item| needs_expected_type(*item, arena, record_table, adt_table)),
+            .first()
+            .is_none_or(|item| needs_expected_type(*item, arena, record_table, adt_table)),
         Expr::Call(name, args) => {
             args.is_empty()
                 && matches!(
