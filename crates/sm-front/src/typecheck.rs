@@ -250,9 +250,9 @@ fn lift_literal_to_expected_type(
 ///
 /// This does not make the two public APIs semantically identical:
 /// `type_check_function` does not validate trait/impl coherence and
-/// intentionally checks the function, and the impl methods whose types the
-/// generic nominal instance admission collects, with an empty validated impl
-/// context (`impl_list` is always `&[]` here). Therefore checks that require impl
+/// intentionally checks the function -- and, only when the program declares
+/// a generic record or enum, the impl methods whose types the generic nominal
+/// instance admission collects -- with an empty validated impl context (`impl_list` is always `&[]` here). Therefore checks that require impl
 /// evidence -- such as a self-referential call inside the checked function's
 /// own body that needs trait-bound satisfaction -- may fail closed here even
 /// when a fully validated `type_check_program` context could prove them. A
@@ -287,7 +287,8 @@ pub fn type_check_function(program: &Program) -> Result<(), FrontendError> {
     // either way (bounds are consulted only at call sites); a
     // self-referential call requiring bound satisfaction fails closed
     // through the existing empty-impl_list path instead. NRF-6B (Codex R3,
-    // R4): the concrete generic nominal instances are admitted exactly as in
+    // R4, R5): when the program declares a generic record or enum, the
+    // concrete generic nominal instances are admitted exactly as in
     // type_check_program, so the impl methods are checked as roots too, with
     // the same empty impl_list; the trait table is built only for its method
     // signature types, never to prove a bound.
@@ -300,6 +301,25 @@ pub fn type_check_function(program: &Program) -> Result<(), FrontendError> {
     validate_record_declarations(program, &record_table, &adt_table)?;
     validate_adt_declarations(program, &record_table, &adt_table)?;
     validate_schema_declarations(program, &schema_table, &record_table, &adt_table)?;
+    // NRF-6B (Codex R5): without a generic record or enum declaration no
+    // generic nominal instance exists, so the f9db74b6 path is kept exactly:
+    // only the selected function is checked, never an impl body.
+    let generic_nominals = program
+        .records
+        .iter()
+        .any(|record| !record.type_params.is_empty())
+        || program.adts.iter().any(|adt| !adt.type_params.is_empty());
+    if !generic_nominals {
+        return type_check_function_with_tables(
+            func,
+            &program.arena,
+            &table,
+            &record_table,
+            &adt_table,
+            &[],
+            &mut TypeCheckContext::default(),
+        );
+    }
     let trait_table = build_trait_table(program)?;
     let mut context = TypeCheckContext::default();
     type_check_function_with_tables(
@@ -507,6 +527,20 @@ pub fn derive_validation_plan_table(
         );
     }
 
+    // NRF-6B (Codex R5): the declaration-root generic instance admission --
+    // the instance limit, the substituted-member bounds and the Map-key rule
+    // over records, enums and schema fields -- runs before any plan is
+    // returned, so a contract cannot hold an instance the executable frontend
+    // rejects. No function body is checked and no trait table is built here,
+    // so schema-only inputs keep their admission.
+    admit_nominal_instances(
+        program,
+        &fn_table,
+        &record_table,
+        &adt_table,
+        &TraitTable::new(),
+        &TypeCheckContext::default(),
+    )?;
     Ok(plans)
 }
 
@@ -9945,7 +9979,7 @@ mod tests {
         // all -- itself the exact fail-open storage-admission gap #1861
         // closes (record fields now reject `qvec` before equality is ever
         // considered). `Map(i32, i32)` is a storage-admitted field type
-        // (declares successfully) that `supports_stable_equality_type_inner`
+        // (declares successfully) that `supports_stable_equality_type`
         // still unconditionally reports as not equality-supporting, so it
         // isolates the equality-specific rejection this test targets.
         let src = r#"
@@ -17114,33 +17148,14 @@ fn validate_record_acyclic(
     active: &mut BTreeSet<SymbolId>,
     visited: &mut BTreeSet<SymbolId>,
 ) -> Result<(), FrontendError> {
-    if visited.contains(&record_name) {
-        return Ok(());
-    }
-    if !active.insert(record_name) {
-        return Err(FrontendError {
-            detail: None,
-            pos: 0,
-            message: format!(
-                "record declarations currently do not allow recursive field graph involving '{}'",
-                resolve_symbol_name(arena, record_name)?
-            ),
-        });
-    }
-    let record = record_table.get(&record_name).ok_or(FrontendError {
-        detail: None,
-        pos: 0,
-        message: format!(
-            "unknown record type '{}'",
-            resolve_symbol_name(arena, record_name)?
-        ),
-    })?;
-    for field in &record.fields {
-        validate_nominal_type_acyclic(&field.ty, record_table, adt_table, arena, active, visited)?;
-    }
-    active.remove(&record_name);
-    visited.insert(record_name);
-    Ok(())
+    validate_declaration_acyclic(
+        (record_name, true),
+        record_table,
+        adt_table,
+        arena,
+        active,
+        visited,
+    )
 }
 
 fn validate_adt_acyclic(
@@ -17151,94 +17166,112 @@ fn validate_adt_acyclic(
     active: &mut BTreeSet<SymbolId>,
     visited: &mut BTreeSet<SymbolId>,
 ) -> Result<(), FrontendError> {
-    if visited.contains(&adt_name) {
-        return Ok(());
-    }
-    if !active.insert(adt_name) {
-        return Err(FrontendError {
-            detail: None,
-            pos: 0,
-            message: format!(
-                "enum declarations currently do not allow recursive payload graph involving '{}'",
-                resolve_symbol_name(arena, adt_name)?
-            ),
-        });
-    }
-    let adt = adt_table.get(&adt_name).ok_or(FrontendError {
-        detail: None,
-        pos: 0,
-        message: format!(
-            "unknown enum type '{}'",
-            resolve_symbol_name(arena, adt_name)?
-        ),
-    })?;
-    for variant in &adt.variants {
-        for item_ty in &variant.payload {
-            validate_nominal_type_acyclic(
-                item_ty,
-                record_table,
-                adt_table,
-                arena,
-                active,
-                visited,
-            )?;
-        }
-    }
-    active.remove(&adt_name);
-    visited.insert(adt_name);
-    Ok(())
+    validate_declaration_acyclic(
+        (adt_name, false),
+        record_table,
+        adt_table,
+        arena,
+        active,
+        visited,
+    )
 }
 
-fn validate_nominal_type_acyclic(
-    ty: &Type,
+/// Rejects a declaration reached again while it is still being walked. The
+/// walk visits declarations depth first in the order the former recursive
+/// walk did, so its diagnostics are unchanged, but it keeps its path on an
+/// explicit stack: a long chain of declarations, linked directly or through
+/// type applications, cannot exhaust the compiler stack before the generic
+/// instance limit runs (Codex R5). A reference is `(name, is_record)`.
+fn validate_declaration_acyclic(
+    root: (SymbolId, bool),
     record_table: &RecordTable,
     adt_table: &AdtTable,
     arena: &AstArena,
     active: &mut BTreeSet<SymbolId>,
     visited: &mut BTreeSet<SymbolId>,
 ) -> Result<(), FrontendError> {
-    match ty {
-        Type::Tuple(items) => {
-            for item in items {
-                validate_nominal_type_acyclic(
-                    item,
-                    record_table,
-                    adt_table,
-                    arena,
-                    active,
-                    visited,
-                )?;
+    // Each frame: a declaration on the path, the declarations its members
+    // reference, and how many of them are done.
+    let mut frames: Vec<(SymbolId, Vec<(SymbolId, bool)>, usize)> = Vec::new();
+    let mut next = Some(root);
+    loop {
+        if let Some((name, is_record)) = next.take() {
+            if !visited.contains(&name) {
+                if !active.insert(name) {
+                    let name = resolve_symbol_name(arena, name)?;
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: if is_record {
+                            format!("record declarations currently do not allow recursive field graph involving '{name}'")
+                        } else {
+                            format!("enum declarations currently do not allow recursive payload graph involving '{name}'")
+                        },
+                    });
+                }
+                let members: Vec<&Type> = if is_record {
+                    let record = record_table.get(&name).ok_or(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "unknown record type '{}'",
+                            resolve_symbol_name(arena, name)?
+                        ),
+                    })?;
+                    record.fields.iter().map(|field| &field.ty).collect()
+                } else {
+                    let adt = adt_table.get(&name).ok_or(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "unknown enum type '{}'",
+                            resolve_symbol_name(arena, name)?
+                        ),
+                    })?;
+                    adt.variants
+                        .iter()
+                        .flat_map(|variant| &variant.payload)
+                        .collect()
+                };
+                let mut references = Vec::new();
+                for member in members {
+                    declaration_references(member, record_table, &mut references);
+                }
+                frames.push((name, references, 0));
             }
-            Ok(())
         }
-        Type::Record(name) => {
-            if record_table.contains_key(name) {
-                validate_record_acyclic(*name, record_table, adt_table, arena, active, visited)
-            } else {
-                validate_adt_acyclic(*name, record_table, adt_table, arena, active, visited)
+        let Some(frame) = frames.last_mut() else {
+            return Ok(());
+        };
+        if let Some(reference) = frame.1.get(frame.2) {
+            next = Some(*reference);
+            frame.2 += 1;
+        } else {
+            active.remove(&frame.0);
+            visited.insert(frame.0);
+            frames.pop();
+        }
+    }
+}
+
+/// The declarations `ty` references, left to right, as the acyclicity walk
+/// follows them: tuple items, nominal types, and an application's argument
+/// before its declaration; other type constructors break the walk.
+fn declaration_references(ty: &Type, record_table: &RecordTable, out: &mut Vec<(SymbolId, bool)>) {
+    // `Err` holds a reference whose argument is already queued before it.
+    let mut pending: Vec<Result<&Type, (SymbolId, bool)>> = vec![Ok(ty)];
+    while let Some(item) = pending.pop() {
+        match item {
+            Err(reference) => out.push(reference),
+            Ok(Type::Tuple(items)) => pending.extend(items.iter().rev().map(Ok)),
+            Ok(Type::Record(name)) => out.push((*name, record_table.contains_key(name))),
+            Ok(Type::Adt(name)) => out.push((*name, false)),
+            Ok(Type::Applied(name, argument)) => {
+                pending.push(Err((*name, record_table.contains_key(name))));
+                pending.push(Ok(argument));
             }
+            Ok(_) => {}
         }
-        Type::Adt(name) => {
-            validate_adt_acyclic(*name, record_table, adt_table, arena, active, visited)
-        }
-        // NRF-6B: an instance contains its argument and the declaration's
-        // other members.
-        Type::Applied(name, argument) => {
-            validate_nominal_type_acyclic(
-                argument,
-                record_table,
-                adt_table,
-                arena,
-                active,
-                visited,
-            )?;
-            if record_table.contains_key(name) {
-                validate_record_acyclic(*name, record_table, adt_table, arena, active, visited)
-            } else {
-                validate_adt_acyclic(*name, record_table, adt_table, arena, active, visited)
-            }
-        }
-        _ => Ok(()),
     }
 }
 
@@ -17605,8 +17638,108 @@ fn supports_stable_equality_type(
     adt_table: &AdtTable,
     arena: &AstArena,
 ) -> Result<bool, FrontendError> {
+    /// One step of the depth-first walk, in the order the former recursive
+    /// walk took them; any unsupported type decides the result at once.
+    enum Step<'a> {
+        Visit(Type),
+        /// A declared record field, canonicalized when it is reached.
+        Field(&'a Type),
+        /// A field of the applied record instance `.2`, instantiated when
+        /// it is reached.
+        Member(&'a Type, &'a [SymbolId], Type),
+        /// The record leaves the active path.
+        Leave(SymbolId),
+    }
+    // Codex R5: an explicit work stack, so comparing values of a long chain
+    // of declarations cannot exhaust the compiler stack before the generic
+    // instance limit runs. A record reached again on its own path is a
+    // recursive record and does not compare.
     let mut active = BTreeSet::new();
-    supports_stable_equality_type_inner(ty, record_table, adt_table, arena, &mut active)
+    let mut pending = vec![Step::Visit(ty.clone())];
+    while let Some(step) = pending.pop() {
+        let ty = match step {
+            Step::Visit(ty) => ty,
+            // P1A0-R1P-D4: declared field types are stored raw (a named
+            // enum is spelled `Record`), so resolve them through the
+            // canonical authority before classifying them.
+            Step::Field(declared) => {
+                canonicalize_declared_type(declared, record_table, adt_table, arena)?
+            }
+            Step::Member(declared, type_params, owner) => instantiate_member_type(
+                declared,
+                type_params,
+                &owner,
+                record_table,
+                adt_table,
+                arena,
+            )?,
+            Step::Leave(name) => {
+                active.remove(&name);
+                continue;
+            }
+        };
+        match &ty {
+            Type::Quad
+            | Type::Bool
+            | Type::Text
+            | Type::I32
+            | Type::U32
+            | Type::Fx
+            | Type::F64
+            | Type::Unit => {}
+            Type::Measured(item, _) | Type::Option(item) => {
+                pending.push(Step::Visit(item.as_ref().clone()))
+            }
+            Type::Sequence(sequence) => pending.push(Step::Visit(sequence.item.as_ref().clone())),
+            Type::Tuple(items) => pending.extend(items.iter().rev().cloned().map(Step::Visit)),
+            Type::Result(ok_ty, err_ty) => {
+                pending.push(Step::Visit(err_ty.as_ref().clone()));
+                pending.push(Step::Visit(ok_ty.as_ref().clone()));
+            }
+            Type::Record(name) => {
+                if !active.insert(*name) {
+                    return Ok(false);
+                }
+                let record = record_table.get(name).ok_or(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: "record equality subset references unknown record type".to_string(),
+                })?;
+                pending.push(Step::Leave(*name));
+                pending.extend(
+                    record
+                        .fields
+                        .iter()
+                        .rev()
+                        .map(|field| Step::Field(&field.ty)),
+                );
+            }
+            // NRF-6B: an applied record instance compares like its substituted
+            // fields; an applied enum instance is an ADT.
+            Type::Applied(name, _) => {
+                let Some(record) = record_table.get(name) else {
+                    return Ok(false);
+                };
+                pending.extend(
+                    record
+                        .fields
+                        .iter()
+                        .rev()
+                        .map(|field| Step::Member(&field.ty, &record.type_params, ty.clone())),
+                );
+            }
+            // TypeVar is an owner-layer marker; equality support is unknown
+            // until monomorphisation substitutes the variable (Wave 2).
+            Type::Bytes
+            | Type::QVec(_)
+            | Type::RangeI32
+            | Type::Closure(_)
+            | Type::Adt(_)
+            | Type::Map(_)
+            | Type::TypeVar(_) => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 fn ensure_requires_expr_supported(expr_id: ExprId, arena: &AstArena) -> Result<(), FrontendError> {
@@ -17716,124 +17849,6 @@ fn find_named_var_symbol(
             find_named_var_symbol(*rhs, arena, name)
         }
         _ => Ok(None),
-    }
-}
-
-fn supports_stable_equality_type_inner(
-    ty: &Type,
-    record_table: &RecordTable,
-    adt_table: &AdtTable,
-    arena: &AstArena,
-    active: &mut BTreeSet<SymbolId>,
-) -> Result<bool, FrontendError> {
-    match ty {
-        Type::Quad
-        | Type::Bool
-        | Type::Text
-        | Type::I32
-        | Type::U32
-        | Type::Fx
-        | Type::F64
-        | Type::Unit => Ok(true),
-        Type::Bytes => Ok(false),
-        Type::Measured(base, _) => {
-            supports_stable_equality_type_inner(base, record_table, adt_table, arena, active)
-        }
-        Type::Sequence(sequence) => supports_stable_equality_type_inner(
-            sequence.item.as_ref(),
-            record_table,
-            adt_table,
-            arena,
-            active,
-        ),
-        Type::QVec(_) => Ok(false),
-        Type::RangeI32 => Ok(false),
-        Type::Tuple(items) => {
-            for item in items {
-                if !supports_stable_equality_type_inner(
-                    item,
-                    record_table,
-                    adt_table,
-                    arena,
-                    active,
-                )? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        Type::Option(item) => {
-            supports_stable_equality_type_inner(item, record_table, adt_table, arena, active)
-        }
-        Type::Result(ok_ty, err_ty) => {
-            if !supports_stable_equality_type_inner(ok_ty, record_table, adt_table, arena, active)?
-            {
-                return Ok(false);
-            }
-            supports_stable_equality_type_inner(err_ty, record_table, adt_table, arena, active)
-        }
-        Type::Record(name) => {
-            if !active.insert(*name) {
-                return Ok(false);
-            }
-            let record = record_table.get(name).ok_or(FrontendError {
-                detail: None,
-                pos: 0,
-                message: "record equality subset references unknown record type".to_string(),
-            })?;
-            for field in &record.fields {
-                // P1A0-R1P-D4: declared field types are stored raw (a named
-                // enum is spelled `Record`), so resolve them through the
-                // canonical authority before classifying them.
-                let field_ty =
-                    canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?;
-                if !supports_stable_equality_type_inner(
-                    &field_ty,
-                    record_table,
-                    adt_table,
-                    arena,
-                    active,
-                )? {
-                    active.remove(name);
-                    return Ok(false);
-                }
-            }
-            active.remove(name);
-            Ok(true)
-        }
-        // NRF-6B: an applied record instance compares like its substituted
-        // fields; an applied enum instance is an ADT.
-        Type::Applied(name, _) => {
-            let Some(record) = record_table.get(name) else {
-                return Ok(false);
-            };
-            for field in &record.fields {
-                let field_ty = instantiate_member_type(
-                    &field.ty,
-                    &record.type_params,
-                    ty,
-                    record_table,
-                    adt_table,
-                    arena,
-                )?;
-                if !supports_stable_equality_type_inner(
-                    &field_ty,
-                    record_table,
-                    adt_table,
-                    arena,
-                    active,
-                )? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        Type::Closure(_) => Ok(false),
-        Type::Adt(_) => Ok(false),
-        Type::Map(_) => Ok(false),
-        // TypeVar is an owner-layer marker; equality support is unknown until
-        // monomorphisation substitutes the variable (Wave 2).
-        Type::TypeVar(_) => Ok(false),
     }
 }
 
@@ -17952,8 +17967,9 @@ fn infer_record_literal_type(
 /// NRF-6B: whether `expr` can only be typed from its expected type, so
 /// constraint gathering must not check it before the expected type is known:
 /// an empty sequence literal, `map_empty()`, a closure literal, a tuple
-/// literal with such an item, or a generic record literal or enum constructor
-/// none of whose parameter-typed members types itself.
+/// literal with such an item, `Option::None`, a `Result` constructor,
+/// `Option::Some` of such a payload, or a generic record literal or enum
+/// constructor none of whose parameter-typed members types itself.
 fn needs_expected_type(
     expr: ExprId,
     arena: &AstArena,
@@ -18007,6 +18023,20 @@ fn needs_expected_type(
                     &adt.type_params,
                 )
             }
+            // Codex R5 M1: a standard wrapper constructor is classified
+            // through its payload; `Option::None` and the `Result`
+            // constructors are typed only by their context.
+            None => match (
+                resolve_symbol_name(arena, ctor.adt_name),
+                resolve_symbol_name(arena, ctor.variant_name),
+                ctor.payload.as_slice(),
+            ) {
+                (Ok("Option"), Ok("Some"), [payload]) => {
+                    needs_expected_type(*payload, arena, record_table, adt_table)
+                }
+                (Ok("Option"), Ok("None"), []) | (Ok("Result"), Ok("Ok" | "Err"), [_]) => true,
+                _ => false,
+            },
             _ => false,
         },
         _ => false,
@@ -18199,8 +18229,11 @@ fn constructor_payload_types(
 
 /// NRF-6B: checks one construction of the generic record or enum `base`
 /// from its `(declared type, value, context)` members. The type argument
-/// comes from an expected instance of `base`, otherwise from the member
-/// values in order; an unresolved argument rejects. The checked argument is
+/// comes from an expected instance of `base`, otherwise from the
+/// constraints gathered from every parameter-typed member that types itself,
+/// whatever the member order (a member typed only by its context is
+/// deferred); an unresolved argument rejects. Every member is then checked in
+/// source order against the instance type. The checked argument is
 /// recorded for lowering, like the argument of a generic call.
 fn infer_generic_construction(
     expr_id: ExprId,

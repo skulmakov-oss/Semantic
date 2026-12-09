@@ -2427,18 +2427,15 @@ fn main() {
         );
     }
 
-    // FA-02-018 / #1650: generic Record/ADT declarations have no faithful
-    // applied nominal type identity (Type::Record/Type::Adt carry no type
-    // arguments, and no source application syntax exists), so first-wave
-    // Stable Foundation nominal admission requires zero type parameters --
-    // stricter than #1634's "at most one" arity bound, which remains the
-    // current first-wave contract for generic functions; traits and impls
-    // already require zero type parameters under their separate
-    // owner-layer contracts (#1635, #1668). Raw parser fidelity is
-    // preserved (see generic_record_type_params_are_parsed_and_stored /
-    // generic_enum_type_params_are_parsed_and_stored in parser.rs, both
-    // unmodified and still green): only canonical table-construction
-    // admission is narrowed, mirroring the #1635 trait precedent.
+    // NRF-6B (supersedes the FA-02-018 / #1650 zero-arity rule): a generic
+    // record or enum declaration admits at most one type parameter, the same
+    // bound #1634 sets for generic functions, and a use names a concrete
+    // instance through the application syntax `Name(T)`, carried as
+    // Type::Applied. Traits and impls still require zero type parameters
+    // under their separate owner-layer contracts (#1635, #1668). Raw parser
+    // fidelity is preserved (see generic_record_type_params_are_parsed_and_stored
+    // / generic_enum_type_params_are_parsed_and_stored in parser.rs): canonical
+    // table construction rejects a second type parameter.
 
     #[test]
     fn build_record_table_admits_generic_record_with_single_type_param() {
