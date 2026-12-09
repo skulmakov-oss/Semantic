@@ -1,7 +1,7 @@
-# Semantic Foundation Source Profile 1.2
+# Semantic Foundation Source Profile 1.3
 
 Status: stable-candidate source contract; not published stable
-Contract identifier: `semantic.foundation.source/1.2`
+Contract identifier: `semantic.foundation.source/1.3`
 Evidence base: `main` at `4de0b6eb1cd5d8e5dc37989e9b9b95a5a8e07e57`
 Parser acceptance envelope: `semantic.foundation` profile version `1.0`
 
@@ -35,6 +35,12 @@ into either correct behavior or a clean deterministic rejection):
   the Included executable surface under `1.1` either; this only moves the
   rejection earlier and makes its diagnostic uniform.
 
+Version `1.3` is a backward-compatible minor addition to
+`semantic.foundation.source/1.2` (NRF-6B, OWNER D-07): records and enums may
+declare one type parameter and are applied as `Name(Arg)` (see the nominal
+contract just before "Bounded executable generic functions"). Every `1.2` program
+keeps its meaning; only declarations `1.2` rejected become admitted.
+
 The evidence base commit above remains a behavioral-snapshot anchor for
 SSF-01's original gathering, not a claim that every currently-mapped test
 already existed there. What keeps this contract honest is the Qualification
@@ -57,7 +63,7 @@ executable qualification != published stable
 Only forms listed as **Included** below belong to this contract. A form marked
 **Experimental** may still be accepted by current-main tooling, but receives no
 Foundation compatibility promise. A form marked **Deferred** is owned by a
-later phase or roadmap and is not required for Foundation Source 1.2.
+later phase or roadmap and is not required for Foundation Source 1.3.
 
 The Rust-like surface is the only executable profile governed here. Logos
 remains a separate experimental declarative profile pending SSF-02.
@@ -374,26 +380,47 @@ separate, later authority described above (`build_record_table`/
 gap where a *bound specifically* went from recognized to discarded to a
 successful, weaker AST.
 
-Records and ADTs are non-generic in the current Stable Foundation nominal
-type contract: `build_record_table`/`build_adt_table` require
-`type_params.is_empty()`, rejecting any declared type parameter regardless
-of arity. This is stricter than the one-parameter function surface above,
-not an extension of it — `Type::Record(SymbolId)`/`Type::Adt(SymbolId)`
-carry no applied type arguments, no source syntax exists to write one for a
-user-declared nominal name (`parse_type`'s `Foo`/`Foo(Args)` dispatch is
-hardcoded per builtin family — `Option`/`Result`/`Sequence`/`Map`/
-`Closure` — with no general nominal-application rule; a bare declared name
-always parses as an unparameterized `Type::Record`), and every record
-literal / ADT constructor already unconditionally rejects a declaration
-`TypeVar` via the same non-generic canonicalizer ordinary field/payload
-type-checking uses. A generic record/ADT declaration was therefore
-previously admitted while every construction of it already failed — a
-phase-inconsistent, false-ready surface, not a working one. The parser
-still represents `record Box<T> { ... }` / `enum Maybe<T> { ... }` as raw
-AST (mirroring the trait/impl precedent above); only canonical admission is
-narrowed. No applied nominal type representation, source instantiation
-syntax, or field/payload monomorphisation has been implemented — that
-remains a distinct, larger undertaking, not attempted here.
+Records and enums may declare at most one type parameter (NRF-6B, version
+`1.3`): `record Name<T> { f: T, ... }` and `enum Name<T> { A(T), B }`. A
+declaration with two or more parameters is rejected ("generic record 'Pair'
+declares 2 type parameters; first-wave generic definitions admit at most
+one"), and the parameter must occur in at least one field or payload type
+("generic record 'Tag' cannot be specialized because no field type
+constrains its type parameter"; enums say "no payload type"). A generic
+declaration whose member types reach the declaration itself, directly or
+through other nominals, is rejected ("recursive generic type 'List' is not
+supported"); nesting distinct instances such as `Box(Box(i32))` is admitted.
+
+A generic nominal is applied in any type position with the existing
+application form, `Name(Arg)`, with exactly one argument. Applying an unknown
+name ("unknown generic type 'Nope'"), a non-generic name ("type 'R' is not a
+generic record or enum and takes no type argument") or the wrong number of
+arguments ("generic type 'Box' takes exactly one type argument, got 2"), or
+writing a generic name bare ("generic type 'Box' requires one type
+argument"), is rejected. The argument follows the executable generic family
+below, extended with admitted generic instances, within type depth 8 and 64
+type nodes ("invalid type argument for generic type 'Box': ..."). Instance
+identity is structural: `Box(i32)` and `Box(u32)` are distinct types, and
+neither equals any other nominal.
+
+Construction and patterns keep their existing spellings (`Name { f: e }`,
+`Name::A(e)`, `Name::B`, `match`, destructuring, `with` updates). The type
+argument comes from the expected type, otherwise from the field or payload
+expressions; if it is still unresolved, construction is rejected ("cannot
+infer type argument for generic record 'Name'; annotate the expected type").
+Generic functions specialize over applied types, so `fn get<T>(b: Box(T)) ->
+T` infers `T` from `Box(i32)`. Equality on an instance follows the existing
+record rule over its substituted field types. Applied types are not
+admitted as Map keys ("generic nominal types are not admitted as Map keys").
+
+Each instance lowers to a concrete nominal record or enum named
+`__generic::<Name>::<encoded argument>`, which no source name can spell. A
+program may use at most 64 distinct instances ("generic nominal instance
+limit of 64 exceeded"). Instance order is deterministic, and the SemCode
+format, opcodes and header/revision selection are unchanged: a generic
+program selects the same header as its hand-monomorphised twin, and its
+bytes differ only in nominal names. Only instances that lowered code uses
+get ADT descriptors; a generic enum declaration has none of its own.
 
 ### Bounded executable generic functions (#2119 P6)
 
@@ -404,11 +431,12 @@ the template body with the type parameter opaque, and resolves declared
 trait bounds against the existing concrete implementations. Code is
 generated for instances requested by checked calls in ordinary functions
 and their generic dependencies. A valid template without a request emits
-zero functions. Generic entry points, impl methods, and applied user
-record or enum types are outside this profile.
+zero functions. Generic entry points and impl methods are outside this
+profile. Applied generic record and enum types follow the nominal contract
+above.
 
-An executable type argument can be i32, u32, bool, quad, text, or a declared
-non-generic nominal record. Ordered Sequence, Option, Result, and tuple
+An executable type argument can be i32, u32, bool, quad, text, a declared
+non-generic nominal record, or an admitted generic record or enum instance. Ordered Sequence, Option, Result, and tuple
 arguments can contain admitted arguments recursively. Type checking rejects
 inferred arguments outside these families. A record's identity
 is its resolved declaration even when another record has identical fields.
