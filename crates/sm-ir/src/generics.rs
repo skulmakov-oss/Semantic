@@ -30,6 +30,14 @@ pub(super) struct GenericContext<'a> {
 }
 
 impl GenericContext<'_> {
+    /// `ty` with the current instance's type parameter substituted.
+    pub fn concrete(&self, ty: &Type) -> Type {
+        match self.substitution {
+            Some(substitution) => substitute_type_variables(ty, substitution),
+            None => ty.clone(),
+        }
+    }
+
     pub fn call_signature(
         &self,
         expr: ExprId,
@@ -138,20 +146,9 @@ pub(super) fn declare_enum_instances(program: &mut Program, nominals: &NominalIn
             variants,
         })
         .collect();
+    // The generic declarations themselves have no descriptor.
+    program.adts.retain(|adt| adt.type_params.is_empty());
     program.adts.extend(instances);
-}
-
-/// NRF-6B: rejects a program whose lowering produced more than 64 distinct
-/// generic record and enum instances.
-pub(super) fn check_nominal_instances(nominals: &NominalInstances) -> Result<(), FrontendError> {
-    if nominals.len() > MAX_INSTANCES {
-        return Err(FrontendError {
-            detail: None,
-            pos: 0,
-            message: format!("generic nominal instance limit of {MAX_INSTANCES} exceeded"),
-        });
-    }
-    Ok(())
 }
 
 fn specialize_argument(site: &InferredGenericCall, outer: Option<&Substitution>) -> Type {

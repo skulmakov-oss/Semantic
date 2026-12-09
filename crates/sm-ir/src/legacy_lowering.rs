@@ -1,7 +1,7 @@
 use super::*;
 use crate::generics::{
-    check_nominal_instances, declare_enum_instances, plan_instances, GenericContext,
-    NominalInstances, MAX_INSTANCE_INSTRUCTIONS,
+    declare_enum_instances, plan_instances, GenericContext, NominalInstances,
+    MAX_INSTANCE_INSTRUCTIONS,
 };
 use crate::semcode_decode::{MAX_FUNCTIONS, MAX_SIGNATURE_PARAMETERS_PER_FUNCTION};
 use crate::semcode_format::{
@@ -926,9 +926,14 @@ fn canonical_annotation(
     record_table: &RecordTable,
     adt_table: &AdtTable,
     arena: &AstArena,
+    generics: GenericContext<'_>,
 ) -> Result<Option<Type>, FrontendError> {
-    ty.map(|ann| canonicalize_declared_type(ann, record_table, adt_table, arena))
-        .transpose()
+    // NRF-6B: a local annotation in a generic template (`let b: Box(T)`) is
+    // made concrete with the current instance's substitution.
+    ty.map(|ann| {
+        canonicalize_declared_type(&generics.concrete(ann), record_table, adt_table, arena)
+    })
+    .transpose()
 }
 
 /// P1A0-R1P-D1: record field types are declared types. Typecheck canonicalizes
@@ -1594,7 +1599,6 @@ fn lower_rustlike_program(
         out.push(lowered.primary);
         out.extend(lowered.lifted);
     }
-    check_nominal_instances(&nominals.borrow())?;
     if matches!(opt, OptLevel::O1) {
         run_pipeline_opt_passes(&mut out)?;
     }
@@ -1870,7 +1874,8 @@ pub fn emit_ir_to_semcode(funcs: &[IrFunction], debug_symbols: bool) -> Result<V
 /// only source of ADT descriptors, never checked against or completed from
 /// the IR's instructions. Build it from the program's enum declarations with
 /// [`adt_descriptor_table`](crate::adt_descriptor_table), or with
-/// `AdtDescriptorTable::with_builtins`. An ADT instruction naming a type,
+/// `AdtDescriptorTable::with_builtins`. A program declaring a generic enum
+/// (NRF-6B) has no split-route descriptor table; compile it from source. An ADT instruction naming a type,
 /// variant or arity the table does not describe yields an artifact the
 /// verifier rejects.
 pub fn emit_ir_to_semcode_with_adt_descriptors(
@@ -7781,7 +7786,13 @@ fn lower_stmt(
                 &mut ctx.ownership_events,
                 &ctx.lowered_locals,
             )?;
-            let declared_ty = canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+            let declared_ty = canonical_annotation(
+                ty.as_ref(),
+                record_table,
+                adt_table,
+                arena,
+                ctx.closure_state.generics,
+            )?;
             let (reg, vty) = lower_expr_with_expected(
                 *value,
                 arena,
@@ -7820,7 +7831,13 @@ fn lower_stmt(
                 &mut ctx.ownership_events,
                 &ctx.lowered_locals,
             )?;
-            let declared_ty = canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+            let declared_ty = canonical_annotation(
+                ty.as_ref(),
+                record_table,
+                adt_table,
+                arena,
+                ctx.closure_state.generics,
+            )?;
             let (reg, vty) = lower_expr_with_expected(
                 *value,
                 arena,
@@ -7859,7 +7876,13 @@ fn lower_stmt(
                 &ctx.lowered_locals,
             )?;
             let sequence_path = sequence_access_path_from_expr(*value, arena, &ctx.lowered_locals)?;
-            let declared_ty = canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+            let declared_ty = canonical_annotation(
+                ty.as_ref(),
+                record_table,
+                adt_table,
+                arena,
+                ctx.closure_state.generics,
+            )?;
             let (tuple_reg, vty) = lower_expr_with_expected(
                 *value,
                 arena,
@@ -8004,7 +8027,13 @@ fn lower_stmt(
                 &ctx.lowered_locals,
             )?;
             let sequence_path = sequence_access_path_from_expr(*value, arena, &ctx.lowered_locals)?;
-            let declared_ty = canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+            let declared_ty = canonical_annotation(
+                ty.as_ref(),
+                record_table,
+                adt_table,
+                arena,
+                ctx.closure_state.generics,
+            )?;
             let (tuple_reg, vty) = lower_expr_with_expected(
                 *value,
                 arena,
@@ -8053,7 +8082,13 @@ fn lower_stmt(
                 &mut ctx.ownership_events,
                 &ctx.lowered_locals,
             )?;
-            let declared_ty = canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+            let declared_ty = canonical_annotation(
+                ty.as_ref(),
+                record_table,
+                adt_table,
+                arena,
+                ctx.closure_state.generics,
+            )?;
             let _ = lower_expr_with_expected(
                 *value,
                 arena,
@@ -9052,8 +9087,13 @@ fn lower_value_block_expr(
                     ownership_events,
                     lowered_locals,
                 )?;
-                let declared_ty =
-                    canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+                let declared_ty = canonical_annotation(
+                    ty.as_ref(),
+                    record_table,
+                    adt_table,
+                    arena,
+                    closure_state.generics,
+                )?;
                 let (reg, vty) = lower_expr_with_expected(
                     *value,
                     arena,
@@ -9091,8 +9131,13 @@ fn lower_value_block_expr(
                     ownership_events,
                     lowered_locals,
                 )?;
-                let declared_ty =
-                    canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+                let declared_ty = canonical_annotation(
+                    ty.as_ref(),
+                    record_table,
+                    adt_table,
+                    arena,
+                    closure_state.generics,
+                )?;
                 let (reg, vty) = lower_expr_with_expected(
                     *value,
                     arena,
@@ -9135,8 +9180,13 @@ fn lower_value_block_expr(
                 // emit a Borrow event for this call site regardless of the
                 // sink, since it only pushes when a path is present.
                 let sequence_path = sequence_access_path_from_expr(*value, arena, lowered_locals)?;
-                let declared_ty =
-                    canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+                let declared_ty = canonical_annotation(
+                    ty.as_ref(),
+                    record_table,
+                    adt_table,
+                    arena,
+                    closure_state.generics,
+                )?;
                 let (tuple_reg, vty) = lower_expr_with_expected(
                     *value,
                     arena,
@@ -9232,8 +9282,13 @@ fn lower_value_block_expr(
                     ownership_events,
                     lowered_locals,
                 )?;
-                let declared_ty =
-                    canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+                let declared_ty = canonical_annotation(
+                    ty.as_ref(),
+                    record_table,
+                    adt_table,
+                    arena,
+                    closure_state.generics,
+                )?;
                 let _ = lower_expr_with_expected(
                     *value,
                     arena,
@@ -13882,12 +13937,26 @@ mod opt_tests {
             Type::Unit,
         ] {
             assert_eq!(
-                canonical_annotation(Some(&ty), &records, &adts, &program.arena).expect("scalar"),
+                canonical_annotation(
+                    Some(&ty),
+                    &records,
+                    &adts,
+                    &program.arena,
+                    GenericContext::default()
+                )
+                .expect("scalar"),
                 Some(ty)
             );
         }
         assert_eq!(
-            canonical_annotation(None, &records, &adts, &program.arena).expect("none"),
+            canonical_annotation(
+                None,
+                &records,
+                &adts,
+                &program.arena,
+                GenericContext::default()
+            )
+            .expect("none"),
             None
         );
         compile_program_to_ir(

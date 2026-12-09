@@ -1,7 +1,7 @@
 //! SSF-09 D2: the canonical ADT descriptor table of a compiled program.
 
 use crate::error::{CompilePipelineError, IrError};
-use crate::frontend::{build_adt_table, resolve_symbol_name, Program};
+use crate::frontend::{build_adt_table, resolve_symbol_name, FrontendError, Program};
 use sm_format::semcode_format::{AdtDescriptor, AdtDescriptorTable, AdtVariantDescriptor};
 
 /// Builds the canonical ADT descriptor table of `program`: one descriptor
@@ -12,12 +12,27 @@ use sm_format::semcode_format::{AdtDescriptor, AdtDescriptorTable, AdtVariantDes
 /// A rejected enum declaration (for example a duplicate or reserved name) is
 /// a `Frontend` error; a declaration exceeding the `ADT0` u16 limits is an
 /// `InternalIr` error.
+///
+/// NRF-6B: a generic enum has no descriptor of its own, only its concrete
+/// instances do, and those exist only after source lowering. This split
+/// route therefore rejects a program that declares a generic enum with a
+/// `Frontend` error; compile such a program from source.
 pub fn adt_descriptor_table(program: &Program) -> Result<AdtDescriptorTable, CompilePipelineError> {
+    if let Some(adt) = program.adts.iter().find(|adt| !adt.type_params.is_empty()) {
+        return Err(CompilePipelineError::Frontend(FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!(
+                "generic enum '{}' has no ADT descriptor of its own; compile from source to \
+                 describe its instances",
+                resolve_symbol_name(&program.arena, adt.name)?
+            ),
+        }));
+    }
     let internal = |message: String| CompilePipelineError::from(IrError { message });
     let adts = build_adt_table(program)?;
     let mut user = Vec::with_capacity(adts.len());
-    // NRF-6B: a generic enum has descriptors only for its concrete instances.
-    for adt in adts.values().filter(|adt| adt.type_params.is_empty()) {
+    for adt in adts.values() {
         let adt_name = resolve_symbol_name(&program.arena, adt.name)?;
         let mut variants = Vec::with_capacity(adt.variants.len());
         for variant in &adt.variants {
