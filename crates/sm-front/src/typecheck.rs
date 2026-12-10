@@ -2471,17 +2471,35 @@ fn check_stmt(
                     )
                 })
                 .transpose()?;
-            let vt = infer_expr_type(
-                *value,
-                arena,
-                env,
-                table,
-                record_table,
-                adt_table,
-                ret_ty.clone(),
-                loop_stack,
-                impl_list,
-            )?;
+            // Codex R19 MINOR: an annotation that mentions an applied generic
+            // nominal is the initializer's expected type, as for plain typed
+            // let, tuple and discard bindings. Baseline annotations keep the
+            // context-free inference.
+            let vt = match expected_ty.as_ref().filter(|ty| mentions_applied(ty)) {
+                Some(expected) => infer_expr_type_with_expected(
+                    *value,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    Some(expected.clone()),
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                )?,
+                None => infer_expr_type(
+                    *value,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                )?,
+            };
             let final_ty = if let Some(expected_ty) = expected_ty {
                 ensure_binding_value_type(
                     expected_ty.clone(),

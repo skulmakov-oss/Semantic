@@ -3259,3 +3259,24 @@ fn r19_ordered_calls_are_keyed_on_generic_declarations_only() {
     );
     reject(&source, "unknown generic type 'Missing'");
 }
+/// Codex R19 MINOR: a typed let-else tuple checks its initializer against the
+/// resolved annotation when it mentions an applied generic nominal, as plain
+/// typed let, tuple and discard bindings do, so a payload-free constructor
+/// takes its type argument from the annotation.
+const MAYBE_U: &str = "enum Maybe<U> { Some(U), None, }\n";
+
+#[test]
+fn r20_typed_let_else_tuple_checks_its_initializer_against_the_annotation() {
+    for init in ["Maybe::None", "Maybe::Some(x)"] {
+        run_program(&format!(
+            "{MAYBE_U}fn probe<U>(x: U) {{\n    let (T, m): (quad, Maybe(U)) = (T, {init}) else return;\n    let _ = m;\n    return;\n}}\nfn main() {{\n    probe(1);\n    return;\n}}\n"
+        ));
+    }
+    // Control: an initializer that does not match the annotation is rejected.
+    reject(
+        &format!(
+            "{MAYBE_U}fn probe<U>(x: U) {{\n    let (T, m): (quad, Maybe(U)) = (T, Maybe::Some(true)) else return;\n    let _ = m;\n    return;\n}}\nfn main() {{\n    probe(1);\n    return;\n}}\n"
+        ),
+        "type mismatch in enum constructor 'Maybe::Some' payload",
+    );
+}
