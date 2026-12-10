@@ -2206,3 +2206,158 @@ fn r10_schema_compatibility_runs_the_instance_admission() {
         .expect_err("65 instances classified");
     assert!(error.message.contains(LIMIT), "{}", error.message);
 }
+
+/// The non-generic re-export witness of Codex R10 MAJOR 1: a source with no
+/// generic declaration and no applied syntax.
+fn reexport_wire_schema(version: u32) -> String {
+    format!("Import pub \"helper.sm\" {{ Foo }}\nwire schema Doc version({version}) {{\n    x: i32,\n}}\n")
+}
+
+/// Codex R10 MAJOR 1: the schema tools keep their f9db74b6 admission for a
+/// source with no generic nominal declaration and no applied type syntax.
+#[test]
+fn r11_schema_tools_keep_the_baseline_path_for_non_generic_inputs() {
+    let api = smc_cli::build_generated_api_contract(&reexport_wire_schema(1))
+        .expect("the API generator accepts the non-generic re-export");
+    assert_eq!(api.schemas.len(), 1);
+    smc_cli::build_generated_wire_contract(&reexport_wire_schema(1))
+        .expect("the wire generator accepts the non-generic re-export");
+    let report = smc_cli::classify_record_schema_compatibility(
+        &reexport_wire_schema(1),
+        &reexport_wire_schema(2),
+        "Doc",
+    )
+    .expect("the versioning classifier accepts the non-generic re-export");
+    assert_eq!(
+        report.compatibility,
+        smc_cli::SchemaCompatibilityKind::Equivalent
+    );
+}
+
+/// The contract builders that run the declaration-only instance admission
+/// for a schema of role `role`.
+fn contract_builders(role: &str, source: &str) -> Vec<Result<(), String>> {
+    let versioned = |version: u32| {
+        source.replace(
+            &format!("{role} schema Doc {{"),
+            &format!("{role} schema Doc version({version}) {{"),
+        )
+    };
+    match role {
+        "config" => vec![smc_cli::build_config_contract(source)
+            .map(|_| ())
+            .map_err(|error| error.message)],
+        _ => vec![
+            smc_cli::build_generated_api_contract(source)
+                .map(|_| ())
+                .map_err(|error| error.message),
+            smc_cli::build_generated_wire_contract(source)
+                .map(|_| ())
+                .map_err(|error| error.message),
+            smc_cli::classify_record_schema_compatibility(&versioned(1), &versioned(2), "Doc")
+                .map(|_| ())
+                .map_err(|error| error.message),
+        ],
+    }
+}
+
+/// `schemas` schema fields Box(R0)..Box(R{schemas-1}) plus one function
+/// signature naming Box(R{schemas}), in an ordinary or an uncalled generic
+/// function.
+fn schema_and_signature_roots(role: &str, schemas: usize, template: bool) -> String {
+    let extra = if template {
+        format!("fn extra<T>(x: Box(R{schemas}), y: T) {{ return; }}\n")
+    } else {
+        format!("fn extra(x: Box(R{schemas})) {{ return; }}\n")
+    };
+    format!(
+        "{}record R{schemas} {{ value: i32, }}\n{extra}",
+        role_schema_roots(role, schemas)
+    )
+}
+
+/// Codex R10 MAJOR 2: the declaration-only admission is seeded from the
+/// canonical function signatures, of uncalled templates too.
+#[test]
+fn r11_contract_admission_counts_function_signature_instances() {
+    for role in ["api", "wire", "config"] {
+        for template in [false, true] {
+            for result in contract_builders(role, &schema_and_signature_roots(role, 63, template)) {
+                result.expect("63 schema + 1 signature instances build");
+            }
+            for result in contract_builders(role, &schema_and_signature_roots(role, 64, template)) {
+                let message = result.expect_err("64 schema + 1 signature instances built");
+                assert!(message.contains(LIMIT), "{message}");
+            }
+        }
+        // A signature-only enum instance whose unused Deep payload has depth 9.
+        let signature_only = |depth: usize| {
+            format!(
+                "enum E<T> {{ Deep(Option(T)), Empty, }}\nfn take(e: E({})) {{ return; }}\n{role} schema Doc {{\n    x: i32,\n}}\n",
+                deep_option(depth)
+            )
+        };
+        for result in contract_builders(role, &signature_only(6)) {
+            result.expect("depth 8 signature member builds");
+        }
+        for result in contract_builders(role, &signature_only(7)) {
+            let message = result.expect_err("depth 9 signature member built");
+            assert!(message.contains(DEEP_E), "{message}");
+        }
+    }
+}
+
+const WHOLE_PROGRAM: &str = "requires whole-program admission";
+
+/// The Codex R10 MAJOR 3 witness: `make` returns E(A), A being seven Option
+/// layers around i32; the unused Deep payload has depth 9.
+fn applied_return_witness(depth: usize) -> String {
+    format!(
+        "enum E<T> {{ Deep(Option(T)), Empty, }}\nfn make() -> E({}) {{ return E::Empty; }}\nfn main() {{\n    let _ = make();\n    return;\n}}\n",
+        deep_option(depth)
+    )
+}
+
+/// The table-only entry points on `main` of `source`.
+fn table_only(source: &str) -> (Result<(), String>, Result<(), String>) {
+    let program = sm_front::parse_program(source).expect("parse");
+    let table = sm_front::build_fn_table(&program).expect("function table");
+    let main = program
+        .functions
+        .iter()
+        .find(|function| program.arena.symbol_name(function.name) == "main")
+        .expect("main");
+    (
+        sm_front::type_check_function_with_table(main, &program.arena, &table)
+            .map_err(|error| error.message),
+        sm_ir::lower_function_to_ir(main, &program.arena, &table)
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}")),
+    )
+}
+
+/// Codex R10 MAJOR 3: the table-only boundary rejects a consumed signature
+/// holding an applied generic nominal type and points at whole-program
+/// admission; non-generic functions keep their baseline result.
+#[test]
+fn r11_table_only_boundary_rejects_consumed_applied_signatures() {
+    for depth in [6, 7] {
+        let (checked, lowered) = table_only(&applied_return_witness(depth));
+        for message in [checked.expect_err("checked"), lowered.expect_err("lowered")] {
+            assert!(message.contains(WHOLE_PROGRAM), "{message}");
+            assert!(message.contains("'E(...)'"), "{message}");
+        }
+    }
+    let program = sm_front::parse_program(&applied_return_witness(7)).expect("parse");
+    let whole = sm_front::type_check_program(&program).expect_err("whole program admitted it");
+    assert!(whole.message.contains(DEEP_E), "{}", whole.message);
+    let error = sm_ir::compile_program_to_semcode(&applied_return_witness(7))
+        .expect_err("compiled the depth 9 payload");
+    assert!(format!("{error:?}").contains(DEEP_E), "{error:?}");
+    // Control: a non-generic callee keeps the table-only route.
+    let (checked, lowered) = table_only(
+        "fn one(x: i32) -> i32 {\n    return x;\n}\nfn main() {\n    let _ = one(1);\n    return;\n}\n",
+    );
+    checked.expect("non-generic table-only check");
+    lowered.expect("non-generic table-only lowering");
+}
