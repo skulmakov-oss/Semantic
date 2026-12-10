@@ -3280,3 +3280,50 @@ fn r20_typed_let_else_tuple_checks_its_initializer_against_the_annotation() {
         "type mismatch in enum constructor 'Maybe::Some' payload",
     );
 }
+
+/// Codex R20 MINOR (baseline precedence): a non-generic record literal checks
+/// each field name and its initializer together, in source order, as
+/// f9db74b6 does, so an earlier field's type error precedes a later unknown
+/// field.
+#[test]
+fn r21_non_generic_record_literal_checks_fields_in_source_order() {
+    let source = |fields: &str| {
+        format!("record R {{ x: i32, }}\n\nfn main() {{\n    let _ = R {{ {fields} }};\n    return;\n}}\n")
+    };
+    reject(
+        &source("x: true, extra: 1"),
+        "type mismatch in record field 'R.x': I32 vs Bool",
+    );
+    // Control: an unknown field written first is still reported first.
+    reject(
+        &source("extra: 1, x: true"),
+        "record literal 'R' has no field named 'extra'",
+    );
+}
+
+/// Codex R20 MINOR: an `if` expression, a `match` expression and a block
+/// check their value tails against an expected type that mentions an applied
+/// generic nominal, so a payload-free constructor in a tail takes its type
+/// argument from the annotation.
+const MAYBE_T: &str = "enum Maybe<T> { Some(T), None, }\n";
+
+#[test]
+fn r21_branch_tails_take_an_applied_expected_type() {
+    for body in [
+        "let (T, m): (quad, Maybe(i32)) =\n        (T, if true { Maybe::None } else { Maybe::Some(1) }) else return;",
+        "let m: Maybe(i32) = if true { Maybe::None } else { Maybe::Some(1) };",
+        "let m: Maybe(i32) = { Maybe::None };",
+        "let s: Maybe(i32) = Maybe::Some(1);\n    let m: Maybe(i32) = match s {\n        Maybe::None => { Maybe::None }\n        Maybe::Some(x) => { Maybe::Some(x) }\n    };",
+    ] {
+        run_program(&format!(
+            "{MAYBE_T}\nfn main() {{\n    {body}\n    let _ = m;\n    return;\n}}\n"
+        ));
+    }
+    // Control: a branch tail that does not match the annotation is rejected.
+    reject(
+        &format!(
+            "{MAYBE_T}\nfn main() {{\n    let m: Maybe(i32) = if true {{ Maybe::None }} else {{ Maybe::Some(true) }};\n    let _ = m;\n    return;\n}}\n"
+        ),
+        "type mismatch in enum constructor 'Maybe::Some' payload",
+    );
+}

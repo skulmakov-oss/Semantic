@@ -3486,6 +3486,7 @@ fn infer_expr_type(
         ret_ty,
         loop_stack,
         impl_list,
+        None,
     )?;
     loop_stack.note_nominal_type(&ty);
     Ok(ty)
@@ -3501,6 +3502,7 @@ fn infer_expr_type_unrecorded(
     ret_ty: Type,
     loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
+    tail_expected: Option<&Type>,
 ) -> Result<Type, FrontendError> {
     loop_stack.visits += 1;
     // M9.9: path-aware read check. Extract the most specific path reachable
@@ -3700,6 +3702,7 @@ fn infer_expr_type_unrecorded(
                 ret_ty,
                 loop_stack,
                 impl_list,
+                tail_expected,
             )?;
             // SSF-08 Lane 1: a bare block has no sibling alternative -- this
             // is a join over exactly one successor, which correctly just
@@ -3742,6 +3745,7 @@ fn infer_expr_type_unrecorded(
                 ret_ty.clone(),
                 loop_stack,
                 impl_list,
+                tail_expected,
             )?;
             let (else_ty, else_result_env) = infer_value_block_type(
                 &if_expr.else_block,
@@ -3753,6 +3757,7 @@ fn infer_expr_type_unrecorded(
                 ret_ty.clone(),
                 loop_stack,
                 impl_list,
+                tail_expected,
             )?;
             if then_ty != else_ty {
                 return Err(FrontendError {
@@ -3777,6 +3782,7 @@ fn infer_expr_type_unrecorded(
             ret_ty,
             loop_stack,
             impl_list,
+            tail_expected,
         ),
         Expr::Loop(loop_expr) => infer_loop_expr_type(
             loop_expr,
@@ -3829,6 +3835,7 @@ fn infer_expr_type_unrecorded(
                 ret_ty.clone(),
                 loop_stack,
                 impl_list,
+                tail_expected,
             )?;
             // Drop build_pattern_arm_env's own pushed (pattern-binding)
             // scope so then_result_env is back at `env`'s depth for joining.
@@ -3844,6 +3851,7 @@ fn infer_expr_type_unrecorded(
                 ret_ty,
                 loop_stack,
                 impl_list,
+                tail_expected,
             )?;
             if then_ty != else_ty {
                 return Err(anchor_type_error(
@@ -15615,6 +15623,7 @@ fn infer_value_block_type(
     ret_ty: Type,
     loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
+    tail_expected: Option<&Type>,
 ) -> Result<(Type, ScopeEnv), FrontendError> {
     let mut block_env = env.clone();
     block_env.push_scope();
@@ -15646,17 +15655,34 @@ fn infer_value_block_type(
             }
         }
     }
-    let tail_ty = infer_expr_type(
-        block.tail,
-        arena,
-        &mut block_env,
-        table,
-        record_table,
-        adt_table,
-        ret_ty,
-        loop_stack,
-        impl_list,
-    )?;
+    // Codex R20 MINOR: an expected type that mentions an applied generic
+    // nominal reaches the tail; otherwise the tail keeps context-free
+    // inference.
+    let tail_ty = match tail_expected {
+        Some(expected) => infer_expr_type_with_expected(
+            block.tail,
+            arena,
+            &mut block_env,
+            table,
+            record_table,
+            adt_table,
+            Some(expected.clone()),
+            ret_ty,
+            loop_stack,
+            impl_list,
+        )?,
+        None => infer_expr_type(
+            block.tail,
+            arena,
+            &mut block_env,
+            table,
+            record_table,
+            adt_table,
+            ret_ty,
+            loop_stack,
+            impl_list,
+        )?,
+    };
     block_env.pop_scope();
     Ok((tail_ty, block_env))
 }
@@ -15718,6 +15744,7 @@ fn infer_match_expr_type(
     ret_ty: Type,
     loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
+    tail_expected: Option<&Type>,
 ) -> Result<Type, FrontendError> {
     let scrutinee_ty = infer_expr_type(
         match_expr.scrutinee,
@@ -15783,6 +15810,7 @@ fn infer_match_expr_type(
             ret_ty.clone(),
             loop_stack,
             impl_list,
+            tail_expected,
         )?;
         result_env.pop_scope();
         successors.push(result_env);
@@ -15813,6 +15841,7 @@ fn infer_match_expr_type(
             ret_ty,
             loop_stack,
             impl_list,
+            tail_expected,
         )?;
         successors.push(default_result_env);
         if let Some(expected) = result_ty {
@@ -18275,6 +18304,19 @@ fn infer_record_literal_type(
             ),
         })?;
     let record_name = resolve_symbol_name(arena, record_literal.name)?;
+    // Codex R20 MINOR: a non-generic record literal keeps the f9db74b6 order,
+    // canonicalizing every declared field type first, then checking each
+    // field name and its initializer together in source order.
+    let generic = !record.type_params.is_empty();
+    let mut field_types = BTreeMap::new();
+    if !generic {
+        for field in &record.fields {
+            field_types.insert(
+                field.name,
+                canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?,
+            );
+        }
+    }
     let mut seen = BTreeSet::new();
     let mut members = Vec::with_capacity(record_literal.fields.len());
     for field in &record_literal.fields {
@@ -18302,33 +18344,31 @@ fn infer_record_literal_type(
                     resolve_symbol_name(arena, field.name)?
                 ),
             })?;
-        members.push((
-            &declared.ty,
-            field.value,
-            format!(
-                "record field '{}.{}'",
-                record_name,
-                resolve_symbol_name(arena, field.name)?
-            ),
-        ));
-    }
-    let record_ty = if record.type_params.is_empty() {
-        for (declared, value, context) in members {
-            let expected_ty = canonicalize_declared_type(declared, record_table, adt_table, arena)?;
-            let actual_ty = infer_expr_type_with_expected(
-                value,
-                arena,
-                env,
-                table,
-                record_table,
-                adt_table,
-                Some(expected_ty.clone()),
-                ret_ty.clone(),
-                loop_stack,
-                impl_list,
-            )?;
-            ensure_binding_value_type(expected_ty, actual_ty, value, arena, context)?;
+        let context = format!(
+            "record field '{}.{}'",
+            record_name,
+            resolve_symbol_name(arena, field.name)?
+        );
+        if generic {
+            members.push((&declared.ty, field.value, context));
+            continue;
         }
+        let expected_ty = field_types[&field.name].clone();
+        let actual_ty = infer_expr_type_with_expected(
+            field.value,
+            arena,
+            env,
+            table,
+            record_table,
+            adt_table,
+            Some(expected_ty.clone()),
+            ret_ty.clone(),
+            loop_stack,
+            impl_list,
+        )?;
+        ensure_binding_value_type(expected_ty, actual_ty, field.value, arena, context)?;
+    }
+    let record_ty = if !generic {
         Type::Record(record_literal.name)
     } else {
         infer_generic_construction(
@@ -19434,7 +19474,10 @@ fn infer_expr_type_with_expected_unrecorded(
             )
         }
         _ => {
-            let actual = infer_expr_type(
+            // Codex R20 MINOR: an `if`, `match`, `if let` or block passes an
+            // expected type that mentions an applied generic nominal to its
+            // value tails; baseline expected types keep context-free tails.
+            let actual = infer_expr_type_unrecorded(
                 expr_id,
                 arena,
                 env,
@@ -19444,7 +19487,9 @@ fn infer_expr_type_with_expected_unrecorded(
                 ret_ty,
                 loop_stack,
                 impl_list,
+                expected.as_ref().filter(|ty| mentions_applied(ty)),
             )?;
+            loop_stack.note_nominal_type(&actual);
             Ok(
                 lift_literal_to_expected_type(expected.as_ref(), &actual, expr_id, arena)
                     .unwrap_or(actual),
