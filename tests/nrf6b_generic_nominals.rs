@@ -2202,6 +2202,88 @@ fn r10_schema_compatibility_compares_nominal_names_across_arenas() {
     );
 }
 
+/// Codex R16 MAJOR 2: an applied base is resolved against its own version's
+/// declarations, so a same-name generic record that becomes an enum is a
+/// breaking change for record-shaped and tagged-union schemas alike. This
+/// matches f9db74b6 for a plain nested nominal (pinned here): a kind change
+/// is breaking (the canonical type changes from Record to Adt), while a
+/// change of the nested declaration's shape is not inspected.
+#[test]
+fn r17_schema_compatibility_resolves_applied_kind_per_version() {
+    use smc_cli::{
+        classify_record_schema_compatibility, classify_tagged_union_schema_compatibility,
+        SchemaCompatibilityKind,
+    };
+    const GENERIC_RECORD: &str = "record Box<T> { value: T, }\n";
+    const GENERIC_ENUM: &str = "enum Box<T> { Value(T), Empty, }\n";
+    const GENERIC_WIDER: &str = "record Box<T> { value: T, extra: i32, }\n";
+    const PLAIN_RECORD: &str = "record Inner { n: i32, }\n";
+    const PLAIN_ENUM: &str = "enum Inner { A, B, }\n";
+    const PLAIN_WIDER: &str = "record Inner { n: i32, m: i32, }\n";
+    let both = |previous: &str, next: &str, field: &str| {
+        let record = classify_record_schema_compatibility(
+            &versioned("", previous, &format!("    x: {field},\n"), 1),
+            &versioned("", next, &format!("    x: {field},\n"), 2),
+            "Doc",
+        )
+        .expect("classify record schema")
+        .compatibility;
+        let union = classify_tagged_union_schema_compatibility(
+            &versioned(
+                "",
+                previous,
+                &format!("    V {{\n        x: {field},\n    }},\n"),
+                1,
+            ),
+            &versioned(
+                "",
+                next,
+                &format!("    V {{\n        x: {field},\n    }},\n"),
+                2,
+            ),
+            "Doc",
+        )
+        .expect("classify tagged-union schema")
+        .compatibility;
+        [record, union]
+    };
+    use SchemaCompatibilityKind::{Breaking, Equivalent};
+    // Baseline f9db74b6 treatment of a plain nested nominal.
+    assert_eq!(both(PLAIN_RECORD, PLAIN_ENUM, "Inner"), [Breaking; 2]);
+    assert_eq!(both(PLAIN_ENUM, PLAIN_RECORD, "Inner"), [Breaking; 2]);
+    assert_eq!(both(PLAIN_RECORD, PLAIN_WIDER, "Inner"), [Equivalent; 2]);
+    // The generic path agrees.
+    assert_eq!(
+        both(GENERIC_RECORD, GENERIC_ENUM, "Box(i32)"),
+        [Breaking; 2]
+    );
+    assert_eq!(
+        both(GENERIC_ENUM, GENERIC_RECORD, "Box(i32)"),
+        [Breaking; 2]
+    );
+    assert_eq!(
+        both(GENERIC_RECORD, GENERIC_WIDER, "Box(i32)"),
+        [Equivalent; 2]
+    );
+    assert_eq!(
+        both(GENERIC_ENUM, GENERIC_ENUM, "Box(i32)"),
+        [Equivalent; 2]
+    );
+    assert_eq!(
+        both(GENERIC_RECORD, GENERIC_RECORD, "Box(i32)"),
+        [Equivalent; 2]
+    );
+    // So does a kind change of a nested applied argument.
+    assert_eq!(
+        both(
+            &format!("{GENERIC_RECORD}record Jar<T> {{ value: T, }}\n"),
+            &format!("{GENERIC_RECORD}enum Jar<T> {{ Value(T), Empty, }}\n"),
+            "Box(Jar(i32))"
+        ),
+        [Breaking; 2]
+    );
+}
+
 /// Audit (round 10): schema compatibility admits the instance graph of both
 /// versions before it reports on them.
 #[test]
@@ -2589,6 +2671,40 @@ fn r14_baseline_calls_keep_parameter_order_checking() {
         run_program(&format!(
             "{decl}\nfn main() {{\n    let mut p: (i32, i32) = (1, 2);\n    let (old_a, old_b) = p;\n    let _ = old_a + old_b;\n    let v = take(v = loop {{ let (a, b) = p; break a + b; }}, reset = loop {{ p = (3, 4); break 0; }});\n    assert(v == 3);\n    return;\n}}\n"
         ));
+    }
+}
+
+/// Codex R16 MAJOR 1: a NON-generic call whose signature (a parameter or the
+/// return type) mentions an applied generic nominal also checks its
+/// arguments in source evaluation order, as lowering evaluates them -- for a
+/// direct call, a UFCS method call (receiver first) and a return-only
+/// signature: a named argument that reads the moved `p` before a later
+/// named argument restores it rejects, the reverse order runs.
+#[test]
+fn r17_non_generic_applied_signature_calls_check_in_source_order() {
+    let program = |call: &str| {
+        format!(
+            "{BOX}fn take(reset: i32, v: Box(i32)) -> i32 {{ return v.value; }}\nfn peek(z: i32, reset: i32, v: Box(i32)) -> i32 {{ return z + v.value; }}\nfn wrap(reset: i32, v: i32) -> Box(i32) {{ return Box {{ value: v }}; }}\nfn main() {{\n    let mut p: (i32, i32) = (1, 2);\n    let (old_a, old_b) = p;\n    let _ = old_a + old_b;\n    let z = 0;\n    let v = {};\n    assert(v == 7);\n    return;\n}}\n",
+            call.replace("RESET", "loop { p = (3, 4); break 0; }")
+                .replace("REUSE", "loop { let (a, b) = p; break a + b; }")
+        )
+    };
+    for (rejected, admitted) in [
+        (
+            "take(v = Box { value: REUSE }, reset = RESET)",
+            "take(reset = RESET, v = Box { value: REUSE })",
+        ),
+        (
+            "z.peek(v = Box { value: REUSE }, reset = RESET)",
+            "z.peek(reset = RESET, v = Box { value: REUSE })",
+        ),
+        (
+            "wrap(v = REUSE, reset = RESET).value",
+            "wrap(reset = RESET, v = REUSE).value",
+        ),
+    ] {
+        reject(&program(rejected), "moved value");
+        run_program(&program(admitted));
     }
 }
 
