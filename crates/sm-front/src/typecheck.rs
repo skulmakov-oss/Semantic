@@ -1237,7 +1237,19 @@ const MAX_GENERIC_TYPE_NODES: usize = 64;
 /// checked template before the compiler applies the concrete substitution.
 #[doc(hidden)]
 pub fn validate_generic_argument(ty: &Type) -> Result<(), &'static str> {
-    fn visit(ty: &Type, depth: usize, remaining: &mut usize) -> Result<(), &'static str> {
+    validate_type_argument(ty, mentions_applied(ty))
+}
+
+/// `validate_generic_argument`; `nominal` selects the NRF-6B wording of the
+/// unsupported-family reason, otherwise the f9db74b6 wording is kept for
+/// pure-P6 arguments (Codex R11 MINOR).
+pub(crate) fn validate_type_argument(ty: &Type, nominal: bool) -> Result<(), &'static str> {
+    fn visit(
+        ty: &Type,
+        depth: usize,
+        remaining: &mut usize,
+        nominal: bool,
+    ) -> Result<(), &'static str> {
         if depth > MAX_GENERIC_TYPE_DEPTH {
             return Err("type depth exceeds 8");
         }
@@ -1249,25 +1261,26 @@ pub fn validate_generic_argument(ty: &Type) -> Result<(), &'static str> {
             Type::I32 | Type::U32 | Type::Bool | Type::Quad | Type::Text | Type::Record(_) | Type::TypeVar(_) => {}
             Type::Tuple(items) => {
                 for item in items {
-                    visit(item, next, remaining)?;
+                    visit(item, next, remaining, nominal)?;
                 }
             }
             Type::Sequence(sequence) if sequence.family == SequenceCollectionFamily::OrderedSequence => {
-                visit(&sequence.item, next, remaining)?;
+                visit(&sequence.item, next, remaining, nominal)?;
             }
-            Type::Option(item) => visit(item, next, remaining)?,
+            Type::Option(item) => visit(item, next, remaining, nominal)?,
             Type::Result(ok, err) => {
-                visit(ok, next, remaining)?;
-                visit(err, next, remaining)?;
+                visit(ok, next, remaining, nominal)?;
+                visit(err, next, remaining, nominal)?;
             }
-            Type::Applied(_, argument) => visit(argument, next, remaining)?,
-            _ => return Err("requires i32, u32, bool, quad, text, a nominal record, a generic record or enum instance, Sequence, Option, Result or a tuple"),
+            Type::Applied(_, argument) => visit(argument, next, remaining, nominal)?,
+            _ if nominal => return Err("requires i32, u32, bool, quad, text, a nominal record, a generic record or enum instance, Sequence, Option, Result or a tuple"),
+            _ => return Err("requires i32, u32, bool, quad, text, a nominal record, Sequence, Option, Result or a tuple"),
         }
         Ok(())
     }
 
     let mut remaining = MAX_GENERIC_TYPE_NODES;
-    visit(ty, 1, &mut remaining)
+    visit(ty, 1, &mut remaining, nominal)
 }
 
 #[derive(Default)]
@@ -4627,17 +4640,36 @@ fn infer_expr_type_unrecorded(
                 // cannot desync inference from the ABI-bound parameter it
                 // actually corresponds to.
                 let mut subst: BTreeMap<SymbolId, Type> = BTreeMap::new();
-                let contextual = sig.params.iter().any(mentions_applied);
-                for (i, arg) in ordered_args.slots.iter().enumerate() {
-                    // NRF-6B M1: in a call any of whose parameters mentions
-                    // an applied generic nominal (Codex R6: in every slot, a
-                    // bare `T` included), an argument typed only by its
-                    // expected type (`Maybe::None`, `[]`, a closure literal)
-                    // adds no constraint here; the second pass checks it, in
-                    // order, once the parameter is bound by the other
-                    // arguments. Any other call keeps the baseline P6 first
-                    // pass, which checks it without context (Codex R4).
-                    if !contextual {
+                // NRF-6B M1: in a call any of whose parameters mentions
+                // an applied generic nominal (Codex R6: in every slot, a
+                // bare `T` included), an argument typed only by its
+                // expected type (`Maybe::None`, `[]`, a closure literal)
+                // adds no constraint here; the second pass checks it, in
+                // order, once the parameter is bound by the other
+                // arguments (Codex R11 MAJOR 1: on an isolated snapshot).
+                // Any other call keeps the baseline P6 first pass, which
+                // checks it without context (Codex R4).
+                if sig.params.iter().any(mentions_applied) {
+                    gather_in_isolation(env, loop_stack, |env, loop_stack| {
+                        for (i, arg) in ordered_args.slots.iter().enumerate() {
+                            gather_generic_constraints(
+                                &sig.params[i],
+                                *arg,
+                                arena,
+                                env,
+                                table,
+                                record_table,
+                                adt_table,
+                                ret_ty.clone(),
+                                loop_stack,
+                                impl_list,
+                                &mut subst,
+                            )?;
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    for (i, arg) in ordered_args.slots.iter().enumerate() {
                         let at = infer_expr_type(
                             *arg,
                             arena,
@@ -4650,21 +4682,7 @@ fn infer_expr_type_unrecorded(
                             impl_list,
                         )?;
                         collect_generic_constraints(&sig.params[i], &at, arena, &mut subst)?;
-                        continue;
                     }
-                    gather_generic_constraints(
-                        &sig.params[i],
-                        *arg,
-                        arena,
-                        env,
-                        table,
-                        record_table,
-                        adt_table,
-                        ret_ty.clone(),
-                        loop_stack,
-                        impl_list,
-                        &mut subst,
-                    )?;
                 }
                 // Every declared type parameter must have been bound by at
                 // least one argument -- the formal exit invariant: a
@@ -16991,7 +17009,7 @@ impl InstanceGraph<'_> {
         let (name, argument) = ty.nominal_parts().expect("the graph takes nominal types");
         let label = resolve_symbol_name(self.arena, name)?;
         if let Some(argument) = argument {
-            validate_generic_argument(argument).map_err(|reason| {
+            validate_type_argument(argument, true).map_err(|reason| {
                 Self::error(format!(
                     "invalid type argument for generic type '{label}': {reason}"
                 ))
@@ -18351,6 +18369,24 @@ fn structural_members(
     })
 }
 
+/// NRF-6B (Codex R11 MAJOR 1): runs constraint gathering on a snapshot of
+/// `env` and rolls back the loop edges and inferred generic sites it records,
+/// so gathering commits no ownership or control-flow effect; the ordered
+/// checking pass that follows commits them once.
+fn gather_in_isolation(
+    env: &ScopeEnv,
+    loop_stack: &mut TypeCheckContext,
+    gather: impl FnOnce(&mut ScopeEnv, &mut TypeCheckContext) -> Result<(), FrontendError>,
+) -> Result<(), FrontendError> {
+    let mut snapshot = env.clone();
+    let edges = loop_stack.snapshot_loop_edge_counts();
+    let generic_calls = loop_stack.generic_calls.clone();
+    let result = gather(&mut snapshot, loop_stack);
+    loop_stack.restore_loop_edge_counts(&edges);
+    loop_stack.generic_calls = generic_calls;
+    result
+}
+
 /// NRF-6B (Codex R2 M1): collects the constraints `value` adds to `subst`
 /// against its declared type, structurally: a tuple literal is gathered item
 /// by item, a sequence literal, a supported constructor or a matching generic
@@ -18540,32 +18576,37 @@ fn infer_generic_construction(
     }
     // M1: gather constraints first, from every parameter-typed member that
     // types itself, so the argument does not depend on member order.
+    // Codex R11 MAJOR 1: on an isolated snapshot, so that the checking pass
+    // below applies each member's ownership effects once.
     if !from_expected {
-        for (generic, value, _) in &generic_members {
-            if substitute_type_variables(generic, &probe) == *generic {
-                continue;
+        gather_in_isolation(env, loop_stack, |env, loop_stack| {
+            for (generic, value, _) in &generic_members {
+                if substitute_type_variables(generic, &probe) == *generic {
+                    continue;
+                }
+                gather_generic_constraints(
+                    generic,
+                    *value,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                    &mut subst,
+                )?;
             }
-            gather_generic_constraints(
-                generic,
-                *value,
-                arena,
-                env,
-                table,
-                record_table,
-                adt_table,
-                ret_ty.clone(),
-                loop_stack,
-                impl_list,
-                &mut subst,
-            )?;
-        }
+            Ok(())
+        })?;
     }
     let argument = subst.remove(&parameter).ok_or_else(|| {
         error(format!(
             "cannot infer type argument for generic record/enum '{name}'; annotate the expected type"
         ))
     })?;
-    validate_generic_argument(&argument).map_err(|reason| {
+    validate_type_argument(&argument, true).map_err(|reason| {
         error(format!(
             "invalid type argument for generic type '{name}': {reason}"
         ))

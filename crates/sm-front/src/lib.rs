@@ -1470,7 +1470,7 @@ fn canonicalize_applied_type(
             "type '{label}' is not a generic record or enum and takes no type argument"
         )));
     }
-    validate_generic_argument(&argument).map_err(|reason| {
+    typecheck::validate_type_argument(&argument, true).map_err(|reason| {
         error(format!(
             "invalid type argument for generic type '{label}': {reason}"
         ))

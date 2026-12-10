@@ -387,7 +387,7 @@ pub fn classify_record_schema_compatibility(
                 let next_type_text =
                     display_schema_compatibility_type(&next_type, &next_program.arena)
                         .map_err(schema_compatibility_build_error)?;
-                if !same_schema_type(
+                if !same_field_type(
                     &previous_type,
                     &previous_program.arena,
                     &next_type,
@@ -602,6 +602,36 @@ fn parse_admitted_program(src: &str) -> Result<Program, SchemaCompatibilityBuild
     Ok(program)
 }
 
+/// NRF-6B (Codex R11 MAJOR 2): a field pair in which neither type holds an
+/// applied generic nominal keeps the f9db74b6 raw comparison; only a pair
+/// involving one is compared by name across the two arenas.
+fn same_field_type(
+    previous: &Type,
+    previous_arena: &AstArena,
+    next: &Type,
+    next_arena: &AstArena,
+) -> Result<bool, FrontendError> {
+    if !mentions_applied(previous) && !mentions_applied(next) {
+        return Ok(previous == next);
+    }
+    same_schema_type(previous, previous_arena, next, next_arena)
+}
+
+fn mentions_applied(ty: &Type) -> bool {
+    match ty {
+        Type::Applied(..) => true,
+        Type::Tuple(items) => items.iter().any(mentions_applied),
+        Type::Sequence(sequence) => mentions_applied(&sequence.item),
+        Type::Map(map) => mentions_applied(&map.key) || mentions_applied(&map.val),
+        Type::Closure(closure) => {
+            mentions_applied(&closure.param) || mentions_applied(&closure.ret)
+        }
+        Type::Measured(item, _) | Type::Option(item) => mentions_applied(item),
+        Type::Result(ok, err) => mentions_applied(ok) || mentions_applied(err),
+        _ => false,
+    }
+}
+
 /// NRF-6B (Codex R9 MAJOR): whether two canonical schema field types, each
 /// from its own source arena, are the same type. Symbol ids are slots in
 /// their own arena, so nominal (record, enum, generic application), unit and
@@ -743,7 +773,7 @@ fn classify_variant_field_changes(
                 .map_err(schema_compatibility_build_error)?;
                 let next_type_text = display_schema_compatibility_type(&next_type, next_arena)
                     .map_err(schema_compatibility_build_error)?;
-                if !same_schema_type(&previous_type, previous_arena, &next_type, next_arena)
+                if !same_field_type(&previous_type, previous_arena, &next_type, next_arena)
                     .map_err(schema_compatibility_build_error)?
                 {
                     changes.push(SchemaFieldChange {

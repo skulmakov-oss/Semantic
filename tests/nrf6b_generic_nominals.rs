@@ -2098,7 +2098,8 @@ fn versioned(prefix: &str, decl: &str, schema: &str, version: u32) -> String {
 }
 
 /// Codex R9 MAJOR: schema compatibility compares nominal names across the two
-/// arenas, never raw symbol ids, for generic and ordinary nominals.
+/// arenas, never raw symbol ids, for fields that hold a generic nominal
+/// instance; plain fields keep the f9db74b6 comparison (Codex R11 MAJOR 2).
 #[test]
 fn r10_schema_compatibility_compares_nominal_names_across_arenas() {
     use smc_cli::{
@@ -2140,12 +2141,15 @@ fn r10_schema_compatibility_compares_nominal_names_across_arenas() {
         ),
         SchemaCompatibilityKind::Equivalent
     );
+    // Codex R11 MAJOR 2: a plain field keeps the f9db74b6 raw comparison, so
+    // its moved intern slot is reported as a change (pre-existing baseline
+    // behaviour, recorded for the OWNER as out of NRF-6B scope).
     assert_eq!(
         record(
             versioned("", &plain("Rec"), "    x: Rec,\n", 1),
             versioned(PAD, &plain("Rec"), "    x: Rec,\n", 2),
         ),
-        SchemaCompatibilityKind::Equivalent
+        SchemaCompatibilityKind::Breaking
     );
     // The same holds for tagged-union fields.
     let union = |previous: String, next: String| {
@@ -2374,7 +2378,6 @@ fn r11_table_only_boundary_rejects_consumed_applied_signatures() {
     checked.expect("non-generic table-only check");
     lowered.expect("non-generic table-only lowering");
 }
-
 
 /// The Codex R11 MAJOR 1 witness: `member` holds a match that moves the
 /// payload of `m`; `after` runs once the construction is complete.
