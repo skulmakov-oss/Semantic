@@ -2496,3 +2496,151 @@ fn r13_contract_admission_counts_impl_signature_instances() {
         }
     }
 }
+
+/// `depth` levels of `wrap`, each `PREV` replaced by the level below, the
+/// innermost by `0`, as the value of an `i32` local.
+fn nested_levels(depth: usize, wrap: &str) -> String {
+    let mut expr = "0".to_string();
+    for _ in 0..depth {
+        expr = wrap.replace("PREV", &expr);
+    }
+    format!(
+        "{BOX}record R<T> {{ fixed: i32, value: T, }}\nfn unbox<T>(b: Box(T), fixed: i32) -> T {{ return b.value; }}\nfn keep<T>(b: Box(T), fixed: i32) -> i32 {{ return fixed; }}\nfn main() {{\n    let x: i32 = {expr};\n    assert(x == 0);\n    return;\n}}\n"
+    )
+}
+
+/// Type checks `source` on a thread and returns how long it took, or `None`
+/// past 30 s.
+fn check_time(source: String) -> Option<std::time::Duration> {
+    let program = sm_front::parse_program(&source).expect("parse");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let result = sm_front::type_check_program(&program).map_err(|e| e.message);
+        let _ = sender.send((result, start.elapsed()));
+    });
+    let (result, elapsed) = receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .ok()?;
+    result.expect("nested program type checks");
+    Some(elapsed)
+}
+
+/// Codex R13 MAJOR 1: a construction or generic call whose argument is
+/// inferred checks a nested inferred construction or call once speculatively
+/// (constraint gathering) and once for real; speculative checking of a nested
+/// one is a single pass, so the work grows at most quadratically with the
+/// nesting depth -- through a concrete member or slot and through a
+/// parameter-typed one -- instead of doubling per level.
+#[test]
+fn r14_nested_inferred_constructions_check_in_polynomial_time() {
+    for wrap in [
+        "(R { fixed: PREV, value: true }).fixed",
+        "(R { fixed: 1, value: PREV }).value",
+        "keep(Box { value: true }, PREV)",
+        "unbox(Box { value: PREV }, 1)",
+    ] {
+        let mut times = Vec::new();
+        for depth in [8, 16, 32, 64] {
+            let elapsed = check_time(nested_levels(depth, wrap))
+                .unwrap_or_else(|| panic!("depth {depth} of {wrap} did not type check in 30 s"));
+            times.push(elapsed);
+        }
+        // Quadratic growth is 4x per doubling; allow 16x for timing noise.
+        let floor = std::time::Duration::from_secs(2);
+        assert!(
+            times[3] <= floor.max(times[2] * 16),
+            "{wrap}: depth 8/16/32/64 took {times:?}"
+        );
+    }
+    run_program(&nested_levels(8, "(R { fixed: PREV, value: true }).fixed"));
+}
+
+/// Codex R13 MAJOR 2: on the generic call path both passes visit the
+/// arguments in source evaluation order (as lowering evaluates them), not in
+/// parameter order: a named argument that reads `p` before a later named
+/// argument restores it rejects, the reverse order runs.
+#[test]
+fn r14_generic_call_named_arguments_check_in_source_order() {
+    reject(
+        &reset_then_reuse(
+            "let v = take(b = Box { value: REUSE }, reset = RESET);\n    assert(v == 7);",
+        ),
+        "moved value",
+    );
+    run_program(&reset_then_reuse(
+        "let v = take(reset = RESET, b = Box { value: REUSE });\n    assert(v == 7);",
+    ));
+}
+
+/// Pre-existing defect of the baseline (f9db74b6), recorded for the OWNER and
+/// pinned here unchanged: ordinary and pure-P6 calls check their arguments in
+/// parameter order while lowering evaluates them in source order, so a named
+/// argument that reads the moved `p` before a later named argument restores
+/// it is admitted, and at run time reads the old value (1 + 2). NRF-6B keeps
+/// these paths at the baseline; only calls whose signature mentions an applied
+/// generic nominal check in source order.
+#[test]
+fn r14_baseline_calls_keep_parameter_order_checking() {
+    for decl in [
+        "fn take(reset: i32, v: i32) -> i32 { return v; }",
+        "fn take<T>(reset: i32, v: T) -> T { return v; }",
+    ] {
+        run_program(&format!(
+            "{decl}\nfn main() {{\n    let mut p: (i32, i32) = (1, 2);\n    let (old_a, old_b) = p;\n    let _ = old_a + old_b;\n    let v = take(v = loop {{ let (a, b) = p; break a + b; }}, reset = loop {{ p = (3, 4); break 0; }});\n    assert(v == 3);\n    return;\n}}\n"
+        ));
+    }
+}
+
+/// `schemas` schema roots plus `Host` (a record, or an enum), whose impl
+/// method takes `Box(Self)` only as a parameter.
+fn schema_and_impl_param_roots(role: &str, schemas: usize, host: &str) -> String {
+    format!(
+        "{}{host}\ntrait Peek {{ fn peek(self: Self, b: Box(Self)) -> i32; }}\nimpl Peek for Host {{ fn peek(self: Self, b: Box(Self)) -> i32 {{ return 1; }} }}\n",
+        role_schema_roots(role, schemas)
+    )
+}
+
+/// Codex R13 MINOR: an instance reachable only through an impl method
+/// parameter counts and is checked: with a record impl target at the 64/65
+/// boundary and at member depth 8/9; with an enum impl target `Self` is
+/// canonicalized to the enum, which is not an executable type argument, so
+/// every builder rejects `Box(Self)` (as a record it would build).
+#[test]
+fn r14_contract_admission_counts_impl_parameter_instances() {
+    const RECORD_HOST: &str = "record Host { n: i32, }";
+    const ENUM_HOST: &str = "enum Host { A, B, }";
+    const BOX_ARGUMENT: &str = "invalid type argument for generic type 'Box'";
+    for role in ["api", "wire", "config"] {
+        for result in contract_builders(role, &schema_and_impl_param_roots(role, 63, RECORD_HOST)) {
+            result.expect("63 schema + 1 impl parameter instances build");
+        }
+        for result in contract_builders(role, &schema_and_impl_param_roots(role, 64, RECORD_HOST)) {
+            let message = result.expect_err("64 schema + 1 impl parameter instances built");
+            assert!(message.contains(LIMIT), "{message}");
+        }
+        for result in contract_builders(role, &schema_and_impl_param_roots(role, 1, ENUM_HOST)) {
+            let message = result.expect_err("Box(Self) of an enum impl target built");
+            assert!(message.contains(BOX_ARGUMENT), "{message}");
+        }
+        // E(Option^n(Host)) only in an impl parameter; with n = 7 its
+        // unused Deep payload has depth 9.
+        let param_only = |n: usize| {
+            let wrapped = format!("{}Self{}", "Option(".repeat(n), ")".repeat(n));
+            format!(
+                "enum E<T> {{ Deep(Option(T)), Empty, }}\n{RECORD_HOST}\ntrait Mk {{ fn mk(self: Self, e: E({wrapped})) -> i32; }}\nimpl Mk for Host {{ fn mk(self: Self, e: E({wrapped})) -> i32 {{ return 1; }} }}\n{role} schema Doc {{\n    x: i32,\n}}\n"
+            )
+        };
+        for result in contract_builders(role, &param_only(6)) {
+            result.expect("depth 8 impl parameter member builds");
+        }
+        for result in contract_builders(role, &param_only(7)) {
+            let message = result.expect_err("depth 9 impl parameter member built");
+            assert!(message.contains(DEEP_E), "{message}");
+        }
+    }
+    reject(
+        &format!("{BOX}{ENUM_HOST}\ntrait Peek {{ fn peek(self: Self, b: Box(Self)) -> i32; }}\nimpl Peek for Host {{ fn peek(self: Self, b: Box(Self)) -> i32 {{ return 1; }} }}\nfn main() {{\n    return;\n}}\n"),
+        BOX_ARGUMENT,
+    );
+}
