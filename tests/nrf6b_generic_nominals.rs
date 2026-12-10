@@ -2784,3 +2784,92 @@ fn r15_r14_chain_costs_a_constant_factor_over_pure_p6_nesting() {
         nested_levels(8, "(Box { value: id(PREV) }).value")
     ));
 }
+
+// ---------------------------------------------------------------------------
+// NRF-6B review round 16 (Codex R15 findings).
+// ---------------------------------------------------------------------------
+
+const TAKE: &str = "fn take<T>(v: T) -> Box(T) { return Box { value: v }; }\n";
+
+/// A program whose `p` is available once and whose `take` (an applied
+/// generic nominal in its return type only) receives `call`; `after` runs
+/// next.
+fn return_only_consume(call: &str, after: &str) -> String {
+    format!(
+        "{BOX}{TAKE}fn main() {{\n    let p: (i32, i32) = (3, 4);\n    let b = {};\n    {after}\n    assert(b.value == 7);\n    return;\n}}\n",
+        call.replace("REUSE", "loop { let (a, b) = p; break a + b; }")
+    )
+}
+
+/// Codex R15 MAJOR: a generic call whose applied generic nominal appears only
+/// in its return type gathers its constraints in isolation too, so an
+/// argument that consumes an available value once is checked once.
+#[test]
+fn r16_return_only_applied_call_consumes_an_available_value_once() {
+    run_program(&return_only_consume("take(REUSE)", ""));
+    reject(
+        &return_only_consume("take(REUSE)", "let (c, d) = p;\n    assert(c + d == 7);"),
+        "moved value",
+    );
+}
+
+/// Codex R15 MAJOR: a chain of return-only applied calls is visited a
+/// quadratic number of times.
+#[test]
+fn r16_return_only_chain_visits_grow_at_most_quadratically() {
+    let counts: Vec<usize> = [8, 16, 32, 64]
+        .iter()
+        .map(|&depth| inference_visits(&format!("{TAKE}{}", nested_levels(depth, "take(PREV).value"))))
+        .collect();
+    for pair in counts.windows(2) {
+        assert!(pair[1] <= 4 * pair[0], "depth 8/16/32/64 visits {counts:?}");
+    }
+    run_program(&format!("{TAKE}{}", nested_levels(16, "take(PREV).value")));
+}
+
+/// Codex R15 MINOR: constraint gathering leaves no trace in the discovery
+/// order of the admitted instances. `A(bool)` initialises the fixed field,
+/// which gathering skips, before `B(i32)` initialises the inferred one; the
+/// instances come back in source (checking pass) order.
+#[test]
+fn r16_gathering_does_not_reorder_admitted_instances() {
+    let program = sm_front::parse_program(
+        "record A<T> { n: i32, flag: T, }\nrecord B<T> { value: T, }\nrecord Outer<T> { fixed: i32, value: T, }\nfn main() {\n    let o = Outer { fixed: (A { n: 1, flag: true }).n, value: B { value: 2 } };\n    assert(o.fixed == 1 && o.value.value == 2);\n    return;\n}\n",
+    )
+    .expect("parse");
+    let (_, instances) =
+        sm_front::InferredGenericCall::check_program_with_instances(&program).expect("check");
+    let names: Vec<&str> = instances
+        .iter()
+        .filter_map(|instance| match instance {
+            sm_front::Type::Applied(base, _) => Some(program.arena.symbol_name(*base)),
+            _ => None,
+        })
+        .filter(|name| ["A", "B"].contains(name))
+        .collect();
+    assert_eq!(names, ["A", "B"], "instances {instances:?}");
+}
+
+const CALL_LIMIT: &str = "generic call analysis exceeds 16384 inference visits";
+
+/// Codex R15 MINOR: the R14 mixed chain and the bare pure-P6 chain against
+/// the baseline generic-call check limit (16,384), with their largest
+/// admitted and first rejected depths: the mixed chain takes 3 * 2^d - d - 3
+/// generic-call checks, the bare chain 2^d - 1.
+#[test]
+fn r16_generic_call_budget_boundaries_of_the_mixed_and_bare_chains() {
+    let check = |depth: usize, wrap: &str| {
+        let source = format!("{ID}{}", nested_levels(depth, wrap));
+        sm_front::type_check_program(&sm_front::parse_program(&source).expect("parse"))
+            .map_err(|error| error.message)
+    };
+    for (wrap, admitted) in [("(Box { value: id(PREV) }).value", 12), ("id(PREV)", 14)] {
+        check(admitted, wrap).unwrap_or_else(|error| panic!("{wrap} at {admitted}: {error}"));
+        assert_eq!(
+            check(admitted + 1, wrap),
+            Err(CALL_LIMIT.to_string()),
+            "{wrap} at {}",
+            admitted + 1
+        );
+    }
+}
