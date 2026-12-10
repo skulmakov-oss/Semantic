@@ -2121,12 +2121,16 @@ fn r10_schema_compatibility_compares_nominal_names_across_arenas() {
         ),
         SchemaCompatibilityKind::Breaking
     );
+    // Codex R11 MAJOR 2: fields without an applied nominal keep the f9db74b6
+    // raw comparison. This pins pre-existing baseline behaviour (a rename at
+    // the same intern slot compares equal), recorded for the OWNER as out of
+    // NRF-6B scope.
     assert_eq!(
         record(
             versioned("", &plain("Rec"), "    x: Rec,\n", 1),
             versioned("", &plain("Doc2"), "    x: Doc2,\n", 2),
         ),
-        SchemaCompatibilityKind::Breaking
+        SchemaCompatibilityKind::Equivalent
     );
     // An unchanged name whose intern slot moves is equivalent.
     assert_eq!(
@@ -2180,6 +2184,15 @@ fn r10_schema_compatibility_compares_nominal_names_across_arenas() {
                 "    V {\n        x: Box(i32),\n    },\n",
                 2
             ),
+        ),
+        SchemaCompatibilityKind::Equivalent
+    );
+    // Codex R11 MAJOR 2: the baseline raw comparison for plain fields
+    // (pre-existing, OWNER-recorded, out of NRF-6B scope).
+    assert_eq!(
+        union(
+            versioned("", &plain("Rec"), "    V {\n        x: Rec,\n    },\n", 1),
+            versioned("", &plain("Doc2"), "    V {\n        x: Doc2,\n    },\n", 2),
         ),
         SchemaCompatibilityKind::Equivalent
     );
@@ -2360,4 +2373,34 @@ fn r11_table_only_boundary_rejects_consumed_applied_signatures() {
     );
     checked.expect("non-generic table-only check");
     lowered.expect("non-generic table-only lowering");
+}
+
+
+/// The Codex R11 MAJOR 1 witness: `member` holds a match that moves the
+/// payload of `m`; `after` runs once the construction is complete.
+fn moving_match(member: &str, after: &str) -> String {
+    let matched =
+        "match m {\n        Maybe::Some(w) => { len(w) }\n        Maybe::None => { 0 }\n    }";
+    format!(
+        "{BOX}{MAYBE}fn get<T>(b: Box(T)) -> T {{ return b.value; }}\nfn main() {{\n    let m: Maybe(Sequence(text)) = Maybe::Some([\"a\"]);\n    {}\n{after}    return;\n}}\n",
+        member.replace("MATCH", matched)
+    )
+}
+
+const INFERRED_MOVE: &str = "let b = Box { value: MATCH };\n    assert(b.value == 1);";
+const ANNOTATED_MOVE: &str = "let b: Box(i32) = Box { value: MATCH };\n    assert(b.value == 1);";
+const CONTEXTUAL_MOVE: &str = "let v = get(Box { value: MATCH });\n    assert(v == 1);";
+const REUSE_M: &str =
+    "    match m {\n        Maybe::Some(z) => { assert(len(z) == 1); }\n        Maybe::None => { assert(false); }\n    }\n";
+
+/// Codex R11 MAJOR 1: constraint gathering commits no ownership effect, so a
+/// member that moves an enum payload in a match is checked once, whether the
+/// instance is inferred, annotated or bound by a generic call; reusing the
+/// moved value after the construction still rejects.
+#[test]
+fn r12_constraint_gathering_commits_no_ownership_effects() {
+    for member in [INFERRED_MOVE, ANNOTATED_MOVE, CONTEXTUAL_MOVE] {
+        run_program(&moving_match(member, ""));
+        reject(&moving_match(member, REUSE_M), "moved value");
+    }
 }
