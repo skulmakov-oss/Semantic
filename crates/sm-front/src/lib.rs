@@ -19,7 +19,7 @@ use alloc::collections::BTreeMap;
 #[cfg(any(feature = "alloc", feature = "std"))]
 use alloc::format;
 #[cfg(any(feature = "alloc", feature = "std"))]
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 #[cfg(any(feature = "alloc", feature = "std"))]
 use alloc::vec;
 #[cfg(any(feature = "alloc", feature = "std"))]
@@ -320,6 +320,11 @@ pub struct ScopeBinding {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeEnv {
     scopes: Vec<BTreeMap<SymbolId, ScopeBinding>>,
+    /// NRF-6B (Codex R14 MAJOR A1): set on the isolated snapshot of generic
+    /// constraint gathering from its start, so the gathering is type-only and
+    /// no read or capture of a moved path rejects there (nor in any environment
+    /// cloned from it); the ordered checking pass never sees it.
+    ownership_relaxed: bool,
 }
 
 #[cfg(any(feature = "alloc", feature = "std"))]
@@ -327,9 +332,9 @@ impl ScopeEnv {
     pub fn new() -> Self {
         Self {
             scopes: vec![BTreeMap::new()],
+            ownership_relaxed: false,
         }
     }
-
     pub fn with_params(params: &[(SymbolId, Type)]) -> Self {
         let mut env = Self::new();
         for (name, ty) in params {
@@ -544,6 +549,9 @@ impl ScopeEnv {
         }
 
         let binding = self.require_binding(name)?;
+        if self.ownership_relaxed {
+            return Ok(());
+        }
         // Whole-variable consumed takes priority.
         if binding.consumed {
             return Err(crate::types::FrontendError {
@@ -609,6 +617,9 @@ impl ScopeEnv {
         }
 
         let binding = self.require_binding(name)?;
+        if self.ownership_relaxed {
+            return Ok(());
+        }
 
         if binding.consumed {
             return Err(crate::types::FrontendError {
@@ -874,33 +885,19 @@ pub fn build_record_table(program: &Program) -> Result<RecordTable, FrontendErro
                 ),
             });
         }
-        // FA-02-018 / #1650: the current nominal Type representation
-        // (Type::Record(SymbolId)) has no applied type arguments, and no
-        // source syntax exists to write one (parse_type's `Foo`/`Foo(Args)`
-        // dispatch is hardcoded per builtin family -- Option/Result/
-        // Sequence/Map/Closure -- with no general nominal-application rule
-        // for a user-declared name; a bare declared name always parses as
-        // an unparameterized Type::Record). A record declaring type
-        // parameters therefore has no faithful concrete type identity any
-        // use site could ever construct: canonicalize_declared_type (the
-        // non-generic canonicalizer every record-literal/field-access call
-        // site already uses) unconditionally rejects a declaration
-        // TypeVar, so every construction attempt already fails today --
-        // just not at the declaration boundary, and not with an honest
-        // diagnostic. Reject the declaration itself, superseding #1634's
-        // narrower ">1" arity check with this stricter zero-arity contract
-        // (an admitted first-wave generic record is not merely
-        // arity-bounded, it does not exist yet at all), mirroring the
-        // zero-arity precedent #1635 established for traits.
-        if !record.type_params.is_empty() {
+        // NRF-6B (supersedes the #1650 zero-arity contract): a generic record
+        // declares exactly one type parameter, like a first-wave generic
+        // function. Its instances are the applied types `Name(Arg)`.
+        if record.type_params.len() > 1 {
             return Err(FrontendError {
                 detail: None,
                 pos: 0,
                 message: format!(
-                    "generic record '{}' is not part of the current Stable Foundation \
-                     nominal type contract because applied record type arguments are \
-                     not representable",
-                    resolve_symbol_name(&program.arena, record.name)?
+                    "generic record '{}' declares {} type parameters; first-wave generic \
+                     definitions admit at most one, so it is not part of the current \
+                     Stable Foundation nominal type contract",
+                    resolve_symbol_name(&program.arena, record.name)?,
+                    record.type_params.len()
                 ),
             });
         }
@@ -931,22 +928,19 @@ pub fn build_adt_table(program: &Program) -> Result<AdtTable, FrontendError> {
                 ),
             });
         }
-        // FA-02-018 / #1650: identical rationale to build_record_table
-        // above -- Type::Adt(SymbolId) has no applied type arguments, no
-        // source application syntax exists, and canonicalize_declared_type
-        // already unconditionally rejects a payload TypeVar at every
-        // constructor call site, so a generic ADT's declaration is
-        // admitted while every construction already fails. Supersedes
-        // #1634's ">1" check with this stricter zero-arity contract.
-        if !adt.type_params.is_empty() {
+        // NRF-6B (supersedes the #1650 zero-arity contract): a generic enum
+        // declares exactly one type parameter, like a first-wave generic
+        // function. Its instances are the applied types `Name(Arg)`.
+        if adt.type_params.len() > 1 {
             return Err(FrontendError {
                 detail: None,
                 pos: 0,
                 message: format!(
-                    "generic enum '{}' is not part of the current Stable Foundation \
-                     nominal type contract because applied enum type arguments are \
-                     not representable",
-                    resolve_symbol_name(&program.arena, adt.name)?
+                    "generic enum '{}' declares {} type parameters; first-wave generic \
+                     definitions admit at most one, so it is not part of the current \
+                     Stable Foundation nominal type contract",
+                    resolve_symbol_name(&program.arena, adt.name)?,
+                    adt.type_params.len()
                 ),
             });
         }
@@ -1120,12 +1114,12 @@ pub fn canonicalize_declared_type(
             )?),
         })),
         Type::Map(map) => Ok(Type::Map(MapType {
-            key: Box::new(canonicalize_declared_type(
+            key: Box::new(admit_map_key(canonicalize_declared_type(
                 map.key.as_ref(),
                 record_table,
                 adt_table,
                 arena,
-            )?),
+            )?)?),
             val: Box::new(canonicalize_declared_type(
                 map.val.as_ref(),
                 record_table,
@@ -1188,6 +1182,7 @@ pub fn canonicalize_declared_type(
             )?),
         })),
         Type::Record(name) => {
+            reject_bare_generic_nominal(*name, record_table, adt_table, arena)?;
             let is_record = record_table.contains_key(name);
             let is_adt = adt_table.contains_key(name);
             match (is_record, is_adt) {
@@ -1212,6 +1207,7 @@ pub fn canonicalize_declared_type(
             }
         }
         Type::Adt(name) => {
+            reject_bare_generic_nominal(*name, record_table, adt_table, arena)?;
             if adt_table.contains_key(name) {
                 Ok(Type::Adt(*name))
             } else {
@@ -1222,6 +1218,13 @@ pub fn canonicalize_declared_type(
                 })
             }
         }
+        Type::Applied(name, argument) => canonicalize_applied_type(
+            *name,
+            canonicalize_declared_type(argument, record_table, adt_table, arena)?,
+            record_table,
+            adt_table,
+            arena,
+        ),
         Type::TypeVar(name) => Err(FrontendError::policy_violation(
             0,
             format!(
@@ -1275,13 +1278,13 @@ pub fn canonicalize_declared_type_generic(
             )?),
         })),
         Type::Map(map) => Ok(Type::Map(MapType {
-            key: Box::new(canonicalize_declared_type_generic(
+            key: Box::new(admit_map_key(canonicalize_declared_type_generic(
                 map.key.as_ref(),
                 record_table,
                 adt_table,
                 arena,
                 type_params,
-            )?),
+            )?)?),
             val: Box::new(canonicalize_declared_type_generic(
                 map.val.as_ref(),
                 record_table,
@@ -1352,6 +1355,7 @@ pub fn canonicalize_declared_type_generic(
             )?),
         })),
         Type::Record(name) => {
+            reject_bare_generic_nominal(*name, record_table, adt_table, arena)?;
             let is_record = record_table.contains_key(name);
             let is_adt = adt_table.contains_key(name);
             match (is_record, is_adt) {
@@ -1376,6 +1380,7 @@ pub fn canonicalize_declared_type_generic(
             }
         }
         Type::Adt(name) => {
+            reject_bare_generic_nominal(*name, record_table, adt_table, arena)?;
             if adt_table.contains_key(name) {
                 Ok(Type::Adt(*name))
             } else {
@@ -1386,6 +1391,19 @@ pub fn canonicalize_declared_type_generic(
                 })
             }
         }
+        Type::Applied(name, argument) => canonicalize_applied_type(
+            *name,
+            canonicalize_declared_type_generic(
+                argument,
+                record_table,
+                adt_table,
+                arena,
+                type_params,
+            )?,
+            record_table,
+            adt_table,
+            arena,
+        ),
         Type::TypeVar(name) => {
             if type_params.contains(name) {
                 Ok(Type::TypeVar(*name))
@@ -1402,6 +1420,72 @@ pub fn canonicalize_declared_type_generic(
         }
         _ => Ok(ty.clone()),
     }
+}
+
+/// NRF-6B: a declared generic record or enum name has a type identity only
+/// when applied to its type argument.
+#[cfg(any(feature = "alloc", feature = "std"))]
+fn reject_bare_generic_nominal(
+    name: SymbolId,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    arena: &AstArena,
+) -> Result<(), FrontendError> {
+    let type_params = match (record_table.get(&name), adt_table.get(&name)) {
+        (Some(record), _) => &record.type_params,
+        (None, Some(adt)) => &adt.type_params,
+        (None, None) => return Ok(()),
+    };
+    if type_params.is_empty() {
+        return Ok(());
+    }
+    Err(FrontendError {
+        detail: None,
+        pos: 0,
+        message: format!(
+            "generic type '{}' requires one type argument",
+            resolve_symbol_name(arena, name)?
+        ),
+    })
+}
+
+/// NRF-6B: the canonical `Name(Arg)` for an already canonical `argument`.
+/// `Name` must declare one type parameter, and the argument must be an
+/// executable generic type argument within the P6 depth and size bounds.
+#[cfg(any(feature = "alloc", feature = "std"))]
+fn canonicalize_applied_type(
+    name: SymbolId,
+    argument: Type,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    arena: &AstArena,
+) -> Result<Type, FrontendError> {
+    typecheck::ensure_generic_nominal_name(name, record_table, adt_table, arena)?;
+    let label = resolve_symbol_name(arena, name)?;
+    let error = |message: String| FrontendError {
+        detail: None,
+        pos: 0,
+        message,
+    };
+    typecheck::validate_type_argument(&argument, true).map_err(|reason| {
+        error(format!(
+            "invalid type argument for generic type '{label}': {reason}"
+        ))
+    })?;
+    Ok(Type::Applied(name, Box::new(argument)))
+}
+
+/// NRF-6B: applied generic nominal types are not admitted as Map keys.
+#[cfg(any(feature = "alloc", feature = "std"))]
+fn admit_map_key(key: Type) -> Result<Type, FrontendError> {
+    if matches!(key, Type::Applied(..)) {
+        return Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: "generic nominal types are not admitted as Map keys".to_string(),
+        });
+    }
+    Ok(key)
 }
 
 #[cfg(any(feature = "alloc", feature = "std"))]
@@ -2340,24 +2424,20 @@ fn main() {
         );
     }
 
-    // FA-02-018 / #1650: generic Record/ADT declarations have no faithful
-    // applied nominal type identity (Type::Record/Type::Adt carry no type
-    // arguments, and no source application syntax exists), so first-wave
-    // Stable Foundation nominal admission requires zero type parameters --
-    // stricter than #1634's "at most one" arity bound, which remains the
-    // current first-wave contract for generic functions; traits and impls
-    // already require zero type parameters under their separate
-    // owner-layer contracts (#1635, #1668). Raw parser fidelity is
-    // preserved (see generic_record_type_params_are_parsed_and_stored /
-    // generic_enum_type_params_are_parsed_and_stored in parser.rs, both
-    // unmodified and still green): only canonical table-construction
-    // admission is narrowed, mirroring the #1635 trait precedent.
+    // NRF-6B (supersedes the FA-02-018 / #1650 zero-arity rule): a generic
+    // record or enum declaration admits at most one type parameter, the same
+    // bound #1634 sets for generic functions, and a use names a concrete
+    // instance through the application syntax `Name(T)`, carried as
+    // Type::Applied. Traits and impls still require zero type parameters
+    // under their separate owner-layer contracts (#1635, #1668). Raw parser
+    // fidelity is preserved (see generic_record_type_params_are_parsed_and_stored
+    // / generic_enum_type_params_are_parsed_and_stored in parser.rs): canonical
+    // table construction rejects a second type parameter.
 
     #[test]
-    fn build_record_table_rejects_generic_record_with_single_type_param() {
-        // Central #1650 regression: a single, otherwise first-wave-legal
-        // type parameter is still rejected -- generic record admission is
-        // zero-arity, not merely bounded by #1634's bare arity limit.
+    fn build_record_table_admits_generic_record_with_single_type_param() {
+        // NRF-6B (supersedes the #1650 zero-arity pin): exactly one type
+        // parameter is admitted; a second one still rejects.
         let program = parse_program(
             r#"
                 record Box<T> { value: T }
@@ -2365,16 +2445,20 @@ fn main() {
             "#,
         )
         .expect("parse");
-        let err = build_record_table(&program)
-            .expect_err("a generic record must not be admitted -- no applied type identity exists");
+        let table = build_record_table(&program).expect("a one-parameter record is admitted");
+        assert!(table.values().any(|record| record.type_params.len() == 1));
+        let program = parse_program(
+            r#"
+                record Pair<T, U> { a: T, b: U }
+                fn main() { return; }
+            "#,
+        )
+        .expect("parse");
+        let err = build_record_table(&program).expect_err("a second type parameter rejects");
         assert!(
-            err.message.contains("Box")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation")
-                && err
-                    .message
-                    .contains("applied record type arguments are not representable"),
+            err.message.contains("Pair")
+                && err.message.contains("declares 2 type parameters")
+                && err.message.contains("admit at most one"),
             "unexpected error: {}",
             err.message
         );
@@ -2402,8 +2486,8 @@ fn main() {
     }
 
     #[test]
-    fn build_adt_table_rejects_generic_adt_with_single_type_param() {
-        // Central #1650 regression, ADT side.
+    fn build_adt_table_admits_generic_adt_with_single_type_param() {
+        // NRF-6B (supersedes the #1650 zero-arity pin), ADT side.
         let program = parse_program(
             r#"
                 enum Maybe<T> { Some(T), None }
@@ -2411,16 +2495,20 @@ fn main() {
             "#,
         )
         .expect("parse");
-        let err = build_adt_table(&program)
-            .expect_err("a generic enum must not be admitted -- no applied type identity exists");
+        let table = build_adt_table(&program).expect("a one-parameter enum is admitted");
+        assert!(table.values().any(|adt| adt.type_params.len() == 1));
+        let program = parse_program(
+            r#"
+                enum Either<T, U> { Left(T), Right(U) }
+                fn main() { return; }
+            "#,
+        )
+        .expect("parse");
+        let err = build_adt_table(&program).expect_err("a second type parameter rejects");
         assert!(
-            err.message.contains("Maybe")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation")
-                && err
-                    .message
-                    .contains("applied enum type arguments are not representable"),
+            err.message.contains("Either")
+                && err.message.contains("declares 2 type parameters")
+                && err.message.contains("admit at most one"),
             "unexpected error: {}",
             err.message
         );

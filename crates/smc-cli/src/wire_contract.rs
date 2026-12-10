@@ -1,6 +1,7 @@
 use sm_front::{
     build_adt_table, build_record_table, canonicalize_declared_type, parse_program,
-    resolve_symbol_name, AstArena, FrontendError, SchemaRole, SchemaShape, Type,
+    resolve_symbol_name, AstArena, FrontendError, InferredGenericCall, SchemaRole, SchemaShape,
+    Type,
 };
 use std::error::Error;
 use std::fmt;
@@ -81,6 +82,13 @@ pub fn build_generated_wire_contract(
     src: &str,
 ) -> Result<GeneratedWireContractArtifact, GeneratedWireContractBuildError> {
     let program = parse_program(src).map_err(generated_wire_contract_build_error)?;
+    // NRF-6B (Codex R9, R10 MAJOR): the declaration-only generic instance
+    // admission (the instance limit, the substituted-member bounds and the
+    // Map-key rule over declarations, schema fields and function signatures)
+    // runs before any schema field is exported. It checks no function body,
+    // and a source without generic nominals keeps the f9db74b6 path.
+    InferredGenericCall::admit_declared_instances(&program)
+        .map_err(generated_wire_contract_build_error)?;
     let record_table = build_record_table(&program).map_err(generated_wire_contract_build_error)?;
     let adt_table = build_adt_table(&program).map_err(generated_wire_contract_build_error)?;
     let mut tagged_unions = Vec::new();
@@ -267,6 +275,11 @@ fn display_generated_wire_type(ty: &Type, arena: &AstArena) -> Result<String, Fr
             display_generated_wire_type(err_ty, arena)?
         ),
         Type::Record(name) | Type::Adt(name) => resolve_symbol_name(arena, *name)?.to_string(),
+        Type::Applied(name, argument) => format!(
+            "{}({})",
+            resolve_symbol_name(arena, *name)?,
+            display_generated_wire_type(argument, arena)?
+        ),
         Type::Unit => "()".to_string(),
         Type::TypeVar(_) => {
             return Err(FrontendError::policy_violation(

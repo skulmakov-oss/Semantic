@@ -111,7 +111,8 @@ fn invalid_instantiations_and_missing_operations_fail_closed() {
         ),
         (
             "fn id<T>(x: T) -> T { return x; } fn main() { let m: Map(i32, i32) = map_empty(); let _ = id(m); return; }",
-            "invalid executable type argument for generic function 'id'",
+            // Codex R11 MINOR: the f9db74b6 wording, in full, on the pure-P6 path.
+            "invalid executable type argument for generic function 'id': requires i32, u32, bool, quad, text, a nominal record, Sequence, Option, Result or a tuple",
         ),
         (
             "fn eq<T>(a: T, b: T) -> bool { return a == b; } fn main() { return; }",

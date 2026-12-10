@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 pub use ton618_core::{ExprId, StmtId, SymbolId};
 use ton618_core::{SigTable, SourceMark};
@@ -27,6 +28,10 @@ pub enum Type {
     Result(Box<Type>, Box<Type>),
     Record(SymbolId),
     Adt(SymbolId),
+    /// NRF-6B: a declared generic record or enum (`Name(Arg)`) applied to
+    /// its one type argument. Identity is structural: the declaration and the
+    /// exact argument.
+    Applied(SymbolId, Box<Type>),
     Unit,
     /// Type variable introduced by a generic parameter list.
     ///
@@ -62,6 +67,7 @@ impl Type {
             // TypeVar is an owner-layer marker. Unit erasure is identity
             // since monomorphisation has not yet substituted the variable.
             Type::TypeVar(_) => self.clone(),
+            Type::Applied(base, argument) => Type::Applied(*base, Box::new(argument.erase_units())),
             _ => self.clone(),
         }
     }
@@ -76,6 +82,84 @@ impl Type {
     pub fn is_core_numeric_scalar(&self) -> bool {
         matches!(self, Type::I32 | Type::U32 | Type::Fx | Type::F64)
     }
+
+    /// The declaration symbol of a record, enum or applied generic nominal
+    /// type, with the applied type argument when there is one.
+    pub fn nominal_parts(&self) -> Option<(SymbolId, Option<&Type>)> {
+        match self {
+            Type::Record(name) | Type::Adt(name) => Some((*name, None)),
+            Type::Applied(name, argument) => Some((*name, Some(argument))),
+            _ => None,
+        }
+    }
+}
+
+/// NRF-6B: the canonical type of a declared record field or enum payload item
+/// (`declared`, from the declaration with `type_params`) as a member of the
+/// nominal type `owner`. For an applied generic instance the declaration's
+/// type parameter is replaced by the instance's type argument. Every
+/// record/enum member lookup resolves through here, so a generic declaration
+/// is only ever observed instantiated.
+#[cfg(any(feature = "alloc", feature = "std"))]
+pub fn instantiate_member_type(
+    declared: &Type,
+    type_params: &[SymbolId],
+    owner: &Type,
+    record_table: &crate::RecordTable,
+    adt_table: &crate::AdtTable,
+    arena: &AstArena,
+) -> Result<Type, FrontendError> {
+    match (owner, type_params) {
+        (Type::Applied(_, argument), [parameter]) => {
+            let generic = crate::canonicalize_declared_type_generic(
+                declared,
+                record_table,
+                adt_table,
+                arena,
+                type_params,
+            )?;
+            substitute_generic_type(
+                &generic,
+                &BTreeMap::from([(*parameter, argument.as_ref().clone())]),
+                arena,
+            )
+        }
+        _ => crate::canonicalize_declared_type(declared, record_table, adt_table, arena),
+    }
+}
+
+/// NRF-6B (Codex R7): the one choke point for a substitution that can produce
+/// an applied generic nominal identity (member instantiation, generic calls,
+/// construction checking, specialization and lowering). Every applied
+/// argument in `ty` is bounded as substituted -- depth 8, 64 nodes -- before
+/// anything is built, cloned or formatted; an oversized one rejects with the
+/// type-argument diagnostic, so a chain of doubling members stops at the first
+/// oversized identity instead of growing exponentially.
+#[cfg(any(feature = "alloc", feature = "std"))]
+pub fn substitute_generic_type(
+    ty: &Type,
+    subst: &BTreeMap<SymbolId, Type>,
+    arena: &AstArena,
+) -> Result<Type, FrontendError> {
+    let mut pending = vec![ty];
+    while let Some(node) = pending.pop() {
+        if let Type::Applied(base, argument) = node {
+            crate::typecheck::measure_substituted_argument(argument, subst).map_err(|reason| {
+                match crate::resolve_symbol_name(arena, *base) {
+                    Ok(name) => FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "invalid type argument for generic type '{name}': {reason}"
+                        ),
+                    },
+                    Err(error) => error,
+                }
+            })?;
+        }
+        pending.extend(crate::typecheck::type_children(node).into_iter().rev());
+    }
+    Ok(crate::typecheck::substitute_type_variables(ty, subst))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

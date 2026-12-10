@@ -35,6 +35,16 @@ into either correct behavior or a clean deterministic rejection):
   the Included executable surface under `1.1` either; this only moves the
   rejection earlier and makes its diagnostic uniform.
 
+NRF-6B (OWNER D-07) adds a backward-compatible surface to
+`semantic.foundation.source/1.2`: records and enums may declare one type
+parameter and are applied as `Name(Arg)` (see the nominal contract just
+before "Bounded executable generic functions"). Every earlier `1.2` program
+keeps its meaning; only declarations it rejected become admitted. The contract
+identifier stays `1.2` until the SSF-01 evidence map is bumped with it (the
+two must agree). The `1.3` identifier bump is pending OWNER approval; it is
+not approved by this change and needs a coordinated docs/roadmap update
+together with the SSF-01 evidence map.
+
 The evidence base commit above remains a behavioral-snapshot anchor for
 SSF-01's original gathering, not a claim that every currently-mapped test
 already existed there. What keeps this contract honest is the Qualification
@@ -374,26 +384,103 @@ separate, later authority described above (`build_record_table`/
 gap where a *bound specifically* went from recognized to discarded to a
 successful, weaker AST.
 
-Records and ADTs are non-generic in the current Stable Foundation nominal
-type contract: `build_record_table`/`build_adt_table` require
-`type_params.is_empty()`, rejecting any declared type parameter regardless
-of arity. This is stricter than the one-parameter function surface above,
-not an extension of it — `Type::Record(SymbolId)`/`Type::Adt(SymbolId)`
-carry no applied type arguments, no source syntax exists to write one for a
-user-declared nominal name (`parse_type`'s `Foo`/`Foo(Args)` dispatch is
-hardcoded per builtin family — `Option`/`Result`/`Sequence`/`Map`/
-`Closure` — with no general nominal-application rule; a bare declared name
-always parses as an unparameterized `Type::Record`), and every record
-literal / ADT constructor already unconditionally rejects a declaration
-`TypeVar` via the same non-generic canonicalizer ordinary field/payload
-type-checking uses. A generic record/ADT declaration was therefore
-previously admitted while every construction of it already failed — a
-phase-inconsistent, false-ready surface, not a working one. The parser
-still represents `record Box<T> { ... }` / `enum Maybe<T> { ... }` as raw
-AST (mirroring the trait/impl precedent above); only canonical admission is
-narrowed. No applied nominal type representation, source instantiation
-syntax, or field/payload monomorphisation has been implemented — that
-remains a distinct, larger undertaking, not attempted here.
+Records and enums may declare at most one type parameter (NRF-6B): `record Name<T> { f: T, ... }` and `enum Name<T> { A(T), B }`. A
+declaration with two or more parameters is rejected ("generic record 'Pair'
+declares 2 type parameters; first-wave generic definitions admit at most
+one"), and the parameter must occur in at least one field or payload type
+("generic record 'Tag' cannot be specialized because no field type
+constrains its type parameter"; enums say "no payload type"). A generic
+declaration whose member types reach the declaration itself, directly or
+through other nominals, is rejected ("recursive generic type 'List' is not
+supported"). Finite concrete nesting such as `Box(Box(i32))` is admitted, but
+every concrete cycle through a generic instance is rejected, through any
+composite: `record R { next: Option(Box(R)) }` (likewise through `Sequence`,
+`Map` values, `Result`, closure parameters and results, and nested
+applications) is rejected with "recursive generic type 'Box' is not
+supported". The check rejects every cyclic strongly connected component of
+the concrete nominal graph that contains a generic instance, so a cycle is
+found however the declarations are ordered and whichever path reaches it
+first (`record A { first: Option(B), second: Option(Box(B)) }` with
+`record B { back: Option(A) }`). A cycle through non-generic declarations
+only keeps its earlier meaning.
+
+A generic nominal is applied in any type position with the existing
+application form, `Name(Arg)`, with exactly one argument. Applying an unknown
+name ("unknown generic type 'Nope'"), a non-generic name ("type 'R' is not a
+generic record or enum and takes no type argument") or the wrong number of
+arguments ("generic type 'Box' takes exactly one type argument, got 2";
+`Box()` says "generic type 'Box' takes exactly one type argument, got 0"), or
+writing a generic name bare ("generic type 'Box' requires one type
+argument"), is rejected. The argument follows the executable generic family
+below, extended with admitted generic instances, within type depth 8 and 64
+type nodes ("invalid type argument for generic type 'Box': ..."). Instance
+identity is structural: `Box(i32)` and `Box(u32)` are distinct types, and
+neither equals any other nominal.
+
+Construction and patterns keep their existing spellings (`Name { f: e }`,
+`Name::A(e)`, `Name::B`, `match`, destructuring, `with` updates). The type
+argument comes from the expected type, otherwise from the field or payload
+expressions; if it is still unresolved, construction is rejected ("cannot
+infer type argument for generic record/enum 'Name'; annotate the expected type").
+The argument is inferred from every member that types itself before any member
+is checked, so it does not depend on member order (`Bucket { items: [],
+sample: 1 }`), and a generic call's argument that is typed only by its
+expected type (`pick(1, Maybe::None)`) is checked after the other arguments
+bind the parameter; in a call any of whose parameters names an applied
+generic nominal this holds in every slot, a bare `T` included
+(`pick(Maybe::None, witness)` with `witness: Box(T)`). Constraints are gathered structurally: a tuple literal
+contributes item by item, a sequence literal item by item, and an
+`Option::Some`, `Result::Ok`/`Result::Err` or generic enum constructor
+payload by payload; a closure literal, an item typed only by its expected
+type, or, outside a sequence-shaped slot, a sequence literal whose first item
+is such an item contributes nothing until the argument is known
+(`R { pair: (Maybe::None, 1), sample: 1 }`,
+`R { wrapped: Option::Some(Maybe::None), sample: 1 }`, `[(Maybe::None, 1)]`
+for a `Sequence((Maybe(T), T))` member).
+Generic functions specialize over applied types, so `fn get<T>(b: Box(T)) ->
+T` infers `T` from `Box(i32)`. Equality on an instance follows the existing
+record rule over its substituted field types. Applied types are not
+admitted as Map keys ("generic nominal types are not admitted as Map keys").
+
+Type checking admits the program's whole concrete instance graph: the
+instances in the signatures, annotations and expression types of ordinary
+functions and of every generic function specialization, in schema fields
+(record-shaped and tagged-union), and in trait method signatures, and,
+transitively, those in each instance's argument and substituted members. In a
+trait method signature and in a generic function, called or not, every
+already-concrete subtree is admitted (`Box(R)` in `(Self, Box(R))` or
+`(T, Box(R))`); only an instance whose own argument names `Self` or a type
+parameter waits for the impl method or the specialization, and a type in a
+generic function that names the type parameter is admitted in every
+reachable specialization (`Option(Map(T, i32))` with `T = Box(i32)` is a
+rejected Map key). A generic function argument that exceeds the type-argument
+bounds is not specialized further; compilation rejects it. The
+single-function entry point (`type_check_function`) admits the same graph. Schema field types are resolved like every other
+declared type. Every substituted field and every variant payload, used or
+not, is checked again after substitution: each complete member type is
+within type depth 8 and 64 nodes ("invalid substituted member type for
+generic type 'E': type depth exceeds 8"; "... type size exceeds 64 nodes"),
+independently of the type-argument check, and no generic instance is a Map
+key. A program may use at most 64 distinct instances; the 65th is
+rejected ("generic nominal instance limit of 64 exceeded").
+
+Each instance lowers to a concrete nominal record or enum named
+`__generic::<Name>::<encoded argument>`, which no source name can spell. Instance order is deterministic, and the SemCode
+format, opcodes and header/revision selection are unchanged: a generic
+program selects the same header as its hand-monomorphised twin, and its
+bytes differ only in nominal names. This byte-equivalence guarantee is stated
+under an order-preserving renaming (pending OWNER ratification): each twin
+name compares with every other ADT descriptor name, including the built-in
+`Option` and `Result`, as the instance name does. `ADT0` lists descriptors
+in ascending name-byte order and that wire order is unchanged, so a twin name
+that sorts differently moves its descriptor within `ADT0`. Every admitted generic enum instance gets
+an ADT descriptor, including one that only a signature names, just as its
+hand-monomorphised declaration does; a generic enum declaration has none of
+its own, so the
+split IR route (`adt_descriptor_table(&program)`) rejects a program that
+declares one ("generic enum 'Maybe' has no ADT descriptor of its own; compile
+from source to describe its instances"). Swapping nominal declarations does
+not change the emitted bytes; ordinary function order is kept as written.
 
 ### Bounded executable generic functions (#2119 P6)
 
@@ -404,17 +491,20 @@ the template body with the type parameter opaque, and resolves declared
 trait bounds against the existing concrete implementations. Code is
 generated for instances requested by checked calls in ordinary functions
 and their generic dependencies. A valid template without a request emits
-zero functions. Generic entry points, impl methods, and applied user
-record or enum types are outside this profile.
+zero functions. Generic entry points and impl methods are outside this
+profile. Applied generic record and enum types follow the nominal contract
+above.
 
-An executable type argument can be i32, u32, bool, quad, text, or a declared
-non-generic nominal record. Ordered Sequence, Option, Result, and tuple
+An executable type argument can be i32, u32, bool, quad, text, a declared
+non-generic nominal record, or an admitted generic record or enum instance. Ordered Sequence, Option, Result, and tuple
 arguments can contain admitted arguments recursively. Type checking rejects
 inferred arguments outside these families. A record's identity
 is its resolved declaration even when another record has identical fields.
 Type parameters can occur in checked parameter and result types and in
 values with inferred local types. Explicit local storage annotations remain
-subject to the concrete-storage rule below.
+subject to the concrete-storage rule below: `let y: T = x;` rejects. Only
+an annotation naming the type parameter inside an applied generic nominal,
+such as `let b: Box(T)`, is admitted (NRF-6B).
 
 A collection algorithm that needs equality or ordering can accept a typed
 `Closure((T, T) -> bool)` parameter. The caller supplies a closure with the

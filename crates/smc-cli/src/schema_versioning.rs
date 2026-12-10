@@ -2,7 +2,8 @@
 
 use sm_front::{
     build_adt_table, build_record_table, canonicalize_declared_type, parse_program,
-    resolve_symbol_name, AstArena, FrontendError, SchemaDecl, SchemaShape, SchemaVersion, Type,
+    resolve_symbol_name, AstArena, FrontendError, InferredGenericCall, Program, SchemaDecl,
+    SchemaShape, SchemaVersion, Type,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -297,8 +298,8 @@ pub fn classify_record_schema_compatibility(
     next_src: &str,
     schema_name: &str,
 ) -> Result<RecordSchemaCompatibilityReport, SchemaCompatibilityBuildError> {
-    let previous_program = parse_program(previous_src).map_err(schema_compatibility_build_error)?;
-    let next_program = parse_program(next_src).map_err(schema_compatibility_build_error)?;
+    let previous_program = parse_admitted_program(previous_src)?;
+    let next_program = parse_admitted_program(next_src)?;
 
     let previous_schema = find_named_schema(&previous_program, schema_name)?;
     let next_schema = find_named_schema(&next_program, schema_name)?;
@@ -386,7 +387,16 @@ pub fn classify_record_schema_compatibility(
                 let next_type_text =
                     display_schema_compatibility_type(&next_type, &next_program.arena)
                         .map_err(schema_compatibility_build_error)?;
-                if previous_type != next_type {
+                if !same_field_type(
+                    &previous_type,
+                    &previous_program.arena,
+                    &previous_record_table,
+                    &next_type,
+                    &next_program.arena,
+                    &next_record_table,
+                )
+                .map_err(schema_compatibility_build_error)?
+                {
                     compatibility = SchemaCompatibilityKind::Breaking;
                     changes.push(SchemaFieldChange {
                         field_name,
@@ -449,8 +459,8 @@ pub fn classify_tagged_union_schema_compatibility(
     next_src: &str,
     schema_name: &str,
 ) -> Result<TaggedUnionSchemaCompatibilityReport, SchemaCompatibilityBuildError> {
-    let previous_program = parse_program(previous_src).map_err(schema_compatibility_build_error)?;
-    let next_program = parse_program(next_src).map_err(schema_compatibility_build_error)?;
+    let previous_program = parse_admitted_program(previous_src)?;
+    let next_program = parse_admitted_program(next_src)?;
 
     let previous_schema = find_named_schema(&previous_program, schema_name)?;
     let next_schema = find_named_schema(&next_program, schema_name)?;
@@ -583,6 +593,117 @@ pub fn classify_tagged_union_schema_compatibility(
     })
 }
 
+/// NRF-6B (round 10 audit, Codex R10 MAJOR 1): parses a schema version and
+/// runs the declaration-only generic instance admission before any of its
+/// types is compared or reported; a source without generic nominals keeps the
+/// f9db74b6 path.
+fn parse_admitted_program(src: &str) -> Result<Program, SchemaCompatibilityBuildError> {
+    let program = parse_program(src).map_err(schema_compatibility_build_error)?;
+    InferredGenericCall::admit_declared_instances(&program)
+        .map_err(schema_compatibility_build_error)?;
+    Ok(program)
+}
+
+/// NRF-6B (Codex R11 MAJOR 2): a field pair in which neither type holds an
+/// applied generic nominal keeps the f9db74b6 raw comparison; only a pair
+/// involving one is compared by name across the two arenas. Each side's
+/// record table is that version's own (Codex R16 MAJOR 2).
+fn same_field_type(
+    previous: &Type,
+    previous_arena: &AstArena,
+    previous_records: &sm_front::RecordTable,
+    next: &Type,
+    next_arena: &AstArena,
+    next_records: &sm_front::RecordTable,
+) -> Result<bool, FrontendError> {
+    if !mentions_applied(previous) && !mentions_applied(next) {
+        return Ok(previous == next);
+    }
+    same_schema_type(
+        previous,
+        (previous_arena, previous_records),
+        next,
+        (next_arena, next_records),
+    )
+}
+
+fn mentions_applied(ty: &Type) -> bool {
+    match ty {
+        Type::Applied(..) => true,
+        Type::Tuple(items) => items.iter().any(mentions_applied),
+        Type::Sequence(sequence) => mentions_applied(&sequence.item),
+        Type::Map(map) => mentions_applied(&map.key) || mentions_applied(&map.val),
+        Type::Closure(closure) => {
+            mentions_applied(&closure.param) || mentions_applied(&closure.ret)
+        }
+        Type::Measured(item, _) | Type::Option(item) => mentions_applied(item),
+        Type::Result(ok, err) => mentions_applied(ok) || mentions_applied(err),
+        _ => false,
+    }
+}
+
+/// NRF-6B (Codex R9 MAJOR): whether two canonical schema field types, each
+/// from its own source arena, are the same type. Symbol ids are slots in
+/// their own arena, so nominal (record, enum, generic application), unit and
+/// type-variable names are resolved and compared by text, never by id;
+/// arguments and items are compared recursively. Codex R16 MAJOR 2: an
+/// applied base is resolved against its own version's declarations, so a
+/// record on one side and an enum on the other differ, as a plain nominal's
+/// canonical `Record`/`Adt` kind does at f9db74b6 (which, likewise, does
+/// not inspect the nested declaration's shape).
+fn same_schema_type(
+    previous: &Type,
+    (previous_arena, previous_records): (&AstArena, &sm_front::RecordTable),
+    next: &Type,
+    (next_arena, next_records): (&AstArena, &sm_front::RecordTable),
+) -> Result<bool, FrontendError> {
+    let same_name =
+        |a: &sm_front::SymbolId, b: &sm_front::SymbolId| -> Result<bool, FrontendError> {
+            Ok(resolve_symbol_name(previous_arena, *a)? == resolve_symbol_name(next_arena, *b)?)
+        };
+    let same = |a: &Type, b: &Type| {
+        same_schema_type(
+            a,
+            (previous_arena, previous_records),
+            b,
+            (next_arena, next_records),
+        )
+    };
+    Ok(match (previous, next) {
+        (Type::Record(a), Type::Record(b))
+        | (Type::Adt(a), Type::Adt(b))
+        | (Type::TypeVar(a), Type::TypeVar(b)) => same_name(a, b)?,
+        (Type::Applied(a, x), Type::Applied(b, y)) => {
+            previous_records.contains_key(a) == next_records.contains_key(b)
+                && same_name(a, b)?
+                && same(x, y)?
+        }
+        (Type::Measured(x, a), Type::Measured(y, b)) => same_name(a, b)? && same(x, y)?,
+        (Type::Option(x), Type::Option(y)) => same(x, y)?,
+        (Type::Result(x, e), Type::Result(y, f)) => same(x, y)? && same(e, f)?,
+        (Type::Tuple(xs), Type::Tuple(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .map(|(x, y)| same(x, y))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .all(|equal| equal)
+        }
+        (Type::Sequence(x), Type::Sequence(y)) => x.family == y.family && same(&x.item, &y.item)?,
+        (Type::Map(x), Type::Map(y)) => same(&x.key, &y.key)? && same(&x.val, &y.val)?,
+        (Type::Closure(x), Type::Closure(y)) => {
+            x.family == y.family
+                && x.capture == y.capture
+                && same(&x.param, &y.param)?
+                && same(&x.ret, &y.ret)?
+        }
+        // Every remaining pair either holds no symbol or differs in kind.
+        _ => previous == next,
+    })
+}
+
 fn schema_compatibility_build_error(error: FrontendError) -> SchemaCompatibilityBuildError {
     SchemaCompatibilityBuildError {
         message: error.message,
@@ -677,7 +798,16 @@ fn classify_variant_field_changes(
                 .map_err(schema_compatibility_build_error)?;
                 let next_type_text = display_schema_compatibility_type(&next_type, next_arena)
                     .map_err(schema_compatibility_build_error)?;
-                if previous_type != next_type {
+                if !same_field_type(
+                    &previous_type,
+                    previous_arena,
+                    previous_record_table,
+                    &next_type,
+                    next_arena,
+                    next_record_table,
+                )
+                .map_err(schema_compatibility_build_error)?
+                {
                     changes.push(SchemaFieldChange {
                         field_name,
                         kind: SchemaFieldChangeKind::TypeChanged,
@@ -779,6 +909,11 @@ fn display_schema_compatibility_type(ty: &Type, arena: &AstArena) -> Result<Stri
             display_schema_compatibility_type(err_ty, arena)?,
         ),
         Type::Record(name) | Type::Adt(name) => resolve_symbol_name(arena, *name)?.to_string(),
+        Type::Applied(name, argument) => format!(
+            "{}({})",
+            resolve_symbol_name(arena, *name)?,
+            display_schema_compatibility_type(argument, arena)?
+        ),
         Type::Unit => "()".to_string(),
         Type::TypeVar(_) => {
             return Err(FrontendError::policy_violation(

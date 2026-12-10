@@ -406,6 +406,7 @@ fn validate_value_against_type(
         | Type::Closure(_)
         | Type::Tuple(_)
         | Type::Adt(_)
+        | Type::Applied(..)
         | Type::RangeI32
         | Type::Unit
         | Type::QVec(_)
@@ -538,6 +539,11 @@ fn display_config_type(ty: &Type, contract: &ConfigContract) -> String {
         ),
         Type::Record(name) => contract.program.arena.symbol_name(*name).to_string(),
         Type::Adt(name) => contract.program.arena.symbol_name(*name).to_string(),
+        Type::Applied(name, argument) => format!(
+            "{}({})",
+            contract.program.arena.symbol_name(*name),
+            display_config_type(argument, contract)
+        ),
         Type::Unit => "()".to_string(),
         // TypeVar is an owner-layer marker; display as a type variable placeholder.
         Type::TypeVar(name) => format!("<TypeVar:{}>", contract.program.arena.symbol_name(*name)),
