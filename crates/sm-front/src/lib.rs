@@ -320,6 +320,10 @@ pub struct ScopeBinding {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeEnv {
     scopes: Vec<BTreeMap<SymbolId, ScopeBinding>>,
+    /// NRF-6B (Codex R12 MAJOR 1): set only on the isolated snapshot of
+    /// generic constraint gathering once a member was deferred without its
+    /// ownership effects; the ordered checking pass never sees it.
+    ownership_relaxed: bool,
 }
 
 #[cfg(any(feature = "alloc", feature = "std"))]
@@ -327,9 +331,9 @@ impl ScopeEnv {
     pub fn new() -> Self {
         Self {
             scopes: vec![BTreeMap::new()],
+            ownership_relaxed: false,
         }
     }
-
     pub fn with_params(params: &[(SymbolId, Type)]) -> Self {
         let mut env = Self::new();
         for (name, ty) in params {
@@ -544,6 +548,9 @@ impl ScopeEnv {
         }
 
         let binding = self.require_binding(name)?;
+        if self.ownership_relaxed {
+            return Ok(());
+        }
         // Whole-variable consumed takes priority.
         if binding.consumed {
             return Err(crate::types::FrontendError {
@@ -609,6 +616,9 @@ impl ScopeEnv {
         }
 
         let binding = self.require_binding(name)?;
+        if self.ownership_relaxed {
+            return Ok(());
+        }
 
         if binding.consumed {
             return Err(crate::types::FrontendError {

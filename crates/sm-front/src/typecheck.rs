@@ -1141,6 +1141,12 @@ fn ensure_invariant_result_usage(func: &Function, arena: &AstArena) -> Result<()
 }
 
 impl ScopeEnv {
+    /// NRF-6B (Codex R12 MAJOR 1): stops this environment from rejecting a
+    /// read or capture of a moved path; see `ScopeEnv::ownership_relaxed`.
+    fn relax_ownership(&mut self) {
+        self.ownership_relaxed = true;
+    }
+
     /// Issue #2045: Whole-variable reinitialization after a validated
     /// assignment (`x = rhs` or `(x, ..) = rhs`). Clears only
     /// `PathAvailability::Moved` entries for the innermost binding `name`:
@@ -16787,6 +16793,22 @@ fn admit_nominal_instances(
             concrete_subtrees(ty, &mut seeds);
         }
     }
+    // Codex R12 MAJOR 2: so are the impl method signatures, `Self` being the
+    // impl target (one nominal leaf), without checking a method body.
+    for method in program.impls.iter().flat_map(|imp| &imp.methods) {
+        for ty in method.params.iter().map(|(_, ty)| ty).chain([&method.ret]) {
+            concrete_subtrees(
+                &canonicalize_declared_type_generic(
+                    ty,
+                    record_table,
+                    adt_table,
+                    arena,
+                    &method.type_params,
+                )?,
+                &mut seeds,
+            );
+        }
+    }
     let mut graph = InstanceGraph {
         record_table,
         adt_table,
@@ -18406,6 +18428,24 @@ fn gather_generic_constraints(
     impl_list: &[ImplDecl],
     subst: &mut BTreeMap<SymbolId, Type>,
 ) -> Result<(), FrontendError> {
+    // Codex R12 MAJOR 1: a member with no type parameter adds no constraint
+    // but is checked against its concrete type, so its ownership and
+    // control-flow effects reach the members after it on the snapshot.
+    if !mentions_type_var(declared, true) {
+        infer_expr_type_with_expected(
+            value,
+            arena,
+            env,
+            table,
+            record_table,
+            adt_table,
+            Some(declared.clone()),
+            ret_ty,
+            loop_stack,
+            impl_list,
+        )?;
+        return Ok(());
+    }
     let parts = structural_members(declared, value, arena, record_table, adt_table)?;
     if let Some(parts) = parts {
         for (declared_part, part) in parts {
@@ -18426,6 +18466,14 @@ fn gather_generic_constraints(
         return Ok(());
     }
     if needs_expected_type(value, arena, record_table, adt_table) {
+        // Codex R12 MAJOR 1 (adversarial): a deferred member can hold an
+        // ownership effect (an assignment that restores a moved path) that a
+        // later member depends on. The snapshot cannot apply it before the
+        // argument is known, so from here on it stops rejecting moved paths.
+        // Types do not depend on ownership state, so the gathered argument is
+        // the one the ordered pass would find; that pass, on the live
+        // environment, still rejects every real use after a move.
+        env.relax_ownership();
         return Ok(());
     }
     let actual = infer_expr_type(
@@ -18562,7 +18610,6 @@ fn infer_generic_construction(
         }
     }
     let from_expected = !subst.is_empty();
-    let probe = BTreeMap::from([(parameter, Type::Bool)]);
     let mut generic_members = Vec::with_capacity(members.len());
     for (declared, value, context) in members {
         let generic = canonicalize_declared_type_generic(
@@ -18577,13 +18624,12 @@ fn infer_generic_construction(
     // M1: gather constraints first, from every parameter-typed member that
     // types itself, so the argument does not depend on member order.
     // Codex R11 MAJOR 1: on an isolated snapshot, so that the checking pass
-    // below applies each member's ownership effects once.
+    // below applies each member's ownership effects once. Codex R12 MAJOR 1:
+    // every member, in source order, so the snapshot carries the effects of
+    // the members before each one.
     if !from_expected {
         gather_in_isolation(env, loop_stack, |env, loop_stack| {
             for (generic, value, _) in &generic_members {
-                if substitute_type_variables(generic, &probe) == *generic {
-                    continue;
-                }
                 gather_generic_constraints(
                     generic,
                     *value,

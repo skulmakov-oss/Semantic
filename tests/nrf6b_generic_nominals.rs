@@ -2407,3 +2407,92 @@ fn r12_constraint_gathering_commits_no_ownership_effects() {
         reject(&moving_match(member, REUSE_M), "moved value");
     }
 }
+
+/// The Codex R12 MAJOR 1 witness: `p` is moved, `RESET` reassigns it and
+/// `REUSE` then destructures it again.
+fn reset_then_reuse(construct: &str) -> String {
+    format!(
+        "{BOX}record R<T> {{ reset: i32, value: T, }}\nrecord D<T> {{ reset: T, value: T, }}\nfn get<T>(r: R(T)) -> T {{ return r.value; }}\nfn take<T>(reset: i32, b: Box(T)) -> T {{ return b.value; }}\nfn pair<T>(reset: Box(T), value: T) -> T {{ return value; }}\nfn main() {{\n    let mut p: (i32, i32) = (1, 2);\n    let (old_a, old_b) = p;\n    let _ = old_a + old_b;\n    {}\n    return;\n}}\n",
+        construct
+            .replace("RESET", "loop { p = (3, 4); break 0; }")
+            .replace("REUSE", "loop { let (a, b) = p; break a + b; }")
+    )
+}
+
+/// Codex R12 MAJOR 1: constraint gathering walks every member in source
+/// order, a member with no type parameter included, so the ownership effect
+/// of an earlier member reaches a later one; the inferred, annotated and
+/// call forms agree, and a use after a move without the reset still rejects.
+#[test]
+fn r13_gathering_carries_concrete_member_effects_in_source_order() {
+    for construct in [
+        "let r = R { reset: RESET, value: REUSE };\n    assert(r.value == 7);",
+        "let r: R(i32) = R { reset: RESET, value: REUSE };\n    assert(r.value == 7);",
+        "let v = get(R { reset: RESET, value: REUSE });\n    assert(v == 7);",
+        "let v = take(RESET, Box { value: REUSE });\n    assert(v == 7);",
+    ] {
+        run_program(&reset_then_reuse(construct));
+        reject(
+            &reset_then_reuse(&construct.replace("RESET", "0")),
+            "moved value",
+        );
+    }
+}
+
+/// Codex R12 MAJOR 1, adversarial: `reset` is typed only by its context, so
+/// gathering defers it without its ownership effect; the later `value`
+/// member that binds `T` must not be rejected for that, and the ordered pass
+/// still rejects a real use after a move.
+#[test]
+fn r13_deferred_members_do_not_hide_later_constraints() {
+    const AFTER: &str = "\n    let (s, items) = d;\n    assert(s == 7 && len(items) == 1);";
+    for construct in [
+        "let full = D { reset: (RESET, []), value: (REUSE, [1]) };\n    let d = full.value;",
+        "let full: D((i32, Sequence(i32))) = D { reset: (RESET, []), value: (REUSE, [1]) };\n    let d = full.value;",
+        "let d = pair(Box { value: (RESET, []) }, (REUSE, [1]));",
+    ] {
+        let construct = format!("{construct}{AFTER}");
+        run_program(&reset_then_reuse(&construct));
+        reject(&reset_then_reuse(&construct.replace("RESET", "0")), "moved value");
+    }
+}
+
+/// `schemas` schema fields Box(R0)..Box(R{schemas-1}) plus `Host`, whose
+/// conforming impl signature returns Box(Host).
+fn schema_and_impl_roots(role: &str, schemas: usize) -> String {
+    format!(
+        "{}record Host {{ n: i32, }}\ntrait Wrap {{ fn wrap(self: Self) -> Box(Self); }}\nimpl Wrap for Host {{ fn wrap(self: Self) -> Box(Self) {{ return Box {{ value: self }}; }} }}\n",
+        role_schema_roots(role, schemas)
+    )
+}
+
+/// Codex R12 MAJOR 2: the declaration-only admission is seeded from the
+/// concrete impl method signatures, `Self` being the impl target, and checks
+/// the substituted members of an instance reachable only through one.
+#[test]
+fn r13_contract_admission_counts_impl_signature_instances() {
+    for role in ["api", "wire", "config"] {
+        for result in contract_builders(role, &schema_and_impl_roots(role, 63)) {
+            result.expect("63 schema + 1 impl signature instances build");
+        }
+        for result in contract_builders(role, &schema_and_impl_roots(role, 64)) {
+            let message = result.expect_err("64 schema + 1 impl signature instances built");
+            assert!(message.contains(LIMIT), "{message}");
+        }
+        // E(Option^n(Host)) only in the impl signature; with n = 7 its unused
+        // Deep payload has depth 9.
+        let impl_only = |n: usize| {
+            let wrapped = format!("{}Self{}", "Option(".repeat(n), ")".repeat(n));
+            format!(
+                "enum E<T> {{ Deep(Option(T)), Empty, }}\nrecord Host {{ n: i32, }}\ntrait Mk {{ fn mk(self: Self) -> E({wrapped}); }}\nimpl Mk for Host {{ fn mk(self: Self) -> E({wrapped}) {{ return E::Empty; }} }}\n{role} schema Doc {{\n    x: i32,\n}}\n"
+            )
+        };
+        for result in contract_builders(role, &impl_only(6)) {
+            result.expect("depth 8 impl signature member builds");
+        }
+        for result in contract_builders(role, &impl_only(7)) {
+            let message = result.expect_err("depth 9 impl signature member built");
+            assert!(message.contains(DEEP_E), "{message}");
+        }
+    }
+}
