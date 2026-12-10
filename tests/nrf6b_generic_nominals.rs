@@ -2015,3 +2015,194 @@ impl Tr for Host {{
         "Missing",
     );
 }
+
+/// Codex R9 BLOCKER: the single-function API admits inferred instances. The
+/// selected function writes no applied type, yet its literals infer them.
+#[test]
+fn r10_single_function_api_admits_inferred_instances() {
+    both_apis_reject(&boxed_instances(65), LIMIT);
+    let admitted = sm_front::parse_program(&boxed_instances(64)).expect("parse");
+    sm_front::type_check_program(&admitted).expect("64 inferred instances, whole program");
+    sm_front::type_check_function(&admitted).expect("64 inferred instances, single function");
+    // The inferred argument has depth 8; the unused Deep payload has depth 9.
+    const E: &str = "enum E<T> { Value(T), Deep(Option(T)), }\n";
+    let value = |n: usize| {
+        format!(
+            "{E}fn main() {{ let e = E::Value({}1{}); let _ = e; return; }}\n",
+            "Option::Some(".repeat(n),
+            ")".repeat(n)
+        )
+    };
+    both_apis_reject(
+        &value(7),
+        "invalid substituted member type for generic type 'E': type depth exceeds 8",
+    );
+    let control = sm_front::parse_program(&value(6)).expect("parse");
+    sm_front::type_check_program(&control).expect("depth 7 argument, whole program");
+    sm_front::type_check_function(&control).expect("depth 7 argument, single function");
+}
+
+/// `count` schema fields of role `role`, each naming a distinct Box(Ri).
+fn role_schema_roots(role: &str, count: usize) -> String {
+    schema_only_roots(count).replace("config schema", &format!("{role} schema"))
+}
+
+fn deep_role_schema(role: &str, depth: usize) -> String {
+    format!(
+        "enum E<T> {{ Deep(Option(T)), Empty, }}\n{role} schema Doc {{\n    e: E({}),\n}}\n",
+        deep_option(depth)
+    )
+}
+
+const DEEP_E: &str = "invalid substituted member type for generic type 'E': type depth exceeds 8";
+
+/// Codex R9 MAJOR: the API contract generator admits the instance graph.
+#[test]
+fn r10_api_contract_build_runs_the_instance_admission() {
+    for role in ["api", "wire"] {
+        smc_cli::build_generated_api_contract(&role_schema_roots(role, 64))
+            .expect("64 instances build");
+        let error = smc_cli::build_generated_api_contract(&role_schema_roots(role, 65))
+            .map(|_| ())
+            .expect_err("65 instances built an API contract");
+        assert!(error.message.contains(LIMIT), "{}", error.message);
+        // The argument has depth 8; the unused Deep payload has depth 9.
+        smc_cli::build_generated_api_contract(&deep_role_schema(role, 6))
+            .expect("depth 8 member builds");
+        let error = smc_cli::build_generated_api_contract(&deep_role_schema(role, 7))
+            .map(|_| ())
+            .expect_err("depth 9 member built an API contract");
+        assert!(error.message.contains(DEEP_E), "{}", error.message);
+    }
+}
+
+/// Codex R9 MAJOR: the wire contract generator admits the instance graph.
+#[test]
+fn r10_wire_contract_build_runs_the_instance_admission() {
+    smc_cli::build_generated_wire_contract(&role_schema_roots("wire", 64))
+        .expect("64 instances build");
+    let error = smc_cli::build_generated_wire_contract(&role_schema_roots("wire", 65))
+        .map(|_| ())
+        .expect_err("65 instances built a wire contract");
+    assert!(error.message.contains(LIMIT), "{}", error.message);
+    smc_cli::build_generated_wire_contract(&deep_role_schema("wire", 6))
+        .expect("depth 8 member builds");
+    let error = smc_cli::build_generated_wire_contract(&deep_role_schema("wire", 7))
+        .map(|_| ())
+        .expect_err("depth 9 member built a wire contract");
+    assert!(error.message.contains(DEEP_E), "{}", error.message);
+}
+
+fn versioned(prefix: &str, decl: &str, schema: &str, version: u32) -> String {
+    format!("{prefix}{decl}api schema Doc version({version}) {{\n{schema}}}\nfn main() {{\n    return;\n}}\n")
+}
+
+/// Codex R9 MAJOR: schema compatibility compares nominal names across the two
+/// arenas, never raw symbol ids, for generic and ordinary nominals.
+#[test]
+fn r10_schema_compatibility_compares_nominal_names_across_arenas() {
+    use smc_cli::{
+        classify_record_schema_compatibility, classify_tagged_union_schema_compatibility,
+        SchemaCompatibilityKind,
+    };
+    let record = |previous: String, next: String| {
+        classify_record_schema_compatibility(&previous, &next, "Doc")
+            .expect("classify")
+            .compatibility
+    };
+    let generic = |name: &str| format!("record {name}<T> {{ value: T, }}\n");
+    let plain = |name: &str| format!("record {name} {{ n: i32, }}\n");
+    const PAD: &str = "record Pad { n: i32, }\n";
+    // A rename at the same intern slot is a change.
+    assert_eq!(
+        record(
+            versioned("", &generic("Box"), "    x: Box(i32),\n", 1),
+            versioned("", &generic("Jar"), "    x: Jar(i32),\n", 2),
+        ),
+        SchemaCompatibilityKind::Breaking
+    );
+    assert_eq!(
+        record(
+            versioned("", &plain("Rec"), "    x: Rec,\n", 1),
+            versioned("", &plain("Doc2"), "    x: Doc2,\n", 2),
+        ),
+        SchemaCompatibilityKind::Breaking
+    );
+    // An unchanged name whose intern slot moves is equivalent.
+    assert_eq!(
+        record(
+            versioned("", &generic("Box"), "    x: Box(i32),\n", 1),
+            versioned(PAD, &generic("Box"), "    x: Box(i32),\n", 2),
+        ),
+        SchemaCompatibilityKind::Equivalent
+    );
+    assert_eq!(
+        record(
+            versioned("", &plain("Rec"), "    x: Rec,\n", 1),
+            versioned(PAD, &plain("Rec"), "    x: Rec,\n", 2),
+        ),
+        SchemaCompatibilityKind::Equivalent
+    );
+    // The same holds for tagged-union fields.
+    let union = |previous: String, next: String| {
+        classify_tagged_union_schema_compatibility(&previous, &next, "Doc")
+            .expect("classify")
+            .compatibility
+    };
+    assert_eq!(
+        union(
+            versioned(
+                "",
+                &generic("Box"),
+                "    V {\n        x: Box(i32),\n    },\n",
+                1
+            ),
+            versioned(
+                "",
+                &generic("Jar"),
+                "    V {\n        x: Jar(i32),\n    },\n",
+                2
+            ),
+        ),
+        SchemaCompatibilityKind::Breaking
+    );
+    assert_eq!(
+        union(
+            versioned(
+                "",
+                &generic("Box"),
+                "    V {\n        x: Box(i32),\n    },\n",
+                1
+            ),
+            versioned(
+                PAD,
+                &generic("Box"),
+                "    V {\n        x: Box(i32),\n    },\n",
+                2
+            ),
+        ),
+        SchemaCompatibilityKind::Equivalent
+    );
+}
+
+/// Audit (round 10): schema compatibility admits the instance graph of both
+/// versions before it reports on them.
+#[test]
+fn r10_schema_compatibility_runs_the_instance_admission() {
+    let roots = |count: usize, version: u32| {
+        role_schema_roots("api", count).replace(
+            "api schema Doc",
+            &format!("api schema Doc version({version})"),
+        )
+    };
+    smc_cli::classify_record_schema_compatibility(&roots(64, 1), &roots(64, 2), "Doc")
+        .expect("64 instances classify");
+    let error = smc_cli::classify_record_schema_compatibility(&roots(65, 1), &roots(64, 2), "Doc")
+        .map(|_| ())
+        .expect_err("65 instances classified");
+    assert!(error.message.contains(LIMIT), "{}", error.message);
+    let error = smc_cli::classify_record_schema_compatibility(&roots(64, 1), &roots(65, 2), "Doc")
+        .map(|_| ())
+        .expect_err("65 instances classified");
+    assert!(error.message.contains(LIMIT), "{}", error.message);
+}

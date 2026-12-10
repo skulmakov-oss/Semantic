@@ -1,6 +1,6 @@
 use sm_front::{
-    build_adt_table, build_record_table, canonicalize_declared_type, parse_program,
-    resolve_symbol_name, AstArena, FrontendError, SchemaRole, SchemaShape, Type,
+    build_adt_table, build_record_table, canonicalize_declared_type, derive_validation_plan_table,
+    parse_program, resolve_symbol_name, AstArena, FrontendError, SchemaRole, SchemaShape, Type,
 };
 use std::error::Error;
 use std::fmt;
@@ -81,6 +81,12 @@ pub fn build_generated_wire_contract(
     src: &str,
 ) -> Result<GeneratedWireContractArtifact, GeneratedWireContractBuildError> {
     let program = parse_program(src).map_err(generated_wire_contract_build_error)?;
+    // NRF-6B (Codex R9 MAJOR): the declaration-root generic instance
+    // admission of the config contract builder (derive_validation_plan_table:
+    // the instance limit, the substituted-member bounds and the Map-key rule)
+    // runs before any schema field is exported. It checks no function body
+    // and builds no trait table, so schema-only inputs keep their admission.
+    derive_validation_plan_table(&program).map_err(generated_wire_contract_build_error)?;
     let record_table = build_record_table(&program).map_err(generated_wire_contract_build_error)?;
     let adt_table = build_adt_table(&program).map_err(generated_wire_contract_build_error)?;
     let mut tagged_unions = Vec::new();

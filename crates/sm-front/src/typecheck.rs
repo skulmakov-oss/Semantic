@@ -301,13 +301,21 @@ pub fn type_check_function(program: &Program) -> Result<(), FrontendError> {
     validate_record_declarations(program, &record_table, &adt_table)?;
     validate_adt_declarations(program, &record_table, &adt_table)?;
     validate_schema_declarations(program, &schema_table, &record_table, &adt_table)?;
-    // NRF-6B (Codex R5, R8): a source with no applied type syntax anywhere
-    // has no generic nominal instance, so the f9db74b6 path is kept exactly:
-    // only the selected function is checked, never an impl body. Any applied
-    // syntax -- even with no generic declaration -- takes the admission path
-    // below, which resolves trait signatures (build_trait_table), impl
-    // methods and every other root through the canonical resolver.
-    if !mentions_applied_type_syntax(program) {
+    // NRF-6B (Codex R5, R8, R9): a source with no generic record or enum
+    // declaration and no applied type syntax anywhere has no generic nominal
+    // instance, written or inferred, so the f9db74b6 path is kept exactly:
+    // only the selected function is checked, never an impl body. Any generic
+    // nominal declaration (a literal can infer an instance with no applied
+    // type written) or any applied syntax -- even with no generic declaration
+    // -- takes the admission path below, which resolves trait signatures
+    // (build_trait_table), impl methods and every other root through the
+    // canonical resolver and admits every checked instance.
+    let declares_generic_nominal = program
+        .records
+        .iter()
+        .any(|record| !record.type_params.is_empty())
+        || program.adts.iter().any(|adt| !adt.type_params.is_empty());
+    if !declares_generic_nominal && !mentions_applied_type_syntax(program) {
         return type_check_function_with_tables(
             func,
             &program.arena,
