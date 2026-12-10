@@ -1303,6 +1303,15 @@ struct TypeCheckContext {
     /// NRF-6B (Codex R10 MAJOR 3): set by `type_check_function_with_table`,
     /// whose table has no admitted instances.
     table_only: bool,
+    /// NRF-6B (Codex R13 MAJOR 1): set while constraint gathering runs on an
+    /// isolated snapshot (`gather_in_isolation`). An inferred construction or
+    /// generic call nested there is checked speculatively in a single pass
+    /// (see `gather_generic_constraints`), so each level is visited a bounded
+    /// number of times and the work stays quadratic in the nesting depth.
+    speculative: bool,
+    /// NRF-6B (Codex R13 MAJOR 1): set while such a nested construction or
+    /// call gathers its constraints, whose concrete members are not probed.
+    nested_gathering: bool,
 }
 
 impl TypeCheckContext {
@@ -4655,12 +4664,19 @@ fn infer_expr_type_unrecorded(
                 // arguments (Codex R11 MAJOR 1: on an isolated snapshot).
                 // Any other call keeps the baseline P6 first pass, which
                 // checks it without context (Codex R4).
-                if sig.params.iter().any(mentions_applied) {
-                    gather_in_isolation(env, loop_stack, |env, loop_stack| {
-                        for (i, arg) in ordered_args.slots.iter().enumerate() {
+                // Codex R13 MAJOR 2: both passes of such a call visit the
+                // arguments in source evaluation order (`eval_order`, as
+                // lowering evaluates them), each against its slot's
+                // parameter type. Codex R13 MAJOR 1: nested in another
+                // gathering, the call is checked speculatively in one pass.
+                let applied_call = sig.params.iter().any(mentions_applied);
+                let speculative = applied_call && loop_stack.speculative;
+                if applied_call {
+                    gather_ordered(env, loop_stack, speculative, |env, loop_stack| {
+                        for &i in &ordered_args.eval_order {
                             gather_generic_constraints(
                                 &sig.params[i],
-                                *arg,
+                                ordered_args.slots[i],
                                 arena,
                                 env,
                                 table,
@@ -4744,8 +4760,17 @@ fn infer_expr_type_unrecorded(
                     .map(|p| substitute_generic_type(p, &subst, arena))
                     .collect::<Result<_, _>>()?;
                 let concrete_ret = substitute_generic_type(&sig.ret, &subst, arena)?;
-                // Second pass: check every argument against its concrete type.
-                for (i, arg) in ordered_args.slots.iter().enumerate() {
+                // Second pass: check every argument against its concrete type
+                // (pure-P6 calls keep the baseline parameter order).
+                let order: Vec<usize> = if speculative {
+                    Vec::new()
+                } else if applied_call {
+                    ordered_args.eval_order.clone()
+                } else {
+                    (0..ordered_args.slots.len()).collect()
+                };
+                for i in order {
+                    let arg = &ordered_args.slots[i];
                     let expected_ty = concrete_params[i].clone();
                     let at = infer_expr_type_with_expected(
                         *arg,
@@ -18403,10 +18428,33 @@ fn gather_in_isolation(
     let mut snapshot = env.clone();
     let edges = loop_stack.snapshot_loop_edge_counts();
     let generic_calls = loop_stack.generic_calls.clone();
+    let outer = core::mem::replace(&mut loop_stack.speculative, true);
     let result = gather(&mut snapshot, loop_stack);
+    loop_stack.speculative = outer;
     loop_stack.restore_loop_edge_counts(&edges);
     loop_stack.generic_calls = generic_calls;
     result
+}
+
+/// NRF-6B (Codex R13 MAJOR 1): gathers the constraints of one construction
+/// or generic call. Outside any gathering it runs on an isolated snapshot (see
+/// `gather_in_isolation`). Nested in another gathering (`speculative`) it
+/// runs directly on that gathering's snapshot and, as no checking pass
+/// follows there, the construction or call is visited once.
+fn gather_ordered(
+    env: &mut ScopeEnv,
+    loop_stack: &mut TypeCheckContext,
+    speculative: bool,
+    gather: impl FnOnce(&mut ScopeEnv, &mut TypeCheckContext) -> Result<(), FrontendError>,
+) -> Result<(), FrontendError> {
+    if speculative {
+        let outer = core::mem::replace(&mut loop_stack.nested_gathering, true);
+        let result = gather(env, loop_stack);
+        loop_stack.nested_gathering = outer;
+        result
+    } else {
+        gather_in_isolation(env, loop_stack, gather)
+    }
 }
 
 /// NRF-6B (Codex R2 M1): collects the constraints `value` adds to `subst`
@@ -18431,7 +18479,15 @@ fn gather_generic_constraints(
     // Codex R12 MAJOR 1: a member with no type parameter adds no constraint
     // but is checked against its concrete type, so its ownership and
     // control-flow effects reach the members after it on the snapshot.
+    // Codex R13 MAJOR 1: not for a construction or call nested in another
+    // gathering (checked speculatively, in one pass): its concrete members
+    // are left to the checking pass and, like a deferred member below, stop
+    // the snapshot from rejecting moved paths.
     if !mentions_type_var(declared, true) {
+        if loop_stack.nested_gathering {
+            env.relax_ownership();
+            return Ok(());
+        }
         infer_expr_type_with_expected(
             value,
             arena,
@@ -18626,9 +18682,12 @@ fn infer_generic_construction(
     // Codex R11 MAJOR 1: on an isolated snapshot, so that the checking pass
     // below applies each member's ownership effects once. Codex R12 MAJOR 1:
     // every member, in source order, so the snapshot carries the effects of
-    // the members before each one.
+    // the members before each one. Codex R13 MAJOR 1: nested in another
+    // gathering, the construction is checked speculatively by this gathering
+    // alone; the checking pass of the enclosing construction or call checks it.
+    let speculative = loop_stack.speculative && !from_expected;
     if !from_expected {
-        gather_in_isolation(env, loop_stack, |env, loop_stack| {
+        gather_ordered(env, loop_stack, speculative, |env, loop_stack| {
             for (generic, value, _) in &generic_members {
                 gather_generic_constraints(
                     generic,
@@ -18659,7 +18718,12 @@ fn infer_generic_construction(
     })?;
     // Then check every member in source order against its instance type.
     let instance = BTreeMap::from([(parameter, argument.clone())]);
-    for (generic, value, context) in generic_members {
+    let checked = if speculative {
+        Vec::new()
+    } else {
+        generic_members
+    };
+    for (generic, value, context) in checked {
         let expected_ty =
             substitute_generic_type(&generic, &instance, arena).map_err(|error| FrontendError {
                 pos: arena.expr_anchor(value).unwrap_or(0),
