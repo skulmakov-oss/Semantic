@@ -323,7 +323,7 @@ pub fn type_check_function(program: &Program) -> Result<(), FrontendError> {
     }
     let trait_table = build_trait_table(program)?;
     let mut context = TypeCheckContext {
-        ordered_calls: true,
+        ordered_calls: declares_generic_nominals(program),
         ..TypeCheckContext::default()
     };
     type_check_function_with_tables(
@@ -362,18 +362,73 @@ pub fn type_check_function(program: &Program) -> Result<(), FrontendError> {
 /// generic nominal instance, written or inferred, and every route keeps its
 /// f9db74b6 path.
 fn uses_generic_nominals(program: &Program) -> bool {
+    declares_generic_nominals(program) || written_applications(program).next().is_some()
+}
+
+/// NRF-6B (Codex R18 MINOR M3): whether `program` declares a generic record
+/// or enum. Only such a program checks calls in source order
+/// (`TypeCheckContext::ordered_calls`); applied syntax alone does not.
+fn declares_generic_nominals(program: &Program) -> bool {
     program
         .records
         .iter()
         .any(|record| !record.type_params.is_empty())
         || program.adts.iter().any(|adt| !adt.type_params.is_empty())
-        || mentions_applied_type_syntax(program)
 }
 
-/// NRF-6B (Codex R8 MAJOR): whether any type written in `program` -- a
-/// function, impl method or trait signature, a record field, enum payload or
-/// schema field, a local or closure annotation -- contains `Name(Arg)`.
-fn mentions_applied_type_syntax(program: &Program) -> bool {
+/// NRF-6B: `Name` of an applied type `Name(Arg)` must be a declared generic
+/// record or enum (Codex R18 MINOR M3: also the declaration-only check of
+/// every written application).
+pub(crate) fn ensure_generic_nominal_name(
+    name: SymbolId,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    arena: &AstArena,
+) -> Result<(), FrontendError> {
+    let label = resolve_symbol_name(arena, name)?;
+    let error = |message: String| FrontendError {
+        detail: None,
+        pos: 0,
+        message,
+    };
+    let type_params = match (record_table.get(&name), adt_table.get(&name)) {
+        (Some(record), None) => &record.type_params,
+        (None, Some(adt)) => &adt.type_params,
+        (Some(_), Some(_)) => {
+            return Err(error(format!(
+                "top-level name '{label}' is ambiguously declared as both record and enum"
+            )))
+        }
+        (None, None) => return Err(error(format!("unknown generic type '{label}'"))),
+    };
+    if type_params.is_empty() {
+        return Err(error(format!(
+            "type '{label}' is not a generic record or enum and takes no type argument"
+        )));
+    }
+    Ok(())
+}
+
+/// NRF-6B (Codex R18 MINOR M3): the declaration-only admission check that
+/// every type application written anywhere in `program`, a function body
+/// annotation included, names a declared generic record or enum. A syntactic
+/// walk of the written types: no body is checked.
+fn validate_written_applications(
+    program: &Program,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+) -> Result<(), FrontendError> {
+    for name in written_applications(program) {
+        ensure_generic_nominal_name(name, record_table, adt_table, &program.arena)?;
+    }
+    Ok(())
+}
+
+/// NRF-6B (Codex R8 MAJOR, R18 MINOR M3): the name of every `Name(Arg)` in a
+/// type written in `program` -- a function, impl method or trait signature,
+/// a record field, enum payload or schema field, a local or closure
+/// annotation.
+fn written_applications(program: &Program) -> impl Iterator<Item = SymbolId> + '_ {
     let arena = &program.arena;
     let signatures = program
         .functions
@@ -412,16 +467,17 @@ fn mentions_applied_type_syntax(program: &Program) -> bool {
                 .collect(),
         })
         .map(|field| &field.ty);
-    let statements = (0..arena.stmt_count()).filter_map(|id| match arena.stmt(StmtId(id as u32)) {
-        Stmt::Const { ty, .. }
-        | Stmt::Let { ty, .. }
-        | Stmt::LetTuple { ty, .. }
-        | Stmt::LetElseTuple { ty, .. }
-        | Stmt::Discard { ty, .. } => ty.as_ref(),
-        _ => None,
-    });
+    let statements =
+        (0..arena.stmt_count()).filter_map(move |id| match arena.stmt(StmtId(id as u32)) {
+            Stmt::Const { ty, .. }
+            | Stmt::Let { ty, .. }
+            | Stmt::LetTuple { ty, .. }
+            | Stmt::LetElseTuple { ty, .. }
+            | Stmt::Discard { ty, .. } => ty.as_ref(),
+            _ => None,
+        });
     let closures = (0..arena.expr_count())
-        .filter_map(|id| match arena.expr(ExprId(id as u32)) {
+        .filter_map(move |id| match arena.expr(ExprId(id as u32)) {
             Expr::Closure(closure) => Some([closure.param_ty.as_ref(), closure.ret_ty.as_ref()]),
             _ => None,
         })
@@ -435,13 +491,15 @@ fn mentions_applied_type_syntax(program: &Program) -> bool {
         .chain(statements)
         .chain(closures)
         .collect();
-    while let Some(ty) = pending.pop() {
-        if matches!(ty, Type::Applied(..)) {
-            return true;
+    core::iter::from_fn(move || {
+        while let Some(ty) = pending.pop() {
+            pending.extend(type_children(ty));
+            if let Type::Applied(name, _) = ty {
+                return Some(*name);
+            }
         }
-        pending.extend(type_children(ty));
-    }
-    false
+        None
+    })
 }
 
 pub fn type_check_program(p: &Program) -> Result<(), FrontendError> {
@@ -517,6 +575,7 @@ impl InferredGenericCall {
         validate_record_declarations(p, &record_table, &adt_table)?;
         validate_adt_declarations(p, &record_table, &adt_table)?;
         validate_schema_declarations(p, &schema_table, &record_table, &adt_table)?;
+        validate_written_applications(p, &record_table, &adt_table)?;
         admit_nominal_instances(
             p,
             &fn_table,
@@ -571,7 +630,7 @@ fn check_program_with_instances(
         ));
     }
     let mut context = TypeCheckContext {
-        ordered_calls: uses_generic_nominals(p),
+        ordered_calls: declares_generic_nominals(p),
         ..TypeCheckContext::default()
     };
     for f in &p.functions {
@@ -672,6 +731,7 @@ pub fn derive_validation_plan_table(
     // so schema-only inputs keep their admission. Codex R10 MAJOR 1: a
     // source without generic nominals keeps the f9db74b6 path exactly.
     if uses_generic_nominals(program) {
+        validate_written_applications(program, &record_table, &adt_table)?;
         admit_nominal_instances(
             program,
             &fn_table,
@@ -1348,7 +1408,8 @@ struct TypeCheckContext {
     /// accumulate across gathering (no rollback).
     visits: usize,
     /// NRF-6B (Codex R17, class rule): set once per program that declares a
-    /// generic record or enum (`uses_generic_nominals`). Such a program was
+    /// generic record or enum (`declares_generic_nominals`; Codex R18 MINOR
+    /// M3: applied syntax alone does not set it). Such a program was
     /// rejected at f9db74b6, so it has no baseline call behaviour to keep:
     /// EVERY call checks its arguments in source evaluation order
     /// (`eval_order`, as lowering evaluates them), each against its slot's
@@ -2394,20 +2455,22 @@ fn check_stmt(
             value,
             else_return,
         } => {
-            if let Some(ann) = ty {
-                ensure_type_resolved(
-                    ann,
-                    record_table,
-                    adt_table,
-                    arena,
-                    "let-else tuple destructuring bind".to_string(),
-                )?;
-                ensure_storage_type_supported(
-                    &canonicalize_declared_type(ann, record_table, adt_table, arena)?,
-                    arena,
-                    "let-else tuple destructuring bind".to_string(),
-                )?;
-            }
+            // Codex R18 MINOR M1: the plain binding's annotation rule, for a
+            // nested typed tuple binding without `else` too.
+            let expected_ty = ty
+                .as_ref()
+                .map(|ann| {
+                    local_annotation_type(
+                        ann,
+                        "let-else tuple destructuring bind".to_string(),
+                        table,
+                        record_table,
+                        adt_table,
+                        arena,
+                        loop_stack,
+                    )
+                })
+                .transpose()?;
             let vt = infer_expr_type(
                 *value,
                 arena,
@@ -2419,8 +2482,7 @@ fn check_stmt(
                 loop_stack,
                 impl_list,
             )?;
-            let final_ty = if let Some(ann) = ty {
-                let expected_ty = canonicalize_declared_type(ann, record_table, adt_table, arena)?;
+            let final_ty = if let Some(expected_ty) = expected_ty {
                 ensure_binding_value_type(
                     expected_ty.clone(),
                     vt,
@@ -2483,26 +2545,21 @@ fn check_stmt(
             // FA-02-020 / #1652: `let _ = expr;` evaluates and discards, so
             // the RHS is inferred exactly once whether or not it is annotated;
             // an annotation only adds the expected-type constraint.
-            let expected_ty = match ty {
-                Some(ann) => {
-                    ensure_type_resolved(
+            // Codex R18 MINOR M2: the plain binding's annotation rule.
+            let expected_ty = ty
+                .as_ref()
+                .map(|ann| {
+                    local_annotation_type(
                         ann,
+                        "discard binding".to_string(),
+                        table,
                         record_table,
                         adt_table,
                         arena,
-                        "discard binding".to_string(),
-                    )?;
-                    let expected_ty =
-                        canonicalize_declared_type(ann, record_table, adt_table, arena)?;
-                    ensure_storage_type_supported(
-                        &expected_ty,
-                        arena,
-                        "discard binding".to_string(),
-                    )?;
-                    Some(expected_ty)
-                }
-                None => None,
-            };
+                        loop_stack,
+                    )
+                })
+                .transpose()?;
             let vt = infer_expr_type_with_expected(
                 *value,
                 arena,

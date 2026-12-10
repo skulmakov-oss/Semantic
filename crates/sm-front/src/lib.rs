@@ -1460,27 +1460,13 @@ fn canonicalize_applied_type(
     adt_table: &AdtTable,
     arena: &AstArena,
 ) -> Result<Type, FrontendError> {
+    typecheck::ensure_generic_nominal_name(name, record_table, adt_table, arena)?;
     let label = resolve_symbol_name(arena, name)?;
     let error = |message: String| FrontendError {
         detail: None,
         pos: 0,
         message,
     };
-    let type_params = match (record_table.get(&name), adt_table.get(&name)) {
-        (Some(record), None) => &record.type_params,
-        (None, Some(adt)) => &adt.type_params,
-        (Some(_), Some(_)) => {
-            return Err(error(format!(
-                "top-level name '{label}' is ambiguously declared as both record and enum"
-            )))
-        }
-        (None, None) => return Err(error(format!("unknown generic type '{label}'"))),
-    };
-    if type_params.is_empty() {
-        return Err(error(format!(
-            "type '{label}' is not a generic record or enum and takes no type argument"
-        )));
-    }
     typecheck::validate_type_argument(&argument, true).map_err(|reason| {
         error(format!(
             "invalid type argument for generic type '{label}': {reason}"

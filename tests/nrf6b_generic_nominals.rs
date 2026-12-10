@@ -3120,3 +3120,142 @@ fn r18_typed_tuple_destructuring_carries_the_template_parameter() {
         "type variable 'T' is not admitted in the executable type-check path yet",
     );
 }
+
+// ---------------------------------------------------------------------------
+// NRF-6B review round 19 (Codex R18 findings).
+// ---------------------------------------------------------------------------
+
+const BOX_U: &str = "record Box<U> { value: U, }\n";
+const P6_U: &str = "type variable 'U' is not admitted in the executable type-check path yet";
+
+/// Codex R18 MINOR M1: a typed `let-else` tuple and a nested typed tuple
+/// binding (parsed as `LetElseTuple` without `else`) follow the plain
+/// binding's annotation rule: the template parameter inside an applied
+/// nominal is admitted, a bare `U` stays rejected. The existing pattern and
+/// return checks are kept (a nested binding without `else` still checks an
+/// implicit `return;`, so the probes return unit).
+#[test]
+fn r19_let_else_and_nested_typed_tuples_carry_the_template_parameter() {
+    run_program(&format!(
+        "{BOX_U}fn probe<U>(x: Box(U)) {{\n    let (T, b): (quad, Box(U)) = (T, x) else return;\n    let _ = b.value;\n    return;\n}}\nfn main() {{\n    probe(Box {{ value: 5 }});\n    probe(Box {{ value: true }});\n    return;\n}}\n"
+    ));
+    reject(
+        "fn probe<U>(x: U) {\n    let (T, b): (quad, U) = (T, x) else return;\n    return;\n}\nfn main() { probe(1); return; }\n",
+        P6_U,
+    );
+    reject(
+        "fn nested<U>(x: U) {\n    let ((c, n), k): ((U, i32), i32) = ((x, 0), 1);\n    assert(n + k == 1);\n    return;\n}\nfn main() { nested(1); return; }\n",
+        P6_U,
+    );
+}
+
+/// The nested typed tuple binding of Codex R18 M1 is admitted by the type
+/// checker in a template. It cannot run: the IR backend has not lowered a
+/// nested tuple pattern since f9db74b6 (M9.4 Wave 1 deferral), and its
+/// concrete twin rejects compilation with the same diagnostic.
+#[test]
+fn r19_nested_typed_tuple_in_a_template_checks_like_its_concrete_twin() {
+    const NESTED_LOWERING: &str = "nested tuple lowering is not yet implemented in the IR backend";
+    for source in [
+        format!("{BOX_U}fn nested<U>(x: Box(U)) {{\n    let ((c, n), k): ((Box(U), i32), i32) = ((x, 0), 1);\n    assert(n + k == 1);\n    let _ = c.value;\n    return;\n}}\nfn main() {{\n    nested(Box {{ value: 5 }});\n    nested(Box {{ value: true }});\n    return;\n}}\n"),
+        "fn nested(x: i32) {\n    let ((c, n), k): ((i32, i32), i32) = ((x, 0), 1);\n    assert(c + n + k == 6);\n    return;\n}\nfn main() { nested(5); return; }\n".to_string(),
+    ] {
+        let input = temp_source_file(SCOPE, "nested.sm", &source);
+        ok(smc(
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            &["check", &input.cli_arg(), "--no-cache"],
+        ));
+        reject_compile(&source, NESTED_LOWERING);
+    }
+}
+
+/// Codex R18 MINOR M2: a typed discard follows the plain binding's
+/// annotation rule; its right-hand side keeps its single contextual check.
+#[test]
+fn r19_typed_discard_carries_the_template_parameter() {
+    run_program(&format!(
+        "{BOX_U}fn drop_box<U>(v: U, x: Box(U)) {{\n    let _: Box(U) = x;\n    let _: Box(U) = Box {{ value: v }};\n    return;\n}}\nfn main() {{\n    drop_box(5, Box {{ value: 6 }});\n    drop_box(true, Box {{ value: false }});\n    return;\n}}\n"
+    ));
+    reject(
+        "fn drop_it<U>(x: U) {\n    let _: U = x;\n    return;\n}\nfn main() { drop_it(1); return; }\n",
+        P6_U,
+    );
+}
+
+/// The Codex R18 M3 witness: a wire schema and an unresolved application in
+/// a function body that no schema tool checks. At f9db74b6 the type parser
+/// rejected `Missing(i32)` (a parse error).
+const UNDECLARED_APPLICATION: &str =
+    "wire schema Doc version(1) { x: i32, } fn ignored() { let x: Missing(i32) = 0; return; }";
+
+/// The api and wire generators and the versioning classifier on `source`
+/// (version 1) and its version-2 twin.
+fn wire_tools(source: &str) -> Vec<Result<(), String>> {
+    vec![
+        smc_cli::build_generated_api_contract(source)
+            .map(|_| ())
+            .map_err(|error| error.message),
+        smc_cli::build_generated_wire_contract(source)
+            .map(|_| ())
+            .map_err(|error| error.message),
+        smc_cli::classify_record_schema_compatibility(
+            source,
+            &source.replace("version(1)", "version(2)"),
+            "Doc",
+        )
+        .map(|_| ())
+        .map_err(|error| error.message),
+    ]
+}
+
+/// Codex R18 MINOR M3 (b): declaration-only admission validates that every
+/// written type application, in a function body annotation too, names a
+/// declared generic record or enum, without checking any body.
+#[test]
+fn r19_schema_tools_reject_undeclared_applications_in_bodies() {
+    let config = UNDECLARED_APPLICATION.replace("wire schema Doc version(1)", "config schema Doc");
+    let non_generic = UNDECLARED_APPLICATION.replace(
+        "fn ignored() { let x: Missing(i32) = 0;",
+        "record R { v: i32, } fn ignored() { let x: R(i32) = R { v: 0 };",
+    );
+    for (outcome, diagnostic) in wire_tools(UNDECLARED_APPLICATION)
+        .into_iter()
+        .chain(contract_builders("config", &config))
+        .map(|outcome| (outcome, "unknown generic type 'Missing'"))
+        .chain(wire_tools(&non_generic).into_iter().map(|outcome| {
+            (
+                outcome,
+                "type 'R' is not a generic record or enum and takes no type argument",
+            )
+        }))
+    {
+        let error = outcome.expect_err("an undeclared application was admitted");
+        assert!(error.contains(diagnostic), "{error}");
+    }
+    // Control: an application naming a declared generic record is admitted,
+    // and the body is still not checked (its value mismatches the annotation).
+    let declared = UNDECLARED_APPLICATION.replace(
+        "fn ignored() { let x: Missing(i32) = 0;",
+        "record Box<T> { value: T, } fn ignored() { let x: Box(i32) = 0;",
+    );
+    for outcome in wire_tools(&declared).into_iter().chain(contract_builders(
+        "config",
+        &declared.replace("wire schema Doc version(1)", "config schema Doc"),
+    )) {
+        outcome.expect("a declared generic application was rejected");
+    }
+}
+
+/// Codex R18 MINOR M3 (a): source-order call checking is keyed on generic
+/// record or enum DECLARATIONS only. Applied syntax with no generic
+/// declaration keeps the baseline parameter-order checking, so the call
+/// below passes and the unresolved application is what rejects.
+#[test]
+fn r19_ordered_calls_are_keyed_on_generic_declarations_only() {
+    let (read_first, _) = PLAIN_CALL_ORDERS[1];
+    let source = moved_then_call(PLAIN_CALLS, read_first).replace(
+        "    return;\n}\n",
+        "    let q: Missing(i32) = 0;\n    return;\n}\n",
+    );
+    reject(&source, "unknown generic type 'Missing'");
+}
