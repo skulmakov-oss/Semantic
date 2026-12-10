@@ -4885,7 +4885,19 @@ fn infer_expr_type_unrecorded(
                 }
                 return Ok(concrete_ret);
             }
-            for (i, arg) in ordered_args.slots.iter().enumerate() {
+            // Codex R16 MAJOR 1: a non-generic call whose signature
+            // (parameters or return type) mentions an applied generic nominal
+            // also checks its arguments in source evaluation order, each
+            // against its slot's parameter type; any other call keeps the
+            // baseline parameter order (pre-existing, OWNER-recorded).
+            let order: Vec<usize> =
+                if sig.params.iter().any(mentions_applied) || mentions_applied(&sig.ret) {
+                    ordered_args.eval_order.clone()
+                } else {
+                    (0..ordered_args.slots.len()).collect()
+                };
+            for i in order {
+                let arg = &ordered_args.slots[i];
                 let expected_ty = sig.params[i].clone();
                 let at = infer_expr_type_with_expected(
                     *arg,
