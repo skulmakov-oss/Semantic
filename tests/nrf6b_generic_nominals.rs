@@ -2660,8 +2660,9 @@ fn r14_generic_call_named_arguments_check_in_source_order() {
 /// parameter order while lowering evaluates them in source order, so a named
 /// argument that reads the moved `p` before a later named argument restores
 /// it is admitted, and at run time reads the old value (1 + 2). NRF-6B keeps
-/// these paths at the baseline; only calls whose signature mentions an applied
-/// generic nominal check in source order.
+/// these paths at the baseline in a program with no generic nominal
+/// declaration; with one, every call checks in source order (Codex R17
+/// class rule, round 18).
 #[test]
 fn r14_baseline_calls_keep_parameter_order_checking() {
     for decl in [
@@ -2878,22 +2879,23 @@ fn r15_nested_inference_visits_grow_at_most_quadratically() {
 const ID: &str = "fn id<T>(x: T) -> T { return x; }\n";
 
 /// Codex R14 MAJOR A2: in the R14 chain, a speculative Box visits its nested
-/// pure-P6 call in one pass; outside speculation, a pure-P6 call keeps its
-/// baseline two passes, so the chain costs what the bare pure-P6 chain
-/// `id(id(..))` costs (itself exponential, bounded by the baseline generic
-/// call visit limit) times a constant factor.
+/// pure-P6 call in one pass. Codex R17 class rule (round 18): in a program
+/// that declares a generic nominal, a pure-P6 call also gathers its
+/// constraints in isolation, so both the R14 chain and the bare pure-P6
+/// chain `id(id(..))` grow at most quadratically (at most 4x per doubling).
 #[test]
 fn r15_r14_chain_costs_a_constant_factor_over_pure_p6_nesting() {
-    for depth in [4, 8, 12] {
-        let chain = inference_visits(&format!(
-            "{ID}{}",
-            nested_levels(depth, "(Box { value: id(PREV) }).value")
-        ));
-        let bare = inference_visits(&format!("{ID}{}", nested_levels(depth, "id(PREV)")));
-        assert!(
-            chain <= 4 * bare,
-            "depth {depth}: chain {chain}, bare {bare}"
-        );
+    for wrap in ["(Box { value: id(PREV) }).value", "id(PREV)"] {
+        let counts: Vec<usize> = [8, 16, 32, 64]
+            .iter()
+            .map(|&depth| inference_visits(&format!("{ID}{}", nested_levels(depth, wrap))))
+            .collect();
+        for pair in counts.windows(2) {
+            assert!(
+                pair[1] <= 4 * pair[0],
+                "{wrap}: depth 8/16/32/64 visits {counts:?}"
+            );
+        }
     }
     run_program(&format!(
         "{ID}{}",
@@ -2973,10 +2975,12 @@ fn r16_gathering_does_not_reorder_admitted_instances() {
 
 const CALL_LIMIT: &str = "generic call analysis exceeds 16384 inference visits";
 
-/// Codex R15 MINOR: the R14 mixed chain and the bare pure-P6 chain against
-/// the baseline generic-call check limit (16,384), with their largest
-/// admitted and first rejected depths: the mixed chain takes 3 * 2^d - d - 3
-/// generic-call checks, the bare chain 2^d - 1.
+/// Codex R15 MINOR: the bare pure-P6 chain against the baseline generic-call
+/// check limit (16,384). In a program with no generic nominal declaration it
+/// keeps the baseline two live passes, 2^d - 1 generic-call checks: depth 14
+/// is the largest admitted. Codex R17 class rule (round 18): with a generic
+/// nominal declared, the R14 mixed chain and the bare chain gather in
+/// isolation, so both stay far below the limit at depth 64.
 #[test]
 fn r16_generic_call_budget_boundaries_of_the_mixed_and_bare_chains() {
     let check = |depth: usize, wrap: &str| {
@@ -2984,13 +2988,135 @@ fn r16_generic_call_budget_boundaries_of_the_mixed_and_bare_chains() {
         sm_front::type_check_program(&sm_front::parse_program(&source).expect("parse"))
             .map_err(|error| error.message)
     };
-    for (wrap, admitted) in [("(Box { value: id(PREV) }).value", 12), ("id(PREV)", 14)] {
-        check(admitted, wrap).unwrap_or_else(|error| panic!("{wrap} at {admitted}: {error}"));
-        assert_eq!(
-            check(admitted + 1, wrap),
-            Err(CALL_LIMIT.to_string()),
-            "{wrap} at {}",
-            admitted + 1
-        );
+    for wrap in ["(Box { value: id(PREV) }).value", "id(PREV)"] {
+        check(64, wrap).unwrap_or_else(|error| panic!("{wrap} at 64: {error}"));
     }
+    let baseline = |depth: usize| {
+        let mut expr = "0".to_string();
+        for _ in 0..depth {
+            expr = format!("id({expr})");
+        }
+        let source = format!(
+            "{ID}fn main() {{\n    let x: i32 = {expr};\n    assert(x == 0);\n    return;\n}}\n"
+        );
+        sm_front::type_check_program(&sm_front::parse_program(&source).expect("parse"))
+            .map_err(|error| error.message)
+    };
+    baseline(14).unwrap_or_else(|error| panic!("bare chain at 14: {error}"));
+    assert_eq!(
+        baseline(15),
+        Err(CALL_LIMIT.to_string()),
+        "bare chain at 15"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// NRF-6B review round 18 (Codex R17 findings).
+// ---------------------------------------------------------------------------
+
+/// `decls` then a `main` whose `p` is moved; `RESET` reassigns it and
+/// `REUSE` destructures it again inside `call`, whose value must be 7.
+fn moved_then_call(decls: &str, call: &str) -> String {
+    format!(
+        "{decls}fn main() {{\n    let mut p: (i32, i32) = (1, 2);\n    let (old_a, old_b) = p;\n    let _ = old_a + old_b;\n    let z = 0;\n    let v = {};\n    assert(v == 7);\n    return;\n}}\n",
+        call.replace("RESET", "loop { p = (3, 4); break 0; }")
+            .replace("REUSE", "loop { let (a, b) = p; break a + b; }")
+    )
+}
+
+/// Codex R17 MAJOR witness: `take`'s declared signature mentions no applied
+/// nominal, but the program declares a generic record, so the call checks
+/// its arguments in source evaluation order: reading `p` before the later
+/// named argument restores it rejects, the reverse order runs.
+#[test]
+fn r18_inferred_applied_specialization_checks_in_source_order() {
+    let decls = format!("{BOX}fn take<T>(reset: i32, v: T) -> T {{ return v; }}\n");
+    reject(
+        &moved_then_call(
+            &decls,
+            "take(v = Box { value: REUSE }, reset = RESET).value",
+        ),
+        "moved value",
+    );
+    run_program(&moved_then_call(
+        &decls,
+        "take(reset = RESET, v = Box { value: REUSE }).value",
+    ));
+}
+
+const PLAIN_CALLS: &str = "fn take<T>(reset: i32, v: T) -> T { return v; }\nfn plain(reset: i32, v: i32) -> i32 { return v; }\nfn peek(z: i32, reset: i32, v: i32) -> i32 { return z + v; }\n";
+
+/// Each call of `PLAIN_CALLS` reading `p` first, and restoring it first.
+const PLAIN_CALL_ORDERS: [(&str, &str); 3] = [
+    (
+        "take(v = REUSE, reset = RESET)",
+        "take(reset = RESET, v = REUSE)",
+    ),
+    (
+        "plain(v = REUSE, reset = RESET)",
+        "plain(reset = RESET, v = REUSE)",
+    ),
+    (
+        "z.peek(v = REUSE, reset = RESET)",
+        "z.peek(reset = RESET, v = REUSE)",
+    ),
+];
+
+/// Codex R17 coordinator rule: in a program that declares a generic record or
+/// enum, EVERY call -- pure-P6 generic, plain and UFCS -- checks its
+/// arguments in source evaluation order.
+#[test]
+fn r18_every_call_checks_in_source_order_when_generic_nominals_are_declared() {
+    for decl in [BOX, MAYBE] {
+        let decls = format!("{decl}{PLAIN_CALLS}");
+        for (read_first, reset_first) in PLAIN_CALL_ORDERS {
+            reject(&moved_then_call(&decls, read_first), "moved value");
+            run_program(&moved_then_call(&decls, reset_first));
+        }
+    }
+}
+
+/// The same calls in a program with NO generic nominal declaration keep the
+/// baseline (f9db74b6) parameter-order checking in both orders (the
+/// pre-existing defect stays recorded for the OWNER): the read-first order is
+/// admitted and reads the old value (1 + 2) at run time.
+#[test]
+fn r18_programs_without_generic_nominals_keep_baseline_call_order() {
+    for (read_first, reset_first) in PLAIN_CALL_ORDERS {
+        run_program(&moved_then_call(PLAIN_CALLS, read_first).replace("v == 7", "v == 3"));
+        run_program(&moved_then_call(PLAIN_CALLS, reset_first));
+    }
+}
+
+/// Codex R17 rule: a pure-P6 generic call in a program that declares a
+/// generic nominal gathers its constraints in isolation, so an argument that
+/// consumes an available value is checked once; a later use still rejects.
+#[test]
+fn r18_pure_p6_call_consumes_an_available_value_once() {
+    let program = |after: &str| {
+        format!(
+            "{BOX}{ID}fn main() {{\n    let p: (i32, i32) = (3, 4);\n    let v = id(loop {{ let (a, b) = p; break a + b; }});\n    {after}\n    assert(v == 7);\n    return;\n}}\n"
+        )
+    };
+    run_program(&program(""));
+    reject(
+        &program("let (c, d) = p;\n    assert(c + d == 7);"),
+        "moved value",
+    );
+}
+
+/// Codex R17 MINOR: a typed tuple destructuring in a template follows the
+/// plain binding's annotation rule: the template parameter inside an applied
+/// nominal is admitted, a bare `T` stays rejected.
+#[test]
+fn r18_typed_tuple_destructuring_carries_the_template_parameter() {
+    run_program(&format!(
+        "{BOX}fn unbox<T>(x: Box(T)) -> T {{ let (b, n): (Box(T), i32) = (x, 0); let _ = n; return b.value; }}\nfn main() {{\n    assert(unbox(Box {{ value: 5 }}) == 5);\n    assert(unbox(Box {{ value: true }}));\n    return;\n}}\n"
+    ));
+    reject(
+        &format!(
+            "{BOX}fn first<T>(x: T) -> T {{ let (a, n): (T, i32) = (x, 0); let _ = n; return a; }}\nfn main() {{ assert(first(1) == 1); return; }}\n"
+        ),
+        "type variable 'T' is not admitted in the executable type-check path yet",
+    );
 }

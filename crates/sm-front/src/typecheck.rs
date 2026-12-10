@@ -322,7 +322,10 @@ pub fn type_check_function(program: &Program) -> Result<(), FrontendError> {
         );
     }
     let trait_table = build_trait_table(program)?;
-    let mut context = TypeCheckContext::default();
+    let mut context = TypeCheckContext {
+        ordered_calls: true,
+        ..TypeCheckContext::default()
+    };
     type_check_function_with_tables(
         func,
         &program.arena,
@@ -567,7 +570,10 @@ fn check_program_with_instances(
             p.arena.function_anchor(main_id),
         ));
     }
-    let mut context = TypeCheckContext::default();
+    let mut context = TypeCheckContext {
+        ordered_calls: uses_generic_nominals(p),
+        ..TypeCheckContext::default()
+    };
     for f in &p.functions {
         type_check_function_with_tables(
             f,
@@ -1341,6 +1347,16 @@ struct TypeCheckContext {
     /// `MAX_GENERIC_CALL_CHECKS` on `generic_call_checks`. Both counters
     /// accumulate across gathering (no rollback).
     visits: usize,
+    /// NRF-6B (Codex R17, class rule): set once per program that declares a
+    /// generic record or enum (`uses_generic_nominals`). Such a program was
+    /// rejected at f9db74b6, so it has no baseline call behaviour to keep:
+    /// EVERY call checks its arguments in source evaluation order
+    /// (`eval_order`, as lowering evaluates them), each against its slot's
+    /// parameter type, and a generic call gathers its constraints in
+    /// isolation so the ordered checking pass alone commits ownership
+    /// effects. Without it every call keeps the baseline parameter order
+    /// (a pre-existing defect, recorded for the OWNER).
+    ordered_calls: bool,
 }
 
 impl TypeCheckContext {
@@ -2042,53 +2058,16 @@ fn check_stmt(
             ty,
             value,
         } => {
-            // NRF-6B: a local annotation in a generic template may name the
-            // template's type parameter inside an applied nominal
-            // (`let b: Box(T) = ...`); lowering substitutes it per instance.
-            // Anywhere else the P6 concrete-storage rule still rejects it
-            // (Codex R2 N-c).
-            let template_params = match ty {
-                Some(ann) if !mentions_type_var(ann, false) => loop_stack
-                    .caller_template
-                    .and_then(|template| table.get(&template))
-                    .map(|sig| sig.type_params.clone())
-                    .unwrap_or_default(),
-                _ => Vec::new(),
-            };
-            let canonical_annotation = |ann: &Type| {
-                if template_params.is_empty() {
-                    canonicalize_declared_type(ann, record_table, adt_table, arena)
-                } else {
-                    canonicalize_declared_type_generic(
-                        ann,
-                        record_table,
-                        adt_table,
-                        arena,
-                        &template_params,
-                    )
-                }
-            };
-            if let Some(ann) = ty {
-                ensure_type_resolved(
+            let final_ty = if let Some(ann) = ty {
+                let expected_ty = local_annotation_type(
                     ann,
+                    format!("let '{}'", resolve_symbol_name(arena, *name)?),
+                    table,
                     record_table,
                     adt_table,
                     arena,
-                    format!("let '{}'", resolve_symbol_name(arena, *name)?),
+                    loop_stack,
                 )?;
-                let probe: BTreeMap<SymbolId, Type> = template_params
-                    .iter()
-                    .map(|param| (*param, Type::Bool))
-                    .collect();
-                ensure_storage_type_supported(
-                    &substitute_type_variables(&canonical_annotation(ann)?, &probe),
-                    arena,
-                    format!("let '{}'", resolve_symbol_name(arena, *name)?),
-                )?;
-            }
-            let final_ty = if let Some(ann) = ty {
-                let expected_ty = canonical_annotation(ann)?;
-                loop_stack.note_nominal_type(&expected_ty);
                 let vt = infer_expr_type_with_expected(
                     *value,
                     arena,
@@ -2132,22 +2111,17 @@ fn check_stmt(
             Ok(StmtFlow::Continue)
         }
         Stmt::LetTuple { items, ty, value } => {
-            if let Some(ann) = ty {
-                ensure_type_resolved(
+            let final_ty = if let Some(ann) = ty {
+                // Codex R17 MINOR: the plain binding's annotation rule.
+                let expected_ty = local_annotation_type(
                     ann,
+                    "tuple destructuring bind".to_string(),
+                    table,
                     record_table,
                     adt_table,
                     arena,
-                    "tuple destructuring bind".to_string(),
+                    loop_stack,
                 )?;
-                ensure_storage_type_supported(
-                    &canonicalize_declared_type(ann, record_table, adt_table, arena)?,
-                    arena,
-                    "tuple destructuring bind".to_string(),
-                )?;
-            }
-            let final_ty = if let Some(ann) = ty {
-                let expected_ty = canonicalize_declared_type(ann, record_table, adt_table, arena)?;
                 let vt = infer_expr_type_with_expected(
                     *value,
                     arena,
@@ -4694,16 +4668,15 @@ fn infer_expr_type_unrecorded(
                 // arguments (Codex R11 MAJOR 1: on an isolated snapshot).
                 // Any other call keeps the baseline P6 first pass, which
                 // checks it without context (Codex R4).
-                // Codex R13 MAJOR 2, R14 MAJOR B: both passes of a call whose
-                // signature (parameters or return type) mentions an applied
-                // generic nominal visit the arguments in source evaluation
-                // order (`eval_order`, as lowering evaluates them), each
-                // against its slot's parameter type. Codex R13 MAJOR 1, R14
-                // MAJOR A2: nested in a gathering, every generic call (pure P6
-                // included) is checked speculatively, in its first pass only.
+                // Codex R17 class rule (`ordered_calls`): in a program that
+                // declares a generic nominal, both passes visit the arguments
+                // in source evaluation order (`eval_order`, as lowering
+                // evaluates them), each against its slot's parameter type.
+                // Codex R13 MAJOR 1, R14 MAJOR A2: nested in a gathering,
+                // every generic call (pure P6 included) is checked
+                // speculatively, in its first pass only.
                 let applied_call = sig.params.iter().any(mentions_applied);
-                let returns_applied = mentions_applied(&sig.ret);
-                let order: Vec<usize> = if applied_call || returns_applied {
+                let order: Vec<usize> = if loop_stack.ordered_calls {
                     ordered_args.eval_order.clone()
                 } else {
                     (0..ordered_args.slots.len()).collect()
@@ -4729,14 +4702,13 @@ fn infer_expr_type_unrecorded(
                         Ok(())
                     })?;
                 } else {
-                    // Codex R15 MAJOR: a call whose signature mentions an
-                    // applied generic nominal only in its return type keeps
-                    // the baseline first pass (no parameter-specific
-                    // contextual deferral) but runs it as an isolated,
-                    // type-only gathering, so the ordered checking pass alone
-                    // commits ownership effects and a nest of such calls is
-                    // visited quadratically. Other pure-P6 calls keep the
-                    // baseline live first pass.
+                    // Any other call keeps the baseline first pass (no
+                    // parameter-specific contextual deferral). Codex R15
+                    // MAJOR, R17: with `ordered_calls` it runs as an
+                    // isolated, type-only gathering, so the ordered checking
+                    // pass alone commits ownership effects and a nest of such
+                    // calls is visited quadratically. Without it the call
+                    // keeps the baseline live first pass.
                     let mut first_pass = |env: &mut ScopeEnv,
                                           loop_stack: &mut TypeCheckContext|
                      -> Result<(), FrontendError> {
@@ -4757,7 +4729,7 @@ fn infer_expr_type_unrecorded(
                         }
                         Ok(())
                     };
-                    if returns_applied {
+                    if loop_stack.ordered_calls {
                         gather_ordered(env, loop_stack, speculative, first_pass)?;
                     } else {
                         first_pass(env, loop_stack)?;
@@ -4818,7 +4790,8 @@ fn infer_expr_type_unrecorded(
                     .collect::<Result<_, _>>()?;
                 let concrete_ret = substitute_generic_type(&sig.ret, &subst, arena)?;
                 // Second pass: check every argument against its concrete type
-                // (pure-P6 calls keep the baseline parameter order).
+                // (in `order`: source order with `ordered_calls`, otherwise
+                // the baseline parameter order).
                 let order = if speculative { Vec::new() } else { order };
                 for i in order {
                     let arg = &ordered_args.slots[i];
@@ -4885,17 +4858,16 @@ fn infer_expr_type_unrecorded(
                 }
                 return Ok(concrete_ret);
             }
-            // Codex R16 MAJOR 1: a non-generic call whose signature
-            // (parameters or return type) mentions an applied generic nominal
-            // also checks its arguments in source evaluation order, each
-            // against its slot's parameter type; any other call keeps the
-            // baseline parameter order (pre-existing, OWNER-recorded).
-            let order: Vec<usize> =
-                if sig.params.iter().any(mentions_applied) || mentions_applied(&sig.ret) {
-                    ordered_args.eval_order.clone()
-                } else {
-                    (0..ordered_args.slots.len()).collect()
-                };
+            // Codex R16 MAJOR 1, R17 class rule (`ordered_calls`): a
+            // non-generic call in a program that declares a generic nominal
+            // checks its arguments in source evaluation order, each against
+            // its slot's parameter type; otherwise it keeps the baseline
+            // parameter order (pre-existing, OWNER-recorded).
+            let order: Vec<usize> = if loop_stack.ordered_calls {
+                ordered_args.eval_order.clone()
+            } else {
+                (0..ordered_args.slots.len()).collect()
+            };
             for i in order {
                 let arg = &ordered_args.slots[i];
                 let expected_ty = sig.params[i].clone();
@@ -18477,6 +18449,45 @@ fn structural_members(
         }
         _ => None,
     })
+}
+
+/// NRF-6B: the annotation rule of a local binding (`let` and typed tuple
+/// destructuring, Codex R17 MINOR). In a generic template the annotation may
+/// name the template's type parameter inside an applied nominal
+/// (`let b: Box(T) = ...`); lowering substitutes it per instance. Anywhere
+/// else, a bare `T` included, the P6 concrete-storage rule still rejects it
+/// (Codex R2 N-c).
+fn local_annotation_type(
+    ann: &Type,
+    what: String,
+    table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    arena: &AstArena,
+    loop_stack: &mut TypeCheckContext,
+) -> Result<Type, FrontendError> {
+    let template_params = if mentions_type_var(ann, false) {
+        Vec::new()
+    } else {
+        loop_stack
+            .caller_template
+            .and_then(|template| table.get(&template))
+            .map(|sig| sig.type_params.clone())
+            .unwrap_or_default()
+    };
+    ensure_type_resolved(ann, record_table, adt_table, arena, what.clone())?;
+    let canonical = if template_params.is_empty() {
+        canonicalize_declared_type(ann, record_table, adt_table, arena)?
+    } else {
+        canonicalize_declared_type_generic(ann, record_table, adt_table, arena, &template_params)?
+    };
+    let probe: BTreeMap<SymbolId, Type> = template_params
+        .iter()
+        .map(|param| (*param, Type::Bool))
+        .collect();
+    ensure_storage_type_supported(&substitute_type_variables(&canonical, &probe), arena, what)?;
+    loop_stack.note_nominal_type(&canonical);
+    Ok(canonical)
 }
 
 /// NRF-6B (Codex R11 MAJOR 1): runs constraint gathering on a snapshot of
