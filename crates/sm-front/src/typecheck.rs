@@ -1244,6 +1244,21 @@ impl LoopTypeFrame {
     }
 }
 
+/// The baseline (f9db74b6) work budget of one program check: the number of
+/// generic call checks (each visit of a call to a generic function, in any
+/// pass, speculative ones included), counted in
+/// `TypeCheckContext::generic_call_checks` across the whole program; past it
+/// the check fails with "generic call analysis exceeds 16384 inference
+/// visits". NRF-6B does not change it. It is a separate measure from
+/// `TypeCheckContext::visits`, which counts every expression inference entry
+/// (`infer_expr_type` and `infer_expr_type_with_expected`), is never
+/// limited and serves only as a deterministic work measure for tests
+/// (`InferredGenericCall::count_inference_visits`). A pure-P6 call outside
+/// any gathering keeps its baseline two passes, so a nest of them (`id(id(..))`,
+/// `2^d - 1` checks) stays exponential and is cut off by this budget: the
+/// bare chain is admitted up to depth 14, the R14 mixed chain
+/// `(Box { value: id(PREV) }).value` (`3 * 2^d - d - 3` checks) up to
+/// depth 12 (Codex R15 MINOR; tests/nrf6b_generic_nominals.rs).
 const MAX_GENERIC_CALL_CHECKS: usize = 16_384;
 
 const MAX_GENERIC_TYPE_DEPTH: usize = 8;
@@ -1322,6 +1337,9 @@ struct TypeCheckContext {
     speculative: bool,
     /// NRF-6B (Codex R14 MINOR): expression inference visits, a deterministic
     /// work measure for tests (`InferredGenericCall::count_inference_visits`).
+    /// Codex R15 MINOR: not a budget; the only work limit is
+    /// `MAX_GENERIC_CALL_CHECKS` on `generic_call_checks`. Both counters
+    /// accumulate across gathering (no rollback).
     visits: usize,
 }
 
@@ -4684,7 +4702,8 @@ fn infer_expr_type_unrecorded(
                 // MAJOR A2: nested in a gathering, every generic call (pure P6
                 // included) is checked speculatively, in its first pass only.
                 let applied_call = sig.params.iter().any(mentions_applied);
-                let order: Vec<usize> = if applied_call || mentions_applied(&sig.ret) {
+                let returns_applied = mentions_applied(&sig.ret);
+                let order: Vec<usize> = if applied_call || returns_applied {
                     ordered_args.eval_order.clone()
                 } else {
                     (0..ordered_args.slots.len()).collect()
@@ -4710,20 +4729,38 @@ fn infer_expr_type_unrecorded(
                         Ok(())
                     })?;
                 } else {
-                    for &i in &order {
-                        let arg = &ordered_args.slots[i];
-                        let at = infer_expr_type(
-                            *arg,
-                            arena,
-                            env,
-                            table,
-                            record_table,
-                            adt_table,
-                            ret_ty.clone(),
-                            loop_stack,
-                            impl_list,
-                        )?;
-                        collect_generic_constraints(&sig.params[i], &at, arena, &mut subst)?;
+                    // Codex R15 MAJOR: a call whose signature mentions an
+                    // applied generic nominal only in its return type keeps
+                    // the baseline first pass (no parameter-specific
+                    // contextual deferral) but runs it as an isolated,
+                    // type-only gathering, so the ordered checking pass alone
+                    // commits ownership effects and a nest of such calls is
+                    // visited quadratically. Other pure-P6 calls keep the
+                    // baseline live first pass.
+                    let mut first_pass = |env: &mut ScopeEnv,
+                                          loop_stack: &mut TypeCheckContext|
+                     -> Result<(), FrontendError> {
+                        for &i in &order {
+                            let arg = &ordered_args.slots[i];
+                            let at = infer_expr_type(
+                                *arg,
+                                arena,
+                                env,
+                                table,
+                                record_table,
+                                adt_table,
+                                ret_ty.clone(),
+                                loop_stack,
+                                impl_list,
+                            )?;
+                            collect_generic_constraints(&sig.params[i], &at, arena, &mut subst)?;
+                        }
+                        Ok(())
+                    };
+                    if returns_applied {
+                        gather_ordered(env, loop_stack, speculative, first_pass)?;
+                    } else {
+                        first_pass(env, loop_stack)?;
                     }
                 }
                 // Every declared type parameter must have been bound by at
@@ -18448,11 +18485,16 @@ fn gather_in_isolation(
     snapshot.relax_ownership();
     let edges = loop_stack.snapshot_loop_edge_counts();
     let generic_calls = loop_stack.generic_calls.clone();
+    // Codex R15 MINOR: the append-only first-seen nominal list seeds the
+    // instance admission order; the checking pass rediscovers every type
+    // gathering notes, in source order, so gathering leaves no trace in it.
+    let nominal_types = loop_stack.nominal_types.len();
     let outer = core::mem::replace(&mut loop_stack.speculative, true);
     let result = gather(&mut snapshot, loop_stack);
     loop_stack.speculative = outer;
     loop_stack.restore_loop_edge_counts(&edges);
     loop_stack.generic_calls = generic_calls;
+    loop_stack.nominal_types.truncate(nominal_types);
     result
 }
 

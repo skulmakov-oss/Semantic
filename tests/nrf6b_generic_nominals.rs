@@ -2819,7 +2819,12 @@ fn r16_return_only_applied_call_consumes_an_available_value_once() {
 fn r16_return_only_chain_visits_grow_at_most_quadratically() {
     let counts: Vec<usize> = [8, 16, 32, 64]
         .iter()
-        .map(|&depth| inference_visits(&format!("{TAKE}{}", nested_levels(depth, "take(PREV).value"))))
+        .map(|&depth| {
+            inference_visits(&format!(
+                "{TAKE}{}",
+                nested_levels(depth, "take(PREV).value")
+            ))
+        })
         .collect();
     for pair in counts.windows(2) {
         assert!(pair[1] <= 4 * pair[0], "depth 8/16/32/64 visits {counts:?}");
