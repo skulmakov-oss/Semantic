@@ -19,7 +19,7 @@ use alloc::collections::BTreeMap;
 #[cfg(any(feature = "alloc", feature = "std"))]
 use alloc::format;
 #[cfg(any(feature = "alloc", feature = "std"))]
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 #[cfg(any(feature = "alloc", feature = "std"))]
 use alloc::vec;
 #[cfg(any(feature = "alloc", feature = "std"))]

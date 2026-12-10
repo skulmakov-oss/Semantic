@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 pub use ton618_core::{ExprId, StmtId, SymbolId};
 use ton618_core::{SigTable, SourceMark};
