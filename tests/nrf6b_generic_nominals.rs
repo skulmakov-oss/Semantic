@@ -2644,3 +2644,143 @@ fn r14_contract_admission_counts_impl_parameter_instances() {
         BOX_ARGUMENT,
     );
 }
+
+/// The Codex R14 MAJOR A1 witness: `p` is moved; the first member restores
+/// it inside a nested construction in a loop, the second then destructures it
+/// again.
+fn loop_reset_witness(reset: &str) -> String {
+    format!(
+        "record Pair<T> {{ first: T, second: T, }}\nrecord R<T> {{ fixed: i32, value: T, }}\nfn main() {{\n    let mut p: (i32, i32) = (1, 2);\n    let (old_a, old_b) = p;\n    let _ = old_a + old_b;\n    let pr = Pair {{ first: loop {{ let inner = R {{ fixed: loop {{ {reset}break 0; }}, value: true }}; break inner.fixed; }}, second: loop {{ let (a, b) = p; break a + b; }} }};\n    assert(pr.first == 0 && pr.second == 7);\n    return;\n}}\n"
+    )
+}
+
+/// Codex R14 MAJOR A1: constraint gathering is type-only (no ownership
+/// check on its snapshot, across loop and branch joins too), so a reset made
+/// inside a nested construction in a loop cannot be lost before the checking
+/// pass; that pass alone rejects the use after a move once the reset is gone.
+#[test]
+fn r15_type_only_gathering_admits_a_reset_in_a_nested_loop_construction() {
+    run_program(&loop_reset_witness("p = (3, 4); "));
+    reject(&loop_reset_witness(""), "moved value");
+}
+
+/// Codex R14 MINOR: a wrong concrete member and a use after a move deep in
+/// nested inferred constructions still reject (gathering checks neither).
+#[test]
+fn r15_nested_constructions_reject_deep_type_and_ownership_errors() {
+    reject(
+        &format!(
+            "{BOX}record R<T> {{ fixed: i32, value: T, }}\nfn main() {{\n    let x = (Box {{ value: (R {{ fixed: 1, value: (Box {{ value: (R {{ fixed: true, value: 3 }}).value }}).value }}).value }}).value;\n    assert(x == 3);\n    return;\n}}\n"
+        ),
+        "type mismatch in record field 'R.fixed'",
+    );
+    reject(
+        &reset_then_reuse(
+            "let x = (Box { value: (R { reset: 1, value: (Box { value: (R { reset: 2, value: REUSE }).value }).value }).value }).value;\n    assert(x == 3);",
+        ),
+        "moved value",
+    );
+}
+
+/// Codex R14 MAJOR B: a generic call whose signature mentions an applied
+/// generic nominal only in its return type also checks its arguments in
+/// source evaluation order.
+#[test]
+fn r15_return_only_applied_calls_check_named_arguments_in_source_order() {
+    let program = |call: &str| {
+        format!(
+            "{BOX}fn take<T>(reset: i32, v: T) -> Box(T) {{ return Box {{ value: v }}; }}\nfn main() {{\n    let mut p: (i32, i32) = (1, 2);\n    let (old_a, old_b) = p;\n    let _ = old_a + old_b;\n    let b = {};\n    assert(b.value == 7);\n    return;\n}}\n",
+            call.replace("RESET", "loop { p = (3, 4); break 0; }")
+                .replace("REUSE", "loop { let (a, b) = p; break a + b; }")
+        )
+    };
+    reject(&program("take(v = REUSE, reset = RESET)"), "moved value");
+    run_program(&program("take(reset = RESET, v = REUSE)"));
+}
+
+/// Codex R14 MINOR: mixed positional/named and UFCS generic calls with a
+/// contextual closure argument check in source evaluation order.
+#[test]
+fn r15_mixed_and_ufcs_calls_with_a_contextual_closure_check_in_source_order() {
+    let program = |call: &str| {
+        format!(
+            "{BOX}fn take<T>(b: Box(T), reset: i32, v: i32, f: Closure(T -> T)) -> T {{ return f(b.value); }}\nfn main() {{\n    let mut p: (i32, i32) = (1, 2);\n    let (old_a, old_b) = p;\n    let _ = old_a + old_b;\n    let bx = Box {{ value: 5 }};\n    let v = {};\n    assert(v == 7);\n    return;\n}}\n",
+            call.replace("RESET", "loop { p = (3, 4); break 0; }")
+                .replace("REUSE", "loop { let (a, b) = p; break a + b; }")
+        )
+    };
+    for (read_first, reset_first) in [
+        (
+            "take(bx, v = REUSE, f = (n => n + 2), reset = RESET)",
+            "take(bx, reset = RESET, f = (n => n + 2), v = REUSE)",
+        ),
+        (
+            "bx.take(f = (n => n + 2), v = REUSE, reset = RESET)",
+            "bx.take(reset = RESET, v = REUSE, f = (n => n + 2))",
+        ),
+    ] {
+        reject(&program(read_first), "moved value");
+        run_program(&program(reset_first));
+    }
+}
+
+/// Deterministic inference visits of type checking `source`.
+fn inference_visits(source: &str) -> usize {
+    let program = sm_front::parse_program(source).expect("parse");
+    sm_front::InferredGenericCall::count_inference_visits(&program)
+        .unwrap_or_else(|error| panic!("{}\n{source}", error.message))
+}
+
+/// Codex R14 MAJOR A2 and MINOR: speculative constraint gathering visits
+/// every nested construct once, nested pure-P6 calls included, so the
+/// deterministic visit count grows at most quadratically (at most 4x per
+/// doubling) with the nesting depth on mixed shapes.
+#[test]
+fn r15_nested_inference_visits_grow_at_most_quadratically() {
+    for wrap in [
+        "(R { fixed: PREV, value: true }).fixed",
+        "(R { fixed: 1, value: PREV }).value",
+        "keep(Box { value: true }, PREV)",
+        "unbox(Box { value: PREV }, 1)",
+        "unbox(Box { value: (R { fixed: id(1), value: PREV }).value }, 1)",
+        "keep(Box { value: (R { fixed: PREV, value: id(true) }).fixed }, 1)",
+        "(Box { value: (R { fixed: PREV, value: id(Box { value: true }) }).fixed }).value",
+    ] {
+        let counts: Vec<usize> = [8, 16, 32, 64]
+            .iter()
+            .map(|&depth| inference_visits(&format!("{ID}{}", nested_levels(depth, wrap))))
+            .collect();
+        for pair in counts.windows(2) {
+            assert!(
+                pair[1] <= 4 * pair[0],
+                "{wrap}: depth 8/16/32/64 visits {counts:?}"
+            );
+        }
+    }
+}
+
+const ID: &str = "fn id<T>(x: T) -> T { return x; }\n";
+
+/// Codex R14 MAJOR A2: in the R14 chain, a speculative Box visits its nested
+/// pure-P6 call in one pass; outside speculation, a pure-P6 call keeps its
+/// baseline two passes, so the chain costs what the bare pure-P6 chain
+/// `id(id(..))` costs (itself exponential, bounded by the baseline generic
+/// call visit limit) times a constant factor.
+#[test]
+fn r15_r14_chain_costs_a_constant_factor_over_pure_p6_nesting() {
+    for depth in [4, 8, 12] {
+        let chain = inference_visits(&format!(
+            "{ID}{}",
+            nested_levels(depth, "(Box { value: id(PREV) }).value")
+        ));
+        let bare = inference_visits(&format!("{ID}{}", nested_levels(depth, "id(PREV)")));
+        assert!(
+            chain <= 4 * bare,
+            "depth {depth}: chain {chain}, bare {bare}"
+        );
+    }
+    run_program(&format!(
+        "{ID}{}",
+        nested_levels(8, "(Box { value: id(PREV) }).value")
+    ));
+}
