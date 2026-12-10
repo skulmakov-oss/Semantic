@@ -320,9 +320,10 @@ pub struct ScopeBinding {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeEnv {
     scopes: Vec<BTreeMap<SymbolId, ScopeBinding>>,
-    /// NRF-6B (Codex R12 MAJOR 1): set only on the isolated snapshot of
-    /// generic constraint gathering once a member was deferred without its
-    /// ownership effects; the ordered checking pass never sees it.
+    /// NRF-6B (Codex R14 MAJOR A1): set on the isolated snapshot of generic
+    /// constraint gathering from its start, so the gathering is type-only and
+    /// no read or capture of a moved path rejects there (nor in any environment
+    /// cloned from it); the ordered checking pass never sees it.
     ownership_relaxed: bool,
 }
 

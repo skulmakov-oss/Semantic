@@ -480,6 +480,16 @@ impl InferredGenericCall {
         p: &Program,
     ) -> Result<(BTreeMap<ExprId, InferredGenericCall>, Vec<Type>), FrontendError> {
         check_program_with_instances(p)
+            .map(|(context, instances)| (context.generic_calls, instances))
+    }
+
+    /// NRF-6B (Codex R14 MINOR): checks the program and returns how many
+    /// expression inference visits it took, a deterministic work measure for
+    /// tests. An associated function, so the crate-root public API stays as
+    /// it was.
+    #[doc(hidden)]
+    pub fn count_inference_visits(p: &Program) -> Result<usize, FrontendError> {
+        check_program_with_instances(p).map(|(context, _)| context.visits)
     }
 
     /// NRF-6B (Codex R10 MAJOR 1, 2): the declaration-only generic instance
@@ -518,7 +528,7 @@ impl InferredGenericCall {
 
 fn check_program_with_instances(
     p: &Program,
-) -> Result<(BTreeMap<ExprId, InferredGenericCall>, Vec<Type>), FrontendError> {
+) -> Result<(TypeCheckContext, Vec<Type>), FrontendError> {
     validate_executable_imports(p)?;
     let table = build_fn_table(p)?;
     let record_table = build_record_table(p)?;
@@ -584,7 +594,7 @@ fn check_program_with_instances(
     }
     let instances =
         admit_nominal_instances(p, &table, &record_table, &adt_table, &trait_table, &context)?;
-    Ok((context.generic_calls, instances))
+    Ok((context, instances))
 }
 
 pub fn derive_validation_plan_table(
@@ -1141,8 +1151,9 @@ fn ensure_invariant_result_usage(func: &Function, arena: &AstArena) -> Result<()
 }
 
 impl ScopeEnv {
-    /// NRF-6B (Codex R12 MAJOR 1): stops this environment from rejecting a
-    /// read or capture of a moved path; see `ScopeEnv::ownership_relaxed`.
+    /// NRF-6B (Codex R14 MAJOR A1): makes this gathering snapshot, and every
+    /// environment cloned from it, type-only: no read or capture of a moved
+    /// path rejects; see `ScopeEnv::ownership_relaxed`.
     fn relax_ownership(&mut self) {
         self.ownership_relaxed = true;
     }
@@ -1303,15 +1314,15 @@ struct TypeCheckContext {
     /// NRF-6B (Codex R10 MAJOR 3): set by `type_check_function_with_table`,
     /// whose table has no admitted instances.
     table_only: bool,
-    /// NRF-6B (Codex R13 MAJOR 1): set while constraint gathering runs on an
-    /// isolated snapshot (`gather_in_isolation`). An inferred construction or
-    /// generic call nested there is checked speculatively in a single pass
-    /// (see `gather_generic_constraints`), so each level is visited a bounded
-    /// number of times and the work stays quadratic in the nesting depth.
+    /// NRF-6B (Codex R13 MAJOR 1, R14 MAJOR A2): set while type-only
+    /// constraint gathering runs on its snapshot (`gather_in_isolation`).
+    /// Every generic construction or generic call nested there, pure-P6 calls
+    /// included, is visited in a single pass, so the work stays quadratic in
+    /// the nesting depth.
     speculative: bool,
-    /// NRF-6B (Codex R13 MAJOR 1): set while such a nested construction or
-    /// call gathers its constraints, whose concrete members are not probed.
-    nested_gathering: bool,
+    /// NRF-6B (Codex R14 MINOR): expression inference visits, a deterministic
+    /// work measure for tests (`InferredGenericCall::count_inference_visits`).
+    visits: usize,
 }
 
 impl TypeCheckContext {
@@ -3424,6 +3435,7 @@ fn infer_expr_type_unrecorded(
     loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
+    loop_stack.visits += 1;
     // M9.9: path-aware read check. Extract the most specific path reachable
     // from this expression and verify it is available. Base expressions used
     // inside field/index helpers go through infer_expr_type_no_check, which
@@ -4664,13 +4676,20 @@ fn infer_expr_type_unrecorded(
                 // arguments (Codex R11 MAJOR 1: on an isolated snapshot).
                 // Any other call keeps the baseline P6 first pass, which
                 // checks it without context (Codex R4).
-                // Codex R13 MAJOR 2: both passes of such a call visit the
-                // arguments in source evaluation order (`eval_order`, as
-                // lowering evaluates them), each against its slot's
-                // parameter type. Codex R13 MAJOR 1: nested in another
-                // gathering, the call is checked speculatively in one pass.
+                // Codex R13 MAJOR 2, R14 MAJOR B: both passes of a call whose
+                // signature (parameters or return type) mentions an applied
+                // generic nominal visit the arguments in source evaluation
+                // order (`eval_order`, as lowering evaluates them), each
+                // against its slot's parameter type. Codex R13 MAJOR 1, R14
+                // MAJOR A2: nested in a gathering, every generic call (pure P6
+                // included) is checked speculatively, in its first pass only.
                 let applied_call = sig.params.iter().any(mentions_applied);
-                let speculative = applied_call && loop_stack.speculative;
+                let order: Vec<usize> = if applied_call || mentions_applied(&sig.ret) {
+                    ordered_args.eval_order.clone()
+                } else {
+                    (0..ordered_args.slots.len()).collect()
+                };
+                let speculative = loop_stack.speculative;
                 if applied_call {
                     gather_ordered(env, loop_stack, speculative, |env, loop_stack| {
                         for &i in &ordered_args.eval_order {
@@ -4691,7 +4710,8 @@ fn infer_expr_type_unrecorded(
                         Ok(())
                     })?;
                 } else {
-                    for (i, arg) in ordered_args.slots.iter().enumerate() {
+                    for &i in &order {
+                        let arg = &ordered_args.slots[i];
                         let at = infer_expr_type(
                             *arg,
                             arena,
@@ -4762,13 +4782,7 @@ fn infer_expr_type_unrecorded(
                 let concrete_ret = substitute_generic_type(&sig.ret, &subst, arena)?;
                 // Second pass: check every argument against its concrete type
                 // (pure-P6 calls keep the baseline parameter order).
-                let order: Vec<usize> = if speculative {
-                    Vec::new()
-                } else if applied_call {
-                    ordered_args.eval_order.clone()
-                } else {
-                    (0..ordered_args.slots.len()).collect()
-                };
+                let order = if speculative { Vec::new() } else { order };
                 for i in order {
                     let arg = &ordered_args.slots[i];
                     let expected_ty = concrete_params[i].clone();
@@ -18419,13 +18433,19 @@ fn structural_members(
 /// NRF-6B (Codex R11 MAJOR 1): runs constraint gathering on a snapshot of
 /// `env` and rolls back the loop edges and inferred generic sites it records,
 /// so gathering commits no ownership or control-flow effect; the ordered
-/// checking pass that follows commits them once.
+/// checking pass that follows commits them once. Codex R14 MAJOR A1: the
+/// gathering is type-only. Its snapshot, and so every environment cloned from
+/// it for a nested construction, call, branch or loop, never rejects a moved
+/// path. Ownership never decides a type, so the gathered argument is the one
+/// a checking pass finds; the ordered checking pass on the live environment
+/// is the sole authority for ownership and reports every error.
 fn gather_in_isolation(
     env: &ScopeEnv,
     loop_stack: &mut TypeCheckContext,
     gather: impl FnOnce(&mut ScopeEnv, &mut TypeCheckContext) -> Result<(), FrontendError>,
 ) -> Result<(), FrontendError> {
     let mut snapshot = env.clone();
+    snapshot.relax_ownership();
     let edges = loop_stack.snapshot_loop_edge_counts();
     let generic_calls = loop_stack.generic_calls.clone();
     let outer = core::mem::replace(&mut loop_stack.speculative, true);
@@ -18439,8 +18459,8 @@ fn gather_in_isolation(
 /// NRF-6B (Codex R13 MAJOR 1): gathers the constraints of one construction
 /// or generic call. Outside any gathering it runs on an isolated snapshot (see
 /// `gather_in_isolation`). Nested in another gathering (`speculative`) it
-/// runs directly on that gathering's snapshot and, as no checking pass
-/// follows there, the construction or call is visited once.
+/// runs directly on that gathering's type-only snapshot and, as no checking
+/// pass follows there, the construction or call is visited once.
 fn gather_ordered(
     env: &mut ScopeEnv,
     loop_stack: &mut TypeCheckContext,
@@ -18448,10 +18468,7 @@ fn gather_ordered(
     gather: impl FnOnce(&mut ScopeEnv, &mut TypeCheckContext) -> Result<(), FrontendError>,
 ) -> Result<(), FrontendError> {
     if speculative {
-        let outer = core::mem::replace(&mut loop_stack.nested_gathering, true);
-        let result = gather(env, loop_stack);
-        loop_stack.nested_gathering = outer;
-        result
+        gather(env, loop_stack)
     } else {
         gather_in_isolation(env, loop_stack, gather)
     }
@@ -18476,30 +18493,9 @@ fn gather_generic_constraints(
     impl_list: &[ImplDecl],
     subst: &mut BTreeMap<SymbolId, Type>,
 ) -> Result<(), FrontendError> {
-    // Codex R12 MAJOR 1: a member with no type parameter adds no constraint
-    // but is checked against its concrete type, so its ownership and
-    // control-flow effects reach the members after it on the snapshot.
-    // Codex R13 MAJOR 1: not for a construction or call nested in another
-    // gathering (checked speculatively, in one pass): its concrete members
-    // are left to the checking pass and, like a deferred member below, stop
-    // the snapshot from rejecting moved paths.
+    // Codex R14 MAJOR A1: gathering is type-only, so a member with no type
+    // parameter, which adds no constraint, is left to the checking pass.
     if !mentions_type_var(declared, true) {
-        if loop_stack.nested_gathering {
-            env.relax_ownership();
-            return Ok(());
-        }
-        infer_expr_type_with_expected(
-            value,
-            arena,
-            env,
-            table,
-            record_table,
-            adt_table,
-            Some(declared.clone()),
-            ret_ty,
-            loop_stack,
-            impl_list,
-        )?;
         return Ok(());
     }
     let parts = structural_members(declared, value, arena, record_table, adt_table)?;
@@ -18522,14 +18518,6 @@ fn gather_generic_constraints(
         return Ok(());
     }
     if needs_expected_type(value, arena, record_table, adt_table) {
-        // Codex R12 MAJOR 1 (adversarial): a deferred member can hold an
-        // ownership effect (an assignment that restores a moved path) that a
-        // later member depends on. The snapshot cannot apply it before the
-        // argument is known, so from here on it stops rejecting moved paths.
-        // Types do not depend on ownership state, so the gathered argument is
-        // the one the ordered pass would find; that pass, on the live
-        // environment, still rejects every real use after a move.
-        env.relax_ownership();
         return Ok(());
     }
     let actual = infer_expr_type(
@@ -18679,10 +18667,9 @@ fn infer_generic_construction(
     }
     // M1: gather constraints first, from every parameter-typed member that
     // types itself, so the argument does not depend on member order.
-    // Codex R11 MAJOR 1: on an isolated snapshot, so that the checking pass
-    // below applies each member's ownership effects once. Codex R12 MAJOR 1:
-    // every member, in source order, so the snapshot carries the effects of
-    // the members before each one. Codex R13 MAJOR 1: nested in another
+    // Codex R11 MAJOR 1, R14 MAJOR A1: type-only, on an isolated snapshot, so
+    // that the checking pass below alone applies and checks each member's
+    // ownership effects, once. Codex R13 MAJOR 1: nested in another
     // gathering, the construction is checked speculatively by this gathering
     // alone; the checking pass of the enclosing construction or call checks it.
     let speculative = loop_stack.speculative && !from_expected;
@@ -19160,6 +19147,7 @@ fn infer_expr_type_with_expected_unrecorded(
     loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
+    loop_stack.visits += 1;
     match arena.expr(expr_id) {
         Expr::Tuple(items) => {
             let expected_items = match expected.as_ref() {
