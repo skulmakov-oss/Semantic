@@ -310,12 +310,7 @@ pub fn type_check_function(program: &Program) -> Result<(), FrontendError> {
     // -- takes the admission path below, which resolves trait signatures
     // (build_trait_table), impl methods and every other root through the
     // canonical resolver and admits every checked instance.
-    let declares_generic_nominal = program
-        .records
-        .iter()
-        .any(|record| !record.type_params.is_empty())
-        || program.adts.iter().any(|adt| !adt.type_params.is_empty());
-    if !declares_generic_nominal && !mentions_applied_type_syntax(program) {
+    if !uses_generic_nominals(program) {
         return type_check_function_with_tables(
             func,
             &program.arena,
@@ -357,6 +352,19 @@ pub fn type_check_function(program: &Program) -> Result<(), FrontendError> {
         &context,
     )
     .map(|_| ())
+}
+
+/// NRF-6B (Codex R10 MAJOR 1): whether `program` declares a generic record or
+/// enum or writes applied type syntax anywhere. Without either it has no
+/// generic nominal instance, written or inferred, and every route keeps its
+/// f9db74b6 path.
+fn uses_generic_nominals(program: &Program) -> bool {
+    program
+        .records
+        .iter()
+        .any(|record| !record.type_params.is_empty())
+        || program.adts.iter().any(|adt| !adt.type_params.is_empty())
+        || mentions_applied_type_syntax(program)
 }
 
 /// NRF-6B (Codex R8 MAJOR): whether any type written in `program` -- a
@@ -472,6 +480,39 @@ impl InferredGenericCall {
         p: &Program,
     ) -> Result<(BTreeMap<ExprId, InferredGenericCall>, Vec<Type>), FrontendError> {
         check_program_with_instances(p)
+    }
+
+    /// NRF-6B (Codex R10 MAJOR 1, 2): the declaration-only generic instance
+    /// admission of the schema tools. A source with no generic record or enum
+    /// declaration and no applied type syntax is returned unchecked, so those
+    /// tools keep their f9db74b6 path. Otherwise the declarations are
+    /// validated and the instance graph is seeded from the non-generic
+    /// declarations, the schema fields and the canonical function signatures
+    /// (concrete subtrees of templates, called or not); no function body is
+    /// checked, no trait table is built and imports are not inspected. An
+    /// associated function, so the crate-root public API stays as it was.
+    #[doc(hidden)]
+    pub fn admit_declared_instances(p: &Program) -> Result<(), FrontendError> {
+        if !uses_generic_nominals(p) {
+            return Ok(());
+        }
+        let record_table = build_record_table(p)?;
+        let adt_table = build_adt_table(p)?;
+        let schema_table = build_schema_table(p)?;
+        let fn_table = build_fn_table(p)?;
+        validate_top_level_name_collisions(p, &fn_table, &record_table, &adt_table, &schema_table)?;
+        validate_record_declarations(p, &record_table, &adt_table)?;
+        validate_adt_declarations(p, &record_table, &adt_table)?;
+        validate_schema_declarations(p, &schema_table, &record_table, &adt_table)?;
+        admit_nominal_instances(
+            p,
+            &fn_table,
+            &record_table,
+            &adt_table,
+            &TraitTable::new(),
+            &TypeCheckContext::default(),
+        )
+        .map(|_| ())
     }
 }
 
@@ -612,15 +653,18 @@ pub fn derive_validation_plan_table(
     // over records, enums and schema fields -- runs before any plan is
     // returned, so a contract cannot hold an instance the executable frontend
     // rejects. No function body is checked and no trait table is built here,
-    // so schema-only inputs keep their admission.
-    admit_nominal_instances(
-        program,
-        &fn_table,
-        &record_table,
-        &adt_table,
-        &TraitTable::new(),
-        &TypeCheckContext::default(),
-    )?;
+    // so schema-only inputs keep their admission. Codex R10 MAJOR 1: a
+    // source without generic nominals keeps the f9db74b6 path exactly.
+    if uses_generic_nominals(program) {
+        admit_nominal_instances(
+            program,
+            &fn_table,
+            &record_table,
+            &adt_table,
+            &TraitTable::new(),
+            &TypeCheckContext::default(),
+        )?;
+    }
     Ok(plans)
 }
 
@@ -631,6 +675,9 @@ pub fn type_check_function_with_table(
 ) -> Result<(), FrontendError> {
     let empty_records = RecordTable::new();
     let empty_adts = AdtTable::new();
+    // NRF-6B (Codex R10 MAJOR 3): this boundary has no nominal tables, so a
+    // consumed callee signature holding a generic nominal instance is
+    // rejected rather than accepted unadmitted.
     type_check_function_with_tables(
         func,
         arena,
@@ -638,7 +685,10 @@ pub fn type_check_function_with_table(
         &empty_records,
         &empty_adts,
         &[],
-        &mut TypeCheckContext::default(),
+        &mut TypeCheckContext {
+            table_only: true,
+            ..TypeCheckContext::default()
+        },
     )
 }
 
@@ -1231,6 +1281,9 @@ struct TypeCheckContext {
     /// was checked in (signatures, annotations and expression results),
     /// deduplicated in first-seen order.
     nominal_types: Vec<(Option<SymbolId>, Type)>,
+    /// NRF-6B (Codex R10 MAJOR 3): set by `type_check_function_with_table`,
+    /// whose table has no admitted instances.
+    table_only: bool,
 }
 
 impl TypeCheckContext {
@@ -4471,6 +4524,9 @@ fn infer_expr_type_unrecorded(
                 return Ok(Type::I32);
             }
             let sig = if let Some(s) = table.get(name) {
+                if loop_stack.table_only {
+                    reject_table_only_applied_signature(s, arena)?;
+                }
                 s.clone()
             } else if let Some(s) = builtin_sig(resolve_symbol_name(arena, *name)?) {
                 s
@@ -16500,6 +16556,26 @@ const MAX_NOMINAL_INSTANCES: usize = 64;
 /// lowering planner rejects a program with more.
 const MAX_CHECKED_FUNCTION_INSTANCES: usize = 64;
 
+/// NRF-6B (Codex R10 MAJOR 3): the table-only API admits no generic nominal
+/// instance, so a callee signature naming one is rejected.
+fn reject_table_only_applied_signature(sig: &FnSig, arena: &AstArena) -> Result<(), FrontendError> {
+    let mut pending: Vec<&Type> = sig.params.iter().chain([&sig.ret]).collect();
+    while let Some(ty) = pending.pop() {
+        if let Type::Applied(name, _) = ty {
+            return Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!(
+                    "generic nominal type '{}(...)' requires whole-program admission; use type_check_program / compile_program_to_semcode",
+                    resolve_symbol_name(arena, *name)?
+                ),
+            });
+        }
+        pending.extend(type_children(ty));
+    }
+    Ok(())
+}
+
 fn mentions_applied(ty: &Type) -> bool {
     match ty {
         Type::Applied(..) => true,
@@ -16683,6 +16759,14 @@ fn admit_nominal_instances(
             for ty in method.params.iter().map(|(_, ty)| ty).chain([&method.ret]) {
                 concrete_subtrees(ty, &mut seeds);
             }
+        }
+    }
+    // Codex R10 MAJOR 2: the canonical function signatures are roots too, so
+    // the declaration-only routes, which check no body, count them; a
+    // template contributes its concrete subtrees, called or not.
+    for sig in table.values() {
+        for ty in sig.params.iter().chain([&sig.ret]) {
+            concrete_subtrees(ty, &mut seeds);
         }
     }
     let mut graph = InstanceGraph {

@@ -1,9 +1,9 @@
 #![allow(clippy::too_many_arguments)]
 
 use sm_front::{
-    build_adt_table, build_record_table, canonicalize_declared_type, derive_validation_plan_table,
-    parse_program, resolve_symbol_name, AstArena, FrontendError, Program, SchemaDecl, SchemaShape,
-    SchemaVersion, Type,
+    build_adt_table, build_record_table, canonicalize_declared_type, parse_program,
+    resolve_symbol_name, AstArena, FrontendError, InferredGenericCall, Program, SchemaDecl,
+    SchemaShape, SchemaVersion, Type,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -591,13 +591,14 @@ pub fn classify_tagged_union_schema_compatibility(
     })
 }
 
-/// NRF-6B (round 10 audit): parses a schema version and runs the
-/// declaration-root generic instance admission of the config contract builder
-/// (derive_validation_plan_table) before any of its types is compared or
-/// reported.
+/// NRF-6B (round 10 audit, Codex R10 MAJOR 1): parses a schema version and
+/// runs the declaration-only generic instance admission before any of its
+/// types is compared or reported; a source without generic nominals keeps the
+/// f9db74b6 path.
 fn parse_admitted_program(src: &str) -> Result<Program, SchemaCompatibilityBuildError> {
     let program = parse_program(src).map_err(schema_compatibility_build_error)?;
-    derive_validation_plan_table(&program).map_err(schema_compatibility_build_error)?;
+    InferredGenericCall::admit_declared_instances(&program)
+        .map_err(schema_compatibility_build_error)?;
     Ok(program)
 }
 
