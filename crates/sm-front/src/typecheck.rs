@@ -4209,22 +4209,28 @@ fn infer_expr_type(
                 if closure_ty.family != ClosureValueFamily::UnaryDirect
                     || closure_ty.capture != ClosureCapturePolicy::Immutable
                 {
-                    return Err(FrontendError {
-                        detail: None,
-                        pos: 0,
-                        message:
-                            "direct invocation currently admits only the UnaryDirect immutable closure family in M8.4 Wave 3"
-                                .to_string(),
-                    });
+                    return Err(anchor_type_error(
+                        FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message:
+                                "direct invocation currently admits only the UnaryDirect immutable closure family in M8.4 Wave 3"
+                                    .to_string(),
+                        },
+                        arena.expr_anchor(expr_id),
+                    ));
                 }
                 if args.len() != 1 || args.iter().any(|arg| arg.name.is_some()) {
-                    return Err(FrontendError {
-                        detail: None,
-                        pos: 0,
-                        message:
-                            "direct invocation of first-class closure values currently requires exactly one positional argument in M8.4 Wave 3"
-                                .to_string(),
-                    });
+                    return Err(anchor_type_error(
+                        FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message:
+                                "direct invocation of first-class closure values currently requires exactly one positional argument in M8.4 Wave 3"
+                                    .to_string(),
+                        },
+                        arena.expr_anchor(expr_id),
+                    ));
                 }
                 let arg_ty = infer_expr_type_with_expected(
                     args[0].value,
@@ -4247,7 +4253,8 @@ fn infer_expr_type(
                         "closure argument for '{}'",
                         resolve_symbol_name(arena, *name)?
                     ),
-                )?;
+                )
+                .map_err(|e| anchor_type_error(e, arena.expr_anchor(expr_id)))?;
                 return Ok(closure_ty.ret.as_ref().clone());
             } else {
                 return Err(FrontendError {
@@ -4256,7 +4263,8 @@ fn infer_expr_type(
                     message: format!("unknown function '{}'", resolve_symbol_name(arena, *name)?),
                 });
             };
-            let ordered_args = reorder_call_args(*name, args, &sig, arena)?;
+            let ordered_args = reorder_call_args(*name, args, &sig, arena)
+                .map_err(|e| anchor_type_error(e, arena.expr_anchor(expr_id)))?;
             // FA-02-016 / #1648: generic call-site substitution.
             // When the function is generic (sig.type_params non-empty), infer a
             // substitution map TypeVar(T) → concrete_type from the argument
@@ -4388,26 +4396,35 @@ fn infer_expr_type(
                     if at != expected_ty {
                         if expected_ty == Type::Fx && is_numeric_for_fx_gap(&at) {
                             if !is_fx_literal_expr(*arg, arena) {
-                                return Err(FrontendError {
+                                return Err(anchor_type_error(
+                                    FrontendError {
+                                        detail: None,
+                                        pos: 0,
+                                        message: format!(
+                                            "{}; arg {} for '{}' currently requires an fx literal or an existing fx-typed value",
+                                            fx_coercion_gap_message(),
+                                            i,
+                                            fn_name,
+                                        ),
+                                    },
+                                    arena.expr_anchor(expr_id),
+                                ));
+                            }
+                        } else {
+                            return Err(anchor_type_error(
+                                FrontendError {
                                     detail: None,
                                     pos: 0,
                                     message: format!(
-                                        "{}; arg {} for '{}' currently requires an fx literal or an existing fx-typed value",
-                                        fx_coercion_gap_message(),
+                                        "arg {} for '{}' has type {}, expected {}",
                                         i,
                                         fn_name,
+                                        diagnostic_type_text(&at, arena),
+                                        diagnostic_type_text(&expected_ty, arena),
                                     ),
-                                });
-                            }
-                        } else {
-                            return Err(FrontendError {
-                                detail: None,
-                                pos: 0,
-                                message: format!(
-                                    "arg {} for '{}' has type {:?}, expected {:?}",
-                                    i, fn_name, at, expected_ty,
-                                ),
-                            });
+                                },
+                                arena.expr_anchor(expr_id),
+                            ));
                         }
                     }
                 }
@@ -4452,29 +4469,35 @@ fn infer_expr_type(
                 if at != expected_ty {
                     if expected_ty == Type::Fx && is_numeric_for_fx_gap(&at) {
                         if !is_fx_literal_expr(*arg, arena) {
-                            return Err(FrontendError {
+                            return Err(anchor_type_error(
+                                FrontendError {
+                                    detail: None,
+                                    pos: 0,
+                                    message: format!(
+                                        "{}; arg {} for '{}' currently requires an fx literal or an existing fx-typed value",
+                                        fx_coercion_gap_message(),
+                                        i,
+                                        resolve_symbol_name(arena, *name)?,
+                                    ),
+                                },
+                                arena.expr_anchor(expr_id),
+                            ));
+                        }
+                    } else {
+                        return Err(anchor_type_error(
+                            FrontendError {
                                 detail: None,
                                 pos: 0,
                                 message: format!(
-                                    "{}; arg {} for '{}' currently requires an fx literal or an existing fx-typed value",
-                                    fx_coercion_gap_message(),
+                                    "arg {} for '{}' has type {}, expected {}",
                                     i,
                                     resolve_symbol_name(arena, *name)?,
+                                    diagnostic_type_text(&at, arena),
+                                    diagnostic_type_text(&expected_ty, arena),
                                 ),
-                            });
-                        }
-                    } else {
-                        return Err(FrontendError {
-                            detail: None,
-                            pos: 0,
-                            message: format!(
-                                "arg {} for '{}' has type {:?}, expected {:?}",
-                                i,
-                                resolve_symbol_name(arena, *name)?,
-                                at,
-                                expected_ty
-                            ),
-                        });
+                            },
+                            arena.expr_anchor(expr_id),
+                        ));
                     }
                 }
             }
@@ -4616,7 +4639,11 @@ fn infer_expr_type(
                         return Err(FrontendError {
                             detail: None,
                             pos: 0,
-                            message: format!("operator type mismatch: {:?} vs {:?}", lt, rt),
+                            message: format!(
+                                "operator type mismatch: {} vs {}",
+                                diagnostic_type_text(&lt, arena),
+                                diagnostic_type_text(&rt, arena)
+                            ),
                         });
                     }
                     match lt {
@@ -4681,7 +4708,11 @@ fn infer_expr_type(
                             return Err(FrontendError {
                                 detail: None,
                                 pos: 0,
-                                message: format!("operator type mismatch: {:?} vs {:?}", lt, rt),
+                                message: format!(
+                                    "operator type mismatch: {} vs {}",
+                                    diagnostic_type_text(&lt, arena),
+                                    diagnostic_type_text(&rt, arena)
+                                ),
                             });
                         }
                         let (base, _) = measured_numeric_parts(&lt).ok_or(FrontendError {
@@ -18089,7 +18120,11 @@ fn check_return_payload(
         return Err(FrontendError {
             detail: None,
             pos: 0,
-            message: format!("return type mismatch: expected {:?}, got {:?}", ret_ty, got),
+            message: format!(
+                "return type mismatch: expected {}, got {}",
+                diagnostic_type_text(&ret_ty, arena),
+                diagnostic_type_text(&got, arena)
+            ),
         });
     }
     Ok(())
@@ -18126,10 +18161,44 @@ fn ensure_binding_value_type(
         detail: None,
         pos: 0,
         message: format!(
-            "type mismatch in {}: {:?} vs {:?}",
-            context, expected, actual
+            "type mismatch in {}: {} vs {}",
+            context,
+            diagnostic_type_text(&expected, arena),
+            diagnostic_type_text(&actual, arena)
         ),
     })
+}
+
+/// SEP-EVO-W1-B / GAP-02: renders a type for a diagnostic as its `Debug`
+/// form with every nominal symbol (record, enum, unit, type parameter) shown
+/// by its source name instead of `SymbolId(n)`; a type without nominal
+/// symbols renders byte-identically to `{:?}`.
+fn diagnostic_type_text(ty: &Type, arena: &AstArena) -> String {
+    const MARK: &str = "SymbolId(";
+    let raw = format!("{:?}", ty);
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw.as_str();
+    while let Some(at) = rest.find(MARK) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + MARK.len()..];
+        let close = after.find(')').unwrap_or(after.len());
+        let name = after[..close]
+            .parse::<u32>()
+            .ok()
+            .and_then(|id| resolve_symbol_name(arena, SymbolId(id)).ok());
+        match name {
+            Some(name) if close < after.len() => {
+                out.push_str(name);
+                rest = &after[close + 1..];
+            }
+            _ => {
+                out.push_str(MARK);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// S2043 CP02: attaches a parser-recorded source anchor to a type-check
