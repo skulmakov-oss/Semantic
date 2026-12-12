@@ -391,3 +391,30 @@ fn whole_token_offsets(src: &str, token: &str) -> Vec<usize> {
         })
         .collect()
 }
+
+
+/// SEP-EVO-W1-G / GAP-02: every type-check failure names nominal types, not
+/// only the B2 sites (one choke point at the type-check entry).
+#[test]
+fn nominal_types_are_named_in_every_type_check_failure() {
+    let cases = [
+        (
+            "contains_enum",
+            "enum Mode { Idle, Run }\nfn main() {\n    let xs: Sequence(Mode) = [Mode::Idle];\n    assert(contains(xs, Mode::Run));\n    return;\n}\n",
+            "element type Adt(Mode)",
+        ),
+        (
+            "map_get_default",
+            "record P { x: i32 }\nfn main() {\n    let mut m: Map(i32, P) = map_empty();\n    let v = map_get(m, 1, 0);\n    let _ = v;\n    return;\n}\n",
+            "Record(P)",
+        ),
+    ];
+    for (name, src, fragment) in cases {
+        let dir = mk_temp_dir(name);
+        std::fs::write(dir.join("input.sm"), src).expect("write");
+        let report = json_report(&dir, "input.sm");
+        let message = report["diagnostics"][0]["message"].as_str().unwrap_or("");
+        assert!(message.contains(fragment), "{name}: {report}");
+        assert!(!message.contains("SymbolId("), "{name}: {report}");
+    }
+}

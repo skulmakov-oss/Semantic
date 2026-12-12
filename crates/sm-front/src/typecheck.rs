@@ -389,6 +389,12 @@ pub fn quad_lattice_operator_sites(p: &Program) -> Result<Vec<usize>, FrontendEr
 }
 
 fn type_check_program_context(p: &Program) -> Result<TypeCheckContext, FrontendError> {
+    // SEP-EVO-W1-G / GAP-02: one choke point names nominal types in every
+    // type-check failure, so no message (or detail item) leaks SymbolId(n).
+    type_check_program_context_inner(p).map_err(|e| name_symbol_ids_in_error(e, &p.arena))
+}
+
+fn type_check_program_context_inner(p: &Program) -> Result<TypeCheckContext, FrontendError> {
     validate_executable_imports(p)?;
     let table = build_fn_table(p)?;
     let record_table = build_record_table(p)?;
@@ -18400,10 +18406,28 @@ fn ensure_binding_value_type(
 /// by its source name instead of `SymbolId(n)`; a type without nominal
 /// symbols renders byte-identically to `{:?}`.
 fn diagnostic_type_text(ty: &Type, arena: &AstArena) -> String {
+    name_symbol_ids(&format!("{:?}", ty), arena)
+}
+
+fn name_symbol_ids_in_error(mut error: FrontendError, arena: &AstArena) -> FrontendError {
+    error.message = name_symbol_ids(&error.message, arena);
+    if let Some(detail) = error.detail.as_mut() {
+        for item in &mut detail.items {
+            item.message = name_symbol_ids(&item.message, arena);
+        }
+    }
+    error
+}
+
+/// Replaces each `SymbolId(n)` in Debug-rendered text with the symbol's
+/// source name; an unresolvable id is left as written.
+fn name_symbol_ids(raw: &str, arena: &AstArena) -> String {
     const MARK: &str = "SymbolId(";
-    let raw = format!("{:?}", ty);
+    if !raw.contains(MARK) {
+        return raw.to_string();
+    }
     let mut out = String::with_capacity(raw.len());
-    let mut rest = raw.as_str();
+    let mut rest = raw;
     while let Some(at) = rest.find(MARK) {
         out.push_str(&rest[..at]);
         let after = &rest[at + MARK.len()..];
