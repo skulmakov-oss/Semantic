@@ -3956,6 +3956,29 @@ fn collect_closure_block_callees(
     collect_closure_body_callees(block.tail, arena, bound, callees);
 }
 
+/// SEP-EVO-W1-D / GAP-06: same classification as the checker's
+/// `is_contextual_equality_operand`.
+fn is_contextual_equality_operand(
+    expr_id: ExprId,
+    arena: &AstArena,
+) -> Result<bool, FrontendError> {
+    Ok(match arena.expr(expr_id) {
+        Expr::SequenceLiteral(sequence) => sequence.items.is_empty(),
+        Expr::AdtCtor(ctor) => {
+            // Bound first, then compared: the builtin-registry scanner treats a
+            // quoted literal compared directly against a resolved name as a
+            // dispatched builtin call name.
+            let family = resolve_symbol_name(arena, ctor.adt_name)?;
+            let variant = resolve_symbol_name(arena, ctor.variant_name)?;
+            ctor.payload.is_empty() && family == "Option" && variant == "None"
+        }
+        Expr::Call(name, args) => {
+            args.is_empty() && resolve_symbol_name(arena, *name)? == "map_empty"
+        }
+        _ => false,
+    })
+}
+
 fn lower_direct_closure_call_expr(
     name: SymbolId,
     args: &[CallArg],
@@ -6068,6 +6091,16 @@ fn lower_expr_with_expected(
                 ownership_events,
                 lowered_locals,
             )?;
+            // SEP-EVO-W1-D / GAP-06: mirrors the checker - a contextual right
+            // operand of `==`/`!=` (`Option::None`, `[]`, `map_empty()`) is
+            // lowered against the left operand's type.
+            let right_expected = if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                && is_contextual_equality_operand(*right, arena)?
+            {
+                Some(lt.clone())
+            } else {
+                expected
+            };
             let (rr, rt) = lower_expr_with_expected(
                 *right,
                 arena,
@@ -6078,7 +6111,7 @@ fn lower_expr_with_expected(
                 fn_table,
                 record_table,
                 adt_table,
-                expected,
+                right_expected,
                 ret_ty,
                 closure_state,
                 ownership_events,
@@ -9081,9 +9114,31 @@ fn lower_stmt(
                 _ => unreachable!("non-matchable scrutinee handled above"),
             }
 
+            // SEP-EVO-W1-D / GAP-06 (S2043 amendment): in a non-unit function,
+            // a statically exhaustive unguarded match whose every arm returned
+            // keeps its implicit default as a terminal trap and never reaches
+            // a join: the trap block closes with a jump to itself, which the
+            // trap makes unreachable, so the match counts as returning.
+            let terminal_trap = exhaustive_without_default
+                && !join_reached
+                && ret_ty != Type::Unit
+                && arms.iter().all(|arm| arm.guard.is_none());
             ctx.instrs.push(IrInstr::Label {
-                name: default_label,
+                name: default_label.clone(),
             });
+            if terminal_trap {
+                let cond = alloc(&mut ctx.next_reg)?;
+                ctx.instrs.push(IrInstr::LoadBool {
+                    dst: cond,
+                    val: false,
+                });
+                ctx.instrs.push(IrInstr::Assert { cond });
+                ctx.instrs.push(IrInstr::Jmp {
+                    label: default_label.clone(),
+                });
+                ctx.terminal_trap_labels.insert(default_label);
+                return Ok(());
+            }
             if exhaustive_without_default {
                 let cond = alloc(&mut ctx.next_reg)?;
                 ctx.instrs.push(IrInstr::LoadBool {
@@ -11134,6 +11189,7 @@ fn lower_loop_expr_stmt(
             let mut ctx = LoweringCtx {
                 next_reg: *next,
                 next_label_id: out.len() as u32,
+                terminal_trap_labels: BTreeSet::new(),
                 loop_stack: loop_stack.clone(),
                 closure_state: core::mem::take(closure_state),
                 ensures: Vec::new(),
@@ -12797,6 +12853,9 @@ struct ClosureLoweringState<'a> {
 struct LoweringCtx<'a> {
     next_reg: u16,
     next_label_id: u32,
+    /// SEP-EVO-W1-D: labels of terminal implicit-default trap blocks whose
+    /// closing self-jump counts as returning (see `ends_with_ret`).
+    terminal_trap_labels: BTreeSet<String>,
     loop_stack: Vec<LoopLoweringFrame>,
     closure_state: ClosureLoweringState<'a>,
     ensures: Vec<ExprId>,
@@ -12837,6 +12896,7 @@ impl<'a> LoweringCtx<'a> {
         Self {
             next_reg: 0,
             next_label_id: 0,
+            terminal_trap_labels: BTreeSet::new(),
             loop_stack: Vec::new(),
             closure_state: ClosureLoweringState {
                 generics: GenericContext::default(),
@@ -12864,7 +12924,13 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn ends_with_ret(&self) -> bool {
-        matches!(self.instrs.last(), Some(IrInstr::Ret { .. }))
+        match self.instrs.last() {
+            Some(IrInstr::Ret { .. }) => true,
+            // SEP-EVO-W1-D: the self-jump closing a terminal implicit-default
+            // trap; control never leaves that block.
+            Some(IrInstr::Jmp { label }) => self.terminal_trap_labels.contains(label),
+            _ => false,
+        }
     }
 
     /// S2043 CP04: closes a branch of a statement `if`/`match`. A branch

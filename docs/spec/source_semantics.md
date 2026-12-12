@@ -92,6 +92,14 @@ Current v0 record declaration semantics:
 - explicit record `let-else` uses `let RecordName { field: target, ... } = value else return ...;`
 - record `let-else` currently treats only explicit `quad` literal field targets as refutable checks
 - record equality is allowed only when every field type already supports stable equality
+- a non-generic, non-recursive enum supports stable equality when every variant
+  payload type does (SEP-EVO-W1-D); two values are equal iff they are the same
+  variant with equal payloads; enums with a Map, closure or Bytes payload stay
+  outside `==`/`!=`
+- the right operand of `==`/`!=` may be `Option::None`, `[]` or `map_empty()`,
+  typed by the left operand; `map_get`'s default and `map_set`'s value take the
+  map value type as context (SEP-EVO-W1-D)
+- parameter and call-argument lists admit one trailing comma (SEP-EVO-W1-D)
 
 Current v0 schema declaration semantics:
 
@@ -469,10 +477,16 @@ Return completeness (S2043):
   last statement must be `return expr;`, an `if` whose both branches end in
   such a statement, or a statement `match` whose every arm and explicit `_`
   default do
-- loops, `guard`, and a `match` without `_` never count as returning (the
-  implicit default of an exhaustive `match` traps and then reaches the code
-  after the `match`); a `return` followed by further statements does not make
+- loops, `guard`, and a guarded or non-exhaustive `match` without `_` never
+  count as returning; a `return` followed by further statements does not make
   the block return; no implicit or artificial return value is ever produced
+- SEP-EVO-W1-D (S2043 amendment, OWNER GO 2026-12-12): a statement `match`
+  without `_` whose arms are all unguarded and statically exhaustive over an
+  enum, `Option(T)` or `Result(T, E)` scrutinee counts as returning when every
+  arm must return. Its implicit default remains a terminal trap: in a non-unit
+  function it no longer reaches a join (the trap block closes with a jump to
+  itself, unreachable once the trap fires), so no value is fabricated. In a
+  `unit` function and inside loop expressions the lowering is unchanged
 - violations are rejected by `smc check` and `smc compile` alike with
   `E0201` `function '<name>' may exit without returning <type>`; the rule is
   exactly the one the IR lowering can prove, so both commands accept and

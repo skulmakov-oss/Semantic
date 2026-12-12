@@ -661,7 +661,8 @@ impl<'a> Parser<'a> {
                 };
                 params.push((pname, pty));
                 param_defaults.push(default);
-                if self.eat(TokenKind::Comma) {
+                // SEP-EVO-W1-D / GAP-06: one optional trailing comma.
+                if self.eat(TokenKind::Comma) && !self.check(TokenKind::RParen) {
                     continue;
                 }
                 break;
@@ -865,7 +866,7 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::Colon, "expected ':' after parameter name")?;
                 let pty = self.parse_type()?;
                 params.push((pname, pty));
-                if self.eat(TokenKind::Comma) {
+                if self.eat(TokenKind::Comma) && !self.check(TokenKind::RParen) {
                     continue;
                 }
                 break;
@@ -2430,7 +2431,7 @@ impl<'a> Parser<'a> {
                 }
             };
             args.push(arg);
-            if self.eat(TokenKind::Comma) {
+            if self.eat(TokenKind::Comma) && !self.check(TokenKind::RParen) {
                 continue;
             }
             break;

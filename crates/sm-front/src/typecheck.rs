@@ -653,7 +653,9 @@ fn type_check_function_with_tables(
     // the same structural criterion the IR lowering can prove (its body ends
     // in `Ret` with no join left to fall into), so `check` and `compile`
     // accept and reject exactly the same functions.
-    if func.ret != Type::Unit && !block_must_return(&func.body, arena) {
+    if func.ret != Type::Unit
+        && !block_must_return(&func.body, arena, &loop_stack.exhaustive_unguarded_matches)
+    {
         return Err(FrontendError {
             detail: None,
             pos: 0,
@@ -669,11 +671,39 @@ fn type_check_function_with_tables(
 
 /// S2043 CP04: whether the last statement of `block` returns on every path.
 /// Only `return`, an `if` whose both branches must return, and a `match`
-/// whose every arm and explicit `_` default must return qualify; loops,
-/// guards and a `match` without `_` (its implicit default traps and then
-/// reaches the join) never do. Statements after a returning one do not
-/// make an earlier return count: the last statement decides.
-fn block_must_return(block: &[StmtId], arena: &AstArena) -> bool {
+/// whose every arm and explicit `_` default must return qualify; loops and
+/// guards never do. Statements after a returning one do not make an earlier
+/// return count: the last statement decides.
+///
+/// SEP-EVO-W1-D (S2043 amendment): a `match` without `_` also qualifies
+/// when its unguarded arms are statically exhaustive (`exhaustive`, recorded
+/// by the checker) and every arm must return; its implicit default stays a
+/// terminal trap. A guarded or non-exhaustive `match` without `_` never
+/// qualifies.
+/// SEP-EVO-W1-D / GAP-06: an operand whose type comes only from context:
+/// `Option::None`, an empty sequence literal `[]` or `map_empty()`.
+fn is_contextual_equality_operand(
+    expr_id: ExprId,
+    arena: &AstArena,
+) -> Result<bool, FrontendError> {
+    Ok(match arena.expr(expr_id) {
+        Expr::SequenceLiteral(sequence) => sequence.items.is_empty(),
+        Expr::AdtCtor(ctor) => {
+            // Bound first, then compared: the builtin-registry scanner treats a
+            // quoted literal compared directly against a resolved name as a
+            // dispatched builtin call name.
+            let family = resolve_symbol_name(arena, ctor.adt_name)?;
+            let variant = resolve_symbol_name(arena, ctor.variant_name)?;
+            ctor.payload.is_empty() && family == "Option" && variant == "None"
+        }
+        Expr::Call(name, args) => {
+            args.is_empty() && resolve_symbol_name(arena, *name)? == "map_empty"
+        }
+        _ => false,
+    })
+}
+
+fn block_must_return(block: &[StmtId], arena: &AstArena, exhaustive: &BTreeSet<ExprId>) -> bool {
     let Some(last) = block.last() else {
         return false;
     };
@@ -683,12 +713,23 @@ fn block_must_return(block: &[StmtId], arena: &AstArena) -> bool {
             then_block,
             else_block,
             ..
-        } => block_must_return(then_block, arena) && block_must_return(else_block, arena),
-        Stmt::Match { arms, default, .. } => {
-            default
-                .as_ref()
-                .is_some_and(|default| block_must_return(default, arena))
-                && arms.iter().all(|arm| block_must_return(&arm.block, arena))
+        } => {
+            block_must_return(then_block, arena, exhaustive)
+                && block_must_return(else_block, arena, exhaustive)
+        }
+        Stmt::Match {
+            scrutinee,
+            arms,
+            default,
+        } => {
+            let default_returns = match default {
+                Some(default) => block_must_return(default, arena, exhaustive),
+                None => exhaustive.contains(scrutinee),
+            };
+            default_returns
+                && arms
+                    .iter()
+                    .all(|arm| block_must_return(&arm.block, arena, exhaustive))
         }
         _ => false,
     }
@@ -1071,6 +1112,9 @@ struct TypeCheckContext {
     /// `quad` operands (knowledge-lattice meet/join), for the opt-in W0260
     /// lint. Recording never changes a typing result.
     quad_lattice_operators: BTreeSet<usize>,
+    /// SEP-EVO-W1-D / GAP-06 (S2043 amendment): scrutinees of statement
+    /// matches without `_` whose unguarded arms are statically exhaustive.
+    exhaustive_unguarded_matches: BTreeSet<ExprId>,
 }
 
 impl TypeCheckContext {
@@ -1453,7 +1497,11 @@ fn check_match_arms_joined(
             Some((family_label, missing)) if !missing.is_empty() => {
                 return Err(non_exhaustive_match_error(&family_label, &missing, false)?)
             }
-            Some(_) => {}
+            Some(_) => {
+                if arms.iter().all(|arm| arm.guard.is_none()) {
+                    loop_stack.exhaustive_unguarded_matches.insert(scrutinee);
+                }
+            }
             None => {
                 return Err(FrontendError {
                     detail: None,
@@ -3853,13 +3901,16 @@ fn infer_expr_type(
                         ),
                     });
                 }
-                let actual_default_ty = infer_expr_type(
+                // SEP-EVO-W1-D / GAP-06: the map value type is the contextual
+                // type of the default (`map_get(m, k, [])`), as lowering uses.
+                let actual_default_ty = infer_expr_type_with_expected(
                     args[2].value,
                     arena,
                     env,
                     table,
                     record_table,
                     adt_table,
+                    Some(val_ty.clone()),
                     ret_ty,
                     loop_stack,
                     impl_list,
@@ -3932,13 +3983,14 @@ fn infer_expr_type(
                         ),
                     });
                 }
-                let actual_val_ty = infer_expr_type(
+                let actual_val_ty = infer_expr_type_with_expected(
                     args[2].value,
                     arena,
                     env,
                     table,
                     record_table,
                     adt_table,
+                    Some(val_ty.clone()),
                     ret_ty,
                     loop_stack,
                     impl_list,
@@ -4589,17 +4641,37 @@ fn infer_expr_type(
                 loop_stack,
                 impl_list,
             )?;
-            let rt = infer_expr_type(
-                *r,
-                arena,
-                env,
-                table,
-                record_table,
-                adt_table,
-                ret_ty.clone(),
-                loop_stack,
-                impl_list,
-            )?;
+            // SEP-EVO-W1-D / GAP-06: a right operand of `==`/`!=` that only a
+            // context can type (`Option::None`, `[]`, `map_empty()`) takes the
+            // left operand's type, exactly as lowering does.
+            let rt = if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                && is_contextual_equality_operand(*r, arena)?
+            {
+                infer_expr_type_with_expected(
+                    *r,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    Some(lt.clone()),
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                )?
+            } else {
+                infer_expr_type(
+                    *r,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                )?
+            };
             match op {
                 BinaryOp::Eq | BinaryOp::Ne => {
                     if lt == Type::RangeI32 && rt == Type::RangeI32 {
@@ -17007,7 +17079,43 @@ fn supports_stable_equality_type_inner(
             Ok(true)
         }
         Type::Closure(_) => Ok(false),
-        Type::Adt(_) => Ok(false),
+        // SEP-EVO-W1-D / GAP-06: a nominal, non-generic enum supports stable
+        // equality iff every payload type of every variant does. Values are
+        // equal iff they are the same variant with equal payloads (CmpEq's
+        // existing ADT comparison). A recursive enum stays unsupported, as a
+        // recursive record does.
+        Type::Adt(name) => {
+            if !active.insert(*name) {
+                return Ok(false);
+            }
+            let adt = adt_table.get(name).ok_or(FrontendError {
+                detail: None,
+                pos: 0,
+                message: "enum equality subset references unknown enum type".to_string(),
+            })?;
+            if !adt.type_params.is_empty() {
+                active.remove(name);
+                return Ok(false);
+            }
+            for variant in &adt.variants {
+                for payload in &variant.payload {
+                    let payload_ty =
+                        canonicalize_declared_type(payload, record_table, adt_table, arena)?;
+                    if !supports_stable_equality_type_inner(
+                        &payload_ty,
+                        record_table,
+                        adt_table,
+                        arena,
+                        active,
+                    )? {
+                        active.remove(name);
+                        return Ok(false);
+                    }
+                }
+            }
+            active.remove(name);
+            Ok(true)
+        }
         Type::Map(_) => Ok(false),
         // TypeVar is an owner-layer marker; equality support is unknown until
         // monomorphisation substitutes the variable (Wave 2).
