@@ -2195,7 +2195,11 @@ impl<'a> Parser<'a> {
             if self.eat(TokenKind::LParen) {
                 let args = self.parse_call_args()?;
                 self.expect(TokenKind::RParen, "expected ')'")?;
-                return Ok(self.arena.alloc_expr(Expr::Call(name, args)));
+                let call = self.arena.alloc_expr(Expr::Call(name, args));
+                // SEP-EVO-W1-B / GAP-02: the callee identifier anchors the
+                // call's own argument/arity diagnostics.
+                self.arena.set_expr_anchor(call, name_pos);
+                return Ok(call);
             }
             if self.starts_record_literal_head() {
                 self.expect(

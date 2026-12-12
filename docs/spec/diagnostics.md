@@ -402,6 +402,16 @@ none; no layer substitutes a guessed one.
 - a range that refers to a composed executable bundle is never presented as a
   position of the root or of one helper file; it is either mapped back to the
   single original source it lies in or the diagnostic is unlocated
+- SEP-EVO-W1-B (GAP-02): call argument-type, arity and named-argument
+  failures, and direct closure-invocation failures, are anchored at the callee
+  identifier token; a failure inside an argument expression keeps its own
+  location (or none). Unknown-function and return-type failures remain
+  unlocated
+- E0201 type mismatches name nominal types (`Record(Point)`, `Adt(Color)`,
+  measured units) by their source names; other type spellings are unchanged
+- an imported helper module that fails to parse still reports `E0009` with
+  `source: null` and `range: null`; its message text ends with
+  `(at <helper>:<line>:<column>)`, the column counted in Unicode scalar values
 - `smc compile` failure text keeps the legacy `at <byte offset>: message`
   form; for anchored type-check failures the offset is the proven anchor,
   while unanchored failures still report offset `0` there (known limit)

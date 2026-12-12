@@ -3450,17 +3450,20 @@ where
                 };
                 let index = as_i32(get_reg(vm, frame_idx, index_reg)?)?;
                 if index < 0 {
-                    return Err(RuntimeError::TypeMismatchRuntime(
-                        "SEQUENCE_GET index must be non-negative".to_string(),
-                    ));
+                    return Err(RuntimeError::TypeMismatchRuntime(format!(
+                        "SEQUENCE_GET index must be non-negative: {} (length {})",
+                        index,
+                        items.len()
+                    )));
                 }
                 let item = items
                     .get(index as usize)
                     .map(clone_vm_value)
                     .ok_or_else(|| {
                         RuntimeError::TypeMismatchRuntime(format!(
-                            "SEQUENCE_GET index out of bounds: {}",
-                            index
+                            "SEQUENCE_GET index out of bounds: {} (length {})",
+                            index,
+                            items.len()
                         ))
                     })?;
                 set_reg(vm, frame_idx, dst, item)?;

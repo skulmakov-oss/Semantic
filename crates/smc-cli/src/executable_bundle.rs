@@ -468,9 +468,17 @@ fn collect_executable_bundle_plan(
     // the canonical check, disk otherwise).
     let source = access.read_source(&canonical)?;
     let program = parse_program_with_profile(&source, parser_profile).map_err(|e| {
+        // SEP-EVO-W1-B / GAP-02: name the helper line and column (Unicode
+        // scalar columns over the UTF-8 source) in the E0009 text. The
+        // diagnostic itself stays unlocated (`source`/`range` null).
+        let location = source
+            .is_char_boundary(e.pos)
+            .then(|| crate::canonical_check::line_column(&source, e.pos))
+            .map(|(line, column)| format!(" (at {}:{}:{})", display, line, column))
+            .unwrap_or_default();
         format!(
-            "executable helper module '{}' must parse on the Rust-like source path: {}",
-            display, e
+            "executable helper module '{}' must parse on the Rust-like source path: {}{}",
+            display, e, location
         )
     })?;
     visiting.push(canonical.clone());
