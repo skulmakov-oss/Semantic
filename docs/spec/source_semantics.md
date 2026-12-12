@@ -894,6 +894,12 @@ Current short-lambda semantics:
   contextual `Closure(T -> U)` positions
 - admitted standalone closure literals record immutable capture inventory in
   declaration order of first use
+- a name used inside a closure literal only as the callee of a direct closure
+  call (`x => f(g(x))`) is part of that immutable capture inventory when it
+  resolves to an enclosing `Closure` binding; such callee captures follow the
+  value captures, in first-use order. A callee that names a top-level function
+  or a builtin is never captured, so `smc check` and `smc compile` accept and
+  reject the same closure bodies (SEP-EVO-W1-A, GAP-01)
 - current `main` now materializes admitted first-class closures through one
   canonical runtime closure carrier
 - current `main` now admits direct invocation of admitted closure values

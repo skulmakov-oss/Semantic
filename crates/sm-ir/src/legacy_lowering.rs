@@ -3606,10 +3606,21 @@ fn lower_closure_literal_expr(
         });
     }
 
+    // SEP-EVO-W1-A / GAP-01: declared captures first (parser order), then the
+    // implicit callee captures; this one list fixes the lifted register layout,
+    // the helper signature and the MakeClosure capture operands alike.
+    let all_captures: Vec<SymbolId> = closure
+        .captures
+        .iter()
+        .copied()
+        .chain(implicit_closure_callee_captures(
+            closure, arena, env, fn_table,
+        )?)
+        .collect();
     let helper_name = next_closure_function_name(closure_state);
     let mut lifted_env = ScopeEnv::new();
     let mut lifted_instrs = Vec::new();
-    let mut local_next = u16::try_from(closure.captures.len() + 1).map_err(|_| FrontendError {
+    let mut local_next = u16::try_from(all_captures.len() + 1).map_err(|_| FrontendError {
         detail: None,
         pos: 0,
         message: "closure parameter/capture count exceeds register space".to_string(),
@@ -3636,9 +3647,9 @@ fn lower_closure_literal_expr(
     // `expected_closure.param` this function already uses to bind those
     // registers below, so the signature can never drift from the actual
     // register layout.
-    let mut lifted_signature_param_types = Vec::with_capacity(closure.captures.len() + 1);
+    let mut lifted_signature_param_types = Vec::with_capacity(all_captures.len() + 1);
 
-    for (index, capture) in closure.captures.iter().enumerate() {
+    for (index, capture) in all_captures.iter().enumerate() {
         let capture_ty = env.get(*capture).ok_or(FrontendError {
             detail: None,
             pos: 0,
@@ -3665,7 +3676,7 @@ fn lower_closure_literal_expr(
         });
     }
 
-    let param_reg = u16::try_from(closure.captures.len()).map_err(|_| FrontendError {
+    let param_reg = u16::try_from(all_captures.len()).map_err(|_| FrontendError {
         detail: None,
         pos: 0,
         message: "closure parameter index exceeds v0 limit".to_string(),
@@ -3740,8 +3751,8 @@ fn lower_closure_literal_expr(
         param_types: lifted_signature_param_types,
     });
 
-    let mut capture_regs = Vec::with_capacity(closure.captures.len());
-    for capture in &closure.captures {
+    let mut capture_regs = Vec::with_capacity(all_captures.len());
+    for capture in &all_captures {
         let capture_reg = alloc(next)?;
         out.push(IrInstr::LoadVar {
             dst: capture_reg,
@@ -3756,6 +3767,193 @@ fn lower_closure_literal_expr(
         captures: capture_regs,
     });
     Ok((dst, Type::Closure(expected_closure.clone())))
+}
+
+/// SEP-EVO-W1-A / GAP-01: names the closure-literal lowering intercepts as
+/// intrinsics before it consults the environment (see the `Expr::Call` arm of
+/// `lower_expr_with_expected`). A callee with one of these names never
+/// resolves to a captured closure, so it is never captured implicitly.
+const CLOSURE_CALLEE_INTRINSIC_NAMES: &[&str] = &[
+    "len",
+    "is_empty",
+    "push",
+    "prepend",
+    "contains",
+    "pop",
+    "map_len",
+    "map_keys",
+    "map_empty",
+    "map_contains",
+    "map_get",
+    "map_set",
+    "print",
+    "to_text",
+    "qtruth_and",
+    "qtruth_or",
+    "qtruth_not",
+    "qtruth_impl",
+    "random_seed",
+    "random_next_i32",
+];
+
+/// SEP-EVO-W1-A / GAP-01: the parser's capture collector records free
+/// `Expr::Var` names only, so a closure literal whose body *calls* an outer
+/// closure binding (`x => f(g(x))`) carried no capture for `f`/`g`. Type
+/// checking resolves such callees against the enclosing scope and admits the
+/// program, while the lifted helper could not resolve them ("unknown function").
+///
+/// This returns the additional, implicit captures for exactly the callees that
+/// the call lowering would otherwise reject: free in the closure body, not a
+/// top-level function, not a builtin signature or lowering intrinsic, and bound
+/// in the enclosing scope to a `Closure` value. Programs that already lower are
+/// therefore unaffected (no extra capture, identical SemCode). Order is the
+/// first-occurrence order of the callee in a deterministic pre-order walk.
+/// Names bound anywhere inside the body (let/const/tuple bindings and the
+/// closure parameter) are conservatively never captured.
+fn implicit_closure_callee_captures(
+    closure: &ClosureLiteral,
+    arena: &AstArena,
+    env: &ScopeEnv,
+    fn_table: &FnTable,
+) -> Result<Vec<SymbolId>, FrontendError> {
+    let mut bound = vec![closure.param];
+    let mut callees = Vec::new();
+    collect_closure_body_callees(closure.body, arena, &mut bound, &mut callees);
+    let mut implicit = Vec::new();
+    for name in callees {
+        if closure.captures.contains(&name) || bound.contains(&name) || implicit.contains(&name) {
+            continue;
+        }
+        if fn_table.contains_key(&name) {
+            continue;
+        }
+        let text = resolve_symbol_name(arena, name)?;
+        if CLOSURE_CALLEE_INTRINSIC_NAMES.contains(&text) || builtin_sig(text).is_some() {
+            continue;
+        }
+        if matches!(env.get(name), Some(Type::Closure(_))) {
+            implicit.push(name);
+        }
+    }
+    Ok(implicit)
+}
+
+fn collect_closure_body_callees(
+    expr_id: ExprId,
+    arena: &AstArena,
+    bound: &mut Vec<SymbolId>,
+    callees: &mut Vec<SymbolId>,
+) {
+    match arena.expr(expr_id) {
+        Expr::QuadLiteral(_)
+        | Expr::BoolLiteral(_)
+        | Expr::TextLiteral(_)
+        | Expr::NumericLiteral(_)
+        | Expr::Var(_)
+        // Nested closure literals, if-let and loop expressions are rejected in
+        // closure bodies by the parser; they contribute no callee here.
+        | Expr::Closure(_)
+        | Expr::IfLet(_)
+        | Expr::Loop(_) => {}
+        Expr::Range(range_expr) => {
+            collect_closure_body_callees(range_expr.start, arena, bound, callees);
+            collect_closure_body_callees(range_expr.end, arena, bound, callees);
+        }
+        Expr::Tuple(items) => {
+            for item in items {
+                collect_closure_body_callees(*item, arena, bound, callees);
+            }
+        }
+        Expr::SequenceLiteral(sequence) => {
+            for item in &sequence.items {
+                collect_closure_body_callees(*item, arena, bound, callees);
+            }
+        }
+        Expr::RecordLiteral(record) => {
+            for field in &record.fields {
+                collect_closure_body_callees(field.value, arena, bound, callees);
+            }
+        }
+        Expr::AdtCtor(ctor) => {
+            for item in &ctor.payload {
+                collect_closure_body_callees(*item, arena, bound, callees);
+            }
+        }
+        Expr::RecordField(field_expr) => {
+            collect_closure_body_callees(field_expr.base, arena, bound, callees);
+        }
+        Expr::SequenceIndex(index_expr) => {
+            collect_closure_body_callees(index_expr.base, arena, bound, callees);
+            collect_closure_body_callees(index_expr.index, arena, bound, callees);
+        }
+        Expr::RecordUpdate(update_expr) => {
+            collect_closure_body_callees(update_expr.base, arena, bound, callees);
+            for field in &update_expr.fields {
+                collect_closure_body_callees(field.value, arena, bound, callees);
+            }
+        }
+        Expr::Call(name, args) => {
+            if !callees.contains(name) {
+                callees.push(*name);
+            }
+            for arg in args {
+                collect_closure_body_callees(arg.value, arena, bound, callees);
+            }
+        }
+        Expr::Unary(_, inner) => collect_closure_body_callees(*inner, arena, bound, callees),
+        Expr::Binary(lhs, _, rhs) => {
+            collect_closure_body_callees(*lhs, arena, bound, callees);
+            collect_closure_body_callees(*rhs, arena, bound, callees);
+        }
+        Expr::Block(block) => collect_closure_block_callees(block, arena, bound, callees),
+        Expr::If(if_expr) => {
+            collect_closure_body_callees(if_expr.condition, arena, bound, callees);
+            collect_closure_block_callees(&if_expr.then_block, arena, bound, callees);
+            collect_closure_block_callees(&if_expr.else_block, arena, bound, callees);
+        }
+        Expr::Match(match_expr) => {
+            collect_closure_body_callees(match_expr.scrutinee, arena, bound, callees);
+            for arm in &match_expr.arms {
+                if let Some(guard) = arm.guard {
+                    collect_closure_body_callees(guard, arena, bound, callees);
+                }
+                collect_closure_block_callees(&arm.block, arena, bound, callees);
+            }
+            if let Some(default) = &match_expr.default {
+                collect_closure_block_callees(default, arena, bound, callees);
+            }
+        }
+    }
+}
+
+fn collect_closure_block_callees(
+    block: &BlockExpr,
+    arena: &AstArena,
+    bound: &mut Vec<SymbolId>,
+    callees: &mut Vec<SymbolId>,
+) {
+    for stmt_id in &block.statements {
+        match arena.stmt(*stmt_id) {
+            Stmt::Const { name, value, .. } | Stmt::Let { name, value, .. } => {
+                collect_closure_body_callees(*value, arena, bound, callees);
+                bound.push(*name);
+            }
+            Stmt::LetTuple { items, value, .. } => {
+                collect_closure_body_callees(*value, arena, bound, callees);
+                bound.extend(items.iter().filter_map(|item| match item {
+                    TuplePatternItem::Bind { name, .. } => Some(*name),
+                    _ => None,
+                }));
+            }
+            Stmt::Discard { value, .. } => {
+                collect_closure_body_callees(*value, arena, bound, callees)
+            }
+            Stmt::Expr(expr_id) => collect_closure_body_callees(*expr_id, arena, bound, callees),
+            // Other statement forms are rejected in closure bodies by the parser.
+            _ => {}
+        }
+    }
+    collect_closure_body_callees(block.tail, arena, bound, callees);
 }
 
 fn lower_direct_closure_call_expr(
