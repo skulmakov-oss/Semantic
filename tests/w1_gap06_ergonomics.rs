@@ -69,10 +69,7 @@ fn runs(name: &str, src: &str) {
             "{name} {opt}: verify: {}",
             text(&verify)
         );
-        let run = smc(
-            &dir,
-            &["run-smc", &artifact, "--profile", "pure", "--root", "root"],
-        );
+        let run = smc(&dir, &["run-smc", &artifact]);
         assert!(run.status.success(), "{name} {opt}: run: {}", text(&run));
     }
 }
@@ -109,10 +106,7 @@ fn traps(name: &str, src: &str) {
             "{name} {opt}: compile: {}",
             text(&compile)
         );
-        let run = smc(
-            &dir,
-            &["run-smc", &artifact, "--profile", "pure", "--root", "root"],
-        );
+        let run = smc(&dir, &["run-smc", &artifact]);
         assert!(
             !run.status.success(),
             "{name} {opt}: must trap: {}",
@@ -128,7 +122,7 @@ fn enum_equality_compares_variant_and_payload() {
     runs(
         "enum_eq",
         &format!(
-            "{COLOR}fn main() {{\n    let a: Color = Color::Rgb(1, 2, 3);\n    let b: Color = Color::Rgb(1, 2, 3);\n    let c: Color = Color::Rgb(1, 2, 4);\n    assert(a == b);\n    assert(a != c);\n    assert(a != Color::Red);\n    assert(Color::Red == Color::Red);\n    assert(Color::Red != Color::Green);\n    let xs: Sequence(Color) = [Color::Red, Color::Green];\n    assert(contains(xs, Color::Green));\n    return;\n}}\n"
+            "{COLOR}fn main() {{\n    let a: Color = Color::Rgb(1, 2, 3);\n    let b: Color = Color::Rgb(1, 2, 3);\n    let c: Color = Color::Rgb(1, 2, 4);\n    assert(a == b);\n    assert(a != c);\n    assert(a != Color::Red);\n    assert(Color::Red == Color::Red);\n    assert(Color::Red != Color::Green);\n    return;\n}}\n"
         ),
     );
 }

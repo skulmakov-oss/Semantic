@@ -3767,9 +3767,11 @@ fn is_contextual_equality_operand(
     Ok(match arena.expr(expr_id) {
         Expr::SequenceLiteral(sequence) => sequence.items.is_empty(),
         Expr::AdtCtor(ctor) => {
-            ctor.payload.is_empty()
-                && resolve_symbol_name(arena, ctor.adt_name)? == "Option"
-                && resolve_symbol_name(arena, ctor.variant_name)? == "None"
+            // Bound first: the builtin-registry scanner reads `)? == "name"`
+            // as a dispatched builtin call name.
+            let family = resolve_symbol_name(arena, ctor.adt_name)?;
+            let variant = resolve_symbol_name(arena, ctor.variant_name)?;
+            ctor.payload.is_empty() && family == "Option" && variant == "None"
         }
         Expr::Call(name, args) => {
             args.is_empty() && resolve_symbol_name(arena, *name)? == "map_empty"
