@@ -261,10 +261,7 @@ fn run_trap(name: &str, src: &str) -> String {
     std::fs::write(dir.join("input.sm"), src).expect("write");
     let (code, out) = smc_in(&dir, &["compile", "input.sm", "-o", "out.smc"]);
     assert_eq!(code, 0, "{name}: {out}");
-    let (code, out) = smc_in(
-        &dir,
-        &["run-smc", "out.smc", "--profile", "pure", "--root", "root"],
-    );
+    let (code, out) = smc_in(&dir, &["run-smc", "out.smc"]);
     assert_ne!(code, 0, "{name}: trap expected: {out}");
     out
 }
