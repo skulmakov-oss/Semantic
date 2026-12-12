@@ -7,7 +7,8 @@
 //! - E2: two type parameters admitted and monomorphized deterministically;
 //!   three parameters, duplicate names and bounds on two parameters rejected
 //!   by check and compile alike.
-//! - SEP-EVO-W1-G: pure `fl_bytes_equal` against slice equality.
+//! - SEP-EVO-W1-G: pure `fl_bytes_equal` against slice equality and
+//!   `fl_text_format` against a placeholder oracle.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -274,6 +275,68 @@ fn bytes_equal_matches_slice_equality() {
         dir.join("main.sm"),
         format!(
             "Import \"foundation_bytes.sm\"\n\nfn pushed(b: Bytes, v: u32) -> Bytes {{\n    match bytes_push(b, v) {{\n        Option::Some(n) => {{ return n; }}\n        Option::None => {{ return b; }}\n    }}\n}}\n\nfn main() {{\n{body}    return;\n}}\n"
+        ),
+    )
+    .expect("write");
+    runs(&dir);
+}
+
+/// SEP-EVO-W1-G / GAP-08: `fl_text_format` against a Rust oracle, including
+/// count mismatches (None), adjacent and edge placeholders, lone braces and
+/// args that themselves contain "{}".
+#[test]
+fn text_format_matches_the_oracle() {
+    fn oracle(template: &str, args: &[&str]) -> Option<String> {
+        let parts: Vec<&str> = template.split("{}").collect();
+        if parts.len() != args.len() + 1 {
+            return None;
+        }
+        let mut out = parts[0].to_string();
+        for (i, arg) in args.iter().enumerate() {
+            out.push_str(arg);
+            out.push_str(parts[i + 1]);
+        }
+        Some(out)
+    }
+    let cases: &[(&str, &[&str])] = &[
+        ("", &[]),
+        ("plain", &[]),
+        ("{}", &["x"]),
+        ("a{}b{}c", &["1", "22"]),
+        ("{}{}", &["p", "q"]),
+        ("{}-", &[""]),
+        ("x{}", &["{}"]),
+        ("{ } {{}} }{", &["m"]),
+        ("a{}b", &[]),
+        ("ab", &["extra"]),
+        ("{}{}{}", &["1", "2"]),
+        ("\u{e9}{}\u{1f642}", &["\u{3b1}"]),
+    ];
+    let mut body = String::new();
+    for (i, (template, args)) in cases.iter().enumerate() {
+        let seq = args
+            .iter()
+            .map(|a| source_text_literal(a))
+            .collect::<Vec<_>>()
+            .join(", ");
+        body.push_str(&format!(
+            "    let a{i}: Sequence(text) = [{seq}];\n    let r{i} = fl_text_format({}, a{i});\n",
+            source_text_literal(template)
+        ));
+        match oracle(template, args) {
+            Some(want) => body.push_str(&format!(
+                "    assert(t_is(r{i}, {}));\n",
+                source_text_literal(&want)
+            )),
+            None => body.push_str(&format!("    assert(t_none(r{i}));\n")),
+        }
+    }
+    let dir = mk_temp_dir("format");
+    stage(&dir, "foundation_text_parse.sm");
+    std::fs::write(
+        dir.join("main.sm"),
+        format!(
+            "Import \"foundation_text_parse.sm\"\n\nfn t_is(o: Option(text), want: text) -> bool {{\n    match o {{\n        Option::Some(v) => {{ return v == want; }}\n        Option::None => {{ return false; }}\n    }}\n}}\nfn t_none(o: Option(text)) -> bool {{\n    match o {{\n        Option::Some(v) => {{ return false; }}\n        Option::None => {{ return true; }}\n    }}\n}}\n\nfn main() {{\n{body}    return;\n}}\n"
         ),
     )
     .expect("write");

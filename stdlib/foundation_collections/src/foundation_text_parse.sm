@@ -110,3 +110,19 @@ fn fl_text_split(s: text, sep: text) -> Sequence(text) {
     }
     return push(out, rest);
 }
+
+// SEP-EVO-W1-G / GAP-08: positional formatting. Each "{}" in template, left
+// to right, is replaced by the next arg; args are inserted verbatim (a "{}"
+// inside an arg is not expanded). The placeholder count must equal
+// len(args), otherwise Option::None. There is no escape syntax: pass "{}" as
+// an arg to emit it literally. Values are formatted by the caller (to_text).
+fn fl_text_format(template: text, args: Sequence(text)) -> Option(text) {
+    let parts = fl_text_split(template, "{}");
+    let n = len(args);
+    if len(parts) != n + 1 { return Option::None; }
+    let mut out: text = parts[0];
+    for i in 0..n {
+        out = out + args[i] + parts[i + 1];
+    }
+    return Option::Some(out);
+}
