@@ -216,6 +216,9 @@ pub fn parse_rustlike_with_profile(
         type_param_scope: Vec::new(),
         self_type_scope: None,
         if_head: false,
+        try_ok: false,
+        try_ret: None,
+        try_counter: 0,
         logos_recovery: LogosRecoveryState::default(),
         #[cfg(test)]
         recovery_token_visits: 0,
@@ -238,6 +241,9 @@ pub fn parse_logos_with_profile(
         type_param_scope: Vec::new(),
         self_type_scope: None,
         if_head: false,
+        try_ok: false,
+        try_ret: None,
+        try_counter: 0,
         logos_recovery: LogosRecoveryState::default(),
         #[cfg(test)]
         recovery_token_visits: 0,
@@ -277,6 +283,9 @@ pub fn admit_program_with_profile(
         type_param_scope: Vec::new(),
         self_type_scope: None,
         if_head: false,
+        try_ok: false,
+        try_ret: None,
+        try_counter: 0,
         logos_recovery: LogosRecoveryState::default(),
         #[cfg(test)]
         recovery_token_visits: 0,
@@ -303,6 +312,9 @@ pub fn admit_logos_program_with_profile(
         type_param_scope: Vec::new(),
         self_type_scope: None,
         if_head: false,
+        try_ok: false,
+        try_ret: None,
+        try_counter: 0,
         logos_recovery: LogosRecoveryState::default(),
         #[cfg(test)]
         recovery_token_visits: 0,
@@ -354,6 +366,15 @@ struct Parser<'a> {
     /// scrutinee of an `if let` (not inside blocks nested in it). There, a
     /// brace group directly followed by `else` is the then-block.
     if_head: bool,
+    /// SEP-EVO-W1-D / HOLD-1: set by `parse_block` immediately before each
+    /// direct statement and consumed by `parse_stmt`, so `let v = e?;` is
+    /// admitted only as a direct statement of a statement block.
+    try_ok: bool,
+    /// SEP-EVO-W1-D / HOLD-1: declared return type of the function whose body
+    /// is being parsed; selects the Option or Result propagation patterns.
+    try_ret: Option<Type>,
+    /// SEP-EVO-W1-D / HOLD-1: per-parse counter for hidden `try#n` bindings.
+    try_counter: usize,
     #[cfg(test)]
     recovery_token_visits: usize,
 }
@@ -675,6 +696,7 @@ impl<'a> Parser<'a> {
             Type::Unit
         };
         let (requires, ensures, invariants) = self.parse_contract_clauses()?;
+        let outer_try_ret = self.try_ret.replace(ret.clone());
         let body = if self.eat(TokenKind::Assign) {
             let expr = self.parse_expr()?;
             self.expect(
@@ -685,6 +707,7 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_block()?
         };
+        self.try_ret = outer_try_ret;
         self.pop_type_param_scope(type_params.len());
         Ok(Function {
             name,
@@ -1226,11 +1249,134 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LBrace, "expected '{'")?;
         let mut out = Vec::new();
         while !self.check(TokenKind::RBrace) {
+            self.try_ok = true;
             out.push(self.parse_stmt()?);
         }
         self.expect(TokenKind::RBrace, "expected '}'")?;
         self.if_head = outer_if_head;
         Ok(out)
+    }
+
+    /// SEP-EVO-W1-D / HOLD-1: bounded `?` propagation, as a block-continuation
+    /// desugaring onto existing statements (no new AST node, IR or opcode).
+    ///
+    /// `let [mut] v [: T] = e?; rest` in a function returning `Option(_)`
+    /// becomes
+    /// `match e { Option::Some(#p) => { let [mut] v [: T] = #p; rest }
+    ///            Option::None => { return Option::None; } }`
+    /// and in a function returning `Result(_, E)`
+    /// `match e { Result::Ok(#p) => { let ... = #p; rest }
+    ///            Result::Err(#e) => { return Result::Err(#e); } }`.
+    /// `rest` is every remaining statement of the enclosing statement block,
+    /// so scoping and evaluation order are unchanged. The existing checker
+    /// enforces the family and error-type rules (a mismatched operand fails
+    /// the match pattern; a mismatched `E` fails the `return`), exhaustive
+    /// unguarded matches count as returning under the S2043 amendment, and
+    /// `return` stays rejected wherever it was (closures, value loops).
+    /// `#p`/`#e` contain `#`, so they never collide with source names.
+    fn parse_let_try_continuation(
+        &mut self,
+        try_ok: bool,
+        name: SymbolId,
+        name_pos: usize,
+        is_mut: bool,
+        ty: Option<Type>,
+        value: ExprId,
+    ) -> Result<StmtId, FrontendError> {
+        let question_pos = self.pos();
+        if !try_ok {
+            return Err(FrontendError {
+                detail: None,
+                pos: question_pos,
+                message: "'?' is admitted only as the whole initializer of a 'let' statement \
+                          directly inside a statement block"
+                    .to_string(),
+            });
+        }
+        let (family, ok_variant, fail_variant) = match self.try_ret.as_ref() {
+            Some(Type::Option(_)) => ("Option", "Some", "None"),
+            Some(Type::Result(..)) => ("Result", "Ok", "Err"),
+            _ => {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: question_pos,
+                    message: "'?' requires the enclosing function to return Option(T) or \
+                              Result(T, E)"
+                        .to_string(),
+                });
+            }
+        };
+        self.expect(TokenKind::Question, "expected '?'")?;
+        self.expect(TokenKind::Semi, "expected ';' after '?'")?;
+        let n = self.try_counter;
+        self.try_counter += 1;
+        let payload = self.arena.intern_symbol(&format!("try#{n}"));
+        let residual = self.arena.intern_symbol(&format!("try#{n}#residual"));
+        let adt_name = self.arena.intern_symbol(family);
+        let ok_name = self.arena.intern_symbol(ok_variant);
+        let fail_name = self.arena.intern_symbol(fail_variant);
+
+        let bound = self.arena.alloc_expr(Expr::Var(payload));
+        let let_stmt = self.arena.alloc_stmt(Stmt::Let {
+            name,
+            is_mut,
+            ty,
+            value: bound,
+        });
+        self.arena.set_stmt_anchor(let_stmt, name_pos);
+        let mut ok_block = vec![let_stmt];
+        while !self.check(TokenKind::RBrace) {
+            self.try_ok = true;
+            ok_block.push(self.parse_stmt()?);
+        }
+
+        let is_result = family == "Result";
+        let (fail_items, fail_payload) = if is_result {
+            (
+                vec![AdtPatternItem::Bind {
+                    name: residual,
+                    capture: CaptureMode::Move,
+                }],
+                vec![self.arena.alloc_expr(Expr::Var(residual))],
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let fail_value = self.arena.alloc_expr(Expr::AdtCtor(AdtCtorExpr {
+            adt_name,
+            variant_name: fail_name,
+            payload: fail_payload,
+        }));
+        let fail_return = self.arena.alloc_stmt(Stmt::Return(Some(fail_value)));
+        let arms = vec![
+            MatchArm {
+                pat: MatchPattern::Adt(AdtMatchPattern {
+                    adt_name,
+                    variant_name: ok_name,
+                    items: vec![AdtPatternItem::Bind {
+                        name: payload,
+                        capture: CaptureMode::Move,
+                    }],
+                }),
+                guard: None,
+                block: ok_block,
+            },
+            MatchArm {
+                pat: MatchPattern::Adt(AdtMatchPattern {
+                    adt_name,
+                    variant_name: fail_name,
+                    items: fail_items,
+                }),
+                guard: None,
+                block: vec![fail_return],
+            },
+        ];
+        // No anchor: the synthesized match has no `match` token to prove.
+        Ok(self.arena.alloc_stmt(Stmt::Match {
+            scrutinee: value,
+            arms,
+            default: None,
+        }))
     }
 
     /// S2043 CP05: parses an `if` condition or `if let` scrutinee with the
@@ -1243,6 +1389,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt(&mut self) -> Result<StmtId, FrontendError> {
+        let try_ok = core::mem::replace(&mut self.try_ok, false);
         if self.eat(TokenKind::KwConst) {
             let name = self.expect_symbol()?;
             let ty = if self.eat(TokenKind::Colon) {
@@ -1377,6 +1524,10 @@ impl<'a> Parser<'a> {
             };
             self.expect(TokenKind::Assign, "expected '='")?;
             let value = self.parse_expr()?;
+            if self.check(TokenKind::Question) {
+                return self
+                    .parse_let_try_continuation(try_ok, name, name_pos, let_is_mut, ty, value);
+            }
             if self.check(TokenKind::KwElse) {
                 return Err(FrontendError {
                     detail: None,
@@ -8368,6 +8519,9 @@ fn apply<T: Eq, U>(x: T, y: U) -> i32 {
             type_param_scope: vec![sentinel],
             self_type_scope: None,
             if_head: false,
+            try_ok: false,
+            try_ret: None,
+            try_counter: 0,
             logos_recovery: LogosRecoveryState::default(),
             recovery_token_visits: 0,
         };
@@ -8406,6 +8560,9 @@ fn apply<T: Eq, U>(x: T, y: U) -> i32 {
             type_param_scope: Vec::new(),
             self_type_scope: None,
             if_head: false,
+            try_ok: false,
+            try_ret: None,
+            try_counter: 0,
             logos_recovery: LogosRecoveryState::default(),
             recovery_token_visits: 0,
         };
@@ -8698,6 +8855,9 @@ mod grammar_admission_tests {
             type_param_scope: Vec::new(),
             self_type_scope: None,
             if_head: false,
+            try_ok: false,
+            try_ret: None,
+            try_counter: 0,
             logos_recovery: LogosRecoveryState::default(),
             recovery_token_visits: 0,
         };

@@ -242,6 +242,11 @@ fn tokenize_line(
                     i += 1;
                 }
             }
+            b'?' => {
+                // SEP-EVO-W1-D / HOLD-1: bounded Option/Result propagation.
+                push_tok(out, TokenKind::Question, "?", abs_pos, line_no, col);
+                i += 1;
+            }
             b'%' => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     push_tok(out, TokenKind::PercentAssign, "%=", abs_pos, line_no, col);

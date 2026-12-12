@@ -100,6 +100,15 @@ Current v0 record declaration semantics:
   typed by the left operand; `map_get`'s default and `map_set`'s value take the
   map value type as context (SEP-EVO-W1-D)
 - parameter and call-argument lists admit one trailing comma (SEP-EVO-W1-D)
+- bounded `?` (SEP-EVO-W1-D / HOLD-1): `let [mut] v [: T] = e?;` is admitted only
+  as a direct statement of a statement block of a function returning
+  `Option(_)` or `Result(_, E)`. It means `match e { Option::Some(p) => { let v
+  = p; <rest of the block> } Option::None => { return Option::None; } }`
+  (respectively `Result::Ok(p)` / `Result::Err(e) => { return Result::Err(e); }`):
+  the operand must be of the function's family and, for `Result`, carry an
+  identical error type. `?` in any other position (expressions, value blocks,
+  closures, unit functions) is rejected; there is no implicit conversion and no
+  new instruction
 
 Current v0 schema declaration semantics:
 
