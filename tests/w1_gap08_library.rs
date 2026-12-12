@@ -7,6 +7,7 @@
 //! - E2: two type parameters admitted and monomorphized deterministically;
 //!   three parameters, duplicate names and bounds on two parameters rejected
 //!   by check and compile alike.
+//! - SEP-EVO-W1-G: pure `fl_bytes_equal` against slice equality.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -231,4 +232,50 @@ fn generic_arity_and_bound_limits_are_enforced() {
         "fn u<T, U>(a: T) -> T {\n    return a;\n}\nfn main() {\n    let x: i32 = u(1);\n    let _ = x;\n    return;\n}\n",
         "U",
     );
+}
+
+
+/// SEP-EVO-W1-G / GAP-08 (E3): pure `fl_bytes_equal` agrees with Rust slice
+/// equality on every ordered pair of a boundary corpus (empty, prefix,
+/// extension, last-octet difference, 0 and 255 octets).
+#[test]
+fn bytes_equal_matches_slice_equality() {
+    let corpus: &[&[u8]] = &[
+        &[],
+        &[0],
+        &[1],
+        &[255],
+        &[1, 2],
+        &[1, 2, 3],
+        &[1, 2, 4],
+        &[2, 1],
+        &[0, 0],
+        &[255, 0, 255],
+    ];
+    let lit = |b: &[u8]| {
+        b.iter().fold("bytes_empty()".to_string(), |acc, x| {
+            format!("pushed({acc}, {x}u32)")
+        })
+    };
+    let mut body = String::new();
+    for a in corpus {
+        for b in corpus {
+            let want = if a == b { "" } else { "!" };
+            body.push_str(&format!(
+                "    assert({want}fl_bytes_equal({}, {}));\n",
+                lit(a),
+                lit(b)
+            ));
+        }
+    }
+    let dir = mk_temp_dir("bytes-equal");
+    stage(&dir, "foundation_bytes.sm");
+    std::fs::write(
+        dir.join("main.sm"),
+        format!(
+            "Import \"foundation_bytes.sm\"\n\nfn pushed(b: Bytes, v: u32) -> Bytes {{\n    match bytes_push(b, v) {{\n        Option::Some(n) => {{ return n; }}\n        Option::None => {{ return b; }}\n    }}\n}}\n\nfn main() {{\n{body}    return;\n}}\n"
+        ),
+    )
+    .expect("write");
+    runs(&dir);
 }
