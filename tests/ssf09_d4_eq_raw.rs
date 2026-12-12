@@ -1,10 +1,14 @@
 //! SSF-09 C1A P1A0-R1P-D4: record equality classifies each declared field
 //! type through `canonicalize_declared_type` (a named enum is `Adt`, never the
 //! parser's raw `Record` spelling), recursively through containers and nested
-//! records. Equality verdicts are unchanged: an enum-bearing record is still
-//! rejected, now by the record-equality policy instead of a false
-//! "unknown record type" cause; genuine records stay records at every depth;
-//! direct enum equality stays unsupported.
+//! records; genuine records stay records at every depth.
+//!
+//! SEP-EVO-W1-D / GAP-06 (OWNER GO, nominal equality-safe enum `==`/`!=`)
+//! amends the earlier verdicts: an enum whose every variant payload supports
+//! stable equality now supports it too, so direct enum equality and records or
+//! containers holding such enums are admitted and execute. Enum- or
+//! record-bearing values with a Map/closure/Bytes component stay rejected by
+//! their owning policy, never by the false "unknown record type" cause.
 
 use sm_emit::compile_program_to_semcode;
 use sm_front::{parse_program, type_check_program};
@@ -76,22 +80,22 @@ fn traps_on_assert(src: &str) {
     );
 }
 
-// A. Direct EQ-RAW
+// A. Direct EQ-RAW (amended by SEP-EVO-W1-D: equality-safe enum fields)
 
 #[test]
-fn d4_a1_enum_field_record_eq_uses_record_policy() {
-    record_policy(&record_eq(E, "e: E", "e: E::B", "=="));
+fn d4_a1_enum_field_record_eq_runs() {
+    runs(&record_eq(E, "e: E", "e: E::B", "=="));
 }
 
 #[test]
-fn d4_a2_enum_field_record_ne_uses_record_policy() {
-    record_policy(&record_eq(E, "e: E", "e: E::B", "!="));
+fn d4_a2_enum_field_record_ne_runs() {
+    runs(&record_eq(E, "e: E", "e: E::B", "!="));
 }
 
 #[test]
-fn d4_a3_payloadless_enum_field_record_eq_uses_record_policy() {
+fn d4_a3_payloadless_enum_field_record_eq_runs() {
     let k = "enum K {\n    P,\n    Q,\n}\n";
-    record_policy(&record_eq(k, "k: K", "k: K::P", "=="));
+    runs(&record_eq(k, "k: K", "k: K::P", "=="));
 }
 
 // B. Field-order independence
@@ -111,7 +115,7 @@ fn d4_b1_enum_and_map_fields_reject_the_same_in_either_order() {
 }
 
 #[test]
-fn d4_b2_enum_and_scalar_fields_reject_the_same_in_either_order() {
+fn d4_b2_enum_and_scalar_fields_run_the_same_in_either_order() {
     let enum_first = with_main(
         &format!("{E}record R {{\n    e: E,\n    n: i32,\n}}\n"),
         "    let x: R = R { e: E::B, n: 1 };\n    let b: bool = x == x;",
@@ -120,30 +124,30 @@ fn d4_b2_enum_and_scalar_fields_reject_the_same_in_either_order() {
         &format!("{E}record R {{\n    n: i32,\n    e: E,\n}}\n"),
         "    let x: R = R { n: 1, e: E::B };\n    let b: bool = x == x;",
     );
-    record_policy(&enum_first);
-    record_policy(&scalar_first);
+    runs(&enum_first);
+    runs(&scalar_first);
 }
 
 // C. Recursive canonicalization
 
 #[test]
 fn d4_c1_sequence_of_enum_field() {
-    record_policy(&record_eq(E, "s: Sequence(E)", "s: [E::B]", "=="));
+    runs(&record_eq(E, "s: Sequence(E)", "s: [E::B]", "=="));
 }
 
 #[test]
 fn d4_c2_option_of_enum_field() {
-    record_policy(&record_eq(E, "o: Option(E)", "o: Option::Some(E::B)", "=="));
+    runs(&record_eq(E, "o: Option(E)", "o: Option::Some(E::B)", "=="));
 }
 
 #[test]
 fn d4_c3_tuple_with_enum_field() {
-    record_policy(&record_eq(E, "t: (i32, E)", "t: (1, E::B)", "=="));
+    runs(&record_eq(E, "t: (i32, E)", "t: (1, E::B)", "=="));
 }
 
 #[test]
 fn d4_c4_result_with_enum_field() {
-    record_policy(&record_eq(
+    runs(&record_eq(
         E,
         "r: Result(E, i32)",
         "r: Result::Ok(E::B)",
@@ -153,13 +157,13 @@ fn d4_c4_result_with_enum_field() {
 
 #[test]
 fn d4_c5_nested_containers_of_enum_field() {
-    record_policy(&record_eq(
+    runs(&record_eq(
         E,
         "s: Sequence(Sequence(E))",
         "s: [[E::B]]",
         "==",
     ));
-    record_policy(&record_eq(
+    runs(&record_eq(
         E,
         "o: Option(Sequence(E))",
         "o: Option::None",
@@ -170,13 +174,13 @@ fn d4_c5_nested_containers_of_enum_field() {
 #[test]
 fn d4_c6_nested_record_with_enum_field() {
     let decls = format!("{E}record Holder {{\n    e: E,\n}}\n");
-    record_policy(&record_eq(
+    runs(&record_eq(
         &decls,
         "h: Holder",
         "h: Holder { e: E::B }",
         "==",
     ));
-    record_policy(&record_eq(
+    runs(&record_eq(
         &decls,
         "s: Sequence(Holder)",
         "s: [Holder { e: E::B }]",
@@ -275,33 +279,43 @@ fn d4_d7_genuine_record_with_unsupported_field_stays_rejected() {
     ));
 }
 
-// E. Direct enum equality stays unsupported
+// E. Direct enum equality (amended by SEP-EVO-W1-D)
 
 #[test]
-fn d4_e1_direct_enum_equality_stays_rejected() {
-    for op in ["==", "!="] {
-        let src = with_main(
-            E,
-            &format!("    let a: E = E::B;\n    let b: bool = a {op} a;"),
-        );
-        assert_eq!(rejected(&src), FAMILY_POLICY);
-    }
+fn d4_e1_direct_enum_equality_is_variant_and_payload_equality() {
+    runs(&with_main(
+        E,
+        "    let a: E = E::A(1);\n    let b: E = E::A(1);\n    let c: E = E::A(2);\n    let d: E = E::B;\n    assert(a == b);\n    assert(!(a != b));\n    assert(a != c);\n    assert(a != d);\n    assert(d == E::B);",
+    ));
+    traps_on_assert(&with_main(
+        E,
+        "    let a: E = E::A(1);\n    let c: E = E::A(2);\n    assert(a == c);",
+    ));
 }
 
 #[test]
-fn d4_e2_enum_field_read_equality_stays_rejected() {
-    let src = with_main(
+fn d4_e2_enum_field_read_equality_runs() {
+    runs(&with_main(
         &format!("{E}record R {{\n    e: E,\n}}\n"),
-        "    let x: R = R { e: E::B };\n    let b: bool = x.e == x.e;",
-    );
-    assert_eq!(rejected(&src), FAMILY_POLICY);
+        "    let x: R = R { e: E::B };\n    assert(x.e == x.e);",
+    ));
 }
 
 #[test]
-fn d4_e3_payloadless_enum_equality_stays_rejected() {
-    let src = with_main(
+fn d4_e3_payloadless_enum_equality_runs() {
+    runs(&with_main(
         "enum K {\n    P,\n    Q,\n}\n",
-        "    let a: K = K::P;\n    let b: bool = a == a;",
-    );
-    assert_eq!(rejected(&src), FAMILY_POLICY);
+        "    let a: K = K::P;\n    assert(a == K::P);\n    assert(a != K::Q);",
+    ));
+}
+
+#[test]
+fn d4_e4_enum_with_unsupported_payload_stays_rejected() {
+    for payload in ["Map(i32, i32)", "Closure(i32 -> i32)", "Bytes"] {
+        let src = with_main(
+            &format!("enum U {{\n    V({payload}),\n    W,\n}}\n"),
+            "    let a: U = U::W;\n    let b: bool = a == a;",
+        );
+        assert_eq!(rejected(&src), FAMILY_POLICY, "{payload}");
+    }
 }
