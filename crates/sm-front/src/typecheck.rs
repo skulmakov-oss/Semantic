@@ -674,8 +674,9 @@ fn is_contextual_equality_operand(
     Ok(match arena.expr(expr_id) {
         Expr::SequenceLiteral(sequence) => sequence.items.is_empty(),
         Expr::AdtCtor(ctor) => {
-            // Bound first: the builtin-registry scanner reads `)? == "name"`
-            // as a dispatched builtin call name.
+            // Bound first, then compared: the builtin-registry scanner treats a
+            // quoted literal compared directly against a resolved name as a
+            // dispatched builtin call name.
             let family = resolve_symbol_name(arena, ctor.adt_name)?;
             let variant = resolve_symbol_name(arena, ctor.variant_name)?;
             ctor.payload.is_empty() && family == "Option" && variant == "None"

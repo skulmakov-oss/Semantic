@@ -214,7 +214,7 @@ fn trailing_commas_in_parameter_and_argument_lists() {
     rejects(
         "double_trailing_comma",
         "fn add(a: i32, b: i32,,) -> i32 {\n    return a + b;\n}\nfn main() {\n    return;\n}\n",
-        "E0",
+        "expected identifier",
     );
 }
 
