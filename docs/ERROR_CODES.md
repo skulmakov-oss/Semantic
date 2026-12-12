@@ -109,6 +109,7 @@ CLI source: `smc explain <code>` and `smc explain --list`.
 - `W0251`: Large Law block warning (too many `When` clauses).
 - `W0252`: Unused Entity field warning (`state/prop` not referenced).
 - `W0253`: Magic number warning (consider named constant).
+- `W0260`: Opt-in quad-family lint (`smc lint --quad-families`): `&&`/`||` on quad operands is the knowledge-lattice meet/join, not the truth-table qtruth_and/qtruth_or; name the intended family.
 
 ## Maintenance
 

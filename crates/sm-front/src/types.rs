@@ -1349,6 +1349,9 @@ struct SourceAnchors {
     exprs: BTreeMap<u32, usize>,
     stmts: BTreeMap<u32, usize>,
     functions: BTreeMap<SymbolId, usize>,
+    /// SEP-EVO-W1-C / GAP-03: operator token offsets of quad-capable binary
+    /// `&&`/`||` expressions, read only by the opt-in W0260 lint.
+    operators: BTreeMap<u32, usize>,
 }
 
 impl PartialEq for AstArena {
@@ -1400,6 +1403,16 @@ impl AstArena {
     /// The parser-recorded source offset of top-level function `name`, if one was recorded.
     pub(crate) fn function_anchor(&self, name: SymbolId) -> Option<usize> {
         self.anchors.functions.get(&name).copied()
+    }
+
+    /// Records the operator token offset of binary expression `id`.
+    pub(crate) fn set_operator_anchor(&mut self, id: ExprId, offset: usize) {
+        self.anchors.operators.insert(id.0, offset);
+    }
+
+    /// The parser-recorded operator token offset of binary expression `id`.
+    pub(crate) fn operator_anchor(&self, id: ExprId) -> Option<usize> {
+        self.anchors.operators.get(&id.0).copied()
     }
 
     pub fn alloc_expr(&mut self, expr: Expr) -> ExprId {

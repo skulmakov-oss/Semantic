@@ -1548,10 +1548,11 @@ fn cmd_fmt(args: &[String]) -> Result<(), String> {
 
 fn cmd_lint(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err("usage: smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never]".to_string());
+        return Err("usage: smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never] [--quad-families]".to_string());
     }
     let input = args[0].as_str();
     let mut no_cache = false;
+    let mut quad_families = false;
     let mut trace_cache_enabled = false;
     let mut color = ColorMode::Auto;
     let mut deny = DenyPolicy::default();
@@ -1560,6 +1561,12 @@ fn cmd_lint(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--no-cache" => no_cache = true,
             "--trace-cache" => trace_cache_enabled = true,
+            // SEP-EVO-W1-C / GAP-03: opt-in W0260; the result cache never
+            // holds this lint, so it always runs a fresh check.
+            "--quad-families" => {
+                quad_families = true;
+                no_cache = true;
+            }
             "--color" => {
                 i += 1;
                 let v = args
@@ -1660,6 +1667,7 @@ fn cmd_lint(args: &[String]) -> Result<(), String> {
         );
     }
 
+    let rustlike_root = matches!(prepared, PreparedSource::RustLikeOwned(Ok(_)));
     let provider = CliFsModuleProvider;
     // #1933: always routes through the same authority-respecting seam
     // `cmd_check` uses, regardless of `--no-cache` - `no_cache` only
@@ -1680,7 +1688,20 @@ fn cmd_lint(args: &[String]) -> Result<(), String> {
     for w in &report.warnings {
         print_diag_colored(color_enabled, &w.rendered);
     }
-    let denied = collect_denied_warning_lines(&report, &deny);
+    let mut denied = collect_denied_warning_lines(&report, &deny);
+    if quad_families {
+        match quad_family_lint_lines(&src, rustlike_root, &parser_profile) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                    if deny.deny_all_warnings || deny.deny_codes.contains(QUAD_FAMILY_LINT_CODE) {
+                        denied.push(line);
+                    }
+                }
+            }
+            Err(note) => println!("{note}"),
+        }
+    }
     if denied.is_empty() {
         println!("lint passed: no warnings");
         Ok(())
@@ -2271,6 +2292,49 @@ fn parse_deny_value(v: &str, policy: &mut DenyPolicy) {
     } else {
         policy.deny_codes.insert(v.to_ascii_uppercase());
     }
+}
+
+/// SEP-EVO-W1-C / GAP-03: the quad-family lint code. Only
+/// `smc lint --quad-families` emits it; `smc check` and plain `smc lint`
+/// never do.
+pub const QUAD_FAMILY_LINT_CODE: &str = "W0260";
+
+/// One W0260 warning per `&&`/`||` the type checker resolved on `quad`
+/// operands (knowledge-lattice meet/join), in source order. `Err` is an
+/// informational note for a root this lint does not cover yet.
+fn quad_family_lint_lines(
+    src: &str,
+    rustlike_root: bool,
+    parser_profile: &ParserProfile,
+) -> Result<Vec<String>, String> {
+    let skipped =
+        |why: &str| format!("note: {QUAD_FAMILY_LINT_CODE} quad-family lint skipped: {why}");
+    if !rustlike_root {
+        return Err(skipped("the root is not a Rust-like module"));
+    }
+    let program = parse_program_with_profile(src, parser_profile)
+        .map_err(|_| skipped("the root does not parse"))?;
+    if !program.imports.is_empty() {
+        // ponytail: root-only; lint the composed bundle with origin mapping
+        // when imported modules need it.
+        return Err(skipped("modules with imports are not linted yet"));
+    }
+    let sites = sm_front::quad_lattice_operator_sites(&program)
+        .map_err(|_| skipped("the root does not type-check"))?;
+    Ok(sites
+        .into_iter()
+        .map(|pos| {
+            let (line, column) = crate::canonical_check::line_column(src, pos);
+            let (op, meaning, truth) = if src[pos..].starts_with("&&") {
+                ("&&", "knowledge-lattice meet (T && F == N)", "qtruth_and")
+            } else {
+                ("||", "knowledge-lattice join (T || F == S)", "qtruth_or")
+            };
+            format!(
+                "Warning [{QUAD_FAMILY_LINT_CODE}]: quad '{op}' is the {meaning}, not the truth-table {truth}; call {truth}(a, b) for the truth map or a named knowledge helper to state the intended family at line {line}:{column}"
+            )
+        })
+        .collect())
 }
 
 fn collect_denied_warning_lines(
@@ -6052,7 +6116,7 @@ fn usage() -> String {
         "  smc compile <input.sm|project-root> -o <out.smc> [--profile auto|rust] [--opt-level O0|O1] [--debug-symbols] [--metrics]",
         "  smc check <input.sm|project-root> [--no-cache] [--trace-cache] [--metrics] [--deny warnings|<CODE>] [--color auto|always|never]",
         "  smc check <input.sm|project-root> --format human|json",
-        "  smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never]",
+        "  smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never] [--quad-families]",
         "  smc watch <input.sm> [--metrics] [--color auto|always|never]",
         "  smc fmt [--check] <path>",
         "  smc lsp [--stdio]",
