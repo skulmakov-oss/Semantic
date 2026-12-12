@@ -134,6 +134,7 @@ pub fn diagnostic_catalog() -> &'static [(&'static str, &'static str)] {
             "Unused Entity field warning (state/prop not referenced).",
         ),
         ("W0253", "Magic number warning (consider named constant)."),
+        ("W0260", "Opt-in quad-family lint (`smc lint --quad-families`): `&&`/`||` on quad operands is the knowledge-lattice meet/join, not the truth-table qtruth_and/qtruth_or; name the intended family."),
     ]
 }
 

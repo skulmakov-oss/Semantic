@@ -325,6 +325,21 @@ pub struct InferredGenericCall {
 pub fn type_check_program_with_generic_calls(
     p: &Program,
 ) -> Result<BTreeMap<ExprId, InferredGenericCall>, FrontendError> {
+    type_check_program_context(p).map(|context| context.generic_calls)
+}
+
+/// SEP-EVO-W1-C / GAP-03 (opt-in lint `W0260`): type-checks `p` exactly as
+/// `type_check_program` does and returns the ascending source offsets of the
+/// `&&`/`||` operators it resolved on `quad` operands. Those operators are
+/// the knowledge-lattice meet/join, not the truth-table `qtruth_and`/
+/// `qtruth_or`; the lint only names the family and never rewrites code.
+#[doc(hidden)]
+pub fn quad_lattice_operator_sites(p: &Program) -> Result<Vec<usize>, FrontendError> {
+    type_check_program_context(p)
+        .map(|context| context.quad_lattice_operators.into_iter().collect())
+}
+
+fn type_check_program_context(p: &Program) -> Result<TypeCheckContext, FrontendError> {
     validate_executable_imports(p)?;
     let table = build_fn_table(p)?;
     let record_table = build_record_table(p)?;
@@ -388,7 +403,7 @@ pub fn type_check_program_with_generic_calls(
             )?;
         }
     }
-    Ok(context.generic_calls)
+    Ok(context)
 }
 
 pub fn derive_validation_plan_table(
@@ -1052,6 +1067,10 @@ struct TypeCheckContext {
     caller_template: Option<SymbolId>,
     generic_calls: BTreeMap<ExprId, InferredGenericCall>,
     generic_call_checks: usize,
+    /// SEP-EVO-W1-C / GAP-03: operator offsets of `&&`/`||` resolved on
+    /// `quad` operands (knowledge-lattice meet/join), for the opt-in W0260
+    /// lint. Recording never changes a typing result.
+    quad_lattice_operators: BTreeSet<usize>,
 }
 
 impl TypeCheckContext {
@@ -4618,6 +4637,11 @@ fn infer_expr_type(
                             pos: 0,
                             message: format!("operator type mismatch: {:?} vs {:?}", lt, rt),
                         });
+                    }
+                    if lt == Type::Quad {
+                        if let Some(pos) = arena.operator_anchor(expr_id) {
+                            loop_stack.quad_lattice_operators.insert(pos);
+                        }
                     }
                     match lt {
                         Type::Quad | Type::Bool => Ok(lt),

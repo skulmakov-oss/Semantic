@@ -51,7 +51,8 @@ Current accepted usage forms are:
 
 - `smc compile <input.sm|project-root> -o|--out <out.smc> [--profile auto|rust] [--opt-level O0|O1|--opt] [--debug-symbols] [--metrics]`
 - `smc check <input.sm|project-root> [--no-cache] [--trace-cache] [--metrics] [--deny warnings|<CODE>] [--color auto|always|never]`
-- `smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never]`
+- `smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never] [--quad-families]`
+  (`--quad-families` opts into `W0260`; see `docs/spec/diagnostics.md`)
 - `smc watch <input.sm> [--metrics] [--color auto|always|never]`
 - `smc check <input.sm|project-root> --format human|json` (SSF-09 canonical path; see `diagnostics_machine_schema_v1.md`)
 - `smc fmt [--check] <path>`

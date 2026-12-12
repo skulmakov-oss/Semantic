@@ -1874,22 +1874,32 @@ impl<'a> Parser<'a> {
 
     fn parse_or(&mut self) -> Result<ExprId, FrontendError> {
         let mut left = self.parse_and()?;
-        while self.eat(TokenKind::OrOr) {
+        loop {
+            let op_pos = self.pos();
+            if !self.eat(TokenKind::OrOr) {
+                break;
+            }
             let right = self.parse_and()?;
             left = self
                 .arena
                 .alloc_expr(Expr::Binary(left, BinaryOp::OrOr, right));
+            self.arena.set_operator_anchor(left, op_pos);
         }
         Ok(left)
     }
 
     fn parse_and(&mut self) -> Result<ExprId, FrontendError> {
         let mut left = self.parse_eq()?;
-        while self.eat(TokenKind::AndAnd) {
+        loop {
+            let op_pos = self.pos();
+            if !self.eat(TokenKind::AndAnd) {
+                break;
+            }
             let right = self.parse_eq()?;
             left = self
                 .arena
                 .alloc_expr(Expr::Binary(left, BinaryOp::AndAnd, right));
+            self.arena.set_operator_anchor(left, op_pos);
         }
         Ok(left)
     }
