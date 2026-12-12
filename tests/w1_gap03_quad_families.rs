@@ -159,10 +159,7 @@ fn every_helper_and_frozen_operator_matches_the_plane_oracle_at_o0_and_o1() {
             "compile",
         );
         assert_ok(&smc(&dir, &["verify", &artifact]), "verify");
-        let run = smc(
-            &dir,
-            &["run-smc", &artifact, "--profile", "pure", "--root", "root"],
-        );
+        let run = smc(&dir, &["run-smc", &artifact]);
         assert_ok(&run, &format!("run {opt}"));
     }
 }
