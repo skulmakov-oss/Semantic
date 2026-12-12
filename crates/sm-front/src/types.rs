@@ -1146,6 +1146,8 @@ pub enum TokenKind {
     Star,
     Slash,
     Percent,
+    /// SEP-EVO-W1-D / HOLD-1: `?` in `let v = e?;`.
+    Question,
     Bang,
     Arrow,
     Implies,
