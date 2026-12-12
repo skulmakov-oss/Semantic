@@ -67,10 +67,7 @@ fn runs(dir: &Path) -> Vec<u8> {
         );
         let verify = smc(dir, &["verify", &artifact]);
         assert!(verify.status.success(), "{opt} verify: {}", text(&verify));
-        let run = smc(
-            dir,
-            &["run-smc", &artifact, "--profile", "pure", "--root", "root"],
-        );
+        let run = smc(dir, &["run-smc", &artifact]);
         assert!(run.status.success(), "{opt} run: {}", text(&run));
     }
     std::fs::read(dir.join("out_O0.smc")).expect("artifact")

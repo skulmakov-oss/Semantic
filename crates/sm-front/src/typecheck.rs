@@ -6438,15 +6438,16 @@ mod tests {
         // FA-02-002 / #1634, extending the #1649 consistency guard above to
         // the out-of-contract-arity case specifically: since #1649,
         // type_check_function shares build_fn_table with type_check_program,
-        // so both must reject a two-parameter generic function identically
-        // rather than diverging again.
+        // so both must reject an out-of-contract generic function
+        // identically. SEP-EVO-W1-E2 admits two parameters, so the
+        // out-of-contract case is now three.
         let single_src = r#"
-            fn pair<T, U>(x: T, y: U) -> T {
+            fn triple<T, U, V>(x: T, y: U, z: V) -> T {
                 return x;
             }
         "#;
         let program_src = r#"
-            fn pair<T, U>(x: T, y: U) -> T {
+            fn triple<T, U, V>(x: T, y: U, z: V) -> T {
                 return x;
             }
             fn main() {
@@ -6459,7 +6460,7 @@ mod tests {
         let full_result = type_check_program(&full);
         assert!(
             single_result.is_err() && full_result.is_err(),
-            "both APIs must reject an out-of-contract two-parameter generic function; \
+            "both APIs must reject an out-of-contract three-parameter generic function; \
              single={single_result:?} full={full_result:?}",
         );
     }

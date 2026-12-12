@@ -3,17 +3,32 @@
 // Closures take one argument; fold's step takes an (accumulator, item) tuple.
 // Pass a typed closure binding (`let f: Closure(i32 -> text) = ...;`) so the
 // type arguments are inferred from the argument types.
+// Local bindings carry no type-variable annotations (the executable path
+// admits type variables only in signatures), so empty results are typed by
+// the generic helpers below.
 
+fn fl_seq_empty_like<T>(items: Sequence(T)) -> Sequence(T) {
+    return [];
+}
+
+fn fl_seq_empty_of<T>(witness: T) -> Sequence(T) {
+    return [];
+}
+
+// f runs exactly once per item, in order.
 fn fl_seq_map<A, B>(items: Sequence(A), f: Closure(A -> B)) -> Sequence(B) {
-    let mut out: Sequence(B) = [];
-    for item in items {
-        out = push(out, f(item));
+    if is_empty(items) { return []; }
+    let first = f(items[0]);
+    let mut out = push(fl_seq_empty_of(first), first);
+    let n = len(items);
+    for i in 1..n {
+        out = push(out, f(items[i]));
     }
     return out;
 }
 
 fn fl_seq_filter<T>(items: Sequence(T), keep: Closure(T -> bool)) -> Sequence(T) {
-    let mut out: Sequence(T) = [];
+    let mut out = fl_seq_empty_like(items);
     for item in items {
         if keep(item) { out = push(out, item); }
     }
@@ -21,7 +36,7 @@ fn fl_seq_filter<T>(items: Sequence(T), keep: Closure(T -> bool)) -> Sequence(T)
 }
 
 fn fl_seq_fold<T, A>(items: Sequence(T), init: A, step: Closure((A, T) -> A)) -> A {
-    let mut acc: A = init;
+    let mut acc = init;
     for item in items {
         acc = step((acc, item));
     }
