@@ -17,6 +17,8 @@ This package is the reusable Foundation Collections 0.1 source library on curren
 | `src/foundation_graph.sm` | Typed `FoundationGraph`, `FoundationSeed`, and `FoundationEdge` records and `fl_graph_closure(g, cap) -> FoundationClosure`, using native nominal `KeyV1` structural `Map(KeyV1, i32)` keys (`SEMCOD28`). |
 | `src/foundation_observe.sm` | `fl_graph_output(g, cap) -> text` and `fl_graph_reverse(g, cap) -> text` with canonical F1 observation framing. |
 | `src/foundation_quad.sm` | Named quad families (SEP-EVO-W1-C): knowledge lattice `fl_quad_know_meet/join` (`&&`/`||`), truth map `fl_quad_truth_and/or/not/impl` (`qtruth_*`), evidence observers `fl_quad_has_truth/has_falsity/has_evidence/is_conflict/is_determinate`, `fl_quad_from_evidence(truth, falsity)`, and the LP reading `fl_quad_lp_in_domain/lp_designated`. Pure; no operator table changes. |
+| `src/foundation_text_parse.sm` | SEP-EVO-W1-E: strict `fl_parse_u32/fl_parse_i32(s) -> Option(...)` (ASCII digits, optional leading `-` for i32, no `+`/whitespace, out-of-range is `None`, never traps), `fl_text_join(parts, sep)`, `fl_text_split(s, sep)` (join inverts split), `fl_text_slice_or_empty`, `fl_is_ascii_digit`. |
+| `src/foundation_seq.sm` | SEP-EVO-W1-E: typed `fl_seq_map<A, B>`, `fl_seq_filter<T>`, `fl_seq_fold<T, A>` over `Sequence`, monomorphized (two type parameters per SEP-EVO-W1-E2); `fl_seq_empty_like<T>(items)`/`fl_seq_empty_of<T>(witness)` type empty results without local type-variable annotations. |
 | `src/main.sm` | Package entry module exporting/exercising the library surface. |
 
 ## Library vs. native VM boundary

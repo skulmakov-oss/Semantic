@@ -110,8 +110,8 @@ fn validate_executable_imports(program: &Program) -> Result<(), FrontendError> {
 
 /// Validate first-wave generic arity limit for a function definition (FA-02-002 / #1634, FND-375).
 ///
-/// The first-wave generic contract admits at most one type parameter per
-/// definition site. The parser deliberately has no arity limit -- `parse_type_params_with_bounds`
+/// The generic contract admits at most two type parameters on a top-level
+/// function (SEP-EVO-W1-E2; first wave: one) and at most one on an impl method. The parser deliberately has no arity limit -- `parse_type_params_with_bounds`
 /// may represent `<T, U, ...>` as raw AST (see `generic_function_two_type_params_are_parsed` /
 /// `function_with_multiple_type_params_mixed_bounds_is_parsed` in `parser.rs`, which pin that
 /// parsing fidelity) -- so admission is enforced here. This applies equally to top-level free
@@ -120,14 +120,61 @@ pub(crate) fn validate_function_generic_arity(
     func: &Function,
     arena: &AstArena,
 ) -> Result<(), FrontendError> {
+    // SEP-EVO-W1-E2 (E2-W2A): top-level generic functions admit at most two
+    // type parameters, monomorphized like one; a trait bound stays admitted
+    // only on a single-parameter function.
+    validate_generic_arity_limit(func, arena, 2, "two")?;
     if func.type_params.len() > 1 {
+        let name = resolve_symbol_name(arena, func.name)?;
+        for (index, param) in func.type_params.iter().enumerate() {
+            if func.type_params[..index].contains(param) {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "function '{name}' declares type parameter '{}' more than once",
+                        resolve_symbol_name(arena, *param)?
+                    ),
+                });
+            }
+        }
+        if !func.trait_bounds.is_empty() {
+            return Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!(
+                    "function '{name}' bounds a type parameter of a multi-parameter generic \
+                     definition; trait bounds are admitted only on single-parameter generic \
+                     functions"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Impl methods keep the first-wave single-parameter limit.
+pub(crate) fn validate_method_generic_arity(
+    func: &Function,
+    arena: &AstArena,
+) -> Result<(), FrontendError> {
+    validate_generic_arity_limit(func, arena, 1, "one")
+}
+
+fn validate_generic_arity_limit(
+    func: &Function,
+    arena: &AstArena,
+    limit: usize,
+    limit_word: &str,
+) -> Result<(), FrontendError> {
+    if func.type_params.len() > limit {
         let name = resolve_symbol_name(arena, func.name)?;
         return Err(FrontendError {
             detail: None,
             pos: 0,
             message: format!(
-                "function '{name}' declares {} type parameters; first-wave generic \
-                 definitions admit at most one",
+                "function '{name}' declares {} type parameters; generic \
+                 definitions here admit at most {limit_word}",
                 func.type_params.len()
             ),
         });
@@ -318,7 +365,9 @@ pub fn type_check_program(p: &Program) -> Result<(), FrontendError> {
 pub struct InferredGenericCall {
     pub caller_template: Option<SymbolId>,
     pub callee: SymbolId,
-    pub type_argument: Type,
+    /// One concrete type per declared type parameter, in declaration order
+    /// (SEP-EVO-W1-E2: one or two).
+    pub type_arguments: Vec<Type>,
 }
 
 #[doc(hidden)]
@@ -4499,15 +4548,21 @@ fn infer_expr_type(
                         }
                     }
                 }
-                if let [param] = sig.type_params.as_slice() {
+                {
                     // A call can be visited again during contextual checking or
-                    // a data-flow join. Its instantiated type must agree.
+                    // a data-flow join. Its instantiated types must agree.
                     let site = InferredGenericCall {
                         caller_template: loop_stack.caller_template,
                         callee: *name,
-                        type_argument: subst
-                            .remove(param)
-                            .expect("inference checked every parameter"),
+                        type_arguments: sig
+                            .type_params
+                            .iter()
+                            .map(|param| {
+                                subst
+                                    .remove(param)
+                                    .expect("inference checked every parameter")
+                            })
+                            .collect(),
                     };
                     if let Some(previous) = loop_stack.generic_calls.insert(expr_id, site.clone()) {
                         if previous != site {
@@ -6510,15 +6565,16 @@ mod tests {
         // FA-02-002 / #1634, extending the #1649 consistency guard above to
         // the out-of-contract-arity case specifically: since #1649,
         // type_check_function shares build_fn_table with type_check_program,
-        // so both must reject a two-parameter generic function identically
-        // rather than diverging again.
+        // so both must reject an out-of-contract generic function
+        // identically. SEP-EVO-W1-E2 admits two parameters, so the
+        // out-of-contract case is now three.
         let single_src = r#"
-            fn pair<T, U>(x: T, y: U) -> T {
+            fn triple<T, U, V>(x: T, y: U, z: V) -> T {
                 return x;
             }
         "#;
         let program_src = r#"
-            fn pair<T, U>(x: T, y: U) -> T {
+            fn triple<T, U, V>(x: T, y: U, z: V) -> T {
                 return x;
             }
             fn main() {
@@ -6531,7 +6587,7 @@ mod tests {
         let full_result = type_check_program(&full);
         assert!(
             single_result.is_err() && full_result.is_err(),
-            "both APIs must reject an out-of-contract two-parameter generic function; \
+            "both APIs must reject an out-of-contract three-parameter generic function; \
              single={single_result:?} full={full_result:?}",
         );
     }
@@ -15672,7 +15728,7 @@ fn validate_impl_conformance(
     for imp in impls {
         let mut seen_methods = BTreeSet::new();
         for method in &imp.methods {
-            validate_function_generic_arity(method, arena)?;
+            validate_method_generic_arity(method, arena)?;
             if !seen_methods.insert(method.name) {
                 return Err(FrontendError {
                     detail: None,

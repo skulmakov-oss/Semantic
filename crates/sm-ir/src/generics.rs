@@ -46,9 +46,9 @@ impl GenericContext<'_> {
                     "generic call has no checked type argument".into(),
                 )
             })?;
-        let argument = specialize_argument(site, self.substitution);
-        let symbol = instance_symbol(name, &argument, arena, expr)?;
-        let substitution = substitution_for(&signature, argument);
+        let arguments = specialize_arguments(site, self.substitution);
+        let symbol = instance_symbol(name, &arguments, arena, expr)?;
+        let substitution = substitution_for(&signature, arguments);
         for parameter in &mut signature.params {
             *parameter = substitute_type_variables(parameter, &substitution);
         }
@@ -57,16 +57,25 @@ impl GenericContext<'_> {
     }
 }
 
-fn specialize_argument(site: &InferredGenericCall, outer: Option<&Substitution>) -> Type {
-    match outer {
-        Some(substitution) => substitute_type_variables(&site.type_argument, substitution),
-        None => site.type_argument.clone(),
-    }
+fn specialize_arguments(site: &InferredGenericCall, outer: Option<&Substitution>) -> Vec<Type> {
+    site.type_arguments
+        .iter()
+        .map(|argument| match outer {
+            Some(substitution) => substitute_type_variables(argument, substitution),
+            None => argument.clone(),
+        })
+        .collect()
 }
 
-fn substitution_for(signature: &FnSig, argument: Type) -> Substitution {
-    // The checked function table admits exactly one type parameter on a template.
-    BTreeMap::from([(signature.type_params[0], argument)])
+fn substitution_for(signature: &FnSig, arguments: Vec<Type>) -> Substitution {
+    // SEP-EVO-W1-E2: one or two type parameters, in declaration order; the
+    // checker recorded exactly one argument per parameter.
+    signature
+        .type_params
+        .iter()
+        .copied()
+        .zip(arguments)
+        .collect()
 }
 
 fn diagnostic(arena: &AstArena, expr: ExprId, message: String) -> FrontendError {
@@ -83,7 +92,8 @@ pub(super) fn plan_instances(
     calls: &CallSites,
 ) -> Result<Vec<Instance>, FrontendError> {
     for function in &program.functions {
-        if let [parameter] = function.type_params.as_slice() {
+        // Every type parameter must be constrained by some parameter type.
+        for parameter in &function.type_params {
             let signature = &signatures[&function.name];
             let probe = BTreeMap::from([(*parameter, Type::Bool)]);
             if !signature
@@ -153,8 +163,8 @@ impl Planner<'_> {
                     ),
                 ));
             }
-            let argument = specialize_argument(site, outer);
-            let symbol = instance_symbol(site.callee, &argument, self.arena, expr)?;
+            let arguments = specialize_arguments(site, outer);
+            let symbol = instance_symbol(site.callee, &arguments, self.arena, expr)?;
             if !state.names.insert(symbol.clone()) {
                 continue;
             }
@@ -167,7 +177,7 @@ impl Planner<'_> {
                 ),
                 ));
             }
-            let substitution = substitution_for(&self.signatures[&site.callee], argument);
+            let substitution = substitution_for(&self.signatures[&site.callee], arguments);
             state.instances.push(Instance {
                 function: site.callee,
                 symbol,
@@ -183,22 +193,32 @@ impl Planner<'_> {
 
 fn instance_symbol(
     function: SymbolId,
-    argument: &Type,
+    arguments: &[Type],
     arena: &AstArena,
     expr: ExprId,
 ) -> Result<String, FrontendError> {
     let name = resolve_symbol_name(arena, function)?;
     // Colon and parentheses cannot occur in a source function or record name.
+    // SEP-EVO-W1-E2: a second argument follows a top-level ','; a single
+    // argument never contains a top-level ',', so one-parameter names are
+    // unchanged and two-parameter names cannot collide with them.
     let mut symbol = format!("__generic::{name}::");
-    validate_generic_argument(argument)
-        .and_then(|()| encode_type(argument, arena, &mut symbol))
-        .map_err(|reason| {
-            diagnostic(
-                arena,
-                expr,
-                format!("invalid executable type argument for generic function '{name}': {reason}"),
-            )
-        })?;
+    for (index, argument) in arguments.iter().enumerate() {
+        if index > 0 {
+            symbol.push(',');
+        }
+        validate_generic_argument(argument)
+            .and_then(|()| encode_type(argument, arena, &mut symbol))
+            .map_err(|reason| {
+                diagnostic(
+                    arena,
+                    expr,
+                    format!(
+                        "invalid executable type argument for generic function '{name}': {reason}"
+                    ),
+                )
+            })?;
+    }
     if symbol.len() > MAX_STRING_LEN {
         return Err(diagnostic(
             arena,

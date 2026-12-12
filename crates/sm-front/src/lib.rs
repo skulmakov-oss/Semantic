@@ -2242,8 +2242,9 @@ fn main() {
     }
 
     #[test]
-    fn build_fn_table_rejects_function_with_two_type_params() {
-        // Central regression, per #1634's own reproducer.
+    fn build_fn_table_admits_two_and_rejects_three_type_params() {
+        // #1634's reproducer, amended by SEP-EVO-W1-E2 (E2-W2A): two type
+        // parameters are admitted; a third is rejected.
         let program = parse_program(
             r#"
                 fn pair<T, U>(x: T, y: U) -> T {
@@ -2253,12 +2254,25 @@ fn main() {
             "#,
         )
         .expect("parse");
+        let table = build_fn_table(&program).expect("two type parameters are admitted");
+        let pair = program.arena.symbol_to_id["pair"];
+        assert_eq!(table[&pair].type_params.len(), 2);
+
+        let program = parse_program(
+            r#"
+                fn triple<T, U, V>(x: T, y: U, z: V) -> T {
+                    return x;
+                }
+                fn main() { return; }
+            "#,
+        )
+        .expect("parse");
         let err = build_fn_table(&program)
-            .expect_err("a function declaring two type parameters must reject");
+            .expect_err("a function declaring three type parameters must reject");
         assert!(
-            err.message.contains("pair")
-                && err.message.contains("2 type parameters")
-                && err.message.contains("at most one"),
+            err.message.contains("triple")
+                && err.message.contains("3 type parameters")
+                && err.message.contains("at most two"),
             "unexpected error: {}",
             err.message
         );
@@ -2282,11 +2296,13 @@ fn main() {
             "#,
         )
         .expect("parse");
-        let err = build_fn_table(&program).expect_err(
-            "a function declaring two type parameters must reject even when only one is bounded",
-        );
+        let err = build_fn_table(&program)
+            .expect_err("a bound on a two-parameter generic function must reject (SEP-EVO-W1-E2)");
         assert!(
-            err.message.contains("apply") && err.message.contains("at most one"),
+            err.message.contains("apply")
+                && err
+                    .message
+                    .contains("trait bounds are admitted only on single-parameter"),
             "unexpected error: {}",
             err.message
         );
@@ -2307,10 +2323,14 @@ fn main() {
             "#,
         )
         .expect("parse");
-        let err = build_fn_table(&program)
-            .expect_err("a function declaring two type parameters must reject regardless of which one is bounded");
+        let err = build_fn_table(&program).expect_err(
+            "a bound on a two-parameter generic function must reject regardless of which one is bounded",
+        );
         assert!(
-            err.message.contains("apply") && err.message.contains("at most one"),
+            err.message.contains("apply")
+                && err
+                    .message
+                    .contains("trait bounds are admitted only on single-parameter"),
             "unexpected error: {}",
             err.message
         );
@@ -2332,9 +2352,9 @@ fn main() {
             "#,
         )
         .expect("parse");
-        let err = build_fn_table(&program).expect_err("<T, T> must reject as a two-parameter list");
+        let err = build_fn_table(&program).expect_err("<T, T> must reject");
         assert!(
-            err.message.contains("at most one"),
+            err.message.contains("type parameter 'T' more than once"),
             "unexpected error: {}",
             err.message
         );
