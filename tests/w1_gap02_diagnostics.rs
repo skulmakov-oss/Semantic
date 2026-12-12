@@ -287,7 +287,6 @@ fn sequence_index_traps_report_index_and_length() {
     );
 }
 
-
 /// SEP-EVO-W1-G / GAP-02: the original SAPA-DAIX B08 bug1 and bug2 witnesses
 /// (and sibling quad-condition sites) carry the condition / scrutinee token as
 /// their proven range. A condition with no parser anchor stays unlocated.
@@ -364,7 +363,10 @@ fn b08_condition_and_exhaustiveness_failures_are_located() {
 
         let (code, compile) = smc_in(&dir, &["compile", "input.sm", "-o", "out.smc"]);
         assert_ne!(code, 0, "{name}");
-        assert!(compile.contains(&format!("at {start}:")), "{name}: {compile}");
+        assert!(
+            compile.contains(&format!("at {start}:")),
+            "{name}: {compile}"
+        );
         assert!(!dir.join("out.smc").exists(), "{name}");
     }
 
@@ -391,7 +393,6 @@ fn whole_token_offsets(src: &str, token: &str) -> Vec<usize> {
         })
         .collect()
 }
-
 
 /// SEP-EVO-W1-G / GAP-02: every type-check failure names nominal types, not
 /// only the B2 sites (one choke point at the type-check entry).

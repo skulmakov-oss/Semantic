@@ -235,7 +235,6 @@ fn generic_arity_and_bound_limits_are_enforced() {
     );
 }
 
-
 /// SEP-EVO-W1-G / GAP-08 (E3): pure `fl_bytes_equal` agrees with Rust slice
 /// equality on every ordered pair of a boundary corpus (empty, prefix,
 /// extension, last-octet difference, 0 and 255 octets).
