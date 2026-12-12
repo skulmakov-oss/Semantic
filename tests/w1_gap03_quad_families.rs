@@ -7,7 +7,8 @@
 //! - the frozen operators (`&&`, `||`, `!`, `->`, `qtruth_*`) are re-asserted
 //!   against the same formulas, so a helper can never drift from them;
 //! - W0260 is emitted only by `smc lint --quad-families`, once per quad
-//!   `&&`/`||`, never for bool operands, `->` or `qtruth_*` calls; plain
+//!   `&&`/`||` and (SEP-EVO-W1-G) per quad `->` and `qtruth_impl` call,
+//!   never for bool operands or the other `qtruth_*` calls; plain
 //!   `smc lint` and `smc check` are unchanged.
 
 use std::path::{Path, PathBuf};
@@ -69,16 +70,19 @@ const JOIN: Binary = |a, b| (a.0 | b.0, a.1 | b.1);
 const TRUTH_AND: Binary = |a, b| (a.0 & b.0, a.1 | b.1);
 const TRUTH_OR: Binary = |a, b| (a.0 | b.0, a.1 & b.1);
 const IMPLIES: Binary = |a, b| (a.1 | b.0, a.0 | b.1);
+// not(a) or b over the truth map: T -> T == T, F -> F == T.
+const MATERIAL: Binary = |a, b| (a.1 | b.0, a.0 & b.1);
 const SWAP: Unary = |a| (a.1, a.0);
 
 /// The oracle program: one assertion per helper/operator row.
 fn oracle_program() -> String {
-    let binaries: [(&str, Binary); 10] = [
+    let binaries: [(&str, Binary); 11] = [
         ("fl_quad_know_meet({a}, {b})", MEET),
         ("fl_quad_know_join({a}, {b})", JOIN),
         ("fl_quad_truth_and({a}, {b})", TRUTH_AND),
         ("fl_quad_truth_or({a}, {b})", TRUTH_OR),
         ("fl_quad_truth_impl({a}, {b})", IMPLIES),
+        ("fl_quad_truth_material_impl({a}, {b})", MATERIAL),
         // frozen operator and builtin tables
         ("(qa && qb)", MEET),
         ("(qa || qb)", JOIN),
@@ -173,6 +177,8 @@ const LINT_SAMPLE: &str = "fn main() {
     let either: bool = flag || true;
     let imp: quad = a -> b;
     let truth: quad = qtruth_and(a, b);
+    let ti: quad = qtruth_impl(a, b);
+    let _ = ti;
     let _ = meet;
     let _ = join;
     let _ = either;
@@ -196,7 +202,7 @@ fn quad_family_lint_is_opt_in_and_names_each_quad_lattice_operator() {
     assert!(text(&plain).contains("lint passed: no warnings"));
     assert!(!text(&plain).contains("W0260"));
 
-    // Opt-in: exactly the two quad operators, at their operator tokens.
+    // Opt-in: exactly the quad &&, ||, -> and qtruth_impl sites, at their tokens.
     let lint = smc(&dir, &["lint", "input.sm", "--quad-families"]);
     let out = text(&lint);
     assert!(
@@ -209,13 +215,23 @@ fn quad_family_lint_is_opt_in_and_names_each_quad_lattice_operator() {
         .lines()
         .filter(|l| l.starts_with("Warning [W0260]"))
         .collect();
-    assert_eq!(warnings.len(), 2, "{out}");
+    assert_eq!(warnings.len(), 4, "{out}");
     assert!(
         warnings[0].contains("quad '&&'") && warnings[0].ends_with("at line 4:24"),
         "{out}"
     );
     assert!(
         warnings[1].contains("quad '||'") && warnings[1].ends_with("at line 5:24"),
+        "{out}"
+    );
+    assert!(
+        warnings[2].contains("quad '->'")
+            && warnings[2].contains("qtruth_or(qtruth_not(a), b)")
+            && warnings[2].ends_with("at line 8:23"),
+        "{out}"
+    );
+    assert!(
+        warnings[3].contains("quad qtruth_impl") && warnings[3].ends_with("at line 10:20"),
         "{out}"
     );
 

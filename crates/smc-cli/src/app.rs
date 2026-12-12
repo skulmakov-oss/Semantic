@@ -2325,7 +2325,16 @@ fn quad_family_lint_lines(
         .into_iter()
         .map(|pos| {
             let (line, column) = crate::canonical_check::line_column(src, pos);
-            let (op, meaning, truth) = if src[pos..].starts_with("&&") {
+            let rest = &src[pos..];
+            if rest.starts_with("->") || rest.starts_with("qtruth_impl") {
+                // SEP-EVO-W1-G: '->' and qtruth_impl compute !a || b with the
+                // knowledge join, so T -> T == S and F -> F == S.
+                let op = if rest.starts_with("->") { "'->'" } else { "qtruth_impl" };
+                return format!(
+                    "Warning [{QUAD_FAMILY_LINT_CODE}]: quad {op} is !a || b over the knowledge join (T -> T == S), not material implication; call qtruth_or(qtruth_not(a), b) (fl_quad_truth_material_impl) for T -> T == T at line {line}:{column}"
+                );
+            }
+            let (op, meaning, truth) = if rest.starts_with("&&") {
                 ("&&", "knowledge-lattice meet (T && F == N)", "qtruth_and")
             } else {
                 ("||", "knowledge-lattice join (T || F == S)", "qtruth_or")

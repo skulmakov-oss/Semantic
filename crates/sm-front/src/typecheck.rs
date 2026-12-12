@@ -1158,8 +1158,9 @@ struct TypeCheckContext {
     generic_calls: BTreeMap<ExprId, InferredGenericCall>,
     generic_call_checks: usize,
     /// SEP-EVO-W1-C / GAP-03: operator offsets of `&&`/`||` resolved on
-    /// `quad` operands (knowledge-lattice meet/join), for the opt-in W0260
-    /// lint. Recording never changes a typing result.
+    /// `quad` operands (knowledge-lattice meet/join), and (SEP-EVO-W1-G) of
+    /// quad `->` and `qtruth_impl` calls, for the opt-in W0260 lint.
+    /// Recording never changes a typing result.
     quad_lattice_operators: BTreeSet<usize>,
     /// SEP-EVO-W1-D / GAP-06 (S2043 amendment): scrutinees of statement
     /// matches without `_` whose unguarded arms are statically exhaustive.
@@ -3578,6 +3579,13 @@ fn infer_expr_type(
                             .to_string(),
                 });
             }
+            // SEP-EVO-W1-G / GAP-03: W0260 also names the reserved builtin
+            // qtruth_impl, which shares the '->' table (T -> T == S).
+            if resolve_symbol_name(arena, *name)? == "qtruth_impl" {
+                if let Some(pos) = arena.expr_anchor(expr_id) {
+                    loop_stack.quad_lattice_operators.insert(pos);
+                }
+            }
             // builtin len(sequence) -> i32
             if resolve_symbol_name(arena, *name)? == "len" {
                 if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {
@@ -4828,6 +4836,10 @@ fn infer_expr_type(
                 }
                 BinaryOp::Implies => {
                     if lt == Type::Quad && rt == Type::Quad {
+                        // SEP-EVO-W1-G / GAP-03: W0260 also names quad '->'.
+                        if let Some(pos) = arena.operator_anchor(expr_id) {
+                            loop_stack.quad_lattice_operators.insert(pos);
+                        }
                         Ok(Type::Quad)
                     } else {
                         Err(FrontendError {

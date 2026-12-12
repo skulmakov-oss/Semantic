@@ -2031,11 +2031,16 @@ impl<'a> Parser<'a> {
 
     fn parse_impl(&mut self) -> Result<ExprId, FrontendError> {
         let mut left = self.parse_or()?;
-        while self.eat(TokenKind::Implies) {
+        loop {
+            let op_pos = self.pos();
+            if !self.eat(TokenKind::Implies) {
+                break;
+            }
             let right = self.parse_or()?;
             left = self
                 .arena
                 .alloc_expr(Expr::Binary(left, BinaryOp::Implies, right));
+            self.arena.set_operator_anchor(left, op_pos);
         }
         Ok(left)
     }

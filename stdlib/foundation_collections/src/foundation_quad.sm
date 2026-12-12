@@ -14,6 +14,9 @@ fn fl_quad_truth_and(a: quad, b: quad) -> quad = qtruth_and(a, b);
 fn fl_quad_truth_or(a: quad, b: quad) -> quad = qtruth_or(a, b);
 fn fl_quad_truth_not(a: quad) -> quad = qtruth_not(a);
 fn fl_quad_truth_impl(a: quad, b: quad) -> quad = qtruth_impl(a, b);
+// SEP-EVO-W1-G: material implication over the truth map, not(a) or b, so
+// T -> T == T and F -> F == T (qtruth_impl and '->' give S for both).
+fn fl_quad_truth_material_impl(a: quad, b: quad) -> quad = qtruth_or(qtruth_not(a), b);
 
 // Evidence observers.
 fn fl_quad_has_truth(a: quad) -> bool = a == T || a == S;

@@ -362,7 +362,10 @@ Current warning families include:
 - `W0253` magic-number style warning (parsed numeric literals other than `0`/`1`)
 - `W0260` opt-in quad-family lint, emitted only by `smc lint --quad-families`
   (SEP-EVO-W1-C): each `&&`/`||` the type checker resolved on `quad` operands,
-  the knowledge-lattice meet/join, is named with its truth-table counterpart.
+  the knowledge-lattice meet/join, is named with its truth-table counterpart;
+  each quad `->` and `qtruth_impl` call (!a || b over the knowledge join,
+  T -> T == S) is named with material implication `qtruth_or(qtruth_not(a), b)`
+  (SEP-EVO-W1-G).
   It never rewrites code and never changes `smc check` or plain `smc lint`;
   roots with imports are skipped with a note
 
