@@ -140,7 +140,6 @@ const EVIDENCE: &str =
 use StageStatus::{NotApplicable as NA, Qualified as Q, Rejected as R};
 
 const EXECUTABLE: [StageStatus; 7] = [Q, Q, Q, Q, Q, Q, Q];
-const LEX_REJECTED: [StageStatus; 7] = [R, NA, NA, NA, NA, NA, NA];
 const PARSE_REJECTED: [StageStatus; 7] = [Q, R, NA, NA, NA, NA, NA];
 const TYPECHECK_REJECTED: [StageStatus; 7] = [Q, Q, R, NA, NA, NA, NA];
 const LOWER_REJECTED: [StageStatus; 7] = [Q, Q, Q, R, NA, NA, NA];
@@ -267,7 +266,9 @@ pub const LANGUAGE_FEATURES: &[LanguageFeature] = &[
     LanguageFeature {
         id: "operator.coalesce",
         release_state: ReleaseState::Unsupported,
-        stages: LEX_REJECTED,
+        // SEP-EVO-W1-D / HOLD-1: `?` is a token now, so `??` lexes and the
+        // parser rejects it.
+        stages: PARSE_REJECTED,
         probe: "fn main() {\n    let o: Option(i32) = Option::Some(1);\n    let v: i32 = o ?? 0;\n    let _ = v;\n    return;\n}\n",
         negative_probe: None,
         evidence_suite: EVIDENCE,
@@ -275,10 +276,15 @@ pub const LANGUAGE_FEATURES: &[LanguageFeature] = &[
     },
     LanguageFeature {
         id: "operator.try",
-        release_state: ReleaseState::Unsupported,
-        stages: LEX_REJECTED,
+        // SEP-EVO-W1-D / HOLD-1: bounded `let v = e?;` on a local candidate
+        // branch, not on `main`; hence draft-only, not current-main.
+        release_state: ReleaseState::DraftOnly,
+        stages: EXECUTABLE,
         probe: "fn f() -> Result(i32, i32) {\n    let r: Result(i32, i32) = Result::Ok(1);\n    let v: i32 = r?;\n    return Result::Ok(v);\n}\nfn main() {\n    return;\n}\n",
-        negative_probe: None,
+        negative_probe: Some((
+            "fn f(o: Option(i32)) {\n    let v = o?;\n    return;\n}\nfn main() {\n    return;\n}\n",
+            Stage::Parse,
+        )),
         evidence_suite: EVIDENCE,
         surface: SourceSurface::RustLike,
     },
