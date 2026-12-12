@@ -1314,11 +1314,17 @@ fn check_if_branches_joined(
         impl_list,
     )?;
     if ct != Type::Bool {
-        return Err(FrontendError {
-            detail: None,
-            pos: 0,
-            message: "if condition must be bool; explicit compare is required for quad".to_string(),
-        });
+        // SEP-EVO-W1-G / GAP-02 (B08 bug1): anchor at the condition when the
+        // parser proved its token; otherwise the error stays unlocated.
+        return Err(anchor_type_error(
+            FrontendError {
+                detail: None,
+                pos: 0,
+                message: "if condition must be bool; explicit compare is required for quad"
+                    .to_string(),
+            },
+            arena.expr_anchor(condition),
+        ));
     }
 
     let mut then_env = env.clone();
@@ -1544,7 +1550,11 @@ fn check_match_arms_joined(
             adt_table,
         )? {
             Some((family_label, missing)) if !missing.is_empty() => {
-                return Err(non_exhaustive_match_error(&family_label, &missing, false)?)
+                // SEP-EVO-W1-G / GAP-02 (B08 bug2): anchor at the scrutinee.
+                return Err(anchor_type_error(
+                    non_exhaustive_match_error(&family_label, &missing, false)?,
+                    arena.expr_anchor(scrutinee),
+                ));
             }
             Some(_) => {
                 if arms.iter().all(|arm| arm.guard.is_none()) {
@@ -1703,12 +1713,16 @@ fn run_loop_body_to_fixed_point_with_cap(
                 impl_list,
             )?;
             if condition_ty != Type::Bool {
-                return Err(FrontendError {
-                    detail: None,
-                    pos: 0,
-                    message: "while condition must be bool; explicit compare is required for quad"
-                        .to_string(),
-                });
+                return Err(anchor_type_error(
+                    FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message:
+                            "while condition must be bool; explicit compare is required for quad"
+                                .to_string(),
+                    },
+                    arena.expr_anchor(condition),
+                ));
             }
         }
 
@@ -2728,13 +2742,16 @@ fn check_stmt(
                 impl_list,
             )?;
             if condition_ty != Type::Bool {
-                return Err(FrontendError {
-                    detail: None,
-                    pos: 0,
-                    message:
-                        "guard clause condition must be bool; explicit compare is required for quad"
-                            .to_string(),
-                });
+                return Err(anchor_type_error(
+                    FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message:
+                            "guard clause condition must be bool; explicit compare is required for quad"
+                                .to_string(),
+                    },
+                    arena.expr_anchor(*condition),
+                ));
             }
             let mut else_env = env.clone();
             check_return_payload(
@@ -3407,13 +3424,16 @@ fn infer_expr_type(
                 impl_list,
             )?;
             if cond_ty != Type::Bool {
-                return Err(FrontendError {
-                    detail: None,
-                    pos: 0,
-                    message:
-                        "if expression condition must be bool; explicit compare is required for quad"
-                            .to_string(),
-                });
+                return Err(anchor_type_error(
+                    FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message:
+                            "if expression condition must be bool; explicit compare is required for quad"
+                                .to_string(),
+                    },
+                    arena.expr_anchor(if_expr.condition),
+                ));
             }
             // SSF-08 Lane 1 (#1659): both branches are checked from a clone
             // of the pre-if env, and their resulting states are joined back
@@ -15520,7 +15540,10 @@ fn infer_match_expr_type(
             adt_table,
         )? {
             Some((family_label, missing)) if !missing.is_empty() => {
-                return Err(non_exhaustive_match_error(&family_label, &missing, true)?)
+                return Err(anchor_type_error(
+                    non_exhaustive_match_error(&family_label, &missing, true)?,
+                    arena.expr_anchor(match_expr.scrutinee),
+                ));
             }
             Some(_) => {
                 result_ty.expect("exhaustive enum match expression should have at least one arm")
@@ -18250,13 +18273,16 @@ fn check_match_guard(
             impl_list,
         )?;
         if guard_ty != Type::Bool {
-            return Err(FrontendError {
-                detail: None,
-                pos: 0,
-                message:
-                    "match guard condition must be bool; explicit compare is required for quad"
-                        .to_string(),
-            });
+            return Err(anchor_type_error(
+                FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message:
+                        "match guard condition must be bool; explicit compare is required for quad"
+                            .to_string(),
+                },
+                arena.expr_anchor(expr_id),
+            ));
         }
     }
     Ok(())

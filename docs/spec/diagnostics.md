@@ -417,6 +417,14 @@ none; no layer substitutes a guessed one.
 - an imported helper module that fails to parse still reports `E0009` with
   `source: null` and `range: null`; its message text ends with
   `(at <helper>:<line>:<column>)`, the column counted in Unicode scalar values
+- SEP-EVO-W1-G (GAP-02): a non-bool (`quad`) condition of `if`, `while`,
+  a guard clause, an `if` expression or a match guard is anchored at the
+  condition when the parser recorded an anchor for it (a variable, field or
+  call); a non-exhaustive `match` statement or expression is anchored at its
+  scrutinee on the same terms. Other conditions (literals, operator
+  expressions) remain unlocated
+- runtime traps such as `SEQUENCE_GET index out of bounds: <i> (length <n>)`
+  carry no source location: SemCode has no instruction-to-source map
 - `smc compile` failure text keeps the legacy `at <byte offset>: message`
   form; for anchored type-check failures the offset is the proven anchor,
   while unanchored failures still report offset `0` there (known limit)

@@ -286,3 +286,108 @@ fn sequence_index_traps_report_index_and_length() {
         "{out}"
     );
 }
+
+
+/// SEP-EVO-W1-G / GAP-02: the original SAPA-DAIX B08 bug1 and bug2 witnesses
+/// (and sibling quad-condition sites) carry the condition / scrutinee token as
+/// their proven range. A condition with no parser anchor stays unlocated.
+#[test]
+fn b08_condition_and_exhaustiveness_failures_are_located() {
+    // (name, source, anchored token, its 0-based occurrence, fragment)
+    let cases: &[(&str, &str, &str, usize, &str)] = &[
+        (
+            "b08_bug1_if_quad",
+            "fn main() {\n    let sensor: quad = S;\n    if sensor { print(\"ON\"); }\n    return;\n}\n",
+            "sensor",
+            1,
+            "if condition must be bool; explicit compare is required for quad",
+        ),
+        (
+            "b08_bug2_missing_arm",
+            "enum Mode { Idle, Run, Fault }\nfn code(m: Mode) -> i32 {\n    match m {\n        Mode::Idle => { return 0; }\n        Mode::Run => { return 1; }\n    }\n}\nfn main() { let _ = code(Mode::Fault); return; }\n",
+            "m",
+            // occurrences of "m" as a whole token: the parameter, then the scrutinee.
+            1,
+            "non-exhaustive match for enum 'Mode'; missing variants: Fault",
+        ),
+        (
+            "while_quad",
+            "fn main() {\n    let q: quad = T;\n    while q {\n        return;\n    }\n    return;\n}\n",
+            "q",
+            1,
+            "while condition must be bool",
+        ),
+        (
+            "match_expression_missing_arm",
+            "enum Mode { Idle, Run }\nfn code(m: Mode) -> i32 {\n    let v: i32 = match m {\n        Mode::Idle => { 0 }\n    };\n    return v;\n}\nfn main() { let _ = code(Mode::Run); return; }\n",
+            "m",
+            1,
+            "non-exhaustive match expression for enum 'Mode'",
+        ),
+    ];
+    for &(name, src, token, nth, fragment) in cases {
+        let dir = mk_temp_dir(name);
+        std::fs::write(dir.join("input.sm"), src).expect("write");
+        let start = whole_token_offsets(src, token)
+            .get(nth)
+            .copied()
+            .unwrap_or_else(|| panic!("{name}: token not found"));
+        let (line, col) = line_col(src, start);
+
+        let report = json_report(&dir, "input.sm");
+        let diag = &report["diagnostics"][0];
+        assert_eq!(diag["code"], "E0201", "{name}: {report}");
+        assert!(
+            diag["message"].as_str().unwrap_or("").contains(fragment),
+            "{name}: {report}"
+        );
+        assert_eq!(
+            diag["range"]["start"]["offset"].as_u64(),
+            Some(start as u64),
+            "{name}: {report}"
+        );
+        assert_eq!(
+            diag["range"]["end"]["offset"].as_u64(),
+            Some((start + token.len()) as u64),
+            "{name}: {report}"
+        );
+
+        let (code, legacy) = smc_in(
+            &dir,
+            &["check", "input.sm", "--no-cache", "--color", "never"],
+        );
+        assert_eq!(code, 1, "{name}");
+        assert!(
+            legacy.contains(&format!("at line {line}:{col}")),
+            "{name}: expected at line {line}:{col}: {legacy}"
+        );
+
+        let (code, compile) = smc_in(&dir, &["compile", "input.sm", "-o", "out.smc"]);
+        assert_ne!(code, 0, "{name}");
+        assert!(compile.contains(&format!("at {start}:")), "{name}: {compile}");
+        assert!(!dir.join("out.smc").exists(), "{name}");
+    }
+
+    // A literal condition has no parser anchor: the error stays unlocated
+    // (pinned by the 7hell type_invalid snapshot).
+    let dir = mk_temp_dir("literal_condition");
+    std::fs::write(
+        dir.join("input.sm"),
+        "fn main() {\n    if 1 {\n        return;\n    }\n}\n",
+    )
+    .expect("write");
+    let report = json_report(&dir, "input.sm");
+    assert!(report["diagnostics"][0]["range"].is_null(), "{report}");
+}
+
+/// Byte offsets of `token` where it is not part of a longer identifier.
+fn whole_token_offsets(src: &str, token: &str) -> Vec<usize> {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    src.match_indices(token)
+        .map(|(i, _)| i)
+        .filter(|&i| {
+            !src[..i].chars().next_back().is_some_and(ident)
+                && !src[i + token.len()..].chars().next().is_some_and(ident)
+        })
+        .collect()
+}
