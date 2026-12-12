@@ -104,7 +104,7 @@ fn oracle_program() -> String {
     for (a, pa) in QUADS {
         for (b, pb) in QUADS {
             body.push_str(&format!(
-                "    {{\n        let qa: quad = {a};\n        let qb: quad = {b};\n"
+                "    if true {{\n        let qa: quad = {a};\n        let qb: quad = {b};\n"
             ));
             for (form, f) in binaries {
                 let call = form.replace("{a}", "qa").replace("{b}", "qb");
@@ -115,7 +115,7 @@ fn oracle_program() -> String {
             }
             body.push_str("        let _ = qb;\n    }\n");
         }
-        body.push_str(&format!("    {{\n        let qa: quad = {a};\n"));
+        body.push_str(&format!("    if true {{\n        let qa: quad = {a};\n"));
         for (form, f) in unaries {
             let call = form.replace("{a}", "qa");
             body.push_str(&format!("        assert({call} == {});\n", name_of(f(pa))));
@@ -206,7 +206,9 @@ fn quad_family_lint_is_opt_in_and_names_each_quad_lattice_operator() {
         !lint.status.success(),
         "lint denies warnings by default: {out}"
     );
-    let warnings: Vec<&str> = out
+    // The deny-policy summary repeats the denied lines; count the report only.
+    let report = out.split("lint failed by deny policy").next().unwrap_or("");
+    let warnings: Vec<&str> = report
         .lines()
         .filter(|l| l.starts_with("Warning [W0260]"))
         .collect();
