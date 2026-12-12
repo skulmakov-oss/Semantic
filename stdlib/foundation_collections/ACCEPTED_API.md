@@ -16,6 +16,8 @@ This package is the reusable Foundation Collections 0.1 source library on curren
 | `src/foundation_planes.sm` | `fl_planes_empty`, `fl_planes_join`, `fl_planes_seed`, `fl_planes_state`, `fl_planes_transfer`. Uses `P2Planes` with an independent `i32` origin set for each plane. |
 | `src/foundation_graph.sm` | Typed `FoundationGraph`, `FoundationSeed`, and `FoundationEdge` records and `fl_graph_closure(g, cap) -> FoundationClosure`, using native nominal `KeyV1` structural `Map(KeyV1, i32)` keys (`SEMCOD28`). |
 | `src/foundation_observe.sm` | `fl_graph_output(g, cap) -> text` and `fl_graph_reverse(g, cap) -> text` with canonical F1 observation framing. |
+| `src/foundation_text_parse.sm` | SEP-EVO-W1-E: strict `fl_parse_u32/fl_parse_i32(s) -> Option(...)` (ASCII digits, optional leading `-` for i32, no `+`/whitespace, out-of-range is `None`, never traps), `fl_text_join(parts, sep)`, `fl_text_split(s, sep)` (join inverts split), `fl_text_slice_or_empty`, `fl_is_ascii_digit`. |
+| `src/foundation_seq.sm` | SEP-EVO-W1-E: typed `fl_seq_map<A, B>`, `fl_seq_filter<T>`, `fl_seq_fold<T, A>` over `Sequence`, monomorphized (two type parameters per SEP-EVO-W1-E2). |
 | `src/main.sm` | Package entry module exporting/exercising the library surface. |
 
 ## Library vs. native VM boundary

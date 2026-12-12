@@ -1,0 +1,29 @@
+// SEP-EVO-W1-E / GAP-08: typed sequence combinators, monomorphized like
+// every executable generic (at most two type parameters, SEP-EVO-W1-E2).
+// Closures take one argument; fold's step takes an (accumulator, item) tuple.
+// Pass a typed closure binding (`let f: Closure(i32 -> text) = ...;`) so the
+// type arguments are inferred from the argument types.
+
+fn fl_seq_map<A, B>(items: Sequence(A), f: Closure(A -> B)) -> Sequence(B) {
+    let mut out: Sequence(B) = [];
+    for item in items {
+        out = push(out, f(item));
+    }
+    return out;
+}
+
+fn fl_seq_filter<T>(items: Sequence(T), keep: Closure(T -> bool)) -> Sequence(T) {
+    let mut out: Sequence(T) = [];
+    for item in items {
+        if keep(item) { out = push(out, item); }
+    }
+    return out;
+}
+
+fn fl_seq_fold<T, A>(items: Sequence(T), init: A, step: Closure((A, T) -> A)) -> A {
+    let mut acc: A = init;
+    for item in items {
+        acc = step((acc, item));
+    }
+    return acc;
+}
