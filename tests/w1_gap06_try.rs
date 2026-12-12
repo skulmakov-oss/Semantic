@@ -127,7 +127,7 @@ fn out_of_bounds_uses_are_rejected() {
     rejects(
         "expression_position",
         "fn f(o: Option(i32)) -> Option(i32) {\n    let x: i32 = 1 + o?;\n    return Option::Some(x);\n}\nfn main() {\n    return;\n}\n",
-        "?",
+        "it never applies to an operator expression",
     );
     // Family mismatch: a Result operand in an Option function.
     let dir = mk_temp_dir("family");

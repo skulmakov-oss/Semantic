@@ -1293,6 +1293,22 @@ impl<'a> Parser<'a> {
                     .to_string(),
             });
         }
+        // `?` applies to the whole initializer. Where Rust precedence would
+        // bind it to the last operand (`a + o?`), reject instead of silently
+        // propagating over the whole operator expression; no binary, unary or
+        // range expression has an Option/Result type here anyway.
+        if matches!(
+            self.arena.expr(value),
+            Expr::Binary(..) | Expr::Unary(..) | Expr::Range(..)
+        ) {
+            return Err(FrontendError {
+                detail: None,
+                pos: question_pos,
+                message: "'?' must follow a call, variable, field, index, block, if or match \
+                          expression; it never applies to an operator expression"
+                    .to_string(),
+            });
+        }
         let (family, ok_variant, fail_variant) = match self.try_ret.as_ref() {
             Some(Type::Option(_)) => ("Option", "Some", "None"),
             Some(Type::Result(..)) => ("Result", "Ok", "Err"),

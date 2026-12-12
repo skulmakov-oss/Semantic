@@ -107,8 +107,8 @@ Current v0 record declaration semantics:
   (respectively `Result::Ok(p)` / `Result::Err(e) => { return Result::Err(e); }`):
   the operand must be of the function's family and, for `Result`, carry an
   identical error type. `?` in any other position (expressions, value blocks,
-  closures, unit functions) is rejected; there is no implicit conversion and no
-  new instruction
+  closures, unit functions) is rejected, as is `?` after an operator
+  expression (`a + o?`); there is no implicit conversion and no new instruction
 
 Current v0 schema declaration semantics:
 
