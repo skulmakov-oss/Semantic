@@ -417,6 +417,8 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "explain" => cmd_explain(&args[1..]),
         "repl" => cmd_repl(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
+        "contracts" => cmd_contracts(&args[1..]),
+        "contracts-verify" => cmd_contracts_verify(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "package" => cmd_package(&args[1..]),
         "run" => cmd_run(&args[1..]),
@@ -580,6 +582,209 @@ fn cmd_work_prove(subject: &str, _profile: Option<&str>) -> Result<(), String> {
         verified.header.epoch,
         verified.header.rev
     );
+    Ok(())
+}
+
+/// SEP-W5 / GAP-07: the source a static contract analysis sees (bundled
+/// imports included), type-checked first; the prover assumes a typed program.
+fn contracts_program(input: &str) -> Result<(String, sm_front::types::Program), String> {
+    reject_leading_unknown_flag(input)?;
+    let root = work_subject_path(input)?;
+    let parser_profile = cli_profile();
+    let (raw_source, prepared) = prepare_source(&root)?;
+    let effective = match prepared {
+        PreparedSource::RustLikeOwned(Ok(program)) => {
+            compose_executable_bundle(&root, &raw_source, &program, &parser_profile, &DiskSources)?
+        }
+        PreparedSource::RustLikeOwned(Err(e)) => return Err(e.to_string()),
+        _ => return Err("smc contracts: input is not Rust-like Semantic source".to_string()),
+    };
+    let program = sm_front::parse_program(&effective).map_err(|e| e.message)?;
+    sm_front::type_check_program(&program).map_err(|e| e.message)?;
+    Ok((effective, program))
+}
+
+const CONTRACT_CERT_HEADER: &str = "SEMANTIC-CONTRACT-PROOF/1";
+
+fn contract_certificate_body(
+    source: &str,
+    obligations: &[sm_front::contract_static::Obligation],
+    limits: sm_front::contract_static::ProverLimits,
+) -> String {
+    let mut body = format!(
+        "{CONTRACT_CERT_HEADER}\nsource {}\nlimits fuel={} depth={} domain={}\n",
+        sm_format::sha256::sha256_prefixed_hex(source.as_bytes()),
+        limits.fuel,
+        limits.max_call_depth,
+        limits.max_domain
+    );
+    for o in obligations {
+        body.push_str("o\t");
+        body.push_str(&sm_front::contract_static::obligation_line(o));
+        body.push('\n');
+    }
+    body
+}
+
+fn line_col(source: &str, offset: usize) -> (usize, usize) {
+    let before = &source[..offset.min(source.len())];
+    let line = before.matches('\n').count() + 1;
+    let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    (line, col)
+}
+
+/// `smc contracts <input> [--json] [--cert <out>] [--deny refuted]`: report-only static
+/// contract verification. Run-time checks are never removed; `--deny refuted`
+/// fails the command (not compilation) when a reachable-or-not site is refuted.
+fn cmd_contracts(args: &[String]) -> Result<(), String> {
+    use sm_front::contract_static::{analyze_contracts, ContractVerdict, ProverLimits};
+    let usage = "usage: smc contracts <input.sm|project-root> [--json] [--cert <out.proof>] [--deny refuted]";
+    let input = args.first().ok_or_else(|| usage.to_string())?;
+    let (mut json, mut cert, mut deny) = (false, None, false);
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--cert" => {
+                i += 1;
+                cert = Some(args.get(i).ok_or_else(|| usage.to_string())?.clone());
+            }
+            "--deny" => {
+                i += 1;
+                if args.get(i).map(String::as_str) != Some("refuted") {
+                    return Err(usage.to_string());
+                }
+                deny = true;
+            }
+            other => return Err(format!("unknown flag '{other}'\n{usage}")),
+        }
+        i += 1;
+    }
+    let (source, program) = contracts_program(input)?;
+    let limits = ProverLimits::default();
+    let obligations = analyze_contracts(&program, limits);
+    let count = |v| obligations.iter().filter(|o| o.verdict == v).count();
+    let (proved, refuted, unknown) = (
+        count(ContractVerdict::Proved),
+        count(ContractVerdict::Refuted),
+        count(ContractVerdict::Unknown),
+    );
+    if json {
+        let items: Vec<serde_json::Value> = obligations
+            .iter()
+            .map(|o| {
+                let pos = o.anchor.map(|a| line_col(&source, a));
+                serde_json::json!({
+                    "kind": o.kind.as_str(), "caller": o.caller, "callee": o.callee,
+                    "clause": o.clause, "site": o.site, "verdict": o.verdict.as_str(),
+                    "line": pos.map(|p| p.0), "column": pos.map(|p| p.1), "detail": o.detail,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": "semantic.contracts.v1", "input": input,
+                "summary": {"proved": proved, "refuted": refuted, "unknown": unknown},
+                "runtime_checks": "unchanged", "obligations": items,
+            })
+        );
+    } else {
+        for o in &obligations {
+            let at = match o.anchor.map(|a| line_col(&source, a)) {
+                Some((l, c)) => format!("{input}:{l}:{c}"),
+                None => input.to_string(),
+            };
+            let site = match &o.caller {
+                Some(c) => format!("{c} -> {}", o.callee),
+                None => o.callee.clone(),
+            };
+            println!(
+                "{at}: {} {} {site} #{}: {}",
+                o.verdict.as_str(),
+                o.kind.as_str(),
+                o.clause,
+                o.detail
+            );
+        }
+        println!("contracts: {proved} proved, {refuted} refuted, {unknown} unknown (run-time checks unchanged)");
+    }
+    if let Some(path) = cert {
+        let body = contract_certificate_body(&source, &obligations, limits);
+        let digest = sm_format::sha256::sha256_prefixed_hex(body.as_bytes());
+        std::fs::write(&path, format!("{body}digest {digest}\n"))
+            .map_err(|e| format!("cannot write certificate '{path}': {e}"))?;
+    }
+    if deny && refuted > 0 {
+        return Err(format!("{refuted} contract obligation(s) refuted"));
+    }
+    Ok(())
+}
+
+/// `smc contracts-verify <input> <cert>`: accepts a certificate only if its
+/// digest is intact, it names this exact source, and re-running the prover
+/// with the recorded limits reproduces every obligation line.
+fn cmd_contracts_verify(args: &[String]) -> Result<(), String> {
+    use sm_front::contract_static::{analyze_contracts, ProverLimits};
+    let [input, cert_path] = args else {
+        return Err("usage: smc contracts-verify <input.sm|project-root> <cert.proof>".to_string());
+    };
+    let cert = std::fs::read_to_string(cert_path)
+        .map_err(|e| format!("cannot read certificate '{cert_path}': {e}"))?
+        .replace("\r\n", "\n");
+    let (body, digest_line) = cert
+        .trim_end_matches('\n')
+        .rsplit_once('\n')
+        .ok_or("certificate REJECTED: truncated")?;
+    let body = format!("{body}\n");
+    let expected = format!(
+        "digest {}",
+        sm_format::sha256::sha256_prefixed_hex(body.as_bytes())
+    );
+    if digest_line != expected {
+        return Err("certificate REJECTED: digest mismatch (tampered or truncated)".to_string());
+    }
+    let mut lines = body.lines();
+    if lines.next() != Some(CONTRACT_CERT_HEADER) {
+        return Err("certificate REJECTED: unknown format".to_string());
+    }
+    let (source, program) = contracts_program(input)?;
+    let source_line = format!(
+        "source {}",
+        sm_format::sha256::sha256_prefixed_hex(source.as_bytes())
+    );
+    if lines.next() != Some(source_line.as_str()) {
+        return Err("certificate REJECTED: it was issued for a different source".to_string());
+    }
+    let limits_line = lines.next().unwrap_or("");
+    let mut limits = ProverLimits::default();
+    for part in limits_line.strip_prefix("limits ").unwrap_or("").split(' ') {
+        let parse = |v: &str| {
+            v.parse::<u64>()
+                .map_err(|_| "certificate REJECTED: bad limits".to_string())
+        };
+        match part.split_once('=') {
+            Some(("fuel", v)) => limits.fuel = parse(v)?,
+            Some(("depth", v)) => limits.max_call_depth = parse(v)? as u32,
+            Some(("domain", v)) => limits.max_domain = parse(v)?,
+            _ => return Err("certificate REJECTED: bad limits".to_string()),
+        }
+    }
+    let recomputed =
+        contract_certificate_body(&source, &analyze_contracts(&program, limits), limits);
+    if recomputed != body {
+        let first = recomputed
+            .lines()
+            .zip(body.lines())
+            .find(|(a, b)| a != b)
+            .map(|(a, b)| format!("\n  certificate: {b}\n  recomputed:  {a}"))
+            .unwrap_or_else(|| "\n  obligation count differs".to_string());
+        return Err(format!(
+            "certificate REJECTED: obligations do not reproduce{first}"
+        ));
+    }
+    let n = body.lines().filter(|l| l.starts_with("o\t")).count();
+    println!("certificate VALID: {n} obligation(s) reproduced for {input}");
     Ok(())
 }
 
@@ -6125,6 +6330,8 @@ fn usage() -> String {
         "  smc compile <input.sm|project-root> -o <out.smc> [--profile auto|rust] [--opt-level O0|O1] [--debug-symbols] [--metrics]",
         "  smc check <input.sm|project-root> [--no-cache] [--trace-cache] [--metrics] [--deny warnings|<CODE>] [--color auto|always|never]",
         "  smc check <input.sm|project-root> --format human|json",
+        "  smc contracts <input.sm|project-root> [--json] [--cert <out.proof>] [--deny refuted]",
+        "  smc contracts-verify <input.sm|project-root> <cert.proof>",
         "  smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never] [--quad-families]",
         "  smc watch <input.sm> [--metrics] [--color auto|always|never]",
         "  smc fmt [--check] <path>",
