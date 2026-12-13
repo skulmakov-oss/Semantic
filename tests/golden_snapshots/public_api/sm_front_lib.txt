@@ -1,6 +1,7 @@
 source: crates/sm-front/src/lib.rs
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod calls;
+pub mod contract_static;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod hello_parser;
 #[cfg(any(feature = "alloc", feature = "std"))]
@@ -17,9 +18,9 @@ pub mod diagnostic_authority;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod lexer;
 #[cfg(any(feature = "alloc", feature = "std"))]
-pub mod parser;
-#[cfg(any(feature = "alloc", feature = "std"))]
 pub mod nominal_generics;
+#[cfg(any(feature = "alloc", feature = "std"))]
+pub mod parser;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub use typecheck::{ derive_validation_plan_table, type_check_function, type_check_function_with_table, type_check_program, };
 #[cfg(any(feature = "alloc", feature = "std"))]

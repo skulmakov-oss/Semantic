@@ -131,9 +131,9 @@ pub mod diagnostic_authority;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod lexer;
 #[cfg(any(feature = "alloc", feature = "std"))]
-pub mod parser;
-#[cfg(any(feature = "alloc", feature = "std"))]
 pub mod nominal_generics;
+#[cfg(any(feature = "alloc", feature = "std"))]
+pub mod parser;
 #[cfg(any(feature = "alloc", feature = "std"))]
 mod typecheck;
 #[cfg(any(feature = "alloc", feature = "std"))]
@@ -145,8 +145,7 @@ pub use typecheck::{
 #[doc(hidden)]
 pub use typecheck::{
     quad_lattice_operator_sites, substitute_type_variables, type_check_program_generic_facts,
-    type_check_program_with_generic_calls,
-    validate_generic_argument, InferredGenericCall,
+    type_check_program_with_generic_calls, validate_generic_argument, InferredGenericCall,
 };
 
 #[cfg(any(feature = "alloc", feature = "std"))]
@@ -893,7 +892,10 @@ pub(crate) fn unknown_nominal_message(
             None => format!("unknown generic type '{base}'"),
         });
     }
-    Ok(format!("unknown nominal type '{}'", resolve_symbol_name(arena, name)?))
+    Ok(format!(
+        "unknown nominal type '{}'",
+        resolve_symbol_name(arena, name)?
+    ))
 }
 
 #[cfg(any(feature = "alloc", feature = "std"))]
@@ -2489,7 +2491,8 @@ fn main() {
         .expect("parse");
         let err = crate::type_check_program(&bare).expect_err("bare template is not a type");
         assert!(
-            err.message.contains("generic type 'Box' requires type arguments"),
+            err.message
+                .contains("generic type 'Box' requires type arguments"),
             "unexpected error: {}",
             err.message
         );

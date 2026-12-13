@@ -13,8 +13,8 @@
 
 use crate::typecheck::substitute_type_variables;
 use crate::types::{
-    AdtDecl, AdtVariant, AstArena, ClosureType, FrontendError, MapType,
-    Program, RecordDecl, RecordField, SequenceType, SymbolId, Type,
+    AdtDecl, AdtVariant, AstArena, ClosureType, FrontendError, MapType, Program, RecordDecl,
+    RecordField, SequenceType, SymbolId, Type,
 };
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -64,11 +64,7 @@ fn type_vars_in(ty: &Type, out: &mut Vec<SymbolId>) {
 
 /// Substitutes template parameters in a declared type, interning (and
 /// registering) every nested application it rewrites.
-pub fn instantiate_type(
-    ty: &Type,
-    subst: &BTreeMap<SymbolId, Type>,
-    arena: &mut AstArena,
-) -> Type {
+pub fn instantiate_type(ty: &Type, subst: &BTreeMap<SymbolId, Type>, arena: &mut AstArena) -> Type {
     match ty {
         Type::TypeVar(id) => subst.get(id).cloned().unwrap_or_else(|| ty.clone()),
         Type::Record(id) | Type::Adt(id) => {
@@ -110,7 +106,9 @@ pub fn instantiate_type(
             param: Box::new(instantiate_type(&c.param, subst, arena)),
             ret: Box::new(instantiate_type(&c.ret, subst, arena)),
         }),
-        Type::Measured(b, unit) => Type::Measured(Box::new(instantiate_type(b, subst, arena)), *unit),
+        Type::Measured(b, unit) => {
+            Type::Measured(Box::new(instantiate_type(b, subst, arena)), *unit)
+        }
         Type::Option(b) => Type::Option(Box::new(instantiate_type(b, subst, arena))),
         Type::Result(a, b) => Type::Result(
             Box::new(instantiate_type(a, subst, arena)),
@@ -150,12 +148,16 @@ pub fn materialize_nominal_instances(program: &mut Program) -> Result<(), Fronte
             let record = program
                 .records
                 .iter()
-                .find(|r| r.name == base && is_nominal_template(&program.arena, r.name, &r.type_params))
+                .find(|r| {
+                    r.name == base && is_nominal_template(&program.arena, r.name, &r.type_params)
+                })
                 .cloned();
             let adt = program
                 .adts
                 .iter()
-                .find(|a| a.name == base && is_nominal_template(&program.arena, a.name, &a.type_params))
+                .find(|a| {
+                    a.name == base && is_nominal_template(&program.arena, a.name, &a.type_params)
+                })
                 .cloned();
             let params = match (&record, &adt) {
                 (Some(r), None) => r.type_params.clone(),
@@ -288,9 +290,11 @@ pub fn instantiate_program<T>(
 pub fn mentions_type_param(ty: &Type, param: SymbolId, arena: &AstArena) -> bool {
     match ty {
         Type::TypeVar(id) => *id == param,
-        Type::Record(id) | Type::Adt(id) => arena
-            .nominal_app(*id)
-            .is_some_and(|app| app.args.iter().any(|a| mentions_type_param(a, param, arena))),
+        Type::Record(id) | Type::Adt(id) => arena.nominal_app(*id).is_some_and(|app| {
+            app.args
+                .iter()
+                .any(|a| mentions_type_param(a, param, arena))
+        }),
         Type::Tuple(items) => items.iter().any(|t| mentions_type_param(t, param, arena)),
         Type::Sequence(s) => mentions_type_param(&s.item, param, arena),
         Type::Map(m) => {
