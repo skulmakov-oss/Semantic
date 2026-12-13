@@ -16,7 +16,7 @@ static DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn mk_temp_dir(prefix: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "sm-w2-collections-{}-{}-{}",
+        "sm-w2-lang-{}-{}-{}",
         prefix,
         std::process::id(),
         DIR_COUNTER.fetch_add(1, Ordering::SeqCst)
@@ -323,6 +323,78 @@ fn bit_operators_and_real_ordering_run_at_rev31() {
     );
     let out = smc(&trap, &["run", "main.sm"]);
     assert!(!out.status.success(), "{}", text(&out));
+}
+
+const TRAITS: &str = r#"record Circle { r: i32 }
+record Square { side: i32 }
+enum Shape { Dot, Line(i32) }
+
+trait Area {
+    fn area(self: Self) -> i32;
+    fn scaled(self: Self, k: i32) -> i32;
+}
+
+impl Area for Circle {
+    fn area(self: Self) -> i32 { return 3 * self.r * self.r; }
+    fn scaled(self: Self, k: i32) -> i32 { return k * area(self); }
+}
+
+impl Area for Square {
+    fn area(self: Self) -> i32 { return self.side * self.side; }
+    fn scaled(self: Self, k: i32) -> i32 { return k * self.side * self.side; }
+}
+
+impl Area for Shape {
+    fn area(self: Self) -> i32 {
+        match self {
+            Shape::Dot => { return 0; }
+            Shape::Line(n) => { return n; }
+        }
+        return 0;
+    }
+    fn scaled(self: Self, k: i32) -> i32 { return k * area(self); }
+}
+
+fn doubled<T: Area>(x: T) -> i32 {
+    return 2 * area(x);
+}
+
+fn main() {
+    assert(doubled(Circle { r: 1 }) == 6);
+    assert(doubled(Square { side: 4 }) == 32);
+    let c = Circle { r: 2 };
+    let s = Square { side: 3 };
+    assert(area(c) == 12);
+    assert(area(s) == 9);
+    assert(scaled(c, 2) == 24);
+    assert(scaled(s, 2) == 18);
+    assert(area(Shape::Line(7)) == 7);
+    assert(scaled(Shape::Dot, 5) == 0);
+    print("ok");
+}
+"#;
+
+/// SEP-W2: static trait-method dispatch on records, enums and bounded type
+/// parameters (monomorphized), no format change.
+#[test]
+fn trait_methods_dispatch_statically() {
+    let dir = mk_temp_dir("traits");
+    program(&dir, TRAITS);
+    runs(&dir);
+    let no_impl = TRAITS.replace("assert(area(c) == 12);", "assert(area(3) == 12);");
+    rejects(
+        "trait_no_impl",
+        &no_impl,
+        "no impl defines trait method 'area'",
+    );
+    let unbound = TRAITS.replace("fn doubled<T: Area>(x: T)", "fn doubled<T>(x: T)");
+    rejects(
+        "trait_unbound",
+        &unbound,
+        "has no trait bound providing method 'area'",
+    );
+    let arity = TRAITS.replace("assert(scaled(c, 2) == 24);", "assert(scaled(c) == 24);");
+    rejects("trait_arity", &arity, "takes 2 positional arguments");
 }
 
 #[test]

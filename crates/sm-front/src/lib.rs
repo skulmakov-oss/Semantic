@@ -1238,6 +1238,57 @@ pub fn canonicalize_declared_type(
     }
 }
 
+/// SEP-W2: static trait-method dispatch. `Ok(None)`: no impl defines a method
+/// named `method` (the caller reports an unknown function). Otherwise the one
+/// impl for the receiver's nominal type (record or enum) that defines it; a
+/// missing or ambiguous impl is an error. Impl method signatures are concrete
+/// (the parser resolves `Self` to the impl target).
+#[cfg(any(feature = "alloc", feature = "std"))]
+pub fn resolve_trait_method<'a>(
+    arena: &AstArena,
+    impls: &'a [ImplDecl],
+    method: SymbolId,
+    receiver: &Type,
+) -> Result<Option<(&'a ImplDecl, &'a Function)>, FrontendError> {
+    let mut defined = false;
+    let mut found = None;
+    let nominal = match receiver {
+        Type::Record(name) | Type::Adt(name) => Some(*name),
+        _ => None,
+    };
+    for imp in impls {
+        let Some(function) = imp.methods.iter().find(|f| f.name == method) else {
+            continue;
+        };
+        defined = true;
+        if Some(imp.for_type) != nominal {
+            continue;
+        }
+        if found.is_some() {
+            return Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!(
+                    "trait method '{}' is ambiguous for this receiver: several impls define it",
+                    arena.symbol_name(method)
+                ),
+            });
+        }
+        found = Some((imp, function));
+    }
+    if !defined {
+        return Ok(None);
+    }
+    found.map(Some).ok_or_else(|| FrontendError {
+        detail: None,
+        pos: 0,
+        message: format!(
+            "no impl defines trait method '{}' for receiver type {receiver:?}",
+            arena.symbol_name(method)
+        ),
+    })
+}
+
 /// Variant of `canonicalize_declared_type` that permits `TypeVar` when the
 /// variable is listed in `type_params`.
 ///

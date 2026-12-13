@@ -436,6 +436,20 @@ fn type_check_program_context_inner(p: &Program) -> Result<TypeCheckContext, Fro
     let mut context = TypeCheckContext::default();
     context.contract_pure_callees = contract_pure_callees(p);
     for f in &p.functions {
+        context.bound_trait_methods = f
+            .trait_bounds
+            .iter()
+            .flat_map(|bound| {
+                p.traits
+                    .iter()
+                    .filter(move |t| t.name == bound.bound)
+                    .flat_map(move |t| {
+                        t.methods
+                            .iter()
+                            .map(move |m| ((bound.param, m.name), m.clone()))
+                    })
+            })
+            .collect();
         type_check_function_with_tables(
             f,
             &p.arena,
@@ -446,6 +460,7 @@ fn type_check_program_context_inner(p: &Program) -> Result<TypeCheckContext, Fro
             &mut context,
         )?;
     }
+    context.bound_trait_methods.clear();
     for imp in &p.impls {
         for method in &imp.methods {
             type_check_function_with_tables(
@@ -1175,6 +1190,9 @@ struct TypeCheckContext {
     /// SEP-W2 / GAP-07: callees a contract clause may call: user functions
     /// that transitively call only pure builtins and other such functions.
     contract_pure_callees: BTreeSet<String>,
+    /// SEP-W2: trait methods callable on a bounded type parameter of the
+    /// function being checked: (type parameter, method) -> trait signature.
+    bound_trait_methods: BTreeMap<(SymbolId, SymbolId), TraitMethodSig>,
 }
 
 impl TypeCheckContext {
@@ -4517,6 +4535,149 @@ fn infer_expr_type(
                 )
                 .map_err(|e| anchor_type_error(e, arena.expr_anchor(expr_id)))?;
                 return Ok(closure_ty.ret.as_ref().clone());
+            } else if let Some(receiver) = args.first().filter(|_| {
+                impl_list
+                    .iter()
+                    .any(|imp| imp.methods.iter().any(|m| m.name == *name))
+            }) {
+                // SEP-W2: `method(receiver, args...)` dispatches statically to
+                // the receiver type's impl method.
+                let receiver_ty = infer_expr_type(
+                    receiver.value,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                )?;
+                // A bounded type parameter dispatches through the trait's
+                // signature; monomorphization picks the impl at lowering.
+                if let Type::TypeVar(param) = receiver_ty {
+                    let Some(sig) = loop_stack.bound_trait_methods.get(&(param, *name)).cloned()
+                    else {
+                        return Err(anchor_type_error(
+                            FrontendError {
+                                detail: None,
+                                pos: 0,
+                                message: format!(
+                                    "type parameter '{}' has no trait bound providing method '{}'",
+                                    resolve_symbol_name(arena, param)?,
+                                    resolve_symbol_name(arena, *name)?
+                                ),
+                            },
+                            arena.expr_anchor(expr_id),
+                        ));
+                    };
+                    let self_ty = |ty: &Type| match ty {
+                        Type::TypeVar(s) if resolve_symbol_name(arena, *s).ok() == Some("Self") => {
+                            Type::TypeVar(param)
+                        }
+                        Type::Record(s) if resolve_symbol_name(arena, *s).ok() == Some("Self") => {
+                            Type::TypeVar(param)
+                        }
+                        other => other.clone(),
+                    };
+                    if sig.params.len() != args.len() || args.iter().any(|a| a.name.is_some()) {
+                        return Err(anchor_type_error(
+                            FrontendError {
+                                detail: None,
+                                pos: 0,
+                                message: format!(
+                                    "trait method '{}' takes {} positional arguments (receiver first)",
+                                    resolve_symbol_name(arena, *name)?,
+                                    sig.params.len()
+                                ),
+                            },
+                            arena.expr_anchor(expr_id),
+                        ));
+                    }
+                    for (arg, (_, declared)) in args.iter().zip(&sig.params).skip(1) {
+                        let declared = self_ty(declared);
+                        let arg_ty = infer_expr_type_with_expected(
+                            arg.value,
+                            arena,
+                            env,
+                            table,
+                            record_table,
+                            adt_table,
+                            Some(declared.clone()),
+                            ret_ty.clone(),
+                            loop_stack,
+                            impl_list,
+                        )?;
+                        ensure_binding_value_type(
+                            declared,
+                            arg_ty,
+                            arg.value,
+                            arena,
+                            format!(
+                                "argument of trait method '{}'",
+                                resolve_symbol_name(arena, *name)?
+                            ),
+                        )
+                        .map_err(|e| anchor_type_error(e, arena.expr_anchor(expr_id)))?;
+                    }
+                    return Ok(self_ty(&sig.ret));
+                }
+                let (_, method) = resolve_trait_method(arena, impl_list, *name, &receiver_ty)
+                    .map_err(|e| anchor_type_error(e, arena.expr_anchor(expr_id)))?
+                    .expect("an impl defines the method");
+                if method.params.len() != args.len() || args.iter().any(|a| a.name.is_some()) {
+                    return Err(anchor_type_error(
+                        FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!(
+                                "trait method '{}' takes {} positional arguments (receiver first)",
+                                resolve_symbol_name(arena, *name)?,
+                                method.params.len()
+                            ),
+                        },
+                        arena.expr_anchor(expr_id),
+                    ));
+                }
+                for (arg, (_, declared)) in args.iter().zip(&method.params).skip(1) {
+                    let declared = canonicalize_declared_type_generic(
+                        declared,
+                        record_table,
+                        adt_table,
+                        arena,
+                        &[],
+                    )?;
+                    let arg_ty = infer_expr_type_with_expected(
+                        arg.value,
+                        arena,
+                        env,
+                        table,
+                        record_table,
+                        adt_table,
+                        Some(declared.clone()),
+                        ret_ty.clone(),
+                        loop_stack,
+                        impl_list,
+                    )?;
+                    ensure_binding_value_type(
+                        declared,
+                        arg_ty,
+                        arg.value,
+                        arena,
+                        format!(
+                            "argument of trait method '{}'",
+                            resolve_symbol_name(arena, *name)?
+                        ),
+                    )
+                    .map_err(|e| anchor_type_error(e, arena.expr_anchor(expr_id)))?;
+                }
+                return canonicalize_declared_type_generic(
+                    &method.ret,
+                    record_table,
+                    adt_table,
+                    arena,
+                    &[],
+                );
             } else {
                 return Err(FrontendError {
                     detail: None,

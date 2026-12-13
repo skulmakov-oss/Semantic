@@ -844,6 +844,7 @@ pub fn lower_expr_to_ir(
         lifted_funcs: Vec::new(),
         reclaim_literal_aggregate_registers: false,
         reclaim_lifted: BTreeSet::new(),
+        impls: Vec::new(),
     };
     let empty_records = RecordTable::new();
     let empty_adts = AdtTable::new();
@@ -6032,6 +6033,74 @@ fn lower_expr_with_expected(
                     ownership_events,
                     lowered_locals,
                 );
+            } else if !args.is_empty()
+                && closure_state
+                    .impls
+                    .iter()
+                    .any(|imp| imp.methods.iter().any(|m| m.name == *name))
+            {
+                // SEP-W2: static trait dispatch, mirrored from the checker.
+                let impls = closure_state.impls.clone();
+                let (receiver_reg, receiver_ty) = lower_expr_with_expected(
+                    args[0].value,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    None,
+                    ret_ty.clone(),
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                let (imp, method) =
+                    sm_front::resolve_trait_method(arena, &impls, *name, &receiver_ty)?
+                        .expect("an impl defines the method");
+                let mut regs = vec![receiver_reg];
+                for (arg, (_, declared)) in args.iter().zip(&method.params).skip(1) {
+                    let declared = sm_front::canonicalize_declared_type_generic(
+                        declared,
+                        record_table,
+                        adt_table,
+                        arena,
+                        &[],
+                    )?;
+                    let (reg, _) = lower_expr_with_expected(
+                        arg.value,
+                        arena,
+                        next,
+                        out,
+                        env,
+                        loop_stack,
+                        fn_table,
+                        record_table,
+                        adt_table,
+                        Some(declared),
+                        ret_ty.clone(),
+                        closure_state,
+                        ownership_events,
+                        lowered_locals,
+                    )?;
+                    regs.push(reg);
+                }
+                let result_ty = sm_front::canonicalize_declared_type_generic(
+                    &method.ret,
+                    record_table,
+                    adt_table,
+                    arena,
+                    &[],
+                )?;
+                let dst = alloc(next)?;
+                out.push(IrInstr::Call {
+                    dst: Some(dst),
+                    name: impl_method_function_name(arena, imp, method)?,
+                    args: regs,
+                });
+                return Ok((dst, result_ty));
             } else {
                 return Err(FrontendError {
                     detail: None,
@@ -13056,6 +13125,8 @@ struct ClosureLoweringState<'a> {
     /// call (and moved, never recreated, by the nested statement path).
     reclaim_literal_aggregate_registers: bool,
     reclaim_lifted: BTreeSet<String>,
+    /// SEP-W2: impls for static trait-method dispatch at call sites.
+    impls: Vec<sm_front::ImplDecl>,
 }
 
 #[derive(Debug, Default)]
@@ -13114,6 +13185,7 @@ impl<'a> LoweringCtx<'a> {
                 lifted_funcs: Vec::new(),
                 reclaim_literal_aggregate_registers: false,
                 reclaim_lifted: BTreeSet::new(),
+                impls: impl_list.to_vec(),
             },
             ensures,
             ensures_result_symbol,
@@ -21145,6 +21217,7 @@ mod pb05_ir_safety_tests {
                 lifted_funcs: Vec::new(),
                 reclaim_literal_aggregate_registers: false,
                 reclaim_lifted: BTreeSet::new(),
+                impls: Vec::new(),
             };
             next_closure_function_name(&mut state)
         };

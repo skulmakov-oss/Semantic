@@ -664,8 +664,9 @@ pub struct TraitMethodSig {
 /// First-wave shape: named trait with a list of abstract method signatures.
 /// No default bodies, no associated types, no higher-ranked bounds.
 ///
-/// Admitted at the owner layer (Wave 1). Parser admission is deferred to
-/// Wave 2. Impl resolution and static dispatch are deferred to Wave 3.
+/// Admitted at the owner layer (Wave 1); parsed (Wave 2). SEP-W2: static
+/// dispatch `method(receiver, ..)` via `resolve_trait_method` (concrete
+/// receivers) and bounded type parameters (monomorphized).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraitDecl {
     pub name: SymbolId,
@@ -680,8 +681,9 @@ pub struct TraitDecl {
 /// First-wave shape: one impl per (trait, type) pair; type_params on impl
 /// blocks are empty in first-wave canonical form.
 ///
-/// Admitted at the owner layer (Wave 1). Parser admission is deferred to
-/// Wave 2. Impl resolution and static dispatch are deferred to Wave 3.
+/// Admitted at the owner layer (Wave 1); parsed (Wave 2). SEP-W2: static
+/// dispatch `method(receiver, ..)` via `resolve_trait_method` (concrete
+/// receivers) and bounded type parameters (monomorphized).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplDecl {
     /// The trait being implemented.
