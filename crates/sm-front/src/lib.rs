@@ -26,6 +26,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 #[cfg(any(feature = "alloc", feature = "std"))]
+pub mod calls;
+#[cfg(any(feature = "alloc", feature = "std"))]
 pub mod hello_parser;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod hello_sema;

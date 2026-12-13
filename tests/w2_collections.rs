@@ -194,6 +194,84 @@ fn malformed_rev30_uses_stay_rejected() {
     );
 }
 
+const CLOSURES: &str = r#"fn apply2(f: Closure(i32, i32 -> i32), a: i32, b: i32) -> i32 {
+    return f(a, b);
+}
+
+fn main() {
+    let offset = 100;
+    let add: Closure(i32, i32 -> i32) = ((a, b) => a + b + offset);
+    assert(add(1, 2) == 103);
+    assert(apply2(add, 3, 4) == 107);
+    assert(apply2(((x, y) => x * y), 6, 7) == 42);
+    let pick: Closure(i32, text, bool -> text) = ((n, s, flag) => if flag { s } else { to_text(n) });
+    assert(pick(5, "five", true) == "five");
+    assert(pick(5, "five", false) == "5");
+    assert(((a, b) => a - b)(10, 4) == 6);
+    print("ok");
+}
+"#;
+
+/// SEP-W2: multi-parameter closures (tuple-parameter desugar, no format change).
+#[test]
+fn multi_parameter_closures_capture_pass_and_call() {
+    let dir = mk_temp_dir("closures");
+    program(&dir, CLOSURES);
+    let artifact = runs(&dir);
+    assert_ne!(&artifact[..8], b"SEMCOD29", "closures need no rev30 call");
+    rejects(
+        "closure_arity",
+        "fn main() {\n    let f: Closure(i32, i32 -> i32) = ((a, b) => a + b);\n    let y: i32 = f(1);\n    return;\n}\n",
+        "closure argument for 'f'",
+    );
+    rejects(
+        "closure_arg_type",
+        "fn main() {\n    let f: Closure(i32, i32 -> i32) = ((a, b) => a + b);\n    let y: i32 = f(1, true);\n    return;\n}\n",
+        "closure argument for 'f'",
+    );
+}
+
+const CONTRACTS: &str = r#"fn is_sorted(xs: Sequence(i32)) -> bool {
+    let mut i = 1;
+    while i < len(xs) {
+        if xs[i - 1] > xs[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn head(xs: Sequence(i32)) -> i32 requires(len(xs) > 0 && is_sorted(xs)) ensures(result <= xs[len(xs) - 1]) {
+    return xs[0];
+}
+
+fn main() {
+    assert(head([1, 2, 3]) == 1);
+    print("ok");
+}
+"#;
+
+/// SEP-W2 / GAP-07: pure helper calls in contract clauses, checked at run time.
+#[test]
+fn contracts_call_pure_helpers_and_fail_deterministically() {
+    let dir = mk_temp_dir("contracts");
+    program(&dir, CONTRACTS);
+    runs(&dir);
+    let bad = mk_temp_dir("contracts_violation");
+    program(
+        &bad,
+        &CONTRACTS.replace("head([1, 2, 3])", "head([3, 2, 1])"),
+    );
+    let out = smc(&bad, &["run", "main.sm"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    rejects(
+        "contract_effect",
+        "fn noisy(x: i32) -> bool {\n    print(\"x\");\n    return true;\n}\nfn f(x: i32) -> i32 requires(noisy(x)) {\n    return x;\n}\nfn main() {\n    assert(f(1) == 1);\n    return;\n}\n",
+        "may call only pure functions; 'noisy'",
+    );
+}
+
 #[test]
 fn a_rev30_artifact_relabelled_as_rev28_is_refused_by_the_verifier() {
     let dir = mk_temp_dir("downgrade");

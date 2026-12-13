@@ -2302,6 +2302,9 @@ impl<'a> Parser<'a> {
             if self.starts_short_lambda_head() {
                 return self.parse_short_lambda_apply_after_lparen(None, false);
             }
+            if self.starts_multi_lambda_head() {
+                return self.parse_multi_lambda_after_lparen();
+            }
             return self.parse_paren_expr_or_tuple();
         }
         if self.eat(TokenKind::LBracket) {
@@ -2569,6 +2572,110 @@ impl<'a> Parser<'a> {
 
     fn starts_short_lambda_head(&self) -> bool {
         self.check(TokenKind::Ident) && self.peek_next_kind() == Some(TokenKind::FatArrow)
+    }
+
+    /// SEP-W2: `(a, b, ...) =>` after the closure's opening parenthesis.
+    fn starts_multi_lambda_head(&self) -> bool {
+        let kind = |i: usize| self.tokens.get(i).map(|t| t.kind);
+        let mut i = self.next_non_layout_idx();
+        if kind(i) != Some(TokenKind::LParen) {
+            return false;
+        }
+        let mut names = 0;
+        loop {
+            i = self.next_non_layout_idx_from(i + 1);
+            if kind(i) != Some(TokenKind::Ident) {
+                return false;
+            }
+            names += 1;
+            i = self.next_non_layout_idx_from(i + 1);
+            match kind(i) {
+                Some(TokenKind::Comma) => continue,
+                Some(TokenKind::RParen) => break,
+                _ => return false,
+            }
+        }
+        names >= 2 && kind(self.next_non_layout_idx_from(i + 1)) == Some(TokenKind::FatArrow)
+    }
+
+    /// SEP-W2: `((a, b) => body)` is the unary closure `($args => { let (a, b) =
+    /// $args; body })` over a tuple parameter, so the closure ABI, SemCode
+    /// encoding and verifier are unchanged; `((a, b) => body)(x, y)` binds
+    /// directly like the unary immediate form.
+    fn parse_multi_lambda_after_lparen(&mut self) -> Result<ExprId, FrontendError> {
+        self.expect(TokenKind::LParen, "expected '(' before closure parameters")?;
+        let mut params = Vec::new();
+        loop {
+            let name = self.expect_symbol()?;
+            if params.contains(&name) {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: self.pos(),
+                    message: "duplicate closure parameter name".to_string(),
+                });
+            }
+            params.push(name);
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen, "expected ')' after closure parameters")?;
+        self.expect(
+            TokenKind::FatArrow,
+            "expected '=>' after closure parameters",
+        )?;
+        let body = self.parse_expr()?;
+        self.expect(TokenKind::RParen, "expected ')' after closure body")?;
+        if self.eat(TokenKind::LParen) {
+            let args = self.parse_call_args()?;
+            self.expect(TokenKind::RParen, "expected ')' after closure arguments")?;
+            if args.len() != params.len() || args.iter().any(|a| a.name.is_some()) {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: self.pos(),
+                    message: format!(
+                        "closure immediate call requires exactly {} positional arguments",
+                        params.len()
+                    ),
+                });
+            }
+            // A block of `let`s over the enclosing scope; no closure value exists,
+            // so nothing is captured.
+            let statements = params
+                .iter()
+                .zip(&args)
+                .map(|(name, arg)| {
+                    self.arena.alloc_stmt(Stmt::Let {
+                        name: *name,
+                        is_mut: false,
+                        ty: None,
+                        value: arg.value,
+                    })
+                })
+                .collect();
+            return Ok(self.arena.alloc_expr(Expr::Block(BlockExpr {
+                statements,
+                tail: body,
+            })));
+        }
+        let packed = self.arena.intern_symbol("$args");
+        let unpacked = self.arena.alloc_expr(Expr::Var(packed));
+        let destructure = self.arena.alloc_stmt(Stmt::LetTuple {
+            items: params
+                .iter()
+                .map(|name| TuplePatternItem::Bind {
+                    name: *name,
+                    capture: CaptureMode::Move,
+                })
+                .collect(),
+            ty: None,
+            value: unpacked,
+        });
+        let block = self.arena.alloc_expr(Expr::Block(BlockExpr {
+            statements: vec![destructure],
+            tail: body,
+        }));
+        self.build_first_class_closure_literal(packed, block)
     }
 
     fn parse_call_args(&mut self) -> Result<Vec<CallArg>, FrontendError> {
@@ -3656,7 +3763,15 @@ impl<'a> Parser<'a> {
                 {
                     let _ = self.advance();
                     self.expect(TokenKind::LParen, "expected '(' after Closure type name")?;
-                    let param_ty = self.parse_type()?;
+                    let mut param_ty = self.parse_type()?;
+                    // SEP-W2: `Closure(A, B -> R)` takes the tuple `(A, B)`.
+                    if self.check(TokenKind::Comma) {
+                        let mut items = vec![param_ty];
+                        while self.eat(TokenKind::Comma) {
+                            items.push(self.parse_type()?);
+                        }
+                        param_ty = Type::Tuple(items);
+                    }
                     self.expect(
                         TokenKind::Implies,
                         "expected '->' between Closure parameter and return types",
@@ -5799,22 +5914,63 @@ fn main() {
         );
     }
 
+    /// SEP-W2: `Closure(A, B -> R)` is admitted as `Closure((A, B) -> R)`; the
+    /// literal `((a, b) => body)` unpacks that tuple parameter.
     #[test]
-    fn rustlike_parser_rejects_multi_arg_closure_type_annotation() {
+    fn rustlike_parser_accepts_multi_arg_closure_type_and_literal() {
         let src = r#"
 fn apply(f: Closure(f64, f64 -> f64)) -> f64 {
-    return 0.0;
+    return f(1.0, 2.0);
 }
 fn main() {
+    let g: Closure(f64, f64 -> f64) = ((a, b) => a + b);
     return;
 }
 "#;
 
-        let err = parse_rustlike_with_profile(src, &ParserProfile::foundation_default())
-            .expect_err("multi-parameter Closure type annotation must reject");
-        assert!(err
-            .message
-            .contains("expected '->' between Closure parameter and return types"));
+        let program = parse_rustlike_with_profile(src, &ParserProfile::foundation_default())
+            .expect("multi-parameter Closure type annotation parses");
+        let Type::Closure(closure_ty) = &program.functions[0].params[0].1 else {
+            panic!("expected closure parameter type");
+        };
+        assert_eq!(
+            closure_ty.param.as_ref(),
+            &Type::Tuple(vec![Type::F64, Type::F64])
+        );
+        let main = &program.functions[1];
+        let Stmt::Let { value, .. } = program.arena.stmt(main.body[0]) else {
+            panic!("expected closure let statement");
+        };
+        let Expr::Closure(closure) = program.arena.expr(*value) else {
+            panic!("expected closure literal");
+        };
+        assert!(closure.captures.is_empty());
+        assert!(matches!(
+            program.arena.expr(closure.body),
+            Expr::Block(block) if matches!(program.arena.stmt(block.statements[0]), Stmt::LetTuple { .. })
+        ));
+    }
+
+    #[test]
+    fn rustlike_parser_rejects_malformed_multi_arg_closures() {
+        for (src, fragment) in [
+            (
+                "fn apply(f: Closure(f64, -> f64)) -> f64 {\n    return 0.0;\n}\n",
+                "",
+            ),
+            (
+                "fn main() {\n    let g: Closure(f64, f64 -> f64) = ((a, a) => a);\n    return;\n}\n",
+                "duplicate closure parameter name",
+            ),
+            (
+                "fn main() {\n    let v: f64 = ((a, b) => a + b)(1.0);\n    return;\n}\n",
+                "exactly 2 positional arguments",
+            ),
+        ] {
+            let err = parse_rustlike_with_profile(src, &ParserProfile::foundation_default())
+                .expect_err(src);
+            assert!(err.message.contains(fragment), "{src}: {}", err.message);
+        }
     }
 
     #[test]

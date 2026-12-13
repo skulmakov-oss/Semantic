@@ -434,6 +434,7 @@ fn type_check_program_context_inner(p: &Program) -> Result<TypeCheckContext, Fro
         ));
     }
     let mut context = TypeCheckContext::default();
+    context.contract_pure_callees = contract_pure_callees(p);
     for f in &p.functions {
         type_check_function_with_tables(
             f,
@@ -820,7 +821,7 @@ fn check_requires_clauses(
         .collect::<Result<Vec<_>, FrontendError>>()?;
     let mut env = ScopeEnv::with_params(&params);
     for condition in &func.requires {
-        ensure_requires_expr_supported(*condition, arena)?;
+        ensure_requires_expr_supported(*condition, arena, &loop_stack.contract_pure_callees)?;
         let condition_ty = infer_expr_type(
             *condition,
             arena,
@@ -889,7 +890,7 @@ fn check_ensures_clauses(
         }
     }
     for condition in &func.ensures {
-        ensure_ensures_expr_supported(*condition, arena)?;
+        ensure_ensures_expr_supported(*condition, arena, &loop_stack.contract_pure_callees)?;
         let condition_ty = infer_expr_type(
             *condition,
             arena,
@@ -953,7 +954,7 @@ fn check_invariant_clauses(
         }
     }
     for condition in &func.invariants {
-        ensure_invariant_expr_supported(*condition, arena)?;
+        ensure_invariant_expr_supported(*condition, arena, &loop_stack.contract_pure_callees)?;
         let condition_ty = infer_expr_type(
             *condition,
             arena,
@@ -1171,6 +1172,9 @@ struct TypeCheckContext {
     /// SEP-EVO-W1-D / GAP-06 (S2043 amendment): scrutinees of statement
     /// matches without `_` whose unguarded arms are statically exhaustive.
     exhaustive_unguarded_matches: BTreeSet<ExprId>,
+    /// SEP-W2 / GAP-07: callees a contract clause may call: user functions
+    /// that transitively call only pure builtins and other such functions.
+    contract_pure_callees: BTreeSet<String>,
 }
 
 impl TypeCheckContext {
@@ -4431,13 +4435,59 @@ fn infer_expr_type(
                         arena.expr_anchor(expr_id),
                     ));
                 }
+                // SEP-W2: a multi-parameter closure takes its arguments as the
+                // tuple parameter (`Closure(A, B -> R)` = `Closure((A, B) -> R)`).
+                let packed_params = match closure_ty.param.as_ref() {
+                    Type::Tuple(items) if args.len() > 1 && items.len() == args.len() => {
+                        Some(items)
+                    }
+                    _ => None,
+                };
+                if let Some(items) = packed_params {
+                    if args.iter().any(|arg| arg.name.is_some()) {
+                        return Err(anchor_type_error(
+                            FrontendError {
+                                detail: None,
+                                pos: 0,
+                                message: "closure arguments are positional".to_string(),
+                            },
+                            arena.expr_anchor(expr_id),
+                        ));
+                    }
+                    for (arg, item) in args.iter().zip(items) {
+                        let arg_ty = infer_expr_type_with_expected(
+                            arg.value,
+                            arena,
+                            env,
+                            table,
+                            record_table,
+                            adt_table,
+                            Some(item.clone()),
+                            ret_ty.clone(),
+                            loop_stack,
+                            impl_list,
+                        )?;
+                        ensure_binding_value_type(
+                            item.clone(),
+                            arg_ty,
+                            arg.value,
+                            arena,
+                            format!(
+                                "closure argument for '{}'",
+                                resolve_symbol_name(arena, *name)?
+                            ),
+                        )
+                        .map_err(|e| anchor_type_error(e, arena.expr_anchor(expr_id)))?;
+                    }
+                    return Ok(closure_ty.ret.as_ref().clone());
+                }
                 if args.len() != 1 || args.iter().any(|arg| arg.name.is_some()) {
                     return Err(anchor_type_error(
                         FrontendError {
                             detail: None,
                             pos: 0,
                             message:
-                                "direct invocation of first-class closure values currently requires exactly one positional argument in M8.4 Wave 3"
+                                "direct invocation of first-class closure values requires one positional argument per closure parameter"
                                     .to_string(),
                         },
                         arena.expr_anchor(expr_id),
@@ -8852,22 +8902,42 @@ mod tests {
             .contains("requires clause condition must be bool"));
     }
 
+    /// SEP-W2 / GAP-07: pure helper calls are admitted in requires clauses; a
+    /// callee that reaches an effect (here transitively through `wrap`) is not.
     #[test]
-    fn function_requires_clause_rejects_call_surface() {
-        let src = r#"
+    fn function_requires_clause_admits_pure_calls_and_rejects_effects() {
+        let ok = r#"
             fn check(flag: bool) -> bool = flag;
 
-            fn choose(flag: bool) -> bool requires(check(flag)) {
+            fn choose(flag: bool) -> bool requires(check(flag) && len([1, 2]) == 2) {
+                return flag;
+            }
+
+            fn main() { return; }
+        "#;
+        typecheck_source(ok).expect("pure requires calls are admitted");
+
+        let src = r#"
+            fn noisy(flag: bool) -> bool {
+                print("side effect");
+                return flag;
+            }
+            fn wrap(flag: bool) -> bool = noisy(flag);
+
+            fn choose(flag: bool) -> bool requires(wrap(flag)) {
                 return flag;
             }
 
             fn main() { return; }
         "#;
 
-        let err = typecheck_source(src).expect_err("requires clause should reject call surface");
-        assert!(err
-            .message
-            .contains("requires clause currently allows only parameter references"));
+        let err = typecheck_source(src).expect_err("requires clause must reject effectful calls");
+        assert!(
+            err.message
+                .contains("requires clause may call only pure functions; 'wrap'"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
@@ -8911,22 +8981,42 @@ mod tests {
             .contains("ensures clause condition must be bool"));
     }
 
+    /// SEP-W2 / GAP-07: pure helper calls are admitted in ensures clauses; a
+    /// callee that reaches an effect (here transitively through `wrap`) is not.
     #[test]
-    fn function_ensures_clause_rejects_call_surface() {
-        let src = r#"
+    fn function_ensures_clause_admits_pure_calls_and_rejects_effects() {
+        let ok = r#"
             fn check(flag: bool) -> bool = flag;
 
-            fn choose(flag: bool) -> bool ensures(check(result)) {
+            fn choose(flag: bool) -> bool ensures(check(result) && len([1, 2]) == 2) {
+                return flag;
+            }
+
+            fn main() { return; }
+        "#;
+        typecheck_source(ok).expect("pure ensures calls are admitted");
+
+        let src = r#"
+            fn noisy(flag: bool) -> bool {
+                print("side effect");
+                return flag;
+            }
+            fn wrap(flag: bool) -> bool = noisy(flag);
+
+            fn choose(flag: bool) -> bool ensures(wrap(result)) {
                 return flag;
             }
 
             fn main() { return; }
         "#;
 
-        let err = typecheck_source(src).expect_err("ensures clause should reject call surface");
-        assert!(err.message.contains(
-            "ensures clause currently allows only parameter references, optional result binding"
-        ));
+        let err = typecheck_source(src).expect_err("ensures clause must reject effectful calls");
+        assert!(
+            err.message
+                .contains("ensures clause may call only pure functions; 'wrap'"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
@@ -8987,22 +9077,42 @@ mod tests {
             .contains("invariant clause condition must be bool"));
     }
 
+    /// SEP-W2 / GAP-07: pure helper calls are admitted in invariant clauses; a
+    /// callee that reaches an effect (here transitively through `wrap`) is not.
     #[test]
-    fn function_invariant_clause_rejects_call_surface() {
-        let src = r#"
+    fn function_invariant_clause_admits_pure_calls_and_rejects_effects() {
+        let ok = r#"
             fn check(flag: bool) -> bool = flag;
 
-            fn choose(flag: bool) -> bool invariant(check(result)) {
+            fn choose(flag: bool) -> bool invariant(check(result) && len([1, 2]) == 2) {
+                return flag;
+            }
+
+            fn main() { return; }
+        "#;
+        typecheck_source(ok).expect("pure invariant calls are admitted");
+
+        let src = r#"
+            fn noisy(flag: bool) -> bool {
+                print("side effect");
+                return flag;
+            }
+            fn wrap(flag: bool) -> bool = noisy(flag);
+
+            fn choose(flag: bool) -> bool invariant(wrap(result)) {
                 return flag;
             }
 
             fn main() { return; }
         "#;
 
-        let err = typecheck_source(src).expect_err("invariant clause should reject call surface");
-        assert!(err.message.contains(
-            "invariant clause currently allows only parameter references, optional result binding"
-        ));
+        let err = typecheck_source(src).expect_err("invariant clause must reject effectful calls");
+        assert!(
+            err.message
+                .contains("invariant clause may call only pure functions; 'wrap'"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
@@ -17062,25 +17172,118 @@ fn supports_stable_equality_type(
     supports_stable_equality_type_inner(ty, record_table, adt_table, arena, &mut active)
 }
 
-fn ensure_requires_expr_supported(expr_id: ExprId, arena: &AstArena) -> Result<(), FrontendError> {
-    ensure_contract_expr_supported(expr_id, arena, "requires", "parameter references")
+/// SEP-W2 / GAP-07: builtins without effects, traps aside (a trap in a
+/// clause is a deterministic contract failure, like any operator trap).
+const CONTRACT_PURE_BUILTINS: &[&str] = &[
+    "len",
+    "push",
+    "prepend",
+    "contains",
+    "is_empty",
+    "pop",
+    "map_empty",
+    "map_contains",
+    "map_get",
+    "map_set",
+    "map_len",
+    "map_keys",
+    "map_remove",
+    "to_text",
+    "text_len",
+    "text_byte_at",
+    "text_slice",
+    "text_starts_with",
+    "text_ends_with",
+    "text_find",
+    "text_is_empty",
+    "bytes_empty",
+    "bytes_len",
+    "bytes_push",
+    "bytes_extend",
+    "bytes_get",
+    "bytes_slice",
+    "write_u16_le",
+    "write_u32_le",
+    "write_i32_le",
+    "read_u16_le",
+    "read_u32_le",
+    "read_i32_le",
+    "qtruth_and",
+    "qtruth_or",
+    "qtruth_not",
+    "qtruth_impl",
+    "sin",
+    "cos",
+    "tan",
+    "sqrt",
+    "abs",
+    "pow",
+];
+
+/// Greatest fixpoint: start from every user function and drop one that calls
+/// anything other than a pure builtin or a still-admitted function (an effect
+/// builtin, a closure value, an unknown name). Recursion stays admitted; the
+/// Steps/Frames quotas bound it deterministically at run time.
+fn contract_pure_callees(p: &Program) -> BTreeSet<String> {
+    let calls: BTreeMap<String, BTreeSet<String>> = p
+        .functions
+        .iter()
+        .map(|f| {
+            let mut out = BTreeSet::new();
+            crate::calls::called_names(&p.arena, f, &mut out);
+            (p.arena.symbol_name(f.name).to_string(), out)
+        })
+        .collect();
+    let mut pure: BTreeSet<String> = calls.keys().cloned().collect();
+    loop {
+        let before = pure.len();
+        let snapshot = pure.clone();
+        pure.retain(|name| {
+            calls[name].iter().all(|callee| {
+                snapshot.contains(callee) || CONTRACT_PURE_BUILTINS.contains(&callee.as_str())
+            })
+        });
+        if pure.len() == before {
+            break;
+        }
+    }
+    pure.extend(CONTRACT_PURE_BUILTINS.iter().map(|name| name.to_string()));
+    pure
 }
 
-fn ensure_ensures_expr_supported(expr_id: ExprId, arena: &AstArena) -> Result<(), FrontendError> {
+fn ensure_requires_expr_supported(
+    expr_id: ExprId,
+    arena: &AstArena,
+    pure: &BTreeSet<String>,
+) -> Result<(), FrontendError> {
+    ensure_contract_expr_supported(expr_id, arena, "requires", "parameter references", pure)
+}
+
+fn ensure_ensures_expr_supported(
+    expr_id: ExprId,
+    arena: &AstArena,
+    pure: &BTreeSet<String>,
+) -> Result<(), FrontendError> {
     ensure_contract_expr_supported(
         expr_id,
         arena,
         "ensures",
         "parameter references, optional result binding",
+        pure,
     )
 }
 
-fn ensure_invariant_expr_supported(expr_id: ExprId, arena: &AstArena) -> Result<(), FrontendError> {
+fn ensure_invariant_expr_supported(
+    expr_id: ExprId,
+    arena: &AstArena,
+    pure: &BTreeSet<String>,
+) -> Result<(), FrontendError> {
     ensure_contract_expr_supported(
         expr_id,
         arena,
         "invariant",
         "parameter references, optional result binding",
+        pure,
     )
 }
 
@@ -17089,6 +17292,7 @@ fn ensure_contract_expr_supported(
     arena: &AstArena,
     clause_name: &str,
     binding_desc: &str,
+    pure: &BTreeSet<String>,
 ) -> Result<(), FrontendError> {
     match arena.expr(expr_id) {
         Expr::QuadLiteral(_)
@@ -17098,29 +17302,52 @@ fn ensure_contract_expr_supported(
         | Expr::Var(_) => Ok(()),
         Expr::Tuple(items) => {
             for item in items {
-                ensure_contract_expr_supported(*item, arena, clause_name, binding_desc)?;
+                ensure_contract_expr_supported(*item, arena, clause_name, binding_desc, pure)?;
             }
             Ok(())
         }
         Expr::RecordField(field_expr) => {
-            ensure_contract_expr_supported(field_expr.base, arena, clause_name, binding_desc)
+            ensure_contract_expr_supported(field_expr.base, arena, clause_name, binding_desc, pure)
         }
         Expr::SequenceIndex(index_expr) => {
-            ensure_contract_expr_supported(index_expr.base, arena, clause_name, binding_desc)?;
-            ensure_contract_expr_supported(index_expr.index, arena, clause_name, binding_desc)
+            ensure_contract_expr_supported(index_expr.base, arena, clause_name, binding_desc, pure)?;
+            ensure_contract_expr_supported(index_expr.index, arena, clause_name, binding_desc, pure)
         }
         Expr::Unary(_, inner) => {
-            ensure_contract_expr_supported(*inner, arena, clause_name, binding_desc)
+            ensure_contract_expr_supported(*inner, arena, clause_name, binding_desc, pure)
         }
         Expr::Binary(lhs, _, rhs) => {
-            ensure_contract_expr_supported(*lhs, arena, clause_name, binding_desc)?;
-            ensure_contract_expr_supported(*rhs, arena, clause_name, binding_desc)
+            ensure_contract_expr_supported(*lhs, arena, clause_name, binding_desc, pure)?;
+            ensure_contract_expr_supported(*rhs, arena, clause_name, binding_desc, pure)
+        }
+        Expr::SequenceLiteral(sequence) => {
+            for item in &sequence.items {
+                ensure_contract_expr_supported(*item, arena, clause_name, binding_desc, pure)?;
+            }
+            Ok(())
+        }
+        // SEP-W2 / GAP-07: positional calls of pure callees.
+        Expr::Call(callee, args) => {
+            let name = resolve_symbol_name(arena, *callee)?;
+            if !pure.contains(name) {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "{clause_name} clause may call only pure functions; '{name}' performs or may perform an effect (directly, through a callee, or through a closure value)"
+                    ),
+                });
+            }
+            for arg in args {
+                ensure_contract_expr_supported(arg.value, arena, clause_name, binding_desc, pure)?;
+            }
+            Ok(())
         }
         _ => Err(FrontendError {
             detail: None,
             pos: 0,
             message: format!(
-                "{clause_name} clause currently allows only {binding_desc}, tuple literals, record/sequence reads, and pure unary/binary operator expressions"
+                "{clause_name} clause currently allows only {binding_desc}, tuple literals, record/sequence reads, pure function calls, and pure unary/binary operator expressions"
             ),
         }),
     }

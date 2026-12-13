@@ -4012,12 +4012,16 @@ fn lower_direct_closure_call_expr(
                     .to_string(),
         });
     }
-    if args.len() != 1 || args.iter().any(|arg| arg.name.is_some()) {
+    let arity = match closure_ty.param.as_ref() {
+        Type::Tuple(items) if args.len() > 1 => items.len(),
+        _ => 1,
+    };
+    if args.len() != arity || args.iter().any(|arg| arg.name.is_some()) {
         return Err(FrontendError {
             detail: None,
             pos: 0,
             message:
-                "direct invocation of first-class closure values currently requires exactly one positional argument in M8.4 Wave 3"
+                "direct invocation of first-class closure values requires one positional argument per closure parameter"
                     .to_string(),
         });
     }
@@ -4037,8 +4041,9 @@ fn lower_direct_closure_call_expr(
         dst: closure_reg,
         name: lowered_locals.resolve(arena, name)?,
     });
-    let (arg_reg, arg_ty) = lower_expr_with_expected(
-        args[0].value,
+    let (arg_reg, arg_ty) = lower_closure_argument(
+        args,
+        closure_ty,
         arena,
         next,
         out,
@@ -4047,7 +4052,6 @@ fn lower_direct_closure_call_expr(
         fn_table,
         record_table,
         adt_table,
-        Some(closure_ty.param.as_ref().clone()),
         ret_ty,
         closure_state,
         ownership_events,
@@ -4072,6 +4076,59 @@ fn lower_direct_closure_call_expr(
         arg: arg_reg,
     });
     Ok((dst, closure_ty.ret.as_ref().clone()))
+}
+
+/// SEP-W2: one argument is the closure parameter itself; several arguments of
+/// a multi-parameter closure are packed into its tuple parameter (MAKE_TUPLE).
+#[allow(clippy::too_many_arguments)]
+fn lower_closure_argument(
+    args: &[CallArg],
+    closure_ty: &ClosureType,
+    arena: &AstArena,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+    env: &ScopeEnv,
+    loop_stack: &mut Vec<LoopLoweringFrame>,
+    fn_table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    ret_ty: Type,
+    closure_state: &mut ClosureLoweringState,
+    ownership_events: &mut Vec<OwnershipPathEvent>,
+    lowered_locals: &mut LoweredLocalEnv,
+) -> Result<(u16, Type), FrontendError> {
+    let expected: Vec<Type> = match closure_ty.param.as_ref() {
+        Type::Tuple(items) if args.len() > 1 => items.clone(),
+        param => vec![param.clone()],
+    };
+    let mut regs = Vec::with_capacity(args.len());
+    let mut types = Vec::with_capacity(args.len());
+    for (arg, item) in args.iter().zip(&expected) {
+        let (reg, ty) = lower_expr_with_expected(
+            arg.value,
+            arena,
+            next,
+            out,
+            env,
+            loop_stack,
+            fn_table,
+            record_table,
+            adt_table,
+            Some(item.clone()),
+            ret_ty.clone(),
+            closure_state,
+            ownership_events,
+            lowered_locals,
+        )?;
+        regs.push(reg);
+        types.push(ty);
+    }
+    if regs.len() == 1 {
+        return Ok((regs[0], types.pop().expect("one argument")));
+    }
+    let dst = alloc(next)?;
+    out.push(IrInstr::MakeTuple { dst, items: regs });
+    Ok((dst, Type::Tuple(types)))
 }
 
 fn lower_direct_closure_call_stmt(
@@ -4102,12 +4159,16 @@ fn lower_direct_closure_call_stmt(
                     .to_string(),
         });
     }
-    if args.len() != 1 || args.iter().any(|arg| arg.name.is_some()) {
+    let arity = match closure_ty.param.as_ref() {
+        Type::Tuple(items) if args.len() > 1 => items.len(),
+        _ => 1,
+    };
+    if args.len() != arity || args.iter().any(|arg| arg.name.is_some()) {
         return Err(FrontendError {
             detail: None,
             pos: 0,
             message:
-                "direct invocation of first-class closure values currently requires exactly one positional argument in M8.4 Wave 3"
+                "direct invocation of first-class closure values requires one positional argument per closure parameter"
                     .to_string(),
         });
     }
@@ -4116,8 +4177,9 @@ fn lower_direct_closure_call_stmt(
         dst: closure_reg,
         name: lowered_locals.resolve(arena, name)?,
     });
-    let (arg_reg, arg_ty) = lower_expr_with_expected(
-        args[0].value,
+    let (arg_reg, arg_ty) = lower_closure_argument(
+        args,
+        closure_ty,
         arena,
         next,
         out,
@@ -4126,7 +4188,6 @@ fn lower_direct_closure_call_stmt(
         fn_table,
         record_table,
         adt_table,
-        Some(closure_ty.param.as_ref().clone()),
         ret_ty,
         closure_state,
         ownership_events,

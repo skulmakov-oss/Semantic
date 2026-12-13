@@ -90,7 +90,7 @@ const ANCHORED: &[Anchored] = &[
         name: "closure_arity",
         src: "fn main() {\n    let f: Closure(i32 -> i32) = (x => x + 1);\n    let y: i32 = f(1, 2);\n    let _ = y;\n    return;\n}\n",
         token: "f",
-        fragment: "exactly one positional argument",
+        fragment: "one positional argument per closure parameter",
     },
     Anchored {
         name: "closure_arg_type",
