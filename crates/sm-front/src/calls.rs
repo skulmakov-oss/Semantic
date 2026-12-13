@@ -11,6 +11,22 @@ use crate::types::{AstArena, Expr, ExprId, Function, Stmt, StmtId};
 
 /// Every name used in call position, user functions and builtins alike.
 pub fn called_names(arena: &AstArena, func: &Function, out: &mut BTreeSet<String>) {
+    visit_calls(arena, func, &mut |id| {
+        if let Expr::Call(callee, _) = arena.expr(id) {
+            out.insert(arena.symbol_name(*callee).to_string());
+        }
+    });
+}
+
+/// SEP-W4: every `Expr::Call` node a function contains (body, parameter
+/// defaults and contract clauses), in source traversal order.
+pub fn call_exprs(arena: &AstArena, func: &Function) -> alloc::vec::Vec<ExprId> {
+    let mut out = alloc::vec::Vec::new();
+    visit_calls(arena, func, &mut |id| out.push(id));
+    out
+}
+
+fn visit_calls(arena: &AstArena, func: &Function, out: &mut dyn FnMut(ExprId)) {
     for expr in func.param_defaults.iter().flatten() {
         calls_in_expr(arena, *expr, out);
     }
@@ -28,7 +44,7 @@ pub fn called_names(arena: &AstArena, func: &Function, out: &mut BTreeSet<String
     }
 }
 
-fn calls_in_stmt(arena: &AstArena, stmt_id: StmtId, out: &mut BTreeSet<String>) {
+fn calls_in_stmt(arena: &AstArena, stmt_id: StmtId, out: &mut dyn FnMut(ExprId)) {
     match arena.stmt(stmt_id) {
         Stmt::Const { value, .. }
         | Stmt::Let { value, .. }
@@ -123,7 +139,7 @@ fn calls_in_stmt(arena: &AstArena, stmt_id: StmtId, out: &mut BTreeSet<String>) 
     }
 }
 
-fn calls_in_expr(arena: &AstArena, expr_id: ExprId, out: &mut BTreeSet<String>) {
+fn calls_in_expr(arena: &AstArena, expr_id: ExprId, out: &mut dyn FnMut(ExprId)) {
     match arena.expr(expr_id) {
         Expr::SequenceLiteral(sequence) => {
             for item in &sequence.items {
@@ -161,8 +177,8 @@ fn calls_in_expr(arena: &AstArena, expr_id: ExprId, out: &mut BTreeSet<String>) 
                 calls_in_expr(arena, *payload, out);
             }
         }
-        Expr::Call(callee, args) => {
-            out.insert(arena.symbol_name(*callee).to_string());
+        Expr::Call(_, args) => {
+            out(expr_id);
             for arg in args {
                 calls_in_expr(arena, arg.value, out);
             }
@@ -217,7 +233,7 @@ fn calls_in_expr(arena: &AstArena, expr_id: ExprId, out: &mut BTreeSet<String>) 
     }
 }
 
-fn calls_in_block(arena: &AstArena, block: &crate::types::BlockExpr, out: &mut BTreeSet<String>) {
+fn calls_in_block(arena: &AstArena, block: &crate::types::BlockExpr, out: &mut dyn FnMut(ExprId)) {
     for stmt in &block.statements {
         calls_in_stmt(arena, *stmt, out);
     }

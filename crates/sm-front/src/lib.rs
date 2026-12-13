@@ -27,6 +27,8 @@ use alloc::vec::Vec;
 
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod calls;
+/// SEP-W4 / GAP-07 bounded static verification of `requires` (report only).
+pub mod contract_static;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod hello_parser;
 #[cfg(any(feature = "alloc", feature = "std"))]
