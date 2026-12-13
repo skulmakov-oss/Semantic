@@ -272,6 +272,59 @@ fn contracts_call_pure_helpers_and_fail_deterministically() {
     );
 }
 
+const BITS: &str = r#"fn main() {
+    let a = 12;
+    let b = 10;
+    assert((a & b) == 8);
+    assert((a | b) == 14);
+    assert((a ^ b) == 6);
+    assert(~0 == -1);
+    assert((1 << 4) == 16);
+    assert((-16 >> 2) == -4);
+    let u = 4294967295u32;
+    assert((u >> 28u32) == 15u32);
+    assert((u & 255u32) == 255u32);
+    assert(~0u32 == u);
+    assert(a & 4 == 4);
+    assert(1 + 2 << 1 == 6);
+    assert(1.5 < 2.0);
+    assert(2.0 >= 2.0);
+    assert(!(2.5 <= 2.0));
+    print("ok");
+}
+"#;
+
+/// SEP-W2 (rev31): integer bit operators with Rust precedence, f64/fx ordering.
+#[test]
+fn bit_operators_and_real_ordering_run_at_rev31() {
+    let dir = mk_temp_dir("bits");
+    program(&dir, BITS);
+    let artifact = runs(&dir);
+    assert_eq!(&artifact[..8], b"SEMCOD30");
+    rejects(
+        "bits_mixed",
+        "fn main() {\n    let x = 1 & 1u32;\n    return;\n}\n",
+        "bit operators require two operands of the same plain integer family",
+    );
+    rejects(
+        "bits_bool",
+        "fn main() {\n    let x = true & false;\n    return;\n}\n",
+        "bit operators require",
+    );
+    rejects(
+        "bitnot_f64",
+        "fn main() {\n    let x = ~1.0;\n    return;\n}\n",
+        "operator ~ requires i32 or u32",
+    );
+    let trap = mk_temp_dir("shift_trap");
+    program(
+        &trap,
+        "fn amount() -> i32 = 32;\nfn main() {\n    let x = 1 << amount();\n    return;\n}\n",
+    );
+    let out = smc(&trap, &["run", "main.sm"]);
+    assert!(!out.status.success(), "{}", text(&out));
+}
+
 #[test]
 fn a_rev30_artifact_relabelled_as_rev28_is_refused_by_the_verifier() {
     let dir = mk_temp_dir("downgrade");

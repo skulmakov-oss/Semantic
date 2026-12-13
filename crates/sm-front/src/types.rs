@@ -91,6 +91,8 @@ pub enum UnaryOp {
     Not,
     Pos,
     Neg,
+    /// SEP-W2: `~x` on i32/u32.
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +111,12 @@ pub enum BinaryOp {
     Mul,
     Div,
     Mod,
+    /// SEP-W2 integer bit operations on same-family i32/u32 operands.
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1131,6 +1139,12 @@ pub enum TokenKind {
     String,
     AndAnd,
     OrOr,
+    /// SEP-W2: bitwise operators `&`, `^`, `~`, `<<`, `>>` (`|` is `Pipe`).
+    Amp,
+    Caret,
+    Tilde,
+    Shl,
+    Shr,
     PipeForward,
     /// `|` — bare pipe used as or-pattern separator. M9.4 Wave 2.
     Pipe,

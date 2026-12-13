@@ -33,6 +33,8 @@ pub const MAGIC28: [u8; 8] = *b"SEMCOD28";
 /// SEP-W2 (OWNER language expansion GO 2026-12-13): native Map removal and
 /// structural Map/Bytes equality.
 pub const MAGIC29: [u8; 8] = *b"SEMCOD29";
+/// SEP-W2: integer bit operations and f64/fx ordering.
+pub const MAGIC30: [u8; 8] = *b"SEMCOD30";
 
 /// Deterministic 64-bit capability bitmask for SemCode header admission.
 ///
@@ -218,6 +220,10 @@ pub const CAP_MAP_REMOVE: u64 = 1u64 << 32;
 /// SEP-W2: admits `$structural_eq`, the deep equality of Map and Bytes values
 /// behind source `==` / `!=` (charged per visited value, see vm.md).
 pub const CAP_STRUCTURAL_EQUALITY: u64 = 1u64 << 33;
+/// SEP-W2: `$bit_and/or/xor/not/shl/shr` on i32/u32 (`semantic.compiler.bits/0.1`).
+pub const CAP_INTEGER_BITS: u64 = 1u64 << 34;
+/// SEP-W2: `$real_lt` / `$real_le` on same-family f64 (IEEE) or fx operands.
+pub const CAP_REAL_ORDERING: u64 = 1u64 << 35;
 
 pub const SIGNATURE_SECTION_TAG: [u8; 4] = *b"SIG0";
 
@@ -606,6 +612,14 @@ pub const HEADER_V29: SemcodeHeaderSpec = SemcodeHeaderSpec {
     capabilities: HEADER_V28.capabilities | CAP_MAP_REMOVE | CAP_STRUCTURAL_EQUALITY,
 };
 
+/// SEP-W2: rev30's layout unchanged; adds bit operations and real ordering.
+pub const HEADER_V30: SemcodeHeaderSpec = SemcodeHeaderSpec {
+    magic: MAGIC30,
+    epoch: 0,
+    rev: 31,
+    capabilities: HEADER_V29.capabilities | CAP_INTEGER_BITS | CAP_REAL_ORDERING,
+};
+
 /// The executable arity of compiler-internal structural Map calls.
 /// SEP-W2: rev30 native calls: `(arity, required capability bits)`.
 pub fn rev30_builtin(name: &str) -> Option<(usize, u64)> {
@@ -615,6 +629,18 @@ pub fn rev30_builtin(name: &str) -> Option<(usize, u64)> {
             Some((2, CAP_MAP_VALUES | CAP_STRUCTURAL_MAP_KEYS | CAP_MAP_REMOVE))
         }
         "$structural_eq" => Some((2, CAP_STRUCTURAL_EQUALITY)),
+        _ => None,
+    }
+}
+
+/// SEP-W2: rev31 native calls: `(arity, required capability bits)`.
+pub fn rev31_builtin(name: &str) -> Option<(usize, u64)> {
+    match name {
+        "$bit_not" => Some((1, CAP_INTEGER_BITS)),
+        "$bit_and" | "$bit_or" | "$bit_xor" | "$bit_shl" | "$bit_shr" => {
+            Some((2, CAP_INTEGER_BITS))
+        }
+        "$real_lt" | "$real_le" => Some((2, CAP_REAL_ORDERING)),
         _ => None,
     }
 }
@@ -634,7 +660,7 @@ pub fn supported_headers() -> &'static [SemcodeHeaderSpec] {
         HEADER_V8, HEADER_V9, HEADER_V10, HEADER_V11, HEADER_V12, HEADER_V13, HEADER_V14,
         HEADER_V15, HEADER_V16, HEADER_V17, HEADER_V18, HEADER_V19, HEADER_V20, HEADER_V21,
         HEADER_V22, HEADER_V23, HEADER_V24, HEADER_V25, HEADER_V26, HEADER_V27, HEADER_V28,
-        HEADER_V29,
+        HEADER_V29, HEADER_V30,
     ]
 }
 

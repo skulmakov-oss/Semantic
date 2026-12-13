@@ -7066,6 +7066,40 @@ fn compare_values_counted(
     }
 }
 
+/// SEP-W2 `semantic.compiler.bits/0.1`: same-family i32/u32 bit operations.
+/// Shifts trap with `ArithmeticOverflow` unless `0 <= amount < 32` (no silent
+/// masking); i32 `>>` is arithmetic, u32 `>>` logical.
+fn eval_bit_builtin(name: &str, lhs: &Value, rhs: &Value) -> Result<Value, RuntimeError> {
+    fn amount(value: u32) -> Result<u32, RuntimeError> {
+        if value < 32 {
+            Ok(value)
+        } else {
+            Err(RuntimeError::Trap(RuntimeTrap::ArithmeticOverflow))
+        }
+    }
+    Ok(match (lhs, rhs) {
+        (Value::I32(a), Value::I32(b)) => Value::I32(match name {
+            "$bit_and" => a & b,
+            "$bit_or" => a | b,
+            "$bit_xor" => a ^ b,
+            "$bit_shl" => a << amount(u32::try_from(*b).unwrap_or(u32::MAX))?,
+            _ => a >> amount(u32::try_from(*b).unwrap_or(u32::MAX))?,
+        }),
+        (Value::U32(a), Value::U32(b)) => Value::U32(match name {
+            "$bit_and" => a & b,
+            "$bit_or" => a | b,
+            "$bit_xor" => a ^ b,
+            "$bit_shl" => a << amount(*b)?,
+            _ => a >> amount(*b)?,
+        }),
+        (a, b) => {
+            return Err(RuntimeError::TypeMismatchRuntime(format!(
+                "builtin '{name}' expects two i32 or two u32 operands, got {a:?} and {b:?}"
+            )))
+        }
+    })
+}
+
 fn try_eval_builtin_call<'a, H: VmHostBridge>(
     vm: &mut ExecState<'_>,
     host: &mut H,
@@ -7084,6 +7118,40 @@ fn try_eval_builtin_call<'a, H: VmHostBridge>(
             Value::F64(lhs.powf(rhs))
         }
         "to_text" => Value::Text(value_to_text(expect_builtin_to_text_arg(name, args)?)?),
+        "$bit_not" => {
+            expect_builtin_arity(name, args, 1)?;
+            match args[0] {
+                Value::I32(x) => Value::I32(!x),
+                Value::U32(x) => Value::U32(!x),
+                ref other => {
+                    return Err(RuntimeError::TypeMismatchRuntime(format!(
+                        "builtin '$bit_not' expects i32 or u32, got {other:?}"
+                    )))
+                }
+            }
+        }
+        "$bit_and" | "$bit_or" | "$bit_xor" | "$bit_shl" | "$bit_shr" => {
+            expect_builtin_arity(name, args, 2)?;
+            eval_bit_builtin(name, &args[0], &args[1])?
+        }
+        "$real_lt" | "$real_le" => {
+            expect_builtin_arity(name, args, 2)?;
+            let ordering = match (&args[0], &args[1]) {
+                (Value::F64(a), Value::F64(b)) => a.partial_cmp(b),
+                (Value::Fx(a), Value::Fx(b)) => Some(a.cmp(b)),
+                (a, b) => {
+                    return Err(RuntimeError::TypeMismatchRuntime(format!(
+                        "builtin '{name}' expects two f64 or two fx operands, got {a:?} and {b:?}"
+                    )))
+                }
+            };
+            // IEEE: NaN is unordered, so both orderings are false.
+            Value::Bool(match ordering {
+                Some(core::cmp::Ordering::Less) => true,
+                Some(core::cmp::Ordering::Equal) => name == "$real_le",
+                _ => false,
+            })
+        }
         "$structural_eq" => {
             expect_builtin_arity(name, args, 2)?;
             let mut work = 0;

@@ -5,7 +5,7 @@ extern crate std;
 
 #[cfg(feature = "std")]
 use sm_format::semcode_format::{
-    read_f64_le, read_i32_le, read_u16_le, read_u32_le, read_u8, rev30_builtin,
+    read_f64_le, read_i32_le, read_u16_le, read_u32_le, read_u8, rev30_builtin, rev31_builtin,
     structural_map_builtin_arity, CapabilityBits, Opcode, SemcodeFormatError, SemcodeHeaderSpec,
     CAP_ARGS_READ, CAP_BYTES_ENDIAN, CAP_BYTES_VALUES, CAP_CLOCK_READ, CAP_CLOSURE_VALUES,
     CAP_DEBUG_SYMBOLS, CAP_EVENT_POST, CAP_F64_MATH, CAP_FS_READ, CAP_FS_WRITE, CAP_FX_MATH,
@@ -1040,6 +1040,7 @@ pub fn verify_semcode_token_with_quotas_and_limits(
                     ));
                 } else if let Some(expected) = structural_map_builtin_arity(callee)
                     .or_else(|| rev30_builtin(callee).map(|(arity, _)| arity))
+                    .or_else(|| rev31_builtin(callee).map(|(arity, _)| arity))
                     .or_else(|| matches!(callee.as_str(), "map_len" | "map_keys").then_some(1))
                 {
                     if *argc != Some(expected) {
@@ -4696,6 +4697,7 @@ fn builtin_call_required_capabilities(name: &str) -> Option<u64> {
             Some(CAP_MAP_VALUES | CAP_STRUCTURAL_MAP_KEYS)
         }
         _ if rev30_builtin(name).is_some() => rev30_builtin(name).map(|(_, caps)| caps),
+        _ if rev31_builtin(name).is_some() => rev31_builtin(name).map(|(_, caps)| caps),
         _ => None,
     }
 }

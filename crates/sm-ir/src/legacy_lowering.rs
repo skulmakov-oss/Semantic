@@ -2,17 +2,17 @@ use super::*;
 use crate::generics::{plan_instances, GenericContext, MAX_INSTANCE_INSTRUCTIONS};
 use crate::semcode_decode::{MAX_FUNCTIONS, MAX_SIGNATURE_PARAMETERS_PER_FUNCTION};
 use crate::semcode_format::{
-    header_spec_from_magic, rev30_builtin, structural_map_builtin_arity, write_f64_le,
-    write_i32_le, write_u16_le, write_u32_le, AdtDescriptorTable, CallableValueFamily, Opcode,
-    ACTIVATION_MODE_FRAME_ENTRY, ACTIVATION_MODE_STORE_VAR_SITE, MAGIC0, MAGIC1, MAGIC10, MAGIC11,
-    MAGIC12, MAGIC13, MAGIC14, MAGIC15, MAGIC16, MAGIC17, MAGIC18, MAGIC2, MAGIC20, MAGIC21,
-    MAGIC22, MAGIC23, MAGIC24, MAGIC25, MAGIC27, MAGIC28, MAGIC29, MAGIC3, MAGIC4, MAGIC5, MAGIC6,
-    MAGIC7, MAGIC8, MAGIC9, OWNERSHIP_EVENT_KIND_BORROW, OWNERSHIP_EVENT_KIND_WRITE,
-    OWNERSHIP_PATH_COMPONENT_FIELD_SYMBOL, OWNERSHIP_PATH_COMPONENT_SEQUENCE_INDEX,
-    OWNERSHIP_PATH_COMPONENT_TUPLE_INDEX, OWNERSHIP_SECTION_TAG,
-    SEMCODE_ADT_DESCRIPTOR_MIN_REVISION, SEMCODE_OWNERSHIP_ANCHOR_MIN_REVISION,
-    SEMCODE_SIGNATURE_MIN_REVISION, SIGNATURE_SECTION_TAG, WRITE_EXECUTION_MODE_MAKE_RECORD_SITE,
-    WRITE_EXECUTION_MODE_STORE_VAR_SITE,
+    header_spec_from_magic, rev30_builtin, rev31_builtin, structural_map_builtin_arity,
+    write_f64_le, write_i32_le, write_u16_le, write_u32_le, AdtDescriptorTable,
+    CallableValueFamily, Opcode, ACTIVATION_MODE_FRAME_ENTRY, ACTIVATION_MODE_STORE_VAR_SITE,
+    MAGIC0, MAGIC1, MAGIC10, MAGIC11, MAGIC12, MAGIC13, MAGIC14, MAGIC15, MAGIC16, MAGIC17,
+    MAGIC18, MAGIC2, MAGIC20, MAGIC21, MAGIC22, MAGIC23, MAGIC24, MAGIC25, MAGIC27, MAGIC28,
+    MAGIC29, MAGIC3, MAGIC30, MAGIC4, MAGIC5, MAGIC6, MAGIC7, MAGIC8, MAGIC9,
+    OWNERSHIP_EVENT_KIND_BORROW, OWNERSHIP_EVENT_KIND_WRITE, OWNERSHIP_PATH_COMPONENT_FIELD_SYMBOL,
+    OWNERSHIP_PATH_COMPONENT_SEQUENCE_INDEX, OWNERSHIP_PATH_COMPONENT_TUPLE_INDEX,
+    OWNERSHIP_SECTION_TAG, SEMCODE_ADT_DESCRIPTOR_MIN_REVISION,
+    SEMCODE_OWNERSHIP_ANCHOR_MIN_REVISION, SEMCODE_SIGNATURE_MIN_REVISION, SIGNATURE_SECTION_TAG,
+    WRITE_EXECUTION_MODE_MAKE_RECORD_SITE, WRITE_EXECUTION_MODE_STORE_VAR_SITE,
 };
 use sm_front::types::{
     AdtCtorExpr, ClosureCapturePolicy, ClosureLiteral, ClosureType, ClosureValueFamily, IfLetExpr,
@@ -1931,7 +1931,10 @@ fn emit_semcode(
     // requirements at once.
     // Endian calls need their own admission authority; core Bytes programs
     // retain V24 and every other program retains its previous header floor.
-    if has_external_call(funcs, |name| rev30_builtin(name).is_some()) {
+    if has_external_call(funcs, |name| rev31_builtin(name).is_some()) {
+        opcode_driven_magic = MAGIC30;
+        opcode_driven_require_ownership_section = true;
+    } else if has_external_call(funcs, |name| rev30_builtin(name).is_some()) {
         opcode_driven_magic = MAGIC29;
         opcode_driven_require_ownership_section = true;
     } else if has_external_call(funcs, |name| structural_map_builtin_arity(name).is_some()) {
@@ -6137,6 +6140,22 @@ fn lower_expr_with_expected(
                     }
                     Ok((dst, ty))
                 }
+                UnaryOp::BitNot => {
+                    if !matches!(ty, Type::I32 | Type::U32) {
+                        return Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!("operator ~ requires i32 or u32, got {ty:?}"),
+                        });
+                    }
+                    let dst = alloc(next)?;
+                    out.push(IrInstr::Call {
+                        dst: Some(dst),
+                        name: "$bit_not".to_string(),
+                        args: vec![src],
+                    });
+                    Ok((dst, ty))
+                }
                 UnaryOp::Pos => {
                     if ty == Type::F64 {
                         Ok((src, Type::F64))
@@ -6339,6 +6358,50 @@ fn lower_expr_with_expected(
                         dst,
                         lhs: lr,
                         rhs: rr,
+                    });
+                    return Ok((dst, Type::Bool));
+                }
+                // SEP-W2 (rev31): bit operations and real-number ordering go
+                // through the versioned native call table (`rev31_builtin`).
+                BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::Shl
+                | BinaryOp::Shr => {
+                    if !matches!(lt, Type::I32 | Type::U32) {
+                        return Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!("bit operators require i32 or u32, got {lt:?}"),
+                        });
+                    }
+                    let name = match op {
+                        BinaryOp::BitAnd => "$bit_and",
+                        BinaryOp::BitOr => "$bit_or",
+                        BinaryOp::BitXor => "$bit_xor",
+                        BinaryOp::Shl => "$bit_shl",
+                        _ => "$bit_shr",
+                    };
+                    out.push(IrInstr::Call {
+                        dst: Some(dst),
+                        name: name.to_string(),
+                        args: vec![lr, rr],
+                    });
+                    return Ok((dst, lt));
+                }
+                BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+                    if matches!(lt, Type::F64 | Type::Fx) =>
+                {
+                    let (name, lhs, rhs) = match op {
+                        BinaryOp::Lt => ("$real_lt", lr, rr),
+                        BinaryOp::Le => ("$real_le", lr, rr),
+                        BinaryOp::Gt => ("$real_lt", rr, lr),
+                        _ => ("$real_le", rr, lr),
+                    };
+                    out.push(IrInstr::Call {
+                        dst: Some(dst),
+                        name: name.to_string(),
+                        args: vec![lhs, rhs],
                     });
                     return Ok((dst, Type::Bool));
                 }

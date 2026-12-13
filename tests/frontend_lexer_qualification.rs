@@ -169,21 +169,30 @@ fn test_string_literals() {
 #[test]
 fn test_negative_diagnostics() {
     // unexpected character returns E0001
-    let err = lex_tokens("fn main() { ^ }").unwrap_err();
+    let err = lex_tokens("fn main() { ` }").unwrap_err();
     assert!(
         err.message
-            .contains("error[E0001]: unexpected character '^'"),
+            .contains("error[E0001]: unexpected character '`'"),
         "got {}",
         err.message
     );
 
-    // single & returns E0002
-    let err = lex_tokens("let x = a & b").unwrap_err();
-    assert!(
-        err.message.contains("error[E0002]: expected '&&'"),
-        "got {}",
-        err.message
-    );
+    // SEP-W2: single `&`, `^`, `~`, `<<`, `>>` are bitwise operator tokens
+    // (E0002 "expected '&&'" is retired).
+    let kinds: Vec<_> = lex_tokens("let x = ~a & b ^ c << 1 >> 2")
+        .unwrap()
+        .iter()
+        .map(|t| t.kind)
+        .collect();
+    for kind in [
+        TokenKind::Tilde,
+        TokenKind::Amp,
+        TokenKind::Caret,
+        TokenKind::Shl,
+        TokenKind::Shr,
+    ] {
+        assert!(kinds.contains(&kind), "{kind:?} in {kinds:?}");
+    }
 
     // unterminated string returns E0004
     let err = lex_tokens("let x = \"unterminated").unwrap_err();
@@ -225,7 +234,7 @@ fn test_source_marks() {
     assert_eq!(foo_tok.mark.col, 5);
 
     // error caret location for one negative case
-    let err = lex_tokens("  &").unwrap_err();
+    let err = lex_tokens("  `").unwrap_err();
     assert!(
         err.message.contains(" --> <input>:1:3"),
         "got {}",

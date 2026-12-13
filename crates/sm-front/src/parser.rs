@@ -2107,7 +2107,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_cmp(&mut self) -> Result<ExprId, FrontendError> {
-        let mut left = self.parse_range()?;
+        let mut left = self.parse_bitor()?;
         loop {
             let op = if self.eat(TokenKind::LAngle) {
                 Some(BinaryOp::Lt)
@@ -2123,16 +2123,68 @@ impl<'a> Parser<'a> {
             let Some(op) = op else {
                 break;
             };
+            let right = self.parse_bitor()?;
+            left = self.arena.alloc_expr(Expr::Binary(left, op, right));
+        }
+        Ok(left)
+    }
+
+    /// SEP-W2: Rust precedence for bit operations: `|` < `^` < `&` bind looser than
+    /// shifts and arithmetic but tighter than comparisons (`a & 1 == 0` is
+    /// `(a & 1) == 0`).
+    fn parse_bitor(&mut self) -> Result<ExprId, FrontendError> {
+        let mut left = self.parse_bitxor()?;
+        while self.eat(TokenKind::Pipe) {
+            let right = self.parse_bitxor()?;
+            left = self
+                .arena
+                .alloc_expr(Expr::Binary(left, BinaryOp::BitOr, right));
+        }
+        Ok(left)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<ExprId, FrontendError> {
+        let mut left = self.parse_bitand()?;
+        while self.eat(TokenKind::Caret) {
+            let right = self.parse_bitand()?;
+            left = self
+                .arena
+                .alloc_expr(Expr::Binary(left, BinaryOp::BitXor, right));
+        }
+        Ok(left)
+    }
+
+    fn parse_bitand(&mut self) -> Result<ExprId, FrontendError> {
+        let mut left = self.parse_range()?;
+        while self.eat(TokenKind::Amp) {
             let right = self.parse_range()?;
+            left = self
+                .arena
+                .alloc_expr(Expr::Binary(left, BinaryOp::BitAnd, right));
+        }
+        Ok(left)
+    }
+
+    fn parse_shift(&mut self) -> Result<ExprId, FrontendError> {
+        let mut left = self.parse_add()?;
+        loop {
+            let op = if self.eat(TokenKind::Shl) {
+                BinaryOp::Shl
+            } else if self.eat(TokenKind::Shr) {
+                BinaryOp::Shr
+            } else {
+                break;
+            };
+            let right = self.parse_add()?;
             left = self.arena.alloc_expr(Expr::Binary(left, op, right));
         }
         Ok(left)
     }
 
     fn parse_range(&mut self) -> Result<ExprId, FrontendError> {
-        let left = self.parse_add()?;
+        let left = self.parse_shift()?;
         if self.eat(TokenKind::DotDotEq) {
-            let end = self.parse_add()?;
+            let end = self.parse_shift()?;
             return Ok(self.arena.alloc_expr(Expr::Range(RangeExpr {
                 start: left,
                 end,
@@ -2140,7 +2192,7 @@ impl<'a> Parser<'a> {
             })));
         }
         if self.eat(TokenKind::DotDot) {
-            let end = self.parse_add()?;
+            let end = self.parse_shift()?;
             return Ok(self.arena.alloc_expr(Expr::Range(RangeExpr {
                 start: left,
                 end,
@@ -2209,6 +2261,10 @@ impl<'a> Parser<'a> {
         if self.eat(TokenKind::Plus) {
             let inner = self.parse_unary()?;
             return Ok(self.arena.alloc_expr(Expr::Unary(UnaryOp::Pos, inner)));
+        }
+        if self.eat(TokenKind::Tilde) {
+            let inner = self.parse_unary()?;
+            return Ok(self.arena.alloc_expr(Expr::Unary(UnaryOp::BitNot, inner)));
         }
         if self.eat(TokenKind::Minus) {
             let inner = self.parse_unary()?;

@@ -167,6 +167,22 @@ fn tokenize_line(
                     i += 1;
                 }
             }
+            b'<' if i + 1 < bytes.len() && bytes[i + 1] == b'<' => {
+                push_tok(out, TokenKind::Shl, "<<", abs_pos, line_no, col);
+                i += 2;
+            }
+            b'>' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
+                push_tok(out, TokenKind::Shr, ">>", abs_pos, line_no, col);
+                i += 2;
+            }
+            b'^' => {
+                push_tok(out, TokenKind::Caret, "^", abs_pos, line_no, col);
+                i += 1;
+            }
+            b'~' => {
+                push_tok(out, TokenKind::Tilde, "~", abs_pos, line_no, col);
+                i += 1;
+            }
             b'<' => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     push_tok(out, TokenKind::Le, "<=", abs_pos, line_no, col);
@@ -195,15 +211,8 @@ fn tokenize_line(
                         i += 2;
                     }
                 } else {
-                    return Err(fmt_mark_error(
-                        "E0002",
-                        line_no,
-                        col,
-                        line_text,
-                        "expected '&&'",
-                        abs_pos,
-                        Some(abs_pos..abs_pos + 1),
-                    ));
+                    push_tok(out, TokenKind::Amp, "&", abs_pos, line_no, col);
+                    i += 1;
                 }
             }
             b'|' => {

@@ -2,9 +2,7 @@ use crate::package_manifest::{
     admit_package_entry_module, resolve_package_import_path, PACKAGE_IMPORT_SEPARATOR,
 };
 use crate::source_access::SourceAccess;
-use sm_front::types::{
-    AstArena, ExecutableImport, Expr, ExprId, Function, Stmt, StmtId, SymbolId, TokenKind, Type,
-};
+use sm_front::types::{AstArena, ExecutableImport, Function, SymbolId, TokenKind, Type};
 use sm_front::{
     admit_logos_program_with_profile, admit_program_with_profile, lex, parse_program_with_profile,
     resolve_surface_authority, FrontendError, LogosProgram, ParserProfile, Program,

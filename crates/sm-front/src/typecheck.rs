@@ -76,7 +76,7 @@ fn iterable_for_gap_message() -> &'static str {
 }
 
 fn first_wave_relational_gap_message() -> &'static str {
-    "relational operators are currently admitted only for same-family i32 or plain (unmeasured) u32 operands in the first application-completeness wave"
+    "relational operators are currently admitted only for same-family i32 or plain (unmeasured) u32 operands, or same-family plain f64 or fx operands (SEP-W2)"
 }
 
 fn iterable_for_impl_contract_message() -> &'static str {
@@ -4792,6 +4792,17 @@ fn infer_expr_type(
                         message: format!("operator ! unsupported for {:?}", t),
                     }),
                 },
+                UnaryOp::BitNot => {
+                    if matches!(t, Type::I32 | Type::U32) {
+                        Ok(t)
+                    } else {
+                        Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!("operator ~ requires i32 or u32, got {t:?}"),
+                        })
+                    }
+                }
                 UnaryOp::Pos | UnaryOp::Neg => {
                     if t == Type::I32 {
                         Ok(Type::I32)
@@ -4902,11 +4913,35 @@ fn infer_expr_type(
                         })
                     }
                 }
+                // SEP-W2: bit operations on same-family plain i32/u32.
+                BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::Shl
+                | BinaryOp::Shr => {
+                    if lt == rt && matches!(lt, Type::I32 | Type::U32) {
+                        Ok(lt)
+                    } else {
+                        Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!(
+                                "bit operators require two operands of the same plain integer family (i32 or u32); got {} and {}",
+                                diagnostic_type_text(&lt, arena),
+                                diagnostic_type_text(&rt, arena)
+                            ),
+                        })
+                    }
+                }
                 BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
                     // SHF-3A2 (#2008): plain same-family u32 ordering is
                     // unsigned (`semantic.compiler.u32/0.1`); measured u32 and
-                    // mixed families stay rejected below.
-                    if (lt == Type::I32 && rt == Type::I32) || (lt == Type::U32 && rt == Type::U32)
+                    // mixed families stay rejected below. SEP-W2: plain f64
+                    // (IEEE, NaN unordered) and fx order too.
+                    if (lt == Type::I32 && rt == Type::I32)
+                        || (lt == Type::U32 && rt == Type::U32)
+                        || (lt == Type::F64 && rt == Type::F64)
+                        || (lt == Type::Fx && rt == Type::Fx)
                     {
                         Ok(Type::Bool)
                     } else if lt == rt {
@@ -6935,16 +6970,21 @@ mod tests {
         typecheck_source(src).expect("same-family i32 relationals should typecheck");
     }
 
+    /// SEP-W2: plain f64/fx ordering is admitted; text ordering stays out.
     #[test]
-    fn non_i32_relational_surface_stays_out_of_scope() {
+    fn real_relationals_typecheck_and_text_relationals_stay_out_of_scope() {
+        typecheck_source(
+            "fn main() {\n    let ok: bool = 1.0 < 2.0;\n    assert(ok);\n    return;\n}\n",
+        )
+        .expect("f64 ordering is admitted");
         let src = r#"
             fn main() {
-                let ok: bool = 1.0 < 2.0;
+                let ok: bool = "a" < "b";
                 return;
             }
         "#;
 
-        let err = typecheck_source(src).expect_err("f64 relational surface must reject");
+        let err = typecheck_source(src).expect_err("text relational surface must reject");
         assert!(err.message.contains(first_wave_relational_gap_message()));
     }
 
