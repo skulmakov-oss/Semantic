@@ -1355,6 +1355,52 @@ pub struct AstArena {
     sigtable: SigTable,
     pub(crate) symbol_to_id: BTreeMap<String, SymbolId>,
     anchors: SourceAnchors,
+    /// SEP-W4: applied nominal types (boxed: most programs have none).
+    nominal: Box<NominalRegistry>,
+}
+
+#[derive(Clone, Default)]
+struct NominalRegistry {
+    /// Every applied nominal type `Name<Args>`, keyed by its interned
+    /// instance symbol (see [`NominalApp`]).
+    apps: BTreeMap<SymbolId, NominalApp>,
+    /// Concrete instances a substitution needed but that were not
+    /// materialized yet; drained by the instantiation driver.
+    missing: core::cell::RefCell<Vec<(SymbolId, Vec<Type>)>>,
+}
+
+/// SEP-W4 generic nominal types. `Pair<i32, text>` is the ordinary nominal
+/// type `Type::Record(sym)` of a synthesized symbol named `Pair<i32,text>`,
+/// whose record/enum declaration is the template with its parameters
+/// substituted. `Type` itself is unchanged, so an instance is a distinct
+/// nominal type with a monomorphized layout everywhere downstream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NominalApp {
+    pub base: SymbolId,
+    pub args: Vec<Type>,
+    /// Set by materialization: whether the template is an enum.
+    pub is_enum: Option<bool>,
+}
+
+impl NominalApp {
+    /// An application that mentions a type variable (`Pair<?A>`); it only
+    /// occurs inside generic templates.
+    pub fn is_symbolic(&self) -> bool {
+        self.args.iter().any(type_mentions_type_var)
+    }
+}
+
+pub fn type_mentions_type_var(ty: &Type) -> bool {
+    match ty {
+        Type::TypeVar(_) => true,
+        Type::Tuple(items) => items.iter().any(type_mentions_type_var),
+        Type::Sequence(s) => type_mentions_type_var(&s.item),
+        Type::Map(m) => type_mentions_type_var(&m.key) || type_mentions_type_var(&m.val),
+        Type::Closure(c) => type_mentions_type_var(&c.param) || type_mentions_type_var(&c.ret),
+        Type::Measured(b, _) | Type::Option(b) => type_mentions_type_var(b),
+        Type::Result(a, b) => type_mentions_type_var(a) || type_mentions_type_var(b),
+        _ => false,
+    }
 }
 
 /// S2043 CP02: source byte offsets the parser recorded for selected nodes,
@@ -1378,6 +1424,7 @@ impl PartialEq for AstArena {
             && self.stmts == other.stmts
             && self.sigtable == other.sigtable
             && self.symbol_to_id == other.symbol_to_id
+            && self.nominal.apps == other.nominal.apps
     }
 }
 
@@ -1480,6 +1527,118 @@ impl AstArena {
 
     pub fn try_symbol_name(&self, id: SymbolId) -> Option<&str> {
         self.sigtable.resolve(id)
+    }
+
+    /// SEP-W4: interns the instance symbol of `base<args>` and registers it.
+    pub fn register_nominal_app(&mut self, base: SymbolId, args: Vec<Type>) -> SymbolId {
+        let name = self.nominal_app_name(base, &args);
+        let id = self.intern_symbol(&name);
+        self.nominal.apps.entry(id).or_insert(NominalApp {
+            base,
+            args,
+            is_enum: None,
+        });
+        id
+    }
+
+    /// The registered instance symbol of `base<args>`, if any.
+    pub fn lookup_nominal_app(&self, base: SymbolId, args: &[Type]) -> Option<SymbolId> {
+        let id = *self.symbol_to_id.get(&self.nominal_app_name(base, args))?;
+        self.nominal.apps.contains_key(&id).then_some(id)
+    }
+
+    pub fn nominal_app(&self, id: SymbolId) -> Option<&NominalApp> {
+        self.nominal.apps.get(&id)
+    }
+
+    pub fn nominal_apps(&self) -> impl Iterator<Item = (SymbolId, &NominalApp)> {
+        self.nominal.apps.iter().map(|(id, app)| (*id, app))
+    }
+
+    pub(crate) fn set_nominal_app_kind(&mut self, id: SymbolId, is_enum: bool) {
+        if let Some(app) = self.nominal.apps.get_mut(&id) {
+            app.is_enum = Some(is_enum);
+        }
+    }
+
+    /// Records a concrete instance that a substitution needed but could not find.
+    pub fn note_missing_nominal(&self, base: SymbolId, args: Vec<Type>) {
+        let mut missing = self.nominal.missing.borrow_mut();
+        if !missing.iter().any(|(b, a)| *b == base && *a == args) {
+            missing.push((base, args));
+        }
+    }
+
+    pub fn take_missing_nominals(&self) -> Vec<(SymbolId, Vec<Type>)> {
+        core::mem::take(&mut *self.nominal.missing.borrow_mut())
+    }
+
+    /// Deterministic instance name: `Pair<i32,text>`; a type variable is
+    /// written `?T` so a symbolic instance never collides with a concrete
+    /// one naming a record called `T`.
+    pub fn nominal_app_name(&self, base: SymbolId, args: &[Type]) -> String {
+        let mut out = String::from(self.symbol_name(base));
+        out.push('<');
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            self.encode_type_name(arg, &mut out);
+        }
+        out.push('>');
+        out
+    }
+
+    fn encode_type_name(&self, ty: &Type, out: &mut String) {
+        let list = |s: &Self, open: &str, items: &[&Type], out: &mut String| {
+            out.push_str(open);
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                s.encode_type_name(item, out);
+            }
+            out.push(')');
+        };
+        match ty {
+            Type::Quad => out.push_str("quad"),
+            Type::QVec(n) => out.push_str(&format!("qvec[{n}]")),
+            Type::Bool => out.push_str("bool"),
+            Type::Text => out.push_str("text"),
+            Type::Bytes => out.push_str("Bytes"),
+            Type::I32 => out.push_str("i32"),
+            Type::U32 => out.push_str("u32"),
+            Type::Fx => out.push_str("fx"),
+            Type::F64 => out.push_str("f64"),
+            Type::RangeI32 => out.push_str("RangeI32"),
+            Type::Unit => out.push_str("()"),
+            Type::Record(id) | Type::Adt(id) => out.push_str(self.symbol_name(*id)),
+            Type::TypeVar(id) => {
+                out.push('?');
+                out.push_str(self.symbol_name(*id));
+            }
+            Type::Measured(base, unit) => {
+                self.encode_type_name(base, out);
+                out.push('[');
+                out.push_str(self.symbol_name(*unit));
+                out.push(']');
+            }
+            Type::Tuple(items) => list(self, "(", &items.iter().collect::<Vec<_>>(), out),
+            Type::Option(item) => list(self, "Option(", &[item.as_ref()], out),
+            Type::Result(a, b) => list(self, "Result(", &[a.as_ref(), b.as_ref()], out),
+            Type::Sequence(s) => {
+                out.push_str(&format!("{:?}", s.family));
+                list(self, "(", &[s.item.as_ref()], out)
+            }
+            Type::Map(m) => list(self, "Map(", &[m.key.as_ref(), m.val.as_ref()], out),
+            Type::Closure(c) => {
+                out.push_str("Closure(");
+                self.encode_type_name(&c.param, out);
+                out.push_str("->");
+                self.encode_type_name(&c.ret, out);
+                out.push(')');
+            }
+        }
     }
 }
 

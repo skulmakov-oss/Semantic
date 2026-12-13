@@ -16,7 +16,9 @@ pub fn adt_descriptor_table(program: &Program) -> Result<AdtDescriptorTable, Com
     let internal = |message: String| CompilePipelineError::from(IrError { message });
     let adts = build_adt_table(program)?;
     let mut user = Vec::with_capacity(adts.len());
-    for adt in adts.values() {
+    // SEP-W4: generic templates and symbolic instances have no runtime values;
+    // each concrete instance is its own descriptor.
+    for adt in adts.values().filter(|adt| adt.type_params.is_empty()) {
         let adt_name = resolve_symbol_name(&program.arena, adt.name)?;
         let mut variants = Vec::with_capacity(adt.variants.len());
         for variant in &adt.variants {

@@ -131,6 +131,8 @@ pub mod lexer;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod parser;
 #[cfg(any(feature = "alloc", feature = "std"))]
+pub mod nominal_generics;
+#[cfg(any(feature = "alloc", feature = "std"))]
 mod typecheck;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub use typecheck::{
@@ -140,7 +142,8 @@ pub use typecheck::{
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[doc(hidden)]
 pub use typecheck::{
-    quad_lattice_operator_sites, substitute_type_variables, type_check_program_with_generic_calls,
+    quad_lattice_operator_sites, substitute_type_variables, type_check_program_generic_facts,
+    type_check_program_with_generic_calls,
     validate_generic_argument, InferredGenericCall,
 };
 
@@ -864,6 +867,33 @@ pub fn build_fn_table(program: &Program) -> Result<FnTable, FrontendError> {
     Ok(out)
 }
 
+/// SEP-W4: the diagnostic for a nominal type with no declaration, naming the
+/// arity problem when it is an application of a known generic template.
+#[cfg(any(feature = "alloc", feature = "std"))]
+pub(crate) fn unknown_nominal_message(
+    arena: &AstArena,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    name: SymbolId,
+) -> Result<alloc::string::String, FrontendError> {
+    if let Some(app) = arena.nominal_app(name) {
+        let base = resolve_symbol_name(arena, app.base)?;
+        let params = record_table
+            .get(&app.base)
+            .map(|r| r.type_params.len())
+            .or_else(|| adt_table.get(&app.base).map(|a| a.type_params.len()));
+        return Ok(match params {
+            Some(0) => format!("type '{base}' is not generic and takes no type arguments"),
+            Some(n) => format!(
+                "generic type '{base}' expects {n} type argument(s), got {}",
+                app.args.len()
+            ),
+            None => format!("unknown generic type '{base}'"),
+        });
+    }
+    Ok(format!("unknown nominal type '{}'", resolve_symbol_name(arena, name)?))
+}
+
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub fn build_record_table(program: &Program) -> Result<RecordTable, FrontendError> {
     let mut out = BTreeMap::new();
@@ -878,36 +908,10 @@ pub fn build_record_table(program: &Program) -> Result<RecordTable, FrontendErro
                 ),
             });
         }
-        // FA-02-018 / #1650: the current nominal Type representation
-        // (Type::Record(SymbolId)) has no applied type arguments, and no
-        // source syntax exists to write one (parse_type's `Foo`/`Foo(Args)`
-        // dispatch is hardcoded per builtin family -- Option/Result/
-        // Sequence/Map/Closure -- with no general nominal-application rule
-        // for a user-declared name; a bare declared name always parses as
-        // an unparameterized Type::Record). A record declaring type
-        // parameters therefore has no faithful concrete type identity any
-        // use site could ever construct: canonicalize_declared_type (the
-        // non-generic canonicalizer every record-literal/field-access call
-        // site already uses) unconditionally rejects a declaration
-        // TypeVar, so every construction attempt already fails today --
-        // just not at the declaration boundary, and not with an honest
-        // diagnostic. Reject the declaration itself, superseding #1634's
-        // narrower ">1" arity check with this stricter zero-arity contract
-        // (an admitted first-wave generic record is not merely
-        // arity-bounded, it does not exist yet at all), mirroring the
-        // zero-arity precedent #1635 established for traits.
-        if !record.type_params.is_empty() {
-            return Err(FrontendError {
-                detail: None,
-                pos: 0,
-                message: format!(
-                    "generic record '{}' is not part of the current Stable Foundation \
-                     nominal type contract because applied record type arguments are \
-                     not representable",
-                    resolve_symbol_name(&program.arena, record.name)?
-                ),
-            });
-        }
+        // SEP-W4: a generic record is admitted as a template; applied types
+        // `Name<Args>` are separate materialized instances (see
+        // `materialize_nominal_instances`), and a bare template name is
+        // rejected wherever a type is canonicalized.
         out.insert(record.name, record.clone());
     }
     Ok(out)
@@ -935,25 +939,7 @@ pub fn build_adt_table(program: &Program) -> Result<AdtTable, FrontendError> {
                 ),
             });
         }
-        // FA-02-018 / #1650: identical rationale to build_record_table
-        // above -- Type::Adt(SymbolId) has no applied type arguments, no
-        // source application syntax exists, and canonicalize_declared_type
-        // already unconditionally rejects a payload TypeVar at every
-        // constructor call site, so a generic ADT's declaration is
-        // admitted while every construction already fails. Supersedes
-        // #1634's ">1" check with this stricter zero-arity contract.
-        if !adt.type_params.is_empty() {
-            return Err(FrontendError {
-                detail: None,
-                pos: 0,
-                message: format!(
-                    "generic enum '{}' is not part of the current Stable Foundation \
-                     nominal type contract because applied enum type arguments are \
-                     not representable",
-                    resolve_symbol_name(&program.arena, adt.name)?
-                ),
-            });
-        }
+        // SEP-W4: generic enum templates are admitted as for records.
         out.insert(adt.name, adt.clone());
     }
     Ok(out)
@@ -1195,6 +1181,27 @@ pub fn canonicalize_declared_type(
             let is_record = record_table.contains_key(name);
             let is_adt = adt_table.contains_key(name);
             match (is_record, is_adt) {
+                (true, false) | (false, true)
+                    if crate::nominal_generics::is_nominal_template(
+                        arena,
+                        *name,
+                        record_table
+                            .get(name)
+                            .map(|r| r.type_params.as_slice())
+                            .or_else(|| adt_table.get(name).map(|a| a.type_params.as_slice()))
+                            .unwrap_or(&[]),
+                    ) =>
+                {
+                    Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "generic type '{}' requires type arguments, e.g. '{}<..>'",
+                            resolve_symbol_name(arena, *name)?,
+                            resolve_symbol_name(arena, *name)?
+                        ),
+                    })
+                }
                 (true, false) => Ok(Type::Record(*name)),
                 (false, true) => Ok(Type::Adt(*name)),
                 (true, true) => Err(FrontendError {
@@ -1208,10 +1215,7 @@ pub fn canonicalize_declared_type(
                 (false, false) => Err(FrontendError {
                     detail: None,
                     pos: 0,
-                    message: format!(
-                        "unknown nominal type '{}'",
-                        resolve_symbol_name(arena, *name)?
-                    ),
+                    message: unknown_nominal_message(arena, record_table, adt_table, *name)?,
                 }),
             }
         }
@@ -1410,6 +1414,27 @@ pub fn canonicalize_declared_type_generic(
             let is_record = record_table.contains_key(name);
             let is_adt = adt_table.contains_key(name);
             match (is_record, is_adt) {
+                (true, false) | (false, true)
+                    if crate::nominal_generics::is_nominal_template(
+                        arena,
+                        *name,
+                        record_table
+                            .get(name)
+                            .map(|r| r.type_params.as_slice())
+                            .or_else(|| adt_table.get(name).map(|a| a.type_params.as_slice()))
+                            .unwrap_or(&[]),
+                    ) =>
+                {
+                    Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "generic type '{}' requires type arguments, e.g. '{}<..>'",
+                            resolve_symbol_name(arena, *name)?,
+                            resolve_symbol_name(arena, *name)?
+                        ),
+                    })
+                }
                 (true, false) => Ok(Type::Record(*name)),
                 (false, true) => Ok(Type::Adt(*name)),
                 (true, true) => Err(FrontendError {
@@ -1423,10 +1448,7 @@ pub fn canonicalize_declared_type_generic(
                 (false, false) => Err(FrontendError {
                     detail: None,
                     pos: 0,
-                    message: format!(
-                        "unknown nominal type '{}'",
-                        resolve_symbol_name(arena, *name)?
-                    ),
+                    message: unknown_nominal_message(arena, record_table, adt_table, *name)?,
                 }),
             }
         }
@@ -1918,6 +1940,9 @@ pub fn resolve_symbol_name<'a>(
 
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[derive(Debug, Clone, PartialEq)]
+// SEP-W4: the arena's boxed generic-nominal registry put `Program` 8 bytes
+// past the lint threshold; a bundle is built once per parse.
+#[allow(clippy::large_enum_variant)]
 pub enum AstBundle {
     RustLike(Program),
     Logos(LogosProgram),
@@ -2428,98 +2453,62 @@ fn main() {
     // unmodified and still green): only canonical table-construction
     // admission is narrowed, mirroring the #1635 trait precedent.
 
+    // SEP-W4 supersedes #1650: generic record/enum templates are admitted;
+    // only applied types `Name<Args>` are value types, and a bare template
+    // name is rejected wherever a type is canonicalized.
     #[test]
-    fn build_record_table_rejects_generic_record_with_single_type_param() {
-        // Central #1650 regression: a single, otherwise first-wave-legal
-        // type parameter is still rejected -- generic record admission is
-        // zero-arity, not merely bounded by #1634's bare arity limit.
+    fn build_tables_admit_generic_templates_and_reject_bare_template_use() {
         let program = parse_program(
             r#"
                 record Box<T> { value: T }
-                fn main() { return; }
-            "#,
-        )
-        .expect("parse");
-        let err = build_record_table(&program)
-            .expect_err("a generic record must not be admitted -- no applied type identity exists");
-        assert!(
-            err.message.contains("Box")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation")
-                && err
-                    .message
-                    .contains("applied record type arguments are not representable"),
-            "unexpected error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn build_record_table_rejects_two_type_params() {
-        let program = parse_program(
-            r#"
                 record Pair<T, U> { a: T, b: U }
-                fn main() { return; }
-            "#,
-        )
-        .expect("parse");
-        let err = build_record_table(&program)
-            .expect_err("a record declaring two type parameters must reject");
-        assert!(
-            err.message.contains("Pair")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation"),
-            "unexpected error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn build_adt_table_rejects_generic_adt_with_single_type_param() {
-        // Central #1650 regression, ADT side.
-        let program = parse_program(
-            r#"
                 enum Maybe<T> { Some(T), None }
-                fn main() { return; }
-            "#,
-        )
-        .expect("parse");
-        let err = build_adt_table(&program)
-            .expect_err("a generic enum must not be admitted -- no applied type identity exists");
-        assert!(
-            err.message.contains("Maybe")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation")
-                && err
-                    .message
-                    .contains("applied enum type arguments are not representable"),
-            "unexpected error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn build_adt_table_rejects_two_type_params() {
-        let program = parse_program(
-            r#"
                 enum Either<T, U> { Left(T), Right(U) }
                 fn main() { return; }
             "#,
         )
         .expect("parse");
-        let err = build_adt_table(&program)
-            .expect_err("an enum declaring two type parameters must reject");
+        let records = build_record_table(&program).expect("generic records admitted");
+        let adts = build_adt_table(&program).expect("generic enums admitted");
+        let arity = |name: &str| {
+            let id = program.arena.symbol_to_id[name];
+            records
+                .get(&id)
+                .map(|r| r.type_params.len())
+                .or_else(|| adts.get(&id).map(|a| a.type_params.len()))
+        };
+        assert_eq!(
+            [arity("Box"), arity("Pair"), arity("Maybe"), arity("Either")],
+            [Some(1), Some(2), Some(1), Some(2)]
+        );
+        let bare = parse_program(
+            "record Box<T> { value: T }\nfn f(b: Box) -> i32 { return 0; }\nfn main() { return; }\n",
+        )
+        .expect("parse");
+        let err = crate::type_check_program(&bare).expect_err("bare template is not a type");
         assert!(
-            err.message.contains("Either")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation"),
+            err.message.contains("generic type 'Box' requires type arguments"),
             "unexpected error: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn applied_types_materialize_one_declaration_per_instance() {
+        let program = parse_program(
+            "record Pair<T, U> { a: T, b: U }\nfn main() { let p: Pair<i32, text> = Pair { a: 1, b: \"x\" }; let q: Pair<i32, text> = p; let r: Pair<bool, i32> = Pair { a: true, b: 2 }; return; }\n",
+        )
+        .expect("parse");
+        let names: Vec<&str> = program
+            .records
+            .iter()
+            .map(|r| program.arena.symbol_name(r.name))
+            .collect();
+        assert_eq!(names, ["Pair", "Pair<i32,text>", "Pair<bool,i32>"]);
+        let instance = &program.records[1];
+        assert!(instance.type_params.is_empty());
+        assert_eq!(instance.fields[0].ty, Type::I32);
+        assert_eq!(instance.fields[1].ty, Type::Text);
     }
 
     #[test]

@@ -19,10 +19,12 @@ pub mod lexer;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod parser;
 #[cfg(any(feature = "alloc", feature = "std"))]
+pub mod nominal_generics;
+#[cfg(any(feature = "alloc", feature = "std"))]
 pub use typecheck::{ derive_validation_plan_table, type_check_function, type_check_function_with_table, type_check_program, };
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[doc(hidden)]
-pub use typecheck::{ quad_lattice_operator_sites, substitute_type_variables, type_check_program_with_generic_calls, validate_generic_argument, InferredGenericCall, };
+pub use typecheck::{ quad_lattice_operator_sites, substitute_type_variables, type_check_program_generic_facts, type_check_program_with_generic_calls, validate_generic_argument, InferredGenericCall, };
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnSig {
@@ -74,6 +76,8 @@ pub(crate) fn join_ownership_from( &mut self, successors: &[ScopeEnv], ) -> Resu
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub fn build_fn_table(program: &Program) -> Result<FnTable, FrontendError> {
 #[cfg(any(feature = "alloc", feature = "std"))]
+pub(crate) fn unknown_nominal_message( arena: &AstArena, record_table: &RecordTable, adt_table: &AdtTable, name: SymbolId, ) -> Result<alloc::string::String, FrontendError> {
+#[cfg(any(feature = "alloc", feature = "std"))]
 pub fn build_record_table(program: &Program) -> Result<RecordTable, FrontendError> {
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub fn build_adt_table(program: &Program) -> Result<AdtTable, FrontendError> {
@@ -98,8 +102,7 @@ pub eval_order: Vec<usize>,
 pub fn reorder_call_args( call_name: SymbolId, args: &[CallArg], sig: &FnSig, arena: &AstArena, ) -> Result<OrderedCallArgs, FrontendError> {
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub fn resolve_symbol_name<'a>( arena: &'a AstArena, id: SymbolId, ) -> Result<&'a str, FrontendError> {
-#[cfg(any(feature = "alloc", feature = "std"))]
-#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum AstBundle {
 RustLike(Program),
 Logos(LogosProgram),

@@ -944,7 +944,8 @@ fn canonicalize_record_field_types(
     arena: &AstArena,
 ) -> Result<RecordTable, FrontendError> {
     let mut canonical = record_table.clone();
-    for record in canonical.values_mut() {
+    // SEP-W4: templates and symbolic instances are never lowered.
+    for record in canonical.values_mut().filter(|r| r.type_params.is_empty()) {
         for field in &mut record.fields {
             field.ty = canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?;
         }
@@ -1475,14 +1476,51 @@ fn no_surface_claim_error() -> FrontendError {
 /// Re-parsing it via `parse_program_with_profile` would throw away
 /// authoritative work Decision F already did and risks re-deriving a
 /// subtly different result on a second, independent parse.
+/// SEP-W4: the expected type of a value a record pattern destructures; none
+/// for a generic template (the value's own type names the instance).
+fn pattern_expected_record(
+    name: SymbolId,
+    record_table: &RecordTable,
+    arena: &AstArena,
+) -> Option<Type> {
+    let generic = record_table.get(&name).is_some_and(|record| {
+        sm_front::nominal_generics::is_nominal_template(arena, name, &record.type_params)
+    });
+    (!generic).then_some(Type::Record(name))
+}
+
+/// SEP-W4: materializes every generic nominal instance the program needs
+/// (including those only inference reveals) and returns the checked generic
+/// facts lowering consumes.
+fn expand_generic_nominals(
+    program: &mut Program,
+) -> Result<
+    (
+        BTreeMap<ExprId, sm_front::InferredGenericCall>,
+        BTreeMap<ExprId, Type>,
+    ),
+    FrontendError,
+> {
+    if !sm_front::nominal_generics::program_has_generic_nominals(program) {
+        return Ok((
+            type_check_program_with_generic_calls(program)?,
+            BTreeMap::new(),
+        ));
+    }
+    sm_front::nominal_generics::instantiate_program(
+        program,
+        sm_front::type_check_program_generic_facts,
+    )
+}
+
 fn lower_rustlike_program_to_ir(
     mut program: Program,
     opt: OptLevel,
 ) -> Result<Vec<IrFunction>, CompilePipelineError> {
+    let (calls, nominals) = expand_generic_nominals(&mut program)?;
     let fn_table = build_fn_table(&program)?;
     let record_table = build_record_table(&program)?;
     let adt_table = build_adt_table(&program)?;
-    let calls = type_check_program_with_generic_calls(&program)?;
     let record_table = canonicalize_record_field_types(&record_table, &adt_table, &program.arena)?;
     // The impl dispatch route has no executable method specialization.
     for imp in &program.impls.clone() {
@@ -1499,6 +1537,7 @@ fn lower_rustlike_program_to_ir(
     let generics = GenericContext {
         calls: Some(&calls),
         substitution: None,
+        nominals: Some(&nominals),
     };
     let mut out = Vec::new();
     for f in program
@@ -1794,7 +1833,10 @@ pub fn compile_program_to_semcode_with_options_debug(
         profile,
         opt,
         &ParserProfile::foundation_default(),
-        |program, opt| {
+        |mut program, opt| {
+            // SEP-W4: descriptors must cover enum instances that only
+            // type-checking reveals; type errors surface from lowering below.
+            let _ = expand_generic_nominals(&mut program);
             let adt_descriptors = adt_descriptor_table(&program);
             let funcs = lower_rustlike_program_to_ir(program, opt)?;
             Ok((funcs, adt_descriptors?))
@@ -4517,14 +4559,20 @@ fn lower_expr_with_expected(
             Ok((dst, Type::Tuple(tys)))
         }
         Expr::RecordLiteral(record_literal) => {
+            // SEP-W4: a literal of a generic template builds the instance
+            // the checker resolved for it.
+            let literal_name = match closure_state.generics.nominal_type(expr_id) {
+                Some(Type::Record(instance)) => instance,
+                _ => record_literal.name,
+            };
             let record = record_table
-                .get(&record_literal.name)
+                .get(&literal_name)
                 .ok_or(FrontendError {
                     detail: None,
                     pos: 0,
                     message: format!(
                         "unknown record type '{}' in record literal lowering",
-                        resolve_symbol_name(arena, record_literal.name)?
+                        resolve_symbol_name(arena, literal_name)?
                     ),
                 })?;
             // #2120: same reservation and reclamation as the literal-only
@@ -4596,14 +4644,14 @@ fn lower_expr_with_expected(
             };
             out.push(IrInstr::MakeRecord {
                 dst,
-                name: resolve_symbol_name(arena, record_literal.name)?.to_string(),
+                name: resolve_symbol_name(arena, literal_name)?.to_string(),
                 items: ordered_regs,
                 write_site: None,
             });
             if reserved_dst.is_some() {
                 *next = reclaim_from;
             }
-            Ok((dst, Type::Record(record_literal.name)))
+            Ok((dst, Type::Record(literal_name)))
         }
         Expr::RecordField(field_expr) => {
             let (src, base_ty) = lower_expr(
@@ -4871,6 +4919,7 @@ fn lower_expr_with_expected(
             Ok((dst, Type::Record(record_name)))
         }
         Expr::AdtCtor(ctor_expr) => lower_adt_ctor_expr(
+            expr_id,
             ctor_expr,
             arena,
             next,
@@ -6983,6 +7032,15 @@ fn bind_record_items(
     record_table: &RecordTable,
     _adt_table: &AdtTable,
 ) -> Result<(), FrontendError> {
+    // SEP-W4: a pattern names the template; the value is its instance.
+    let record_name = match record_ty {
+        Type::Record(value)
+            if sm_front::nominal_generics::nominal_base(arena, *value) == record_name =>
+        {
+            *value
+        }
+        _ => record_name,
+    };
     if *record_ty != Type::Record(record_name) {
         return Err(FrontendError {
             detail: None,
@@ -7097,6 +7155,15 @@ fn bind_let_else_record_items(
     ret_ty: Type,
     closure_state: &mut ClosureLoweringState,
 ) -> Result<(), FrontendError> {
+    // SEP-W4: a pattern names the template; the value is its instance.
+    let record_name = match record_ty {
+        Type::Record(value)
+            if sm_front::nominal_generics::nominal_base(arena, *value) == record_name =>
+        {
+            *value
+        }
+        _ => record_name,
+    };
     if *record_ty != Type::Record(record_name) {
         return Err(FrontendError {
             detail: None,
@@ -8432,7 +8499,7 @@ fn lower_stmt(
                 fn_table,
                 record_table,
                 adt_table,
-                Some(Type::Record(*record_name)),
+                pattern_expected_record(*record_name, record_table, arena),
                 ret_ty.clone(),
                 &mut ctx.closure_state,
                 &mut ctx.ownership_events,
@@ -8478,7 +8545,7 @@ fn lower_stmt(
                 fn_table,
                 record_table,
                 adt_table,
-                Some(Type::Record(*record_name)),
+                pattern_expected_record(*record_name, record_table, arena),
                 ret_ty.clone(),
                 &mut ctx.closure_state,
                 &mut ctx.ownership_events,
@@ -9383,7 +9450,7 @@ fn lower_stmt(
                     ctx.instrs.push(IrInstr::AdtTag {
                         dst: scr_tag_reg,
                         src: scr_reg,
-                        adt_name: family.family_name.clone(),
+                        adt_name: family.adt_name.clone(),
                     });
                     let resolved_patterns = arms
                         .iter()
@@ -9749,7 +9816,7 @@ fn lower_value_block_expr(
                     fn_table,
                     record_table,
                     adt_table,
-                    Some(Type::Record(*record_name)),
+                    pattern_expected_record(*record_name, record_table, arena),
                     ret_ty.clone(),
                     closure_state,
                     ownership_events,
@@ -9878,6 +9945,7 @@ fn lower_value_block_expr(
 }
 
 fn lower_adt_ctor_expr(
+    expr_id: ExprId,
     ctor_expr: &AdtCtorExpr,
     arena: &AstArena,
     next: &mut u16,
@@ -9911,12 +9979,17 @@ fn lower_adt_ctor_expr(
     )? {
         return Ok(lowered);
     }
-    let adt = adt_table.get(&ctor_expr.adt_name).ok_or(FrontendError {
+    // SEP-W4: a constructor of a generic template builds the resolved instance.
+    let adt_name = match closure_state.generics.nominal_type(expr_id) {
+        Some(Type::Adt(instance)) => instance,
+        _ => ctor_expr.adt_name,
+    };
+    let adt = adt_table.get(&adt_name).ok_or(FrontendError {
         detail: None,
         pos: 0,
         message: format!(
             "unknown enum type '{}' in constructor lowering",
-            resolve_symbol_name(arena, ctor_expr.adt_name)?
+            resolve_symbol_name(arena, adt_name)?
         ),
     })?;
     let (tag, variant) = adt
@@ -9929,7 +10002,7 @@ fn lower_adt_ctor_expr(
             pos: 0,
             message: format!(
                 "enum '{}' has no variant named '{}' in constructor lowering",
-                resolve_symbol_name(arena, ctor_expr.adt_name)?,
+                resolve_symbol_name(arena, adt_name)?,
                 resolve_symbol_name(arena, ctor_expr.variant_name)?
             ),
         })?;
@@ -9939,7 +10012,7 @@ fn lower_adt_ctor_expr(
             pos: 0,
             message: format!(
                 "enum constructor '{}::{}' expects {} payload items in lowering, got {}",
-                resolve_symbol_name(arena, ctor_expr.adt_name)?,
+                resolve_symbol_name(arena, adt_name)?,
                 resolve_symbol_name(arena, ctor_expr.variant_name)?,
                 variant.payload.len(),
                 ctor_expr.payload.len()
@@ -9973,7 +10046,7 @@ fn lower_adt_ctor_expr(
                 pos: 0,
                 message: format!(
                     "enum constructor '{}::{}' payload type mismatch in lowering: expected {:?}, got {:?}",
-                    resolve_symbol_name(arena, ctor_expr.adt_name)?,
+                    resolve_symbol_name(arena, adt_name)?,
                     resolve_symbol_name(arena, ctor_expr.variant_name)?,
                     expected_ty,
                     actual_ty
@@ -9986,7 +10059,7 @@ fn lower_adt_ctor_expr(
     let dst = alloc(next)?;
     out.push(IrInstr::MakeAdt {
         dst,
-        adt_name: resolve_symbol_name(arena, ctor_expr.adt_name)?.to_string(),
+        adt_name: resolve_symbol_name(arena, adt_name)?.to_string(),
         variant_name: resolve_symbol_name(arena, ctor_expr.variant_name)?.to_string(),
         tag: u16::try_from(tag).map_err(|_| FrontendError {
             detail: None,
@@ -9995,7 +10068,7 @@ fn lower_adt_ctor_expr(
         })?,
         items: regs,
     });
-    Ok((dst, Type::Adt(ctor_expr.adt_name)))
+    Ok((dst, Type::Adt(adt_name)))
 }
 
 fn lower_std_form_ctor_expr(
@@ -10204,6 +10277,9 @@ struct LoweredMatchFamilyVariant {
 #[derive(Debug, Clone)]
 struct LoweredMatchFamily {
     family_name: String,
+    /// SEP-W4: the emitted ADT type: the instance (`Opt<i32>`) whose family
+    /// name is its template (`Opt`); equal to `family_name` otherwise.
+    adt_name: String,
     display_label: String,
     variants: Vec<LoweredMatchFamilyVariant>,
 }
@@ -10298,7 +10374,12 @@ fn resolve_match_family_for_lowering(
                     resolve_symbol_name(arena, *adt_name)?,
                 ),
             })?;
-            let family_name = resolve_symbol_name(arena, *adt_name)?.to_string();
+            // SEP-W4: patterns name the template; see the checker.
+            let family_name = resolve_symbol_name(
+                arena,
+                sm_front::nominal_generics::nominal_base(arena, *adt_name),
+            )?
+            .to_string();
             let mut variants = Vec::new();
             for (tag, variant) in adt.variants.iter().enumerate() {
                 variants.push(LoweredMatchFamilyVariant {
@@ -10314,11 +10395,13 @@ fn resolve_match_family_for_lowering(
             Ok(Some(LoweredMatchFamily {
                 display_label: format!("enum '{}'", family_name),
                 family_name,
+                adt_name: resolve_symbol_name(arena, *adt_name)?.to_string(),
                 variants,
             }))
         }
         Type::Option(item_ty) => Ok(Some(LoweredMatchFamily {
             family_name: "Option".to_string(),
+            adt_name: "Option".to_string(),
             display_label: "Option(T)".to_string(),
             variants: vec![
                 LoweredMatchFamilyVariant {
@@ -10335,6 +10418,7 @@ fn resolve_match_family_for_lowering(
         })),
         Type::Result(ok_ty, err_ty) => Ok(Some(LoweredMatchFamily {
             family_name: "Result".to_string(),
+            adt_name: "Result".to_string(),
             display_label: "Result(T, E)".to_string(),
             variants: vec![
                 LoweredMatchFamilyVariant {
@@ -10435,7 +10519,7 @@ fn resolve_sum_match_pattern_for_lowering(
     }
 
     Ok(LoweredAdtMatchPattern {
-        adt_name: family.family_name,
+        adt_name: family.adt_name,
         tag: variant.tag,
         bindings,
     })
@@ -11415,7 +11499,7 @@ fn lower_loop_expr_stmt(
                     out.push(IrInstr::AdtTag {
                         dst: scr_tag_reg,
                         src: scr_reg,
-                        adt_name: family.family_name.clone(),
+                        adt_name: family.adt_name.clone(),
                     });
                     let resolved_patterns = arms
                         .iter()
@@ -11948,7 +12032,7 @@ fn lower_match_expr(
             out.push(IrInstr::AdtTag {
                 dst: scr_tag_reg,
                 src: scr_reg,
-                adt_name: family.family_name.clone(),
+                adt_name: family.adt_name.clone(),
             });
             let resolved_patterns = match_expr
                 .arms

@@ -438,7 +438,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(Program {
+        let mut program = Program {
             arena: ::core::mem::take(&mut self.arena),
             imports,
             adts,
@@ -447,7 +447,9 @@ impl<'a> Parser<'a> {
             functions,
             traits,
             impls,
-        })
+        };
+        crate::nominal_generics::materialize_nominal_instances(&mut program)?;
+        Ok(program)
     }
 
     /// SSF-09 Decision E: RustLike's own admission scan. Mirrors
@@ -554,15 +556,19 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        .map(|()| Program {
-            arena: ::core::mem::take(&mut self.arena),
-            imports,
-            adts,
-            records,
-            schemas,
-            functions,
-            traits,
-            impls,
+        .and_then(|()| {
+            let mut program = Program {
+                arena: ::core::mem::take(&mut self.arena),
+                imports,
+                adts,
+                records,
+                schemas,
+                functions,
+                traits,
+                impls,
+            };
+            crate::nominal_generics::materialize_nominal_instances(&mut program)?;
+            Ok(program)
         });
         match basis {
             EvidenceBasis::None => GrammarAdmission::NoClaim,
@@ -3930,6 +3936,24 @@ impl<'a> Parser<'a> {
                 // rather than a nominal Record reference.
                 if self.type_param_scope.contains(&record_name) {
                     Type::TypeVar(record_name)
+                } else if self.eat(TokenKind::LAngle) {
+                    // SEP-W4: applied nominal type `Name<T, ..>`.
+                    let mut args = vec![self.parse_type()?];
+                    while self.eat(TokenKind::Comma) {
+                        args.push(self.parse_type()?);
+                    }
+                    // `Box<Pair<A, B>>` lexes its closer as one `>>`; split it.
+                    let close = self.next_non_layout_idx();
+                    if self.tokens.get(close).map(|t| t.kind) == Some(TokenKind::Shr) {
+                        let tok = &mut self.tokens[close];
+                        tok.kind = TokenKind::RAngle;
+                        tok.text = ">".to_string();
+                        tok.pos += 1;
+                        self.idx = close;
+                    } else {
+                        self.expect(TokenKind::RAngle, "expected '>' after type arguments")?;
+                    }
+                    Type::Record(self.arena.register_nominal_app(record_name, args))
                 } else {
                     Type::Record(record_name)
                 }

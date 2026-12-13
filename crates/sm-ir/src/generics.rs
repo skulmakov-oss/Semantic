@@ -22,9 +22,22 @@ pub(super) struct Instance {
 pub(super) struct GenericContext<'a> {
     pub calls: Option<&'a CallSites>,
     pub substitution: Option<&'a Substitution>,
+    /// SEP-W4: checked nominal instance of each generic record literal /
+    /// enum constructor (symbolic inside a template body).
+    pub nominals: Option<&'a BTreeMap<ExprId, Type>>,
 }
 
 impl GenericContext<'_> {
+    /// SEP-W4: the concrete nominal instance `expr` builds, if it is a literal
+    /// or constructor of a generic template.
+    pub fn nominal_type(&self, expr: ExprId) -> Option<Type> {
+        let ty = self.nominals?.get(&expr)?;
+        Some(match self.substitution {
+            Some(substitution) => substitute_type_variables(ty, substitution),
+            None => ty.clone(),
+        })
+    }
+
     pub fn call_signature(
         &self,
         expr: ExprId,
@@ -48,7 +61,7 @@ impl GenericContext<'_> {
             })?;
         let arguments = specialize_arguments(site, self.substitution);
         let symbol = instance_symbol(name, &arguments, arena, expr)?;
-        let substitution = substitution_for(&signature, arguments);
+        let substitution = substitution_for(&signature, arguments, arena);
         for parameter in &mut signature.params {
             *parameter = substitute_type_variables(parameter, &substitution);
         }
@@ -67,15 +80,18 @@ fn specialize_arguments(site: &InferredGenericCall, outer: Option<&Substitution>
         .collect()
 }
 
-fn substitution_for(signature: &FnSig, arguments: Vec<Type>) -> Substitution {
+fn substitution_for(signature: &FnSig, arguments: Vec<Type>, arena: &AstArena) -> Substitution {
     // SEP-EVO-W1-E2: one or two type parameters, in declaration order; the
     // checker recorded exactly one argument per parameter.
-    signature
+    let mut substitution = signature
         .type_params
         .iter()
         .copied()
         .zip(arguments)
-        .collect()
+        .collect();
+    // SEP-W4: applications of the parameters map to their concrete instances.
+    sm_front::nominal_generics::close_nominal_substitution(&mut substitution, arena);
+    substitution
 }
 
 fn diagnostic(arena: &AstArena, expr: ExprId, message: String) -> FrontendError {
@@ -95,12 +111,9 @@ pub(super) fn plan_instances(
         // Every type parameter must be constrained by some parameter type.
         for parameter in &function.type_params {
             let signature = &signatures[&function.name];
-            let probe = BTreeMap::from([(*parameter, Type::Bool)]);
-            if !signature
-                .params
-                .iter()
-                .any(|ty| substitute_type_variables(ty, &probe) != *ty)
-            {
+            if !signature.params.iter().any(|ty| {
+                sm_front::nominal_generics::mentions_type_param(ty, *parameter, &program.arena)
+            }) {
                 let name = resolve_symbol_name(&program.arena, function.name)?;
                 return Err(FrontendError {
                     detail: None,
@@ -177,7 +190,8 @@ impl Planner<'_> {
                 ),
                 ));
             }
-            let substitution = substitution_for(&self.signatures[&site.callee], arguments);
+            let substitution =
+                substitution_for(&self.signatures[&site.callee], arguments, self.arena);
             state.instances.push(Instance {
                 function: site.callee,
                 symbol,
@@ -236,7 +250,7 @@ fn encode_type(ty: &Type, arena: &AstArena, name: &mut String) -> Result<(), &'s
         Type::Bool => "bool",
         Type::Quad => "quad",
         Type::Text => "text",
-        Type::Record(id) => {
+        Type::Record(id) | Type::Adt(id) => {
             name.push_str("record(");
             let label = arena
                 .try_symbol_name(*id)

@@ -5,6 +5,10 @@ use crate::types::{
     MatchPattern, NumericLiteral, PathAvailability, PatternPath, RecordPatternTarget, ScrutineeUse,
 };
 use crate::*;
+use crate::nominal_generics::{
+    close_nominal_substitution, instantiate_program, is_nominal_template, nominal_base,
+    program_has_generic_nominals,
+};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -458,12 +462,13 @@ fn recheck_generic_instances(
         let Some(template) = p.functions.iter().find(|f| f.name == callee) else {
             continue;
         };
-        let substitution: BTreeMap<SymbolId, Type> = template
+        let mut substitution: BTreeMap<SymbolId, Type> = template
             .type_params
             .iter()
             .copied()
             .zip(arguments.iter().cloned())
             .collect();
+        close_nominal_substitution(&mut substitution, &p.arena);
         let mut function = template.clone();
         function.type_params.clear();
         function.trait_bounds.clear();
@@ -513,7 +518,26 @@ fn recheck_generic_instances(
 fn type_check_program_context(p: &Program) -> Result<TypeCheckContext, FrontendError> {
     // SEP-EVO-W1-G / GAP-02: one choke point names nominal types in every
     // type-check failure, so no message (or detail item) leaks SymbolId(n).
-    type_check_program_context_inner(p).map_err(|e| name_symbol_ids_in_error(e, &p.arena))
+    if !program_has_generic_nominals(p) {
+        return type_check_program_context_inner(p).map_err(|e| name_symbol_ids_in_error(e, &p.arena));
+    }
+    // SEP-W4: instances that only inference reveals are materialized on a
+    // private copy; lowering runs the same driver on the program it lowers.
+    let mut expanded = p.clone();
+    let outcome = instantiate_program(&mut expanded, type_check_program_context_inner);
+    outcome.map_err(|e| name_symbol_ids_in_error(e, &expanded.arena))
+}
+
+/// SEP-W4: the checked facts lowering consumes, for a program on which
+/// `instantiate_program` already ran: generic call sites and the nominal
+/// instance each generic record literal / enum constructor builds.
+#[doc(hidden)]
+pub fn type_check_program_generic_facts(
+    p: &Program,
+) -> Result<(BTreeMap<ExprId, InferredGenericCall>, BTreeMap<ExprId, Type>), FrontendError> {
+    type_check_program_context_inner(p)
+        .map(|context| (context.generic_calls, context.nominal_exprs))
+        .map_err(|e| name_symbol_ids_in_error(e, &p.arena))
 }
 
 fn type_check_program_context_inner(p: &Program) -> Result<TypeCheckContext, FrontendError> {
@@ -1339,6 +1363,9 @@ struct TypeCheckContext {
     /// SEP-W2: trait methods callable on a bounded type parameter of the
     /// function being checked: (type parameter, method) -> trait signature.
     bound_trait_methods: BTreeMap<(SymbolId, SymbolId), TraitMethodSig>,
+    /// SEP-W4: the nominal instance each record literal / enum constructor of a
+    /// generic template builds (symbolic inside a template body).
+    nominal_exprs: BTreeMap<ExprId, Type>,
 }
 
 impl TypeCheckContext {
@@ -2234,6 +2261,8 @@ fn check_stmt(
                 loop_stack,
                 impl_list,
             )?;
+            // SEP-W4: a pattern names the template; the value is its instance.
+            let record_name = &pattern_record_instance(*record_name, &value_ty, arena);
             if value_ty != Type::Record(*record_name) {
                 return Err(FrontendError {
                     detail: None,
@@ -2294,6 +2323,8 @@ fn check_stmt(
                 loop_stack,
                 impl_list,
             )?;
+            // SEP-W4: a pattern names the template; the value is its instance.
+            let record_name = &pattern_record_instance(*record_name, &value_ty, arena);
             if value_ty != Type::Record(*record_name) {
                 return Err(FrontendError {
                     detail: None,
@@ -2345,7 +2376,7 @@ fn check_stmt(
                     RecordPatternTarget::Discard => {}
                     RecordPatternTarget::QuadLiteral(_) => {
                         saw_refutable_item = true;
-                        if canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?
+                        if canonicalize_member_type(&field.ty, record_table, adt_table, arena)?
                             != Type::Quad
                         {
                             return Err(FrontendError {
@@ -2353,7 +2384,7 @@ fn check_stmt(
                                 pos: 0,
                                 message: format!(
                                     "record let-else literal pattern requires quad field, got {:?}",
-                                    canonicalize_declared_type(
+                                    canonicalize_member_type(
                                         &field.ty,
                                         record_table,
                                         adt_table,
@@ -3091,9 +3122,63 @@ pub fn substitute_type_variables(ty: &Type, subst: &BTreeMap<SymbolId, Type>) ->
         | Type::Fx
         | Type::F64
         | Type::RangeI32
-        | Type::Record(_)
-        | Type::Adt(_)
         | Type::Unit => ty.clone(),
+        // SEP-W4: an application symbol the substitution rewrites (see
+        // `close_nominal_substitution`); the family is preserved.
+        Type::Record(id) => match subst.get(id) {
+            Some(Type::Record(target)) => Type::Record(*target),
+            _ => ty.clone(),
+        },
+        Type::Adt(id) => match subst.get(id) {
+            Some(Type::Record(target)) => Type::Adt(*target),
+            _ => ty.clone(),
+        },
+    }
+}
+
+/// SEP-W4: the record a destructuring pattern naming `name` binds against: the
+/// value's instance when `name` is that instance's generic template.
+fn pattern_record_instance(name: SymbolId, value_ty: &Type, arena: &AstArena) -> SymbolId {
+    match value_ty {
+        Type::Record(value) if nominal_base(arena, *value) == name => *value,
+        _ => name,
+    }
+}
+
+/// SEP-W4: canonicalizes the declared type of a record field or enum payload.
+/// A symbolic instance (`Pair<?A>`, inside a generic template) keeps the type
+/// variables its application mentions; every other declaration has none, so
+/// admitting the type variables a member mentions is exact.
+fn canonicalize_member_type(
+    ty: &Type,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    arena: &AstArena,
+) -> Result<Type, FrontendError> {
+    let mut vars = Vec::new();
+    collect_type_vars(ty, &mut vars);
+    crate::canonicalize_declared_type_generic(ty, record_table, adt_table, arena, &vars)
+}
+
+fn collect_type_vars(ty: &Type, out: &mut Vec<SymbolId>) {
+    match ty {
+        Type::TypeVar(id) => out.push(*id),
+        Type::Tuple(items) => items.iter().for_each(|t| collect_type_vars(t, out)),
+        Type::Sequence(s) => collect_type_vars(&s.item, out),
+        Type::Map(m) => {
+            collect_type_vars(&m.key, out);
+            collect_type_vars(&m.val, out);
+        }
+        Type::Closure(c) => {
+            collect_type_vars(&c.param, out);
+            collect_type_vars(&c.ret, out);
+        }
+        Type::Measured(b, _) | Type::Option(b) => collect_type_vars(b, out),
+        Type::Result(a, b) => {
+            collect_type_vars(a, out);
+            collect_type_vars(b, out);
+        }
+        _ => {}
     }
 }
 
@@ -3312,6 +3397,26 @@ fn collect_generic_constraints(
             }
             Ok(())
         }
+        // SEP-W4: two applications of the same template constrain their
+        // arguments pairwise (`Pair<?A>` against `Pair<i32>` binds A).
+        Type::Record(expected_id) | Type::Adt(expected_id)
+            if matches!(actual, Type::Record(_) | Type::Adt(_)) =>
+        {
+            let actual_id = match actual {
+                Type::Record(id) | Type::Adt(id) => *id,
+                _ => unreachable!(),
+            };
+            if let (Some(e), Some(a)) = (arena.nominal_app(*expected_id), arena.nominal_app(actual_id)) {
+                if e.base == a.base && e.args.len() == a.args.len() {
+                    let pairs: Vec<(Type, Type)> =
+                        e.args.iter().cloned().zip(a.args.iter().cloned()).collect();
+                    for (ea, aa) in pairs {
+                        collect_generic_constraints(&ea, &aa, arena, subst)?;
+                    }
+                }
+            }
+            Ok(())
+        }
         // Leaves for generic-constraint purposes: no TypeVar can occur
         // inside them, so there is nothing to bind. Record/Adt are nominal
         // leaves specifically because they carry no applied type arguments
@@ -3521,6 +3626,8 @@ fn infer_expr_type(
             Ok(Type::Tuple(item_tys))
         }
         Expr::RecordLiteral(record_literal) => infer_record_literal_type(
+            expr_id,
+            None,
             record_literal,
             arena,
             env,
@@ -3565,6 +3672,7 @@ fn infer_expr_type(
             impl_list,
         ),
         Expr::AdtCtor(ctor_expr) => infer_adt_ctor_type(
+            expr_id,
             ctor_expr,
             arena,
             env,
@@ -5009,6 +5117,8 @@ fn infer_expr_type(
                         }
                     }
                 }
+                // SEP-W4: rewrite applications of the type parameters too.
+                close_nominal_substitution(&mut subst, arena);
                 // Substitute TypeVar → concrete in all param types and ret.
                 let concrete_params: Vec<Type> = sig
                     .params
@@ -5907,104 +6017,24 @@ mod tests {
         );
     }
 
-    // FA-02-018 / #1650: generic record/ADT declarations are rejected at
-    // the canonical owner boundary (build_record_table/build_adt_table),
-    // never merely tolerated until an unrelated later error happens to
-    // catch them. These are whole-program (type_check_program) regressions
-    // complementing the direct build_record_table/build_adt_table unit
-    // tests in lib.rs.
-
+    // SEP-W4 supersedes FA-02-018 / #1650: generic record/enum declarations
+    // are admitted as templates, including nested TypeVar field/payload
+    // positions; a declaration alone needs no instance.
     #[test]
-    fn type_check_program_rejects_generic_record_declaration() {
-        let src = r#"
-            record Box<T> { value: T }
-            fn main() { return; }
-        "#;
-        let err = typecheck_source(src)
-            .expect_err("a generic record declaration must not be admitted into Stable Foundation");
-        assert!(
-            err.message.contains("Box")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation"),
-            "unexpected error: {}",
-            err.message
-        );
-        // Owner-boundary proof: this must be #1650's declaration-admission
-        // diagnostic, not the old accidental construction-time failure
-        // (which never runs, because the declaration is rejected first).
-        assert!(
-            !err.message.contains("deferred to M9.1 Wave 2"),
-            "rejection must come from the owner boundary, not the old accidental \
-             construction-time TypeVar-canonicalization failure: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn type_check_program_rejects_generic_adt_declaration() {
-        let src = r#"
-            enum Maybe<T> { Some(T), None }
-            fn main() { return; }
-        "#;
-        let err = typecheck_source(src)
-            .expect_err("a generic enum declaration must not be admitted into Stable Foundation");
-        assert!(
-            err.message.contains("Maybe")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation"),
-            "unexpected error: {}",
-            err.message
-        );
-        assert!(
-            !err.message.contains("deferred to M9.1 Wave 2"),
-            "rejection must come from the owner boundary, not the old accidental \
-             construction-time TypeVar-canonicalization failure: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn type_check_program_rejects_generic_record_with_nested_typevar_field() {
-        // The rejection must fire on type_params alone, independent of how
-        // (or whether) T is actually used in field types -- proving it is
-        // the owner-layer declaration check, not something that happens to
-        // trip over a nested TypeVar during field canonicalization.
-        let src = r#"
-            record Box<T> { value: Option(T) }
-            fn main() { return; }
-        "#;
-        let err = typecheck_source(src).expect_err(
-            "a generic record must reject regardless of nested field TypeVar positions",
-        );
-        assert!(
-            err.message.contains("Box")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation"),
-            "unexpected error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn type_check_program_rejects_generic_adt_with_nested_typevar_payload() {
-        let src = r#"
-            enum Wrapper<T> { Boxed(Option(T)) }
-            fn main() { return; }
-        "#;
-        let err = typecheck_source(src).expect_err(
-            "a generic enum must reject regardless of nested payload TypeVar positions",
-        );
-        assert!(
-            err.message.contains("Wrapper")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation"),
-            "unexpected error: {}",
-            err.message
-        );
+    fn type_check_program_admits_generic_record_and_adt_templates() {
+        for src in [
+            "record Box<T> { value: T }\nfn main() { return; }\n",
+            "enum Maybe<T> { Some(T), None }\nfn main() { return; }\n",
+            "record Box<T> { value: Option(T) }\nfn main() { return; }\n",
+            "enum Wrapper<T> { Boxed(Option(T)) }\nfn main() { return; }\n",
+        ] {
+            typecheck_source(src).expect("generic template declaration is admitted");
+        }
+        let err = typecheck_source(
+            "record Box<T> { value: T, junk: Nope }\nfn main() { return; }\n",
+        )
+        .expect_err("a template's fields must still resolve");
+        assert!(err.message.contains("Nope"), "unexpected error: {}", err.message);
     }
 
     #[test]
@@ -6032,12 +6062,9 @@ mod tests {
     }
 
     #[test]
-    fn generic_record_syntax_still_parses_but_type_check_program_rejects() {
-        // Parser fidelity (Model B precedent from #1635/#1634): raw AST
-        // representation of `<T>` on a record/ADT is deliberately
-        // preserved (see generic_record_type_params_are_parsed_and_stored
-        // in parser.rs, unmodified); only canonical Stable Foundation
-        // admission is narrowed.
+    fn generic_record_syntax_parses_and_type_check_program_admits_it() {
+        // Parser fidelity: the raw AST keeps `<T>` on a record/ADT. SEP-W4
+        // admits the template (superseding the #1650 narrowing).
         let program = parse_program(
             r#"
                 record Box<T> { value: T }
@@ -6046,8 +6073,7 @@ mod tests {
         )
         .expect("generic record syntax must still parse -- raw AST fidelity is preserved");
         assert_eq!(program.records[0].type_params.len(), 1);
-        type_check_program(&program)
-            .expect_err("canonical admission must still reject the parsed generic declaration");
+        type_check_program(&program).expect("SEP-W4: a generic template is admitted");
     }
 
     // FA-02-016 / #1648 corrective: `type_check_function_with_table` accepts
@@ -16752,7 +16778,32 @@ fn validate_record_declarations(
             });
         }
         let mut seen = BTreeSet::new();
+        // SEP-W4: a template or symbolic instance mentions its own type
+        // parameters; it resolves generically and its storage is checked on
+        // each concrete instance instead.
+        let generic = !record.type_params.is_empty();
         for field in &record.fields {
+            if generic {
+                if !seen.insert(field.name) {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "record '{}' cannot repeat field '{}'",
+                            resolve_symbol_name(&program.arena, record.name)?,
+                            resolve_symbol_name(&program.arena, field.name)?
+                        ),
+                    });
+                }
+                canonicalize_declared_type_generic(
+                    &field.ty,
+                    record_table,
+                    adt_table,
+                    &program.arena,
+                    &record.type_params,
+                )?;
+                continue;
+            }
             if !seen.insert(field.name) {
                 return Err(FrontendError {
                     detail: None,
@@ -16840,6 +16891,17 @@ fn validate_adt_declarations(
                 });
             }
             for (index, item_ty) in variant.payload.iter().enumerate() {
+                if !adt.type_params.is_empty() {
+                    // SEP-W4: see validate_record_declarations.
+                    canonicalize_declared_type_generic(
+                        item_ty,
+                        record_table,
+                        adt_table,
+                        &program.arena,
+                        &adt.type_params,
+                    )?;
+                    continue;
+                }
                 ensure_type_resolved(
                     item_ty,
                     record_table,
@@ -16975,7 +17037,7 @@ fn derive_validation_field_plans(
         .map(|field| {
             Ok(ValidationFieldPlan {
                 name: field.name,
-                ty: canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?,
+                ty: canonicalize_member_type(&field.ty, record_table, adt_table, arena)?,
             })
         })
         .collect()
@@ -17254,11 +17316,19 @@ fn ensure_type_resolved(
                 Err(FrontendError {
                     detail: None,
                     pos: 0,
-                    message: format!(
-                        "unknown record type '{}' in {}",
-                        resolve_symbol_name(arena, *name)?,
-                        context
-                    ),
+                    message: if arena.nominal_app(*name).is_some() {
+                        format!(
+                            "{} in {}",
+                            crate::unknown_nominal_message(arena, record_table, adt_table, *name)?,
+                            context
+                        )
+                    } else {
+                        format!(
+                            "unknown record type '{}' in {}",
+                            resolve_symbol_name(arena, *name)?,
+                            context
+                        )
+                    },
                 })
             }
         }
@@ -17895,7 +17965,7 @@ fn supports_stable_equality_type_inner(
                 // enum is spelled `Record`), so resolve them through the
                 // canonical authority before classifying them.
                 let field_ty =
-                    canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?;
+                    canonicalize_member_type(&field.ty, record_table, adt_table, arena)?;
                 if !supports_stable_equality_type_inner(
                     &field_ty,
                     record_table,
@@ -17932,7 +18002,7 @@ fn supports_stable_equality_type_inner(
             for variant in &adt.variants {
                 for payload in &variant.payload {
                     let payload_ty =
-                        canonicalize_declared_type(payload, record_table, adt_table, arena)?;
+                        canonicalize_member_type(payload, record_table, adt_table, arena)?;
                     if !supports_stable_equality_type_inner(
                         &payload_ty,
                         record_table,
@@ -17956,6 +18026,8 @@ fn supports_stable_equality_type_inner(
 }
 
 fn infer_record_literal_type(
+    expr_id: ExprId,
+    expected: Option<&Type>,
     record_literal: &RecordLiteralExpr,
     arena: &AstArena,
     env: &mut ScopeEnv,
@@ -17966,22 +18038,57 @@ fn infer_record_literal_type(
     loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
-    let record = record_table
+    let mut literal_name = record_literal.name;
+    if let Some(template) = record_table
         .get(&record_literal.name)
+        .filter(|r| is_nominal_template(arena, r.name, &r.type_params))
+    {
+        let members: Vec<(ExprId, Type)> = record_literal
+            .fields
+            .iter()
+            .filter_map(|f| {
+                template
+                    .fields
+                    .iter()
+                    .find(|d| d.name == f.name)
+                    .map(|d| (f.value, d.ty.clone()))
+            })
+            .collect();
+        literal_name = resolve_template_instance(
+            template.name,
+            &template.type_params,
+            &members,
+            expected,
+            "record",
+            arena,
+            env,
+            table,
+            record_table,
+            adt_table,
+            ret_ty.clone(),
+            loop_stack,
+            impl_list,
+        )?;
+        loop_stack
+            .nominal_exprs
+            .insert(expr_id, Type::Record(literal_name));
+    }
+    let record = record_table
+        .get(&literal_name)
         .ok_or(FrontendError {
             detail: None,
             pos: 0,
             message: format!(
                 "unknown record type '{}' in record literal",
-                resolve_symbol_name(arena, record_literal.name)?
+                resolve_symbol_name(arena, literal_name)?
             ),
         })?;
-    let record_name = resolve_symbol_name(arena, record_literal.name)?;
+    let record_name = resolve_symbol_name(arena, literal_name)?;
     let mut field_types = BTreeMap::new();
     for field in &record.fields {
         field_types.insert(
             field.name,
-            canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?,
+            canonicalize_member_type(&field.ty, record_table, adt_table, arena)?,
         );
     }
     let mut seen = BTreeSet::new();
@@ -18043,7 +18150,76 @@ fn infer_record_literal_type(
             });
         }
     }
-    Ok(Type::Record(record_literal.name))
+    Ok(Type::Record(literal_name))
+}
+
+/// SEP-W4: the instance symbol a literal or constructor of generic template
+/// `base` builds: the expected instance of the same template when there is
+/// one, otherwise the instance its member values determine. An instance that
+/// is not materialized yet is requested from the instantiation driver.
+#[allow(clippy::too_many_arguments)]
+fn resolve_template_instance(
+    base: SymbolId,
+    type_params: &[SymbolId],
+    members: &[(ExprId, Type)],
+    expected: Option<&Type>,
+    family: &str,
+    arena: &AstArena,
+    env: &mut ScopeEnv,
+    table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    ret_ty: Type,
+    loop_stack: &mut TypeCheckContext,
+    impl_list: &[ImplDecl],
+) -> Result<SymbolId, FrontendError> {
+    if let Some(Type::Record(id) | Type::Adt(id)) = expected {
+        if arena.nominal_app(*id).is_some_and(|app| app.base == base) {
+            return Ok(*id);
+        }
+    }
+    let mut subst = BTreeMap::new();
+    for (value, declared) in members {
+        let actual = infer_expr_type(
+            *value,
+            arena,
+            env,
+            table,
+            record_table,
+            adt_table,
+            ret_ty.clone(),
+            loop_stack,
+            impl_list,
+        )?;
+        collect_generic_constraints(declared, &actual, arena, &mut subst)?;
+    }
+    let base_name = resolve_symbol_name(arena, base)?;
+    let mut args = Vec::new();
+    for param in type_params {
+        let Some(arg) = subst.get(param) else {
+            return Err(FrontendError {
+                detail: None,
+                pos: arena.expr_anchor(members.first().map_or(ExprId(0), |m| m.0)).unwrap_or(0),
+                message: format!(
+                    "cannot infer type argument '{}' of generic {family} '{base_name}'; \
+                     give the binding a type such as '{base_name}<..>'",
+                    resolve_symbol_name(arena, *param)?
+                ),
+            });
+        };
+        args.push(arg.clone());
+    }
+    match arena.lookup_nominal_app(base, &args) {
+        Some(id) => Ok(id),
+        None => {
+            arena.note_missing_nominal(base, args);
+            Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!("generic {family} '{base_name}' instance is not materialized yet"),
+            })
+        }
+    }
 }
 
 fn infer_record_field_access_type(
@@ -18101,7 +18277,7 @@ fn infer_record_field_access_type(
                 resolve_symbol_name(arena, field_expr.field)?
             ),
         })?;
-    canonicalize_declared_type(&field.ty, record_table, adt_table, arena)
+    canonicalize_member_type(&field.ty, record_table, adt_table, arena)
 }
 
 fn infer_sequence_index_type(
@@ -18213,7 +18389,7 @@ fn infer_record_update_type(
     for field in &record.fields {
         field_types.insert(
             field.name,
-            canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?,
+            canonicalize_member_type(&field.ty, record_table, adt_table, arena)?,
         );
     }
     let mut seen = BTreeSet::new();
@@ -18266,6 +18442,7 @@ fn infer_record_update_type(
 }
 
 fn infer_adt_ctor_type(
+    expr_id: ExprId,
     ctor_expr: &AdtCtorExpr,
     arena: &AstArena,
     env: &mut ScopeEnv,
@@ -18291,12 +18468,47 @@ fn infer_adt_ctor_type(
     )? {
         return Ok(ty);
     }
-    let adt = adt_table.get(&ctor_expr.adt_name).ok_or(FrontendError {
+    let mut adt_name = ctor_expr.adt_name;
+    if let Some(template) = adt_table
+        .get(&ctor_expr.adt_name)
+        .filter(|a| is_nominal_template(arena, a.name, &a.type_params))
+    {
+        let members: Vec<(ExprId, Type)> = template
+            .variants
+            .iter()
+            .find(|v| v.name == ctor_expr.variant_name)
+            .map(|v| {
+                ctor_expr
+                    .payload
+                    .iter()
+                    .copied()
+                    .zip(v.payload.iter().cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        adt_name = resolve_template_instance(
+            template.name,
+            &template.type_params,
+            &members,
+            expected,
+            "enum",
+            arena,
+            env,
+            table,
+            record_table,
+            adt_table,
+            ret_ty.clone(),
+            loop_stack,
+            impl_list,
+        )?;
+        loop_stack.nominal_exprs.insert(expr_id, Type::Adt(adt_name));
+    }
+    let adt = adt_table.get(&adt_name).ok_or(FrontendError {
         detail: None,
         pos: 0,
         message: format!(
             "unknown enum type '{}' in constructor",
-            resolve_symbol_name(arena, ctor_expr.adt_name)?
+            resolve_symbol_name(arena, adt_name)?
         ),
     })?;
     let variant = adt
@@ -18332,7 +18544,7 @@ fn infer_adt_ctor_type(
         .enumerate()
     {
         let canonical_expected =
-            canonicalize_declared_type(expected_ty, record_table, adt_table, arena)?;
+            canonicalize_member_type(expected_ty, record_table, adt_table, arena)?;
         let actual_ty = infer_expr_type_with_expected(
             *payload_expr,
             arena,
@@ -18358,7 +18570,7 @@ fn infer_adt_ctor_type(
             ),
         )?;
     }
-    Ok(Type::Adt(ctor_expr.adt_name))
+    Ok(Type::Adt(adt_name))
 }
 
 fn infer_expr_type_with_expected(
@@ -18456,6 +18668,7 @@ fn infer_expr_type_with_expected(
             impl_list,
         ),
         Expr::AdtCtor(ctor_expr) => infer_adt_ctor_type(
+            expr_id,
             ctor_expr,
             arena,
             env,
@@ -18463,6 +18676,19 @@ fn infer_expr_type_with_expected(
             record_table,
             adt_table,
             expected.as_ref(),
+            ret_ty,
+            loop_stack,
+            impl_list,
+        ),
+        Expr::RecordLiteral(record_literal) => infer_record_literal_type(
+            expr_id,
+            expected.as_ref(),
+            record_literal,
+            arena,
+            env,
+            table,
+            record_table,
+            adt_table,
             ret_ty,
             loop_stack,
             impl_list,
@@ -18893,7 +19119,10 @@ fn resolve_match_family_spec(
                     resolve_symbol_name(arena, *adt_name)?,
                 ),
             })?;
-            let family_name = resolve_symbol_name(arena, *adt_name)?.to_string();
+            // SEP-W4: patterns name the template (`Opt::Some`), so an instance's
+            // family is its template's name.
+            let family_name =
+                resolve_symbol_name(arena, nominal_base(arena, *adt_name))?.to_string();
             let mut variants = Vec::new();
             // P1A0-R1P-D3: a family spec carries semantic payload types, as the
             // Option/Result arms below already do. The AdtTable keeps declared
@@ -18905,7 +19134,7 @@ fn resolve_match_family_spec(
                     payload: variant
                         .payload
                         .iter()
-                        .map(|ty| canonicalize_declared_type(ty, record_table, adt_table, arena))
+                        .map(|ty| canonicalize_member_type(ty, record_table, adt_table, arena))
                         .collect::<Result<Vec<_>, _>>()?,
                 });
             }
@@ -19485,7 +19714,7 @@ pub(crate) fn build_record_pattern_plan(
                 name: *name,
                 capture: *capture,
                 path: base.record_field(item.field),
-                ty: canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?,
+                ty: canonicalize_member_type(&field.ty, record_table, adt_table, arena)?,
             });
         }
     }
