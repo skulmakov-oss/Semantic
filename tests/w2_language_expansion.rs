@@ -444,6 +444,49 @@ fn fstrings_interpolate_and_to_text_formats_f64() {
     );
 }
 
+const HOF: &str = r#"fn seq_fold<A, B>(xs: Sequence(A), init: B, f: Closure(B, A -> B)) -> B {
+    let mut acc = init;
+    for x in xs {
+        acc = f(acc, x);
+    }
+    return acc;
+}
+
+fn seq_count<A>(xs: Sequence(A), keep: Closure(A -> bool)) -> i32 {
+    let mut n = 0;
+    for x in xs {
+        if keep(x) {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+fn main() {
+    let xs: Sequence(i32) = [1, 2, 3, 4];
+    assert(seq_fold(xs, 0, ((a, b) => a + b)) == 10);
+    assert(seq_fold(xs, 1, ((a, b) => a * b)) == 24);
+    assert(seq_count(xs, (x => x > 2)) == 2);
+    let words: Sequence(text) = ["a", "bb"];
+    assert(seq_fold(words, "", ((acc, w) => acc + w)) == "abb");
+    print("ok");
+}
+"#;
+
+/// SEP-W2: generic higher-order functions take inline closure literals; the
+/// closure is typed after the other arguments bind the type variables.
+#[test]
+fn generic_higher_order_functions_accept_inline_closures() {
+    let dir = mk_temp_dir("hof");
+    program(&dir, HOF);
+    runs(&dir);
+    rejects(
+        "hof_mismatch",
+        &HOF.replace("((a, b) => a * b)) == 24", "((a, b) => a > b)) == 24"),
+        "type mismatch in first-class closure body",
+    );
+}
+
 #[test]
 fn a_rev30_artifact_relabelled_as_rev28_is_refused_by_the_verifier() {
     let dir = mk_temp_dir("downgrade");

@@ -4732,7 +4732,14 @@ fn infer_expr_type(
                 // cannot desync inference from the ABI-bound parameter it
                 // actually corresponds to.
                 let mut subst: BTreeMap<SymbolId, Type> = BTreeMap::new();
+                // SEP-W2: closure literals need a contextual type, so they are
+                // inferred after the other arguments bound the type variables.
+                let mut deferred = Vec::new();
                 for (i, arg) in ordered_args.slots.iter().enumerate() {
+                    if matches!(arena.expr(*arg), Expr::Closure(_)) {
+                        deferred.push((i, *arg));
+                        continue;
+                    }
                     let at = infer_expr_type(
                         *arg,
                         arena,
@@ -4740,6 +4747,21 @@ fn infer_expr_type(
                         table,
                         record_table,
                         adt_table,
+                        ret_ty.clone(),
+                        loop_stack,
+                        impl_list,
+                    )?;
+                    collect_generic_constraints(&sig.params[i], &at, arena, &mut subst)?;
+                }
+                for (i, arg) in deferred {
+                    let at = infer_expr_type_with_expected(
+                        arg,
+                        arena,
+                        env,
+                        table,
+                        record_table,
+                        adt_table,
+                        Some(substitute_type_variables(&sig.params[i], &subst)),
                         ret_ty.clone(),
                         loop_stack,
                         impl_list,
