@@ -74,9 +74,9 @@ Current accepted usage forms are:
 - `smc verify <input.smc|project-root>`
 - `smc test <project-root>`
 - `smc run <input.sm|project-root>`
-- `smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--metrics json] [-- <application-args...>]`
+- `smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2>] [--metrics json] [-- <application-args...>]`
 - `smc run-smc <input.smc>`
-- `smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--metrics json] [-- <application-args...>]`
+- `smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2>] [--metrics json] [-- <application-args...>]`
 - `smc artifact hash <path.smc> [--json]`
 - `smc artifact inspect <path.smc> [--json] [--expect-source <input.sm|project-root>]`
 - `smc disasm <input.smc>`

@@ -5438,6 +5438,7 @@ fn classify_runtime_error(error: &RuntimeError) -> RuntimeErrorClass {
 
 struct RunMetricsRecorder {
     envelope: RunEnvelope,
+    cost_model: sm_runtime_core::CostModel,
     quotas: sm_runtime_core::RuntimeQuotas,
     phase: RunPhase,
     counters: Option<sm_vm::ExecutionCounters>,
@@ -5477,6 +5478,7 @@ struct RunMetricsNondeterministic {
 struct RunMetrics {
     schema: &'static str,
     envelope: &'static str,
+    cost_model: &'static str,
     effective_quotas: RunMetricsQuotas,
     phase_reached: &'static str,
     execution_started: bool,
@@ -5504,6 +5506,7 @@ impl RunMetricsRecorder {
     fn new(options: &ApplicationRunOptions) -> Self {
         Self {
             envelope: options.envelope,
+            cost_model: options.execution_config.cost_model,
             quotas: options.execution_config.quotas,
             phase: if options.expected_sha256.is_some() {
                 RunPhase::Read
@@ -5538,6 +5541,7 @@ impl RunMetricsRecorder {
         let metrics = RunMetrics {
             schema: "semantic.run.metrics/0.1",
             envelope: self.envelope.name(),
+            cost_model: self.cost_model.name(),
             effective_quotas: RunMetricsQuotas {
                 max_steps: q.max_steps as u64,
                 max_calls: q.max_calls as u64,
@@ -5661,6 +5665,7 @@ fn parse_application_run_options(
     let mut max_calls: Option<Option<u64>> = None;
     let mut metrics_json = None;
     let mut expected_sha256 = None;
+    let mut cost_model = None;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
@@ -5708,6 +5713,16 @@ fn parse_application_run_options(
                     ));
                 }
                 metrics_json = Some(true);
+            }
+            "--cost-model" => {
+                if cost_model.is_some() {
+                    return Err("duplicate run option '--cost-model'".to_string());
+                }
+                index += 1;
+                let value = args.get(index).ok_or_else(application_run_usage)?;
+                cost_model = Some(sm_runtime_core::CostModel::parse(value).ok_or_else(|| {
+                    format!("unknown cost model '{value}'; expected legacy-v1 or calibrated-v2")
+                })?);
             }
             "--expect-sha256" if stored => {
                 if expected_sha256.is_some() {
@@ -5798,6 +5813,11 @@ fn parse_application_run_options(
         if max_calls.is_some() {
             return Err("--max-calls requires --envelope trusted-compiler".to_string());
         }
+        if cost_model.is_some_and(|m| m != sm_runtime_core::CostModel::LegacyV1) {
+            return Err(
+                "--cost-model calibrated-v2 requires --envelope trusted-compiler".to_string(),
+            );
+        }
     }
     let quotas = match envelope {
         RunEnvelope::VerifiedLocal => sm_runtime_core::RuntimeQuotas::verified_local(),
@@ -5834,7 +5854,8 @@ fn parse_application_run_options(
         duration_millis,
         application_args,
         envelope,
-        execution_config: ExecutionConfig::new(ExecutionContext::VerifiedLocal, quotas),
+        execution_config: ExecutionConfig::new(ExecutionContext::VerifiedLocal, quotas)
+            .with_cost_model(cost_model.unwrap_or_default()),
         metrics_json: metrics_json.unwrap_or(false),
         expected_sha256: if stored {
             Some(expected_sha256.ok_or_else(application_run_usage)?)
@@ -5845,11 +5866,11 @@ fn parse_application_run_options(
 }
 
 fn stored_run_usage() -> String {
-    "usage: smc run-smc <input.smc>\n       smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--metrics json] [-- <application-args...>]".to_string()
+    "usage: smc run-smc <input.smc>\n       smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2>] [--metrics json] [-- <application-args...>]".to_string()
 }
 
 fn application_run_usage() -> String {
-    "usage: smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--metrics json] [-- <application-args...>]".to_string()
+    "usage: smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2>] [--metrics json] [-- <application-args...>]".to_string()
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), String> {
@@ -6371,9 +6392,9 @@ fn usage() -> String {
         "  smc test <project-root>",
         "  smc package inspect <project-root>",
         "  smc run <input.sm|project-root>",
-        "  smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--metrics json] [-- <application-args...>]",
+        "  smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2>] [--metrics json] [-- <application-args...>]",
         "  smc run-smc <input.smc>",
-        "  smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--metrics json] [-- <application-args...>]",
+        "  smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2>] [--metrics json] [-- <application-args...>]",
         "  smc disasm <input.smc>",
         "  smc 7hell <input.sm> [--json]",
         "  smc look ui frame --from <snapshot> [--frame <n>] [--format text|draw-json] [--out <path>]",

@@ -312,15 +312,106 @@ impl RuntimeQuotas {
     }
 }
 
+/// SEP-W5 / GAP-04: versioned Step accounting (`docs/spec/cost_model_v2.md`).
+/// Only the charge of structural (record-keyed) Map access differs between
+/// versions; every other charge is identical. The legacy model is the default
+/// and a run selects another one only explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CostModel {
+    /// `size * (height + 2)` Steps per structural Map access: one Step per
+    /// encoded key byte per comparison (SemCode runtimes up to SEP-W4).
+    #[default]
+    LegacyV1,
+    /// `(height + 2) * (2 + ceil(size / 64))` Steps: two Steps per comparison
+    /// plus one per started 64-byte key word, calibrated against measured host
+    /// work (conservative on typical and adversarial keys).
+    CalibratedV2,
+}
+
+impl CostModel {
+    pub const fn name(self) -> &'static str {
+        match self {
+            CostModel::LegacyV1 => "legacy-v1",
+            CostModel::CalibratedV2 => "calibrated-v2",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "legacy-v1" => Some(CostModel::LegacyV1),
+            "calibrated-v2" => Some(CostModel::CalibratedV2),
+            _ => None,
+        }
+    }
+
+    /// Steps charged for one structural Map access with an encoded key of
+    /// `key_bytes` bytes on a tree of height `height`.
+    pub const fn structural_map_access(self, key_bytes: usize, height: usize) -> usize {
+        let comparisons = height.saturating_add(2);
+        match self {
+            CostModel::LegacyV1 => key_bytes.saturating_mul(comparisons),
+            CostModel::CalibratedV2 => comparisons.saturating_mul(2 + key_bytes.div_ceil(64)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod cost_model_tests {
+    use super::CostModel;
+
+    #[test]
+    fn structural_map_charges_per_version() {
+        // CK { entity: "Pump", ctx: i } encodes to 20 bytes; height 8.
+        assert_eq!(CostModel::LegacyV1.structural_map_access(20, 8), 200);
+        assert_eq!(CostModel::CalibratedV2.structural_map_access(20, 8), 30);
+        // a key word boundary: 64 bytes is one word, 65 is two
+        assert_eq!(CostModel::CalibratedV2.structural_map_access(64, 0), 6);
+        assert_eq!(CostModel::CalibratedV2.structural_map_access(65, 0), 8);
+        // the maximal 16 KiB key
+        assert_eq!(
+            CostModel::LegacyV1.structural_map_access(16_384, 10),
+            196_608
+        );
+        assert_eq!(
+            CostModel::CalibratedV2.structural_map_access(16_384, 10),
+            3_096
+        );
+        // saturating, never wrapping
+        assert_eq!(
+            CostModel::LegacyV1.structural_map_access(usize::MAX, 3),
+            usize::MAX
+        );
+        assert_eq!(
+            CostModel::CalibratedV2.structural_map_access(usize::MAX, usize::MAX),
+            usize::MAX
+        );
+        assert_eq!(CostModel::default(), CostModel::LegacyV1);
+        for m in [CostModel::LegacyV1, CostModel::CalibratedV2] {
+            assert_eq!(CostModel::parse(m.name()), Some(m));
+        }
+        assert_eq!(CostModel::parse("v2"), None);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionConfig {
     pub context: ExecutionContext,
     pub quotas: RuntimeQuotas,
+    pub cost_model: CostModel,
 }
 
 impl ExecutionConfig {
     pub const fn new(context: ExecutionContext, quotas: RuntimeQuotas) -> Self {
-        Self { context, quotas }
+        Self {
+            context,
+            quotas,
+            cost_model: CostModel::LegacyV1,
+        }
+    }
+
+    /// The same configuration under an explicitly selected cost model.
+    pub const fn with_cost_model(self, cost_model: CostModel) -> Self {
+        Self { cost_model, ..self }
     }
 
     pub const fn for_context(context: ExecutionContext) -> Self {

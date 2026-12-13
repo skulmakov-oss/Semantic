@@ -3023,14 +3023,30 @@ where
     H: VmHostBridge,
     P: OpcodeProfileSink,
 {
+    // SEP-W5 / GAP-04: the function of the top frame is resolved once and
+    // reused while the top frame's function name is unchanged (checked by
+    // string equality every instruction), instead of cloning the name and
+    // hashing it per instruction. Charging and semantics are unchanged.
+    #[allow(clippy::type_complexity)]
+    let mut cached: Option<(&FunctionBytecode, Option<&HashMap<usize, Vec<u16>>>)> = None;
     loop {
         let Some(frame_idx) = vm.callstack.len().checked_sub(1) else {
             return Ok(Value::Unit);
         };
-        let func_name = vm.callstack[frame_idx].func.clone();
-        let f = functions
-            .get(&func_name)
-            .ok_or_else(|| RuntimeError::UnknownFunction(func_name.clone()))?;
+        let (f, dead_map) = match cached {
+            Some((f, dead_map)) if f.name == vm.callstack[frame_idx].func => (f, dead_map),
+            _ => {
+                let f = functions
+                    .get(vm.callstack[frame_idx].func.as_str())
+                    .ok_or_else(|| {
+                        RuntimeError::UnknownFunction(vm.callstack[frame_idx].func.clone())
+                    })?;
+                let dead_map = plan.dead_operands_for(&f.name);
+                cached = Some((f, dead_map));
+                (f, dead_map)
+            }
+        };
+        let func_name: &str = f.name.as_str();
         let pc = vm.callstack[frame_idx].pc;
         let instr_rel_len = f.code.len().saturating_sub(f.instr_start);
         if pc >= instr_rel_len {
@@ -3948,7 +3964,7 @@ where
                 let addr = read_u32_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
                 if addr >= instr_rel_len {
                     return Err(RuntimeError::InvalidJumpAddress {
-                        func: func_name,
+                        func: func_name.to_string(),
                         addr,
                     });
                 }
@@ -3961,7 +3977,7 @@ where
                 if b {
                     if addr >= instr_rel_len {
                         return Err(RuntimeError::InvalidJumpAddress {
-                            func: func_name,
+                            func: func_name.to_string(),
                             addr,
                         });
                     }
@@ -4199,7 +4215,7 @@ where
         }
 
         // SHF-P2 / E1: clear operand registers that became dead after this instruction.
-        if let Some(dead_regs) = plan.dead_operands_at(&func_name, pc) {
+        if let Some(dead_regs) = dead_map.and_then(|m| m.get(&pc)) {
             if let Some(frame) = vm.callstack.get_mut(frame_idx) {
                 for &reg in dead_regs {
                     let r = reg as usize;
@@ -4638,6 +4654,16 @@ impl ConsumptionPlan {
                 .liveness_moves
                 .get(func)
                 .is_some_and(|s| s.contains(&pc))
+    }
+
+    /// SEP-W5 / GAP-04: the per-function dead-operand map, resolved once per
+    /// function switch by the dispatch loop instead of once per instruction.
+    #[inline]
+    fn dead_operands_for(&self, func: &str) -> Option<&HashMap<usize, Vec<u16>>> {
+        if self.dead_operands.is_empty() {
+            return None;
+        }
+        self.dead_operands.get(func)
     }
 
     #[inline]
@@ -6514,7 +6540,11 @@ fn eval_map_builtin(
     let size = record_map_key_size(record)?;
     // An AVL access makes at most height comparisons. The extra units cover
     // construction and comparing the shape against the map's existing root.
-    charge_steps(vm, size * (map.height() + 2))?;
+    let charge = vm
+        .config
+        .cost_model
+        .structural_map_access(size, map.height());
+    charge_steps(vm, charge)?;
     let Value::Record(record) = get_reg_ref(vm, frame_idx, regs[1])? else {
         unreachable!("key register was unchanged while charging Steps");
     };
