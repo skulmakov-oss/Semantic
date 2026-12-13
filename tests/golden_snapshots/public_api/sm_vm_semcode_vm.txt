@@ -142,6 +142,7 @@ pub sites: BTreeSet<(String, usize)>,
 pub elided: u64,
 pub steps: usize,
 pub fn run_verified_function_semcode_eliding_asserts( token: &VerifiedEntrySemCode<'_, '_>, args: Vec<Value>, config: ExecutionConfig, elision: &mut AssertElision, ) -> Result<Value, RuntimeError> {
+pub fn evaluate_compile_time_function( bytes: &[u8], name: &str, config: ExecutionConfig, ) -> Result<Value, String> {
 pub fn quad_op_table(op: &str) -> Option<[[u8; 4]; 4]> {
 pub fn semcode_assert_sites(bytes: &[u8]) -> Result<Vec<(String, usize)>, RuntimeError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

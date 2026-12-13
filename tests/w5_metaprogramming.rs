@@ -76,11 +76,14 @@ fn const_evaluation_is_bounded_effect_free_and_typed() {
     );
     rejected(
         "const BAD: i32 = noisy();\nfn noisy() -> i32 { print(\"effect\"); return 1; }\nfn main() { print(to_text(BAD)); return; }\n",
-        "call to builtin or unknown 'print'",
+        // SEP-W5R: consts outside the v1 fragment are evaluated by the VM; the
+        // effect is still rejected, now with the VM's precise reason.
+        "observable effect (print)",
     );
     rejected(
         "const BAD: i32 = spin();\nfn spin() -> i32 { while true { } return 0; }\nfn main() { print(to_text(BAD)); return; }\n",
-        "fuel exhausted",
+        // SEP-W5R: bounded by the VM Step quota instead of the v1 fuel.
+        "QuotaExceeded",
     );
     rejected(
         "const BIG: u8 = 300;\nfn main() { print(to_text(BIG)); return; }\n",

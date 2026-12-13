@@ -1,0 +1,7 @@
+fn spin(n: i32) -> text {
+    let mut i: i32 = 0;
+    while i >= 0 { i = i + 1; }
+    return "never";
+}
+const FOREVER: text = spin(1);
+fn main() { print(FOREVER); return; }

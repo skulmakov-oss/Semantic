@@ -17,3 +17,6 @@ debug-symbols = []
 sm-front = { path = "../sm-front", default-features = false, features = ["std"] }
 sm-profile = { path = "../sm-profile", default-features = false, features = ["std"] }
 sm-format = { path = "../sm-format", default-features = false, features = ["std"] }
+# SEP-W5R / GAP-09: staged consts are evaluated by the VM at compile time.
+sm-vm = { path = "../sm-vm", default-features = false, features = ["std"] }
+sm-runtime-core = { path = "../sm-runtime-core", default-features = false, features = ["std"] }

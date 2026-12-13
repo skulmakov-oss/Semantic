@@ -23,6 +23,39 @@ const HALF: i32 = half(LIMIT);   // may call pure user functions and earlier con
   that mentions `NAME`. Ordinary block scoping applies, so a local `let NAME` shadows it.
 * Not visible in `requires`/`ensures`/`invariant` clauses in v1, which must use literals.
 
+## 1b. Staged consts — text, aggregates, contracts (SEP-W5R, R9.4/R9.5)
+
+**Which consts are staged.** A `bool`/integer const is evaluated by the v1
+evaluator above. Any other const (text, tuple, record, sequence, Option/Result,
+user enum, quad, f64, fx), and a scalar one that the v1 evaluator cannot handle
+for a *fragment* reason (unsupported form, builtin call, fuel, a name bound to a
+staged const), is **staged**. v1 traps, range and type failures stay v1 compile
+errors.
+
+**Semantics.** A staged const `NAME` becomes the nullary function `const#NAME`
+(`#` cannot occur in a source identifier). After the artifact is emitted, the
+compiler runs `const#NAME` once in the VM on that artifact under the
+verified-local profile with **no host** (host builtins fail) and **no observable
+effect** (any `print` is an error), bounded by the Step quota. Its body is then
+replaced by a literal materialization of the value (LOAD_TEXT / MAKE_SEQUENCE /
+MAKE_RECORD / …) and the program is re-emitted. Any failure — trap, effect, host
+access, quota, unmaterializable value (bytes, map, closure, unit, wide integer
+inside an aggregate) — is a compile error at the const. Determinism: same source
+→ same bytes. Resource semantics: each use costs only the materialization.
+
+**Scope.** A const is visible in every function that mentions it (a `let` at
+the head of the body), including later staged consts. A const may refer only to
+consts declared before it (`unbound name`). A parameter of the same name
+shadows the const in its function and clauses (S7 bound the const over the
+parameter; fixed).
+
+**Consts in contracts (R9.5).** In `requires`/`ensures`/`invariant` the const
+is substituted in place (literal, or a call of `const#NAME`), since clauses run
+before the body.
+
+**Unchanged.** Programs without staged consts compile to identical bytes (all
+63 compiling original probes re-checked).
+
 ## 2. Derives
 
 A `derive(...)` form placed directly before a top-level `record` or `enum` generates ordinary

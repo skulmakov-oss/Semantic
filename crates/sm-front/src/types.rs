@@ -1494,6 +1494,12 @@ impl AstArena {
         id
     }
 
+    /// SEP-W5R / GAP-09: overwrite an expression node in place (const
+    /// substitution in contract clauses).
+    pub(crate) fn replace_expr(&mut self, id: ExprId, expr: Expr) {
+        self.exprs[id.0 as usize] = expr;
+    }
+
     pub fn alloc_stmt(&mut self, stmt: Stmt) -> StmtId {
         let id = StmtId(self.stmts.len() as u32);
         self.stmts.push(stmt);

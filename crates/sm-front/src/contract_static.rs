@@ -126,7 +126,7 @@ pub(crate) enum Fam {
 }
 
 impl Fam {
-    fn of(ty: &Type) -> Option<Fam> {
+    pub(crate) fn of(ty: &Type) -> Option<Fam> {
         match ty {
             Type::I32 => Some(Fam::I32),
             Type::U32 => Some(Fam::U32),

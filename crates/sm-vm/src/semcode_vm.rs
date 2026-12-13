@@ -1573,6 +1573,50 @@ fn run_function_with_sink<P: OpcodeProfileSink>(
     (result, vm.steps)
 }
 
+/// SEP-W5R / GAP-09: evaluates the nullary function `name` of an artifact at
+/// compile time. Admission is the verifier's; there is no host (host builtins
+/// fail), any observable effect (`print`) is an error, and `config` bounds the
+/// run. Used for staged consts; the result is a value, never a side effect.
+pub fn evaluate_compile_time_function(
+    bytes: &[u8],
+    name: &str,
+    config: ExecutionConfig,
+) -> Result<Value, String> {
+    let token = sm_verify::verify_semcode_token_with_quotas(bytes, config.quotas)
+        .map_err(|e| format!("artifact not admitted: {e:?}"))?;
+    let entry = token
+        .require_entry(name)
+        .map_err(|e| format!("no admissible function: {e:?}"))?;
+    let program =
+        prepare_verified_execution(&entry, config.quotas).map_err(|e| format!("{e:?}"))?;
+    let mut vm = VM {
+        functions: program.functions,
+        callstack: Vec::new(),
+        config,
+        effect_calls: 0,
+        steps: 0,
+        calls: 0,
+        symbols: program.runtime_symbols,
+        prng_state: 0,
+        peak_frames: 0,
+        arg_governor: None,
+    };
+    push_frame(&mut vm, name, Vec::new(), None).map_err(|e| format!("{e:?}"))?;
+    let mut host = UnavailableVmHost;
+    let mut events = Vec::new();
+    let result = {
+        let mut observation = HelloObservationRuntime::collect(&mut events);
+        exec_loop_with_profile(&mut vm, &mut host, &mut observation, &mut NoopOpcodeProfile)
+    };
+    if !events.is_empty() {
+        return Err("it performs an observable effect (print)".to_string());
+    }
+    result.map_err(|e| match e {
+        RuntimeError::Trap(t) => format!("evaluation traps: {t:?}"),
+        other => format!("{other:?}"),
+    })
+}
+
 /// SEP-W5R / GAP-07: the VM's own quad operator tables (indices 0..3 are
 /// N, F, T, S), so symbolic encoders reuse exactly the VM's semantics.
 /// `op` is one of `and`, `or`, `implies`, `truth_and`, `truth_or`,

@@ -148,7 +148,7 @@ fn calls_in_stmt(arena: &AstArena, stmt_id: StmtId, out: &mut dyn FnMut(ExprId))
     }
 }
 
-fn calls_in_expr(arena: &AstArena, expr_id: ExprId, out: &mut dyn FnMut(ExprId)) {
+pub(crate) fn calls_in_expr(arena: &AstArena, expr_id: ExprId, out: &mut dyn FnMut(ExprId)) {
     out(expr_id);
     match arena.expr(expr_id) {
         Expr::SequenceLiteral(sequence) => {

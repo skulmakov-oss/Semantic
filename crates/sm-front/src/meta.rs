@@ -27,7 +27,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::types::{
-    Expr, FrontendError, NumericLiteral, Program, Stmt, StmtId, SymbolId, Token, TokenKind as K,
+    Expr, FrontendError, Function, NumericLiteral, Program, Stmt, StmtId, SymbolId, Token,
+    TokenKind as K, Type,
 };
 
 /// Total macro invocations expanded per program.
@@ -665,11 +666,34 @@ fn literal_of(v: crate::contract_static::Val) -> Expr {
     }
 }
 
-/// Evaluates top-level consts in declaration order and binds each, as a
-/// literal `const`, at the head of every function body that mentions it.
+/// SEP-W5R / GAP-09: name prefix of the nullary function a staged const
+/// becomes. `#` cannot appear in a source identifier, so it cannot collide.
+pub const STAGED_CONST_PREFIX: &str = "const#";
+
+/// Evaluates top-level consts in declaration order.
+///
+/// Bool/integer consts use the bounded evaluator and are bound as literals
+/// (v1). Any other const, or a scalar one outside that evaluator's fragment,
+/// is **staged**: it becomes the nullary function `const#NAME` (bound by a
+/// `let` at the head of each function that mentions it), which the compiler
+/// evaluates once in the VM at compile time (no host, no observable effect,
+/// quota-bounded) and replaces by the literal value (sm-ir
+/// `evaluate_staged_consts`). A trap is a compile error on both paths.
+///
+/// In `requires`/`ensures`/`invariant` clauses a const is substituted in
+/// place (literal or staged call), since clauses run before the body; a
+/// parameter of the same name shadows it.
 pub(crate) fn apply_consts(p: &mut Program, consts: &[StmtId]) -> Result<(), FrontendError> {
+    let all: Vec<SymbolId> = consts
+        .iter()
+        .filter_map(|s| match p.arena.stmt(*s) {
+            Stmt::Const { name, .. } => Some(*name),
+            _ => None,
+        })
+        .collect();
     let mut env: Vec<(SymbolId, crate::contract_static::Val)> = Vec::new();
-    for &s in consts {
+    let mut staged: Vec<(SymbolId, SymbolId, Type)> = Vec::new();
+    for (index, &s) in consts.iter().enumerate() {
         let Stmt::Const { name, ty, value } = p.arena.stmt(s).clone() else {
             continue;
         };
@@ -681,40 +705,189 @@ pub(crate) fn apply_consts(p: &mut Program, consts: &[StmtId]) -> Result<(), Fro
                 format!("top-level const '{nm}' needs a type annotation"),
             ));
         };
-        if env.iter().any(|(k, _)| *k == name) || p.functions.iter().any(|f| f.name == name) {
+        if env.iter().any(|(k, _)| *k == name)
+            || staged.iter().any(|(k, _, _)| *k == name)
+            || p.functions.iter().any(|f| f.name == name)
+        {
             return Err(err(
                 pos,
                 format!("top-level const '{nm}' is declared twice or collides with a function"),
             ));
         }
-        let v = crate::contract_static::eval_const(p, value, &env, &ty).map_err(|why| {
-            err(
+        let later = &all[index.min(all.len())..];
+        let mut forward = None;
+        crate::calls::calls_in_expr(&p.arena, value, &mut |e| {
+            if let Expr::Var(v) = p.arena.expr(e) {
+                if later.contains(v) && *v != name || *v == name {
+                    forward.get_or_insert(*v);
+                }
+            }
+        });
+        if let Some(v) = forward {
+            return Err(err(
                 pos,
-                format!("const '{nm}' is not evaluable at compile time: {why}"),
-            )
-        })?;
+                format!(
+                    "unbound name '{}' in const '{nm}': a const may only refer to consts declared before it",
+                    p.arena.symbol_name(v)
+                ),
+            ));
+        }
+        let scalar = ty == Type::Bool || crate::contract_static::Fam::of(&ty).is_some();
+        let evaluated = if scalar {
+            Some(crate::contract_static::eval_const(p, value, &env, &ty))
+        } else {
+            None
+        };
+        match evaluated {
+            Some(Ok(v)) => {
+                bind_literal(p, name, &ty, v, pos);
+                env.push((name, v));
+            }
+            // Only fragment limits of the v1 evaluator are staged to the VM;
+            // traps, range and type failures stay v1 compile errors.
+            Some(Err(why)) if !staged_reason(&why) => {
+                return Err(err(
+                    pos,
+                    format!("const '{nm}' is not evaluable at compile time: {why}"),
+                ));
+            }
+            _ => {
+                let fname = p.arena.intern_symbol(&format!("{STAGED_CONST_PREFIX}{nm}"));
+                let ret = p.arena.alloc_stmt(Stmt::Return(Some(value)));
+                let mut f = Function {
+                    name: fname,
+                    type_params: Vec::new(),
+                    trait_bounds: Vec::new(),
+                    params: Vec::new(),
+                    param_defaults: Vec::new(),
+                    requires: Vec::new(),
+                    ensures: Vec::new(),
+                    invariants: Vec::new(),
+                    ret: ty.clone(),
+                    body: vec![ret],
+                };
+                // Earlier literal consts it mentions are bound as in any body.
+                for (k, v) in env.iter().rev() {
+                    if mentions(&p.arena, &f, *k) {
+                        let lit = p.arena.alloc_expr(literal_of(*v));
+                        let ty = literal_type(*v);
+                        let st = p.arena.alloc_stmt(Stmt::Const {
+                            name: *k,
+                            ty: Some(ty),
+                            value: lit,
+                        });
+                        f.body.insert(0, st);
+                    }
+                }
+                p.functions.push(f);
+                staged.push((name, fname, ty));
+            }
+        }
+    }
+    // Staged consts: a `let` at the head of every function that mentions one
+    // (later staged consts included), and in-place calls inside clauses.
+    for (name, fname, ty) in staged.iter().rev() {
         let Program {
             arena, functions, ..
         } = p;
         for f in functions.iter_mut() {
-            let mut uses = false;
-            crate::calls::visit_exprs(arena, f, &mut |e| {
-                uses |= matches!(arena.expr(e), Expr::Var(v) if *v == name)
-            });
-            if uses {
-                let lit = arena.alloc_expr(literal_of(v));
-                arena.set_expr_anchor(lit, pos);
-                let stmt = arena.alloc_stmt(Stmt::Const {
-                    name,
-                    ty: Some(ty.clone()),
-                    value: lit,
-                });
-                f.body.insert(0, stmt);
+            // A parameter of the same name shadows the const in the whole
+            // function (and its clauses).
+            if f.name == *fname
+                || f.params.iter().any(|(p, _)| p == name)
+                || !mentions(arena, f, *name)
+            {
+                continue;
             }
+            substitute_in_clauses(arena, f, *name, || Expr::Call(*fname, Vec::new()));
+            let call = arena.alloc_expr(Expr::Call(*fname, Vec::new()));
+            let stmt = arena.alloc_stmt(Stmt::Let {
+                name: *name,
+                is_mut: false,
+                ty: Some(ty.clone()),
+                value: call,
+            });
+            f.body.insert(0, stmt);
         }
-        env.push((name, v));
     }
     Ok(())
+}
+
+fn staged_reason(why: &str) -> bool {
+    why.contains("outside the fragment")
+        || why.starts_with("call to builtin or unknown")
+        || why.contains("fuel exhausted")
+        || why.starts_with("unbound name")
+}
+
+fn mentions(arena: &crate::types::AstArena, f: &Function, name: SymbolId) -> bool {
+    let mut uses = false;
+    crate::calls::visit_exprs(arena, f, &mut |e| {
+        uses |= matches!(arena.expr(e), Expr::Var(v) if *v == name)
+    });
+    uses
+}
+
+/// Replaces `name` in `f`'s contract clauses by `make()` unless a parameter
+/// of `f` shadows it.
+fn substitute_in_clauses(
+    arena: &mut crate::types::AstArena,
+    f: &Function,
+    name: SymbolId,
+    make: impl Fn() -> Expr,
+) {
+    if f.params.iter().any(|(p, _)| *p == name) {
+        return;
+    }
+    let mut hits = Vec::new();
+    for c in f.requires.iter().chain(&f.ensures).chain(&f.invariants) {
+        crate::calls::calls_in_expr(arena, *c, &mut |e| {
+            if matches!(arena.expr(e), Expr::Var(v) if *v == name) {
+                hits.push(e);
+            }
+        });
+    }
+    for e in hits {
+        arena.replace_expr(e, make());
+    }
+}
+
+fn literal_type(v: crate::contract_static::Val) -> Type {
+    use crate::contract_static::{Fam, Val};
+    match v {
+        Val::B(_) | Val::Unit => Type::Bool,
+        Val::N(Fam::I32, _) => Type::I32,
+        Val::N(Fam::U32, _) => Type::U32,
+        Val::N(Fam::W(k), _) => Type::Int(k),
+    }
+}
+
+fn bind_literal(
+    p: &mut Program,
+    name: SymbolId,
+    ty: &Type,
+    v: crate::contract_static::Val,
+    pos: usize,
+) {
+    let Program {
+        arena, functions, ..
+    } = p;
+    for f in functions.iter_mut() {
+        // A parameter of the same name shadows the const (S7 bound the const
+        // over the parameter: fixed in SEP-W5R).
+        if f.params.iter().any(|(p, _)| *p == name) || !mentions(arena, f, name) {
+            continue;
+        }
+        substitute_in_clauses(arena, f, name, || literal_of(v));
+        let lit = arena.alloc_expr(literal_of(v));
+        arena.set_expr_anchor(lit, pos);
+        let stmt = arena.alloc_stmt(Stmt::Const {
+            name,
+            ty: Some(ty.clone()),
+            value: lit,
+        });
+        f.body.insert(0, stmt);
+    }
 }
 
 /// The expanded token stream rendered as text (`smc expand`); deterministic.

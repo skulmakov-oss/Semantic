@@ -1968,7 +1968,127 @@ fn compile_semcode_with_ir(
         validate_ir(f)?;
     }
     let bytes = emit_semcode(ir.functions(), &adt_descriptors, debug_symbols)?;
+    evaluate_staged_consts(input, ir, bytes, &adt_descriptors, debug_symbols)
+}
+
+/// SEP-W5R / GAP-09: compile-time evaluation of staged consts
+/// (`sm_front::meta::STAGED_CONST_PREFIX`). Each is run once in the VM on the
+/// artifact (no host, no observable effect, verified-local quotas), and its
+/// body becomes the literal materialization of the value; the program is then
+/// re-emitted. Any failure is a compile error at the const. Programs without
+/// staged consts are returned unchanged.
+fn evaluate_staged_consts(
+    input: &str,
+    ir: ImmutableIrProgram,
+    bytes: Vec<u8>,
+    adt_descriptors: &AdtDescriptorTable,
+    debug_symbols: bool,
+) -> Result<(Vec<u8>, ImmutableIrProgram), CompilePipelineError> {
+    let prefix = sm_front::meta::STAGED_CONST_PREFIX;
+    if !ir.functions().iter().any(|f| f.name.starts_with(prefix)) {
+        return Ok((bytes, ir));
+    }
+    let config = sm_runtime_core::ExecutionConfig::for_context(
+        sm_runtime_core::ExecutionContext::VerifiedLocal,
+    );
+    let mut funcs = ir.functions().to_vec();
+    for f in funcs.iter_mut().filter(|f| f.name.starts_with(prefix)) {
+        let name = f.name[prefix.len()..].to_string();
+        let fail = |why: String| {
+            CompilePipelineError::Frontend(FrontendError {
+                pos: input.find(&format!("const {name}")).unwrap_or(0),
+                message: format!("const '{name}' is not evaluable at compile time: {why}"),
+                detail: None,
+            })
+        };
+        let value = sm_vm::evaluate_compile_time_function(&bytes, &f.name, config).map_err(fail)?;
+        let mut instrs = Vec::new();
+        let mut next = 0u16;
+        let r = materialize_value(&value, &mut next, &mut instrs).map_err(fail)?;
+        instrs.push(IrInstr::Ret { src: Some(r) });
+        f.instrs = instrs;
+        f.ownership_events = Vec::new();
+    }
+    let ir = ImmutableIrProgram::from_vec(funcs);
+    for f in ir.functions() {
+        validate_ir(f)?;
+    }
+    let bytes = emit_semcode(ir.functions(), adt_descriptors, debug_symbols)?;
     Ok((bytes, ir))
+}
+
+/// The instructions that rebuild `v` (children first); returns its register.
+fn materialize_value(
+    v: &sm_vm::Value,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+) -> Result<u16, String> {
+    use sm_vm::Value as V;
+    let dst = *next;
+    *next = next
+        .checked_add(1)
+        .ok_or("the value needs more than 65535 registers")?;
+    let all = |items: &[V], next: &mut u16, out: &mut Vec<IrInstr>| {
+        items
+            .iter()
+            .map(|i| materialize_value(i, next, out))
+            .collect::<Result<Vec<u16>, String>>()
+    };
+    let instr = match v {
+        V::Bool(b) => IrInstr::LoadBool { dst, val: *b },
+        V::I32(x) => IrInstr::LoadI32 { dst, val: *x },
+        V::U32(x) => IrInstr::LoadU32 { dst, val: *x },
+        V::F64(x) => IrInstr::LoadF64 { dst, val: *x },
+        V::Fx(x) => IrInstr::LoadFx { dst, val: *x },
+        V::Quad(q) => IrInstr::LoadQ {
+            dst,
+            val: match q {
+                sm_vm::QuadVal::N => QuadVal::N,
+                sm_vm::QuadVal::F => QuadVal::F,
+                sm_vm::QuadVal::T => QuadVal::T,
+                sm_vm::QuadVal::S => QuadVal::S,
+            },
+        },
+        V::Text(s) => IrInstr::LoadText {
+            dst,
+            val: s.clone(),
+        },
+        V::Sequence(items) => IrInstr::MakeSequence {
+            dst,
+            items: all(items, next, out)?,
+        },
+        V::Tuple(items) => IrInstr::MakeTuple {
+            dst,
+            items: all(items, next, out)?,
+        },
+        V::Record(r) => IrInstr::MakeRecord {
+            dst,
+            name: r.type_name.clone(),
+            items: all(&r.slots, next, out)?,
+            write_site: None,
+        },
+        V::Adt(a) => IrInstr::MakeAdt {
+            dst,
+            adt_name: a.type_name.clone(),
+            variant_name: a.variant_name.clone(),
+            tag: a.tag,
+            items: all(&a.payload, next, out)?,
+        },
+        V::Unit | V::Int(_) | V::Bytes(_) | V::Map(_) | V::Closure(_) => {
+            return Err(format!(
+                "a value of this kind cannot be materialized as a constant: {}",
+                match v {
+                    V::Unit => "unit",
+                    V::Int(_) => "wide integer inside an aggregate",
+                    V::Bytes(_) => "bytes",
+                    V::Map(_) => "map",
+                    _ => "closure",
+                }
+            ))
+        }
+    };
+    out.push(instr);
+    Ok(dst)
 }
 
 /// Emits IR as SemCode. IR carries no enum declarations, so the only ADT

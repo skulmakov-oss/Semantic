@@ -1,0 +1,5 @@
+fn pick(xs: Sequence(i32), i: i32) -> i32 {
+    return 10 / (i - i);
+}
+const BAD: (i32, i32) = (pick([1], 0), 1);
+fn main() { let (a, b) = BAD; return; }
