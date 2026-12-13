@@ -419,6 +419,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "verify" => cmd_verify(&args[1..]),
         "contracts" => cmd_contracts(&args[1..]),
         "contracts-verify" => cmd_contracts_verify(&args[1..]),
+        "contracts-run" => cmd_contracts_run(&args[1..]),
         "expand" => cmd_expand(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "package" => cmd_package(&args[1..]),
@@ -851,6 +852,73 @@ fn cmd_contracts(args: &[String]) -> Result<(), String> {
 /// `smc contracts-verify <input> <cert>`: accepts a certificate only if its
 /// digest is intact, it names this exact source, and re-running the prover
 /// with the recorded limits reproduces every obligation line.
+/// `smc contracts-run <input> <cert>`: runs `main` in the certified context
+/// (certified artifact and Step quota, no host, `print` discarded) with the
+/// `ASSERT`s that the re-checked certificate proves elided, under
+/// `sm_vm::ASSERT_ELISION_CONTRACT`. `--check-equivalence` also runs it
+/// unelided and fails unless result, trap and Steps are identical.
+fn cmd_contracts_run(args: &[String]) -> Result<(), String> {
+    const USAGE: &str =
+        "usage: smc contracts-run <input.sm|project-root> <cert.proof> [--check-equivalence]";
+    let (input, cert_path, check) = match args {
+        [i, c] => (i, c, false),
+        [i, c, flag] if flag == "--check-equivalence" => (i, c, true),
+        _ => return Err(USAGE.to_string()),
+    };
+    let cert = std::fs::read_to_string(cert_path)
+        .map_err(|e| format!("cannot read certificate '{cert_path}': {e}"))?;
+    if !cert.starts_with(crate::contract_proof::CERT_HEADER) {
+        return Err("contracts-run needs an scp-2 certificate".to_string());
+    }
+    let (source, program) = contracts_program(input)?;
+    let proofs = std::fs::read_to_string(format!("{cert_path}.rup")).unwrap_or_default();
+    let r = crate::contract_proof::check_certificate(&cert, &source, &program, &proofs)?;
+    let token = sm_verify::verify_semcode_token_with_quotas(&r.artifact, r.config.quotas)
+        .map_err(|e| format!("artifact not admitted: {e:?}"))?;
+    let entry = token
+        .require_entry("main")
+        .map_err(|e| format!("no admissible 'main': {e:?}"))?;
+    let mut elision = sm_vm::AssertElision {
+        sites: r.authorized.clone(),
+        ..Default::default()
+    };
+    let result = sm_vm::run_verified_function_semcode_eliding_asserts(
+        &entry,
+        Vec::new(),
+        r.config,
+        &mut elision,
+    );
+    println!(
+        "{}: {} of {} sites authorized, {} executions elided; steps {}; {}",
+        sm_vm::ASSERT_ELISION_CONTRACT,
+        r.authorized.len(),
+        r.sites,
+        elision.elided,
+        elision.steps,
+        match &result {
+            Ok(v) => format!("returned {v:?}"),
+            Err(e) => format!("stopped: {e:?}"),
+        }
+    );
+    if check {
+        let (plain, seen) =
+            sm_vm::run_verified_function_semcode_observing_asserts(&entry, Vec::new(), r.config);
+        if format!("{plain:?}") != format!("{result:?}") || seen.steps != elision.steps {
+            return Err(format!(
+                "equivalence FAILED: unelided run {plain:?} in {} steps",
+                seen.steps
+            ));
+        }
+        println!(
+            "equivalence checked: identical result and {} steps unelided",
+            seen.steps
+        );
+    }
+    result
+        .map(|_| ())
+        .map_err(|e| format!("run stopped: {e:?}"))
+}
+
 fn cmd_contracts_verify(args: &[String]) -> Result<(), String> {
     use sm_front::contract_static::{analyze_contracts, ProverLimits};
     let [input, cert_path] = args else {
@@ -6507,6 +6575,7 @@ fn usage() -> String {
         "  smc check <input.sm|project-root> --format human|json",
         "  smc contracts <input.sm|project-root> [--json] [--cert <out.proof>] [--deny refuted]",
         "  smc contracts-verify <input.sm|project-root> <cert.proof>",
+        "  smc contracts-run <input.sm|project-root> <cert.proof> [--check-equivalence]",
         "  smc expand <input.sm>",
         "  smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never] [--quad-families]",
         "  smc watch <input.sm> [--metrics] [--color auto|always|never]",

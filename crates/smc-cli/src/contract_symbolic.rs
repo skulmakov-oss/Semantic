@@ -15,9 +15,9 @@
 
 use std::collections::BTreeMap;
 
-use sm_front::types::{Program, Type};
+use sm_front::types::{Program, SymbolId, Type};
 use sm_ir::{AssertOrigin, IrFunction, IrInstr};
-use sm_runtime_core::AdtCarrier;
+use sm_runtime_core::{AdtCarrier, RecordCarrier};
 use sm_vm::{QuadVal, Value};
 
 use crate::sat::{self, not, Answer, Cnf, Lit, FALSE, TRUE};
@@ -128,7 +128,10 @@ enum Sv {
     I(Vec<Lit>, bool),
     Q([Lit; 2]),
     Tup(Vec<Sv>),
-    Rec(Vec<Sv>),
+    Rec {
+        name: String,
+        fields: Vec<Sv>,
+    },
     Adt {
         name: String,
         variant: String,
@@ -174,7 +177,70 @@ struct Code<'f> {
     ordinal: BTreeMap<usize, usize>,
 }
 
-fn param_alternatives(cnf: &mut Cnf, ty: &Type) -> Vec<Sv> {
+/// User type declarations, by name: ADT variants (name, payload types) and
+/// record field types.
+#[derive(Debug, Default)]
+pub(crate) struct Decls {
+    adts: BTreeMap<String, Vec<(String, Vec<Type>)>>,
+    records: BTreeMap<String, Vec<Type>>,
+    /// Declared names by symbol, to resolve `Type::Record`/`Type::Adt`.
+    names: Vec<(SymbolId, String)>,
+}
+
+pub(crate) fn decls(program: &Program) -> Decls {
+    let name = |s| program.arena.symbol_name(s).to_string();
+    Decls {
+        adts: program
+            .adts
+            .iter()
+            .map(|a| {
+                let vs = a
+                    .variants
+                    .iter()
+                    .map(|v| (name(v.name), v.payload.clone()))
+                    .collect();
+                (name(a.name), vs)
+            })
+            .collect(),
+        records: program
+            .records
+            .iter()
+            .map(|r| {
+                (
+                    name(r.name),
+                    r.fields.iter().map(|f| f.ty.clone()).collect(),
+                )
+            })
+            .collect(),
+        names: program
+            .adts
+            .iter()
+            .map(|a| a.name)
+            .chain(program.records.iter().map(|r| r.name))
+            .map(|s| (s, name(s)))
+            .collect(),
+    }
+}
+
+/// A named type: `Type::Record(s)` and `Type::Adt(s)` may each name either
+/// kind before resolution, so both are looked up by name.
+fn named<'d>(d: &'d Decls, ty: &Type) -> Option<(String, Named<'d>)> {
+    let (Type::Record(s) | Type::Adt(s)) = ty else {
+        return None;
+    };
+    let n = d.names.iter().find(|(k, _)| k == s)?.1.clone();
+    if let Some(v) = d.adts.get(&n) {
+        return Some((n, Named::Adt(v)));
+    }
+    d.records.get(&n).map(|f| (n, Named::Record(f)))
+}
+
+enum Named<'d> {
+    Adt(&'d [(String, Vec<Type>)]),
+    Record(&'d [Type]),
+}
+
+fn param_alternatives(cnf: &mut Cnf, ty: &Type, p: &Decls) -> Vec<Sv> {
     match ty {
         Type::Bool => vec![Sv::B(cnf.fresh())],
         Type::I32 => vec![Sv::I(cnf.fresh_bv(32), true)],
@@ -182,47 +248,62 @@ fn param_alternatives(cnf: &mut Cnf, ty: &Type) -> Vec<Sv> {
         Type::Quad => vec![Sv::Q([cnf.fresh(), cnf.fresh()])],
         Type::Unit => vec![Sv::Unit],
         Type::Option(t) => vec![
-            Sv::Adt {
-                name: "Option".into(),
-                variant: "None".into(),
-                tag: 0,
-                fields: vec![],
-            },
-            Sv::Adt {
-                name: "Option".into(),
-                variant: "Some".into(),
-                tag: 1,
-                fields: vec![scalar_or_opaque(cnf, t)],
-            },
+            adt_sv("Option", "None", 0, vec![]),
+            adt_sv("Option", "Some", 1, vec![field(cnf, t, p, 1)]),
         ],
         Type::Result(t, e) => vec![
-            Sv::Adt {
-                name: "Result".into(),
-                variant: "Ok".into(),
-                tag: 0,
-                fields: vec![scalar_or_opaque(cnf, t)],
-            },
-            Sv::Adt {
-                name: "Result".into(),
-                variant: "Err".into(),
-                tag: 1,
-                fields: vec![scalar_or_opaque(cnf, e)],
-            },
+            adt_sv("Result", "Ok", 0, vec![field(cnf, t, p, 1)]),
+            adt_sv("Result", "Err", 1, vec![field(cnf, e, p, 1)]),
         ],
-        Type::Tuple(ts) => vec![Sv::Tup(
-            ts.iter().map(|t| scalar_or_opaque(cnf, t)).collect(),
-        )],
+        Type::Tuple(ts) => vec![Sv::Tup(ts.iter().map(|t| field(cnf, t, p, 1)).collect())],
+        Type::Record(_) | Type::Adt(_) => match named(p, ty) {
+            // One path per variant of a user enum; payloads are symbolic.
+            Some((name, Named::Adt(variants))) => variants
+                .iter()
+                .enumerate()
+                .map(|(tag, (variant, payload))| {
+                    let fields = payload.iter().map(|t| field(cnf, t, p, 1)).collect();
+                    adt_sv(&name, variant, tag as u16, fields)
+                })
+                .collect(),
+            Some((name, Named::Record(fields))) => vec![Sv::Rec {
+                name,
+                fields: fields.iter().map(|t| field(cnf, t, p, 1)).collect(),
+            }],
+            None => vec![Sv::Opaque(format!("{ty:?}"))],
+        },
         other => vec![Sv::Opaque(format!("{other:?}"))],
     }
 }
 
-fn scalar_or_opaque(cnf: &mut Cnf, ty: &Type) -> Sv {
+/// A nested value: scalars, tuples and records (to a bounded depth) are
+/// symbolic; nested enums and anything recursive stay opaque, so a function
+/// that inspects them is undecided rather than unfolded without bound.
+fn field(cnf: &mut Cnf, ty: &Type, p: &Decls, depth: usize) -> Sv {
     match ty {
         Type::Bool | Type::I32 | Type::U32 | Type::Quad | Type::Unit => {
-            param_alternatives(cnf, ty).remove(0)
+            param_alternatives(cnf, ty, p).remove(0)
         }
-        Type::Tuple(ts) => Sv::Tup(ts.iter().map(|t| scalar_or_opaque(cnf, t)).collect()),
+        Type::Tuple(ts) if depth < 4 => {
+            Sv::Tup(ts.iter().map(|t| field(cnf, t, p, depth + 1)).collect())
+        }
+        Type::Record(_) | Type::Adt(_) if depth < 4 => match named(p, ty) {
+            Some((name, Named::Record(fields))) => Sv::Rec {
+                name,
+                fields: fields.iter().map(|t| field(cnf, t, p, depth + 1)).collect(),
+            },
+            _ => Sv::Opaque(format!("{ty:?}")),
+        },
         other => Sv::Opaque(format!("{other:?}")),
+    }
+}
+
+fn adt_sv(name: &str, variant: &str, tag: u16, fields: Vec<Sv>) -> Sv {
+    Sv::Adt {
+        name: name.to_string(),
+        variant: variant.to_string(),
+        tag,
+        fields,
     }
 }
 
@@ -273,7 +354,14 @@ fn witness(model: &[bool], v: &Sv) -> Option<Value> {
                 .collect::<Option<_>>()?,
         }),
         Sv::Unit => Value::Unit,
-        Sv::Rec(_) | Sv::Opaque(_) => return None,
+        Sv::Rec { name, fields } => Value::Record(RecordCarrier {
+            type_name: name.clone(),
+            slots: fields
+                .iter()
+                .map(|f| witness(model, f))
+                .collect::<Option<_>>()?,
+        }),
+        Sv::Opaque(_) => return None,
     })
 }
 
@@ -339,7 +427,9 @@ impl Engine<'_> {
             (Sv::I(x, _), Sv::I(y, _)) => self.cnf.eq(x, y),
             (Sv::Q(x), Sv::Q(y)) => self.cnf.eq(x, y),
             (Sv::Unit, Sv::Unit) => TRUE,
-            (Sv::Tup(x), Sv::Tup(y)) | (Sv::Rec(x), Sv::Rec(y)) if x.len() == y.len() => {
+            (Sv::Tup(x), Sv::Tup(y)) | (Sv::Rec { fields: x, .. }, Sv::Rec { fields: y, .. })
+                if x.len() == y.len() =>
+            {
                 let mut acc = TRUE;
                 for (p, q) in x.iter().zip(y) {
                     let e = self.equal(p, q)?;
@@ -414,7 +504,7 @@ fn kind(v: &Sv) -> String {
         Sv::I(..) => "integer".into(),
         Sv::Q(_) => "quad".into(),
         Sv::Tup(_) => "tuple".into(),
-        Sv::Rec(_) => "record".into(),
+        Sv::Rec { .. } => "record".into(),
         Sv::Adt { .. } => "adt".into(),
         Sv::Unit => "unit".into(),
     }
@@ -433,6 +523,7 @@ pub(crate) fn explore(
     ir: &[IrFunction],
     entry: &str,
     params: &[Type],
+    decls: &Decls,
     oracle: &mut dyn Oracle,
     limits: SymLimits,
 ) -> Exploration {
@@ -486,7 +577,7 @@ pub(crate) fn explore(
     // One initial path per combination of ADT variants of the parameters.
     let mut starts: Vec<Vec<Sv>> = vec![Vec::new()];
     for ty in params {
-        let alts = param_alternatives(&mut e.cnf, ty);
+        let alts = param_alternatives(&mut e.cnf, ty, decls);
         starts = starts
             .into_iter()
             .flat_map(|prefix| {
@@ -772,14 +863,16 @@ fn run_path(
                 }
                 other => return Err(format!("unsupported: tuple access on {}", kind(&other))),
             },
-            IrInstr::MakeRecord { dst, items, .. } => {
+            IrInstr::MakeRecord {
+                dst, name, items, ..
+            } => {
                 let v = items.iter().map(|r| get(frame, *r)).collect::<Step<_>>()?;
-                set!(dst, Sv::Rec(v))
+                set!(dst, Sv::Rec { name, fields: v })
             }
             IrInstr::RecordGet {
                 dst, src, index, ..
             } => match get(frame, src)? {
-                Sv::Rec(items) => {
+                Sv::Rec { fields: items, .. } => {
                     let v = items
                         .get(usize::from(index))
                         .cloned()
@@ -937,27 +1030,17 @@ pub(crate) fn param_types(program: &Program, name: &str) -> Option<Vec<Type>> {
 
 /// Renders a witness value; [`parse_witness`] is its inverse.
 pub(crate) fn render(v: &Value) -> String {
+    let list = |xs: &[Value]| xs.iter().map(render).collect::<Vec<_>>().join(", ");
     match v {
         Value::Bool(b) => b.to_string(),
         Value::I32(x) => x.to_string(),
         Value::U32(x) => format!("{x}u32"),
         Value::Quad(q) => format!("{q:?}"),
         Value::Unit => "()".to_string(),
-        Value::Tuple(items) => format!(
-            "({})",
-            items.iter().map(render).collect::<Vec<_>>().join(", ")
-        ),
-        Value::Adt(a) => {
-            if a.payload.is_empty() {
-                a.variant_name.clone()
-            } else {
-                format!(
-                    "{}({})",
-                    a.variant_name,
-                    a.payload.iter().map(render).collect::<Vec<_>>().join(", ")
-                )
-            }
-        }
+        Value::Tuple(items) => format!("({})", list(items)),
+        Value::Record(r) => format!("{} {{{}}}", r.type_name, list(&r.slots)),
+        Value::Adt(a) if a.payload.is_empty() => a.variant_name.clone(),
+        Value::Adt(a) => format!("{}({})", a.variant_name, list(&a.payload)),
         other => format!("{other:?}"),
     }
 }
@@ -970,7 +1053,7 @@ pub(crate) fn render_args(args: &[Value]) -> String {
 }
 
 /// Parses `render_args` output back into values of `types`.
-pub(crate) fn parse_witness(text: &str, types: &[Type]) -> Option<Vec<Value>> {
+pub(crate) fn parse_witness(text: &str, types: &[Type], decls: &Decls) -> Option<Vec<Value>> {
     let inner = text.strip_prefix('(')?.strip_suffix(')')?;
     let parts = split_top(inner);
     if parts.len() != types.len() {
@@ -979,7 +1062,7 @@ pub(crate) fn parse_witness(text: &str, types: &[Type]) -> Option<Vec<Value>> {
     parts
         .iter()
         .zip(types)
-        .map(|(p, t)| parse_value(p.trim(), t))
+        .map(|(p, t)| parse_value(p.trim(), t, decls))
         .collect()
 }
 
@@ -990,8 +1073,8 @@ fn split_top(s: &str) -> Vec<&str> {
     let (mut depth, mut start, mut out) = (0i32, 0usize, Vec::new());
     for (i, c) in s.char_indices() {
         match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
+            '(' | '{' => depth += 1,
+            ')' | '}' => depth -= 1,
             ',' if depth == 0 => {
                 out.push(&s[start..i]);
                 start = i + 1;
@@ -1003,7 +1086,18 @@ fn split_top(s: &str) -> Vec<&str> {
     out
 }
 
-fn parse_value(s: &str, ty: &Type) -> Option<Value> {
+fn parse_value(s: &str, ty: &Type, d: &Decls) -> Option<Value> {
+    let many = |inner: &str, ts: &[Type]| -> Option<Vec<Value>> {
+        let parts = split_top(inner);
+        if parts.len() != ts.len() {
+            return None;
+        }
+        parts
+            .iter()
+            .zip(ts)
+            .map(|(p, t)| parse_value(p.trim(), t, d))
+            .collect()
+    };
     Some(match ty {
         Type::Bool => Value::Bool(s.parse().ok()?),
         Type::I32 => Value::I32(s.parse().ok()?),
@@ -1016,36 +1110,46 @@ fn parse_value(s: &str, ty: &Type) -> Option<Value> {
             _ => return None,
         }),
         Type::Unit if s == "()" => Value::Unit,
-        Type::Tuple(ts) => {
-            let inner = s.strip_prefix('(')?.strip_suffix(')')?;
-            let parts = split_top(inner);
-            if parts.len() != ts.len() {
-                return None;
-            }
-            Value::Tuple(
-                parts
-                    .iter()
-                    .zip(ts)
-                    .map(|(p, t)| parse_value(p.trim(), t))
-                    .collect::<Option<_>>()?,
-            )
-        }
+        Type::Tuple(ts) => Value::Tuple(many(s.strip_prefix('(')?.strip_suffix(')')?, ts)?),
         Type::Option(t) => {
             if s == "None" {
                 adt("Option", "None", 0, vec![])
             } else {
                 let p = s.strip_prefix("Some(")?.strip_suffix(')')?;
-                adt("Option", "Some", 1, vec![parse_value(p.trim(), t)?])
+                adt("Option", "Some", 1, vec![parse_value(p.trim(), t, d)?])
             }
         }
         Type::Result(t, er) => {
             if let Some(p) = s.strip_prefix("Ok(").and_then(|x| x.strip_suffix(')')) {
-                adt("Result", "Ok", 0, vec![parse_value(p.trim(), t)?])
+                adt("Result", "Ok", 0, vec![parse_value(p.trim(), t, d)?])
             } else {
                 let p = s.strip_prefix("Err(")?.strip_suffix(')')?;
-                adt("Result", "Err", 1, vec![parse_value(p.trim(), er)?])
+                adt("Result", "Err", 1, vec![parse_value(p.trim(), er, d)?])
             }
         }
+        Type::Record(_) | Type::Adt(_) => match named(d, ty)? {
+            (name, Named::Record(fields)) => {
+                let inner = s.strip_prefix(name.as_str())?.trim_start();
+                let inner = inner.strip_prefix('{')?.strip_suffix('}')?;
+                Value::Record(RecordCarrier {
+                    type_name: name.clone(),
+                    slots: many(inner, fields)?,
+                })
+            }
+            (name, Named::Adt(variants)) => {
+                let (head, inner) = match s.split_once('(') {
+                    Some((h, rest)) => (h, Some(rest.strip_suffix(')')?)),
+                    None => (s, None),
+                };
+                let tag = variants.iter().position(|(v, _)| v == head)?;
+                let payload = match inner {
+                    Some(i) => many(i, &variants[tag].1)?,
+                    None if variants[tag].1.is_empty() => Vec::new(),
+                    None => return None,
+                };
+                adt(&name, head, tag as u16, payload)
+            }
+        },
         _ => return None,
     })
 }
@@ -1068,6 +1172,29 @@ mod tests {
     use sm_vm::{run_verified_function_semcode_observing_asserts, semcode_assert_sites};
 
     const SRC: &str = r#"
+record Pt { x: i32, y: i32 }
+
+enum Shape {
+    Dot,
+    Seg(i32, i32),
+}
+
+fn manhattan(p: Pt) -> i32
+    requires(p.x >= 0 && p.y >= 0)
+    ensures(result >= 0)
+{
+    return p.x + p.y;
+}
+
+fn width(s: Shape) -> i32
+    ensures(result >= 0)
+{
+    match s {
+        Shape::Dot => { return 0; }
+        Shape::Seg(a, b) => { if a < b { return b - a; } return a - b; }
+    }
+}
+
 fn clamp(x: i32, lo: i32, hi: i32) -> i32
     requires(lo <= hi)
     ensures(result >= lo && result <= hi)
@@ -1136,7 +1263,7 @@ fn quad_rank(a: quad) -> i32
 fn main() { return; }
 "#;
 
-    const NAMES: [&str; 8] = [
+    const NAMES: [&str; 10] = [
         "clamp",
         "pick",
         "guarded",
@@ -1145,13 +1272,15 @@ fn main() { return; }
         "res",
         "caller",
         "quad_rank",
+        "manhattan",
+        "width",
     ];
 
     fn adt_of(name: &str, variant: &str, tag: u16, payload: Vec<Value>) -> Value {
         adt(name, variant, tag, payload)
     }
 
-    fn grid(ty: &Type) -> Vec<Value> {
+    fn grid(ty: &Type, d: &Decls) -> Vec<Value> {
         match ty {
             Type::Bool => vec![Value::Bool(false), Value::Bool(true)],
             Type::I32 => [
@@ -1179,27 +1308,48 @@ fn main() { return; }
                 .collect(),
             Type::Option(t) => std::iter::once(adt_of("Option", "None", 0, vec![]))
                 .chain(
-                    grid(t)
+                    grid(t, d)
                         .into_iter()
                         .map(|v| adt_of("Option", "Some", 1, vec![v])),
                 )
                 .collect(),
-            Type::Result(t, e) => grid(t)
+            Type::Result(t, e) => grid(t, d)
                 .into_iter()
                 .map(|v| adt_of("Result", "Ok", 0, vec![v]))
                 .chain(
-                    grid(e)
+                    grid(e, d)
                         .into_iter()
                         .map(|v| adt_of("Result", "Err", 1, vec![v])),
                 )
                 .collect(),
+            Type::Record(_) | Type::Adt(_) => match named(d, ty).expect("declared") {
+                (n, Named::Record(fs)) => product(fs, d)
+                    .into_iter()
+                    .map(|slots| {
+                        Value::Record(RecordCarrier {
+                            type_name: n.clone(),
+                            slots,
+                        })
+                    })
+                    .collect(),
+                (n, Named::Adt(vs)) => vs
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(tag, (v, ps))| {
+                        product(ps, d)
+                            .into_iter()
+                            .map(|pl| adt_of(&n, v, tag as u16, pl))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect(),
+            },
             other => panic!("no grid for {other:?}"),
         }
     }
 
-    fn product(types: &[Type]) -> Vec<Vec<Value>> {
+    fn product(types: &[Type], d: &Decls) -> Vec<Vec<Value>> {
         types.iter().fold(vec![Vec::new()], |acc, t| {
-            let g = grid(t);
+            let g = grid(t, d);
             acc.into_iter()
                 .flat_map(|p| {
                     g.iter().map(move |v| {
@@ -1254,19 +1404,33 @@ fn main() { return; }
                 log: String::new(),
                 max_conflicts: SymLimits::default().max_conflicts,
             };
-            let x = explore(&ir, name, &types, &mut prover, SymLimits::default());
+            let x = explore(
+                &ir,
+                name,
+                &types,
+                &decls(&program),
+                &mut prover,
+                SymLimits::default(),
+            );
             assert!(x.aborted.is_none(), "{name}: {:?}", x.aborted);
             let mut checker = CheckerOracle {
                 lines: prover.log.lines(),
             };
-            let y = explore(&ir, name, &types, &mut checker, SymLimits::default());
+            let y = explore(
+                &ir,
+                name,
+                &types,
+                &decls(&program),
+                &mut checker,
+                SymLimits::default(),
+            );
             assert!(y.aborted.is_none(), "{name}: checker {:?}", y.aborted);
             assert!(
                 y.failing.keys().eq(x.failing.keys()),
                 "{name}: checker disagrees"
             );
             let entry = token.require_entry(name).expect("entry");
-            for args in product(&types) {
+            for args in product(&types, &decls(&program)) {
                 let (_, seen) =
                     run_verified_function_semcode_observing_asserts(&entry, args.clone(), config);
                 if let Some((f, pc)) = seen.failed {
@@ -1305,6 +1469,11 @@ fn main() { return; }
         assert_eq!(refuted["absdiff"], 2, "both subtractions wrap");
         assert_eq!(refuted["res"], 1);
         assert_eq!(refuted["caller"], 1, "helper's requires for -4..=0");
+        assert_eq!(refuted["manhattan"], 1, "record fields: i32::MAX + 1 wraps");
+        assert_eq!(
+            refuted["width"], 2,
+            "user enum payload: both subtractions wrap"
+        );
     }
 
     #[test]
@@ -1314,9 +1483,23 @@ fn main() { return; }
             Type::Result(Box::new(Type::U32), Box::new(Type::Bool)),
             Type::Quad,
         ];
-        for args in product(&ty) {
+        for args in product(&ty, &Decls::default()) {
             let text = render_args(&args);
-            assert_eq!(parse_witness(&text, &ty), Some(args), "{text}");
+            assert_eq!(
+                parse_witness(&text, &ty, &Decls::default()),
+                Some(args),
+                "{text}"
+            );
+        }
+        // User records and enums, resolved through the program's declarations.
+        let program = sm_front::parse_program(SRC).expect("parse");
+        let d = decls(&program);
+        for f in ["manhattan", "width"] {
+            let ty = param_types(&program, f).expect("types");
+            for args in product(&ty, &d) {
+                let text = render_args(&args);
+                assert_eq!(parse_witness(&text, &ty, &d), Some(args), "{text}");
+            }
         }
     }
 
@@ -1331,7 +1514,14 @@ fn main() { return; }
             log: String::new(),
             max_conflicts: SymLimits::default().max_conflicts,
         };
-        let _ = explore(&ir, "clamp", &types, &mut prover, SymLimits::default());
+        let _ = explore(
+            &ir,
+            "clamp",
+            &types,
+            &decls(&program),
+            &mut prover,
+            SymLimits::default(),
+        );
         // Claim every query UNSAT with an empty proof: the checker must refuse.
         let forged: String = prover
             .log
@@ -1342,7 +1532,14 @@ fn main() { return; }
         let mut checker = CheckerOracle {
             lines: forged.lines(),
         };
-        let y = explore(&ir, "clamp", &types, &mut checker, SymLimits::default());
+        let y = explore(
+            &ir,
+            "clamp",
+            &types,
+            &decls(&program),
+            &mut checker,
+            SymLimits::default(),
+        );
         assert!(y.aborted.is_some(), "forged proofs accepted");
     }
 }

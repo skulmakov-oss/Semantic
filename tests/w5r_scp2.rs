@@ -389,3 +389,35 @@ fn certified_artifact_is_the_published_artifact() {
     let sha = sm_format::sha256::sha256_prefixed_hex(&fs::read(d.join("a01.smc")).unwrap());
     assert!(cert.contains(&format!("artifact {sha} opt=O0")), "{cert}");
 }
+
+#[test]
+fn contracts_run_elides_only_under_a_valid_certificate() {
+    let d = work();
+    certify(&d, "A01_main.sm", "a01.proof", &["--max-steps", "200000"]);
+    let o = smc(
+        &d,
+        &[
+            "contracts-run",
+            "A01_main.sm",
+            "a01.proof",
+            "--check-equivalence",
+        ],
+    );
+    let t = text(&o);
+    assert!(o.status.success(), "{t}");
+    assert!(
+        t.contains("semantic.assert-elision/1: 17 of 17 sites authorized"),
+        "{t}"
+    );
+    assert!(t.contains("equivalence checked: identical result"), "{t}");
+    assert!(!t.contains(" 0 executions elided"), "{t}");
+    // A tampered certificate authorizes nothing: the run is refused.
+    let cert = fs::read_to_string(d.join("a01.proof")).unwrap();
+    fs::write(d.join("a01.proof"), cert.replace("proved", "PROVED")).unwrap();
+    let o = smc(&d, &["contracts-run", "A01_main.sm", "a01.proof"]);
+    assert!(
+        !o.status.success() && text(&o).contains("REJECTED"),
+        "{}",
+        text(&o)
+    );
+}

@@ -202,9 +202,40 @@ digest:
 - a different source;
 - tampering without resealing.
 
-## 5. Run-time checks
+## 5. Run-time checks (default paths unchanged; see §7 for opt-in elision)
 
 They are unchanged in stage A. Elision is specified in §7 once delivered.
+
+## 7. Proof-authorized elision (stage C) — contract `semantic.assert-elision/1`
+
+**Contract.** An `ASSERT` site may be elided only for a run in the context its
+proof was made in: the certified artifact (re-compiled by the checker and
+hash-matched), the certified Step quota of the verified-local profile, no host
+(`UnavailableVmHost`), `print` discarded. An elided `ASSERT` is still charged
+its Step before dispatch; it skips only reading and checking its condition
+register. Hence result, every trap and every resource counter (Steps, calls,
+frames) are identical to the unelided run whenever the proof is sound.
+
+**Authorization** (`CheckReport::authorized`, only after the whole
+certificate re-checks):
+- program-scope `proved` sites, for the run of `main` (the certified run);
+- `sym-sat` `proved` sites of fn scope F that lie in F's own body and are not
+  F's `requires` (F's `requires` stays checked, so the proof's assumption is
+  enforced at run time; sym-sat admits no host or builtin call, so the site's
+  value depends only on F's arguments).
+- `eval-enum` proofs do **not** authorize (an OWNER may extend this once the
+  enumerated functions are shown free of hidden VM state such as the PRNG).
+Refuted and unknown sites are never elided.
+
+**Interface.** `smc contracts-run <input> <cert> [--check-equivalence]`; VM API
+`run_verified_function_semcode_eliding_asserts` + `AssertElision` +
+`ASSERT_ELISION_CONTRACT`. The VM API trusts its caller; the CLI is the
+authorizing path. Tests show a forced, unauthorized elision of a failing site
+changes the outcome (why authorization is required) and an authorized one
+preserves result and Steps exactly.
+
+**Scope note.** Default `run`/`run-smc` are unchanged (run-time checks stay);
+elision is opt-in per certificate.
 
 ## 6. Original witnesses
 

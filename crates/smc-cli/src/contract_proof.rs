@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::contract_symbolic::{
-    explore, param_types, parse_witness, render_args, CheckerOracle, ProverOracle, SymLimits,
+    decls, explore, param_types, parse_witness, render_args, CheckerOracle, ProverOracle, SymLimits,
 };
 
 use sm_front::contract_static::{finite_param_points, ParamPoint};
@@ -633,7 +633,14 @@ fn symbolic_scope(
         log: String::new(),
         max_conflicts: limits.max_conflicts,
     };
-    let x = explore(ctx.ir, name, &types, &mut oracle, limits);
+    let x = explore(
+        ctx.ir,
+        name,
+        &types,
+        &decls(ctx.program),
+        &mut oracle,
+        limits,
+    );
     let mut report: BTreeSet<usize> = own.iter().copied().collect();
     for (f, k) in x.reached.keys().chain(x.failing.keys()) {
         if let Some(i) = site_index(ctx.sites, f, *k) {
@@ -918,6 +925,15 @@ pub(crate) struct CheckReport {
     pub proved: usize,
     pub refuted: usize,
     pub unknown: usize,
+    /// Sites whose `ASSERT` may be elided under
+    /// `sm_vm::ASSERT_ELISION_CONTRACT` for a run of `main` with `config`:
+    /// re-checked program-scope proofs, and re-checked `sym-sat` proofs of a
+    /// function's own non-`requires` sites (pure by construction). `eval-enum`
+    /// proofs do not authorize elision.
+    pub authorized: BTreeSet<(String, usize)>,
+    /// The re-compiled, certified artifact and the certified profile.
+    pub artifact: Vec<u8>,
+    pub config: ExecutionConfig,
 }
 
 fn reject<T>(why: impl Into<String>) -> Result<T, String> {
@@ -1023,6 +1039,9 @@ pub(crate) fn check_certificate(
         proved: 0,
         refuted: 0,
         unknown: 0,
+        authorized: BTreeSet::new(),
+        artifact: artifact.clone(),
+        config,
     };
     let mut main_run: Option<(Result<Value, RuntimeError>, AssertObservation)> = None;
     let mut enumerated: BTreeMap<String, Enumeration> = BTreeMap::new();
@@ -1073,7 +1092,7 @@ pub(crate) fn check_certificate(
                 .collect();
             match verdict {
                 "refuted" => {
-                    let Some(args) = parse_witness(cols[5], &types) else {
+                    let Some(args) = parse_witness(cols[5], &types, &decls(program)) else {
                         return reject("unparsable witness");
                     };
                     let (_, seen) = run(&artifact, name, args, config)
@@ -1089,7 +1108,14 @@ pub(crate) fn check_certificate(
                         let mut oracle = CheckerOracle {
                             lines: section.lines(),
                         };
-                        let x = explore(&ir, name, &types, &mut oracle, SymLimits::default());
+                        let x = explore(
+                            &ir,
+                            name,
+                            &types,
+                            &decls(program),
+                            &mut oracle,
+                            SymLimits::default(),
+                        );
                         if let Some(reason) = &x.aborted {
                             return reject(format!(
                                 "sym-sat proofs of '{scope}' do not check: {reason}"
@@ -1139,6 +1165,12 @@ pub(crate) fn check_certificate(
         }
         if verdict == "proved" {
             report.proved += 1;
+            let own_pure_site = cols[4] == "sym-sat"
+                && scope.strip_prefix("fn ") == Some(site.function.as_str())
+                && !is_requires(site);
+            if scope == "program" || own_pure_site {
+                report.authorized.insert(key.clone());
+            }
         } else {
             report.refuted += 1;
         }
@@ -1211,4 +1243,127 @@ fn enumerate(
         true
     });
     Ok(e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SRC: &str = r#"
+fn absdiff(a: i32, b: i32) -> i32
+    ensures(result >= 0)
+{
+    if a < b { return b - a; }
+    return a - b;
+}
+
+fn clamp(x: i32, lo: i32, hi: i32) -> i32
+    requires(lo <= hi)
+    ensures(result >= lo && result <= hi)
+{
+    if x < lo { return lo; }
+    if x > hi { return hi; }
+    return x;
+}
+
+fn nand(a: bool, b: bool) -> bool
+    ensures(result == !(a && b))
+{
+    if a { if b { return false; } }
+    return true;
+}
+
+fn main() {
+    assert(clamp(9, 0, 3) == 3);
+    assert(nand(true, true) == false);
+    assert(absdiff(1, 4) == 3);
+    return;
+}
+"#;
+
+    fn certified() -> (Vec<Site>, CheckReport) {
+        let program = sm_front::parse_program(SRC).expect("parse");
+        let a = analyze(
+            SRC,
+            &program,
+            OptLevel::O0,
+            Limits::default(),
+            exec_config(None),
+        )
+        .expect("analyze");
+        let body = certificate_body(&a);
+        let digest = sm_format::sha256::sha256_prefixed_hex(body.as_bytes());
+        let cert = format!("{body}digest {digest}\n");
+        let report = check_certificate(&cert, SRC, &program, &proof_stream(&a)).expect("valid");
+        let (_, sites, _) = compile_sites(SRC, OptLevel::O0).expect("compile");
+        (sites, report)
+    }
+
+    #[test]
+    fn elision_is_authorized_only_by_checked_proofs_of_the_contract_kinds() {
+        let (sites, r) = certified();
+        let key = |s: &Site| (s.function.clone(), s.pc);
+        for s in &sites {
+            let authorized = r.authorized.contains(&key(s));
+            match (s.function.as_str(), is_requires(s)) {
+                // Program scope: main's run proves every executed site.
+                ("main", _) => assert!(authorized, "{s:?}"),
+                // clamp: its requires is proved on main's run (program scope).
+                ("clamp", true) => assert!(authorized),
+                _ => {}
+            }
+        }
+        // absdiff's ensures sites are refuted in fn scope but hold on main's
+        // run: only the program-scope proof authorizes them, for that run.
+        assert!(sites
+            .iter()
+            .filter(|s| s.function == "absdiff")
+            .any(|s| r.authorized.contains(&key(s))));
+        assert!(r.refuted >= 2, "absdiff is refuted in fn scope");
+    }
+
+    #[test]
+    fn eliding_authorized_sites_preserves_result_traps_and_steps() {
+        let (_, r) = certified();
+        let token = verify_semcode_token_with_quotas(&r.artifact, r.config.quotas).expect("token");
+        let entry = token.require_entry("main").expect("main");
+        let (plain, seen) =
+            run_verified_function_semcode_observing_asserts(&entry, Vec::new(), r.config);
+        let mut elision = sm_vm::AssertElision {
+            sites: r.authorized.clone(),
+            ..Default::default()
+        };
+        let elided = sm_vm::run_verified_function_semcode_eliding_asserts(
+            &entry,
+            Vec::new(),
+            r.config,
+            &mut elision,
+        );
+        assert_eq!(format!("{plain:?}"), format!("{elided:?}"));
+        assert_eq!(
+            seen.steps, elision.steps,
+            "an elided ASSERT is still charged"
+        );
+        assert!(elision.elided > 0);
+        // An unauthorized elision of a failing site changes the outcome: the
+        // authorization is what makes elision sound.
+        let bad = "fn main() { assert(1 == 2); return; }";
+        let (bytes, sites, _) = compile_sites(bad, OptLevel::O0).expect("compile");
+        let token = verify_semcode_token_with_quotas(&bytes, r.config.quotas).expect("token");
+        let entry = token.require_entry("main").expect("main");
+        let mut forced = sm_vm::AssertElision {
+            sites: sites.iter().map(|s| (s.function.clone(), s.pc)).collect(),
+            ..Default::default()
+        };
+        let out = sm_vm::run_verified_function_semcode_eliding_asserts(
+            &entry,
+            Vec::new(),
+            r.config,
+            &mut forced,
+        );
+        assert!(out.is_ok(), "the forced elision hides the failure");
+        let (plain, _) =
+            run_verified_function_semcode_observing_asserts(&entry, Vec::new(), r.config);
+        assert!(plain.is_err());
+    }
 }

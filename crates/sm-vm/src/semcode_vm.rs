@@ -25,7 +25,7 @@ use sm_verify::{
     EntryResolutionError, HostMathAnalysis, HostMathAnalysisLimits, HostMathBuiltin,
     HostMathIndeterminate, HostMathVerdict, VerifiedEntrySemCode, HOST_MATH_FREE_DRAFT1_PROFILE,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 pub use crate::sem_map::{Iter as SemMapIter, SemMap};
@@ -587,6 +587,13 @@ trait OpcodeProfileSink {
     /// condition. No-op except for the contract prover's observer.
     #[inline(always)]
     fn record_assert(&mut self, _function: &str, _pc: usize, _holds: bool) {}
+    /// SEP-W5R / GAP-07 stage C: whether the `ASSERT` at `pc` of `function`
+    /// is elided under [`ASSERT_ELISION_CONTRACT`]. Always false except for
+    /// [`AssertElision`].
+    #[inline(always)]
+    fn elides(&mut self, _function: &str, _pc: usize) -> bool {
+        false
+    }
 }
 struct NoopOpcodeProfile;
 
@@ -1487,16 +1494,63 @@ pub fn run_verified_function_semcode_observing_asserts(
     config: ExecutionConfig,
 ) -> (Result<Value, RuntimeError>, AssertObservation) {
     let mut seen = AssertObservation::default();
+    let (result, steps) = run_function_with_sink(token, args, config, &mut seen);
+    seen.steps = steps;
+    (result, seen)
+}
+
+/// SEP-W5R / GAP-07 stage C: version of the assert-elision contract. Under it,
+/// a site may be elided only for a run in the context its proof was made in:
+/// the certified artifact and Step quota, no host, `print` discarded. An
+/// elided `ASSERT` is still charged its Step; it only skips the check, so the
+/// result, every trap and every resource counter equal the unelided run's
+/// whenever the proof is sound.
+pub const ASSERT_ELISION_CONTRACT: &str = "semantic.assert-elision/1";
+
+/// The sites a run elides, as `(function, pc)`, and how often it did so.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssertElision {
+    pub sites: BTreeSet<(String, usize)>,
+    pub elided: u64,
+    pub steps: usize,
+}
+
+impl OpcodeProfileSink for AssertElision {
+    fn record_opcode(&mut self, _opcode: Opcode) {}
+    fn elides(&mut self, function: &str, pc: usize) -> bool {
+        let hit = self.sites.iter().any(|(f, p)| *p == pc && f == function);
+        self.elided += u64::from(hit);
+        hit
+    }
+}
+
+/// SEP-W5R / GAP-07 stage C: [`run_verified_function_semcode_observing_asserts`]
+/// with the `ASSERT`s of `elision.sites` elided ([`ASSERT_ELISION_CONTRACT`]).
+/// The caller is responsible for the authorization (a checked proof).
+pub fn run_verified_function_semcode_eliding_asserts(
+    token: &VerifiedEntrySemCode<'_, '_>,
+    args: Vec<Value>,
+    config: ExecutionConfig,
+    elision: &mut AssertElision,
+) -> Result<Value, RuntimeError> {
+    let (result, steps) = run_function_with_sink(token, args, config, elision);
+    elision.steps = steps;
+    result
+}
+
+fn run_function_with_sink<P: OpcodeProfileSink>(
+    token: &VerifiedEntrySemCode<'_, '_>,
+    args: Vec<Value>,
+    config: ExecutionConfig,
+    sink: &mut P,
+) -> (Result<Value, RuntimeError>, usize) {
     let program = match prepare_verified_execution(token, config.quotas) {
         Ok(program) => program,
-        Err(e) => return (Err(e), seen),
+        Err(e) => return (Err(e), 0),
     };
     let func_name = token.entry();
     if !program.functions.contains_key(func_name) {
-        return (
-            Err(RuntimeError::UnknownFunction(func_name.to_string())),
-            seen,
-        );
+        return (Err(RuntimeError::UnknownFunction(func_name.to_string())), 0);
     }
     let mut vm = VM {
         functions: program.functions,
@@ -1511,13 +1565,12 @@ pub fn run_verified_function_semcode_observing_asserts(
         arg_governor: None,
     };
     if let Err(e) = push_frame(&mut vm, func_name, args, None) {
-        return (Err(e), seen);
+        return (Err(e), 0);
     }
     let mut host = UnavailableVmHost;
     let mut observation = HelloObservationRuntime::discard();
-    let result = exec_loop_with_profile(&mut vm, &mut host, &mut observation, &mut seen);
-    seen.steps = vm.steps;
-    (result, seen)
+    let result = exec_loop_with_profile(&mut vm, &mut host, &mut observation, sink);
+    (result, vm.steps)
 }
 
 /// SEP-W5R / GAP-07: the VM's own quad operator tables (indices 0..3 are
@@ -4226,20 +4279,26 @@ where
             }
             Opcode::Assert => {
                 let cond = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
-                match get_reg(vm, frame_idx, cond)? {
-                    Value::Bool(true) => {
-                        profile.record_assert(func_name, pc, true);
-                        next_pc = cur - f.instr_start;
-                    }
-                    Value::Bool(false) => {
-                        profile.record_assert(func_name, pc, false);
-                        return Err(RuntimeError::Trap(RuntimeTrap::AssertionFailed));
-                    }
-                    other => {
-                        return Err(RuntimeError::TypeMismatchRuntime(format!(
-                            "ASSERT requires bool register, got {:?}",
-                            other
-                        )));
+                // The Step for this instruction is charged before dispatch either
+                // way; an elided site only skips reading and checking `cond`.
+                if profile.elides(func_name, pc) {
+                    next_pc = cur - f.instr_start;
+                } else {
+                    match get_reg(vm, frame_idx, cond)? {
+                        Value::Bool(true) => {
+                            profile.record_assert(func_name, pc, true);
+                            next_pc = cur - f.instr_start;
+                        }
+                        Value::Bool(false) => {
+                            profile.record_assert(func_name, pc, false);
+                            return Err(RuntimeError::Trap(RuntimeTrap::AssertionFailed));
+                        }
+                        other => {
+                            return Err(RuntimeError::TypeMismatchRuntime(format!(
+                                "ASSERT requires bool register, got {:?}",
+                                other
+                            )));
+                        }
                     }
                 }
             }
