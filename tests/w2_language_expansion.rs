@@ -397,6 +397,53 @@ fn trait_methods_dispatch_statically() {
     rejects("trait_arity", &arity, "takes 2 positional arguments");
 }
 
+const FSTRINGS: &str = r#"fn main() {
+    let x: i32 = 42;
+    let ok: bool = true;
+    let r: f64 = 1.5;
+    let name: text = "sem";
+    let s: text = f"x={x}, ok={ok}, r={r}, n={name}, sum={x + 1} {{lit}}";
+    print(s);
+    assert(s == "x=42, ok=true, r=1.5, n=sem, sum=43 {lit}");
+    assert(f"" == "");
+    assert(f"{x}" == "42");
+    assert(to_text(0.1 + 0.2) == "0.30000000000000004");
+    print("ok");
+}
+"#;
+
+/// SEP-W2: `f"..{expr}.."` interpolation (lexer desugaring to text
+/// concatenation of `to_text`) and `to_text(f64)`; plain strings keep `{}`
+/// literal.
+#[test]
+fn fstrings_interpolate_and_to_text_formats_f64() {
+    let dir = mk_temp_dir("fstrings");
+    program(&dir, FSTRINGS);
+    runs(&dir);
+    let plain = FSTRINGS.replace(
+        "assert(f\"{x}\" == \"42\");",
+        "assert(text_len(\"{x}\") == 3u32);",
+    );
+    let dir = mk_temp_dir("fstrings_plain");
+    program(&dir, &plain);
+    runs(&dir);
+    rejects(
+        "fstring_unmatched",
+        &FSTRINGS.replace("f\"{x}\"", "f\"x}\""),
+        "unmatched '}' in f-string",
+    );
+    rejects(
+        "fstring_open",
+        &FSTRINGS.replace("f\"{x}\"", "f\"{x\""),
+        "unterminated '{' in f-string",
+    );
+    rejects(
+        "fstring_empty",
+        &FSTRINGS.replace("f\"{x}\"", "f\"{}\""),
+        "empty '{}' in f-string",
+    );
+}
+
 #[test]
 fn a_rev30_artifact_relabelled_as_rev28_is_refused_by_the_verifier() {
     let dir = mk_temp_dir("downgrade");

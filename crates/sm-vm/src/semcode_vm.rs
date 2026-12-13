@@ -7551,6 +7551,8 @@ fn value_to_text(v: Value) -> Result<String, RuntimeError> {
         Value::Bool(b) => Ok(if b { "true" } else { "false" }.to_string()),
         Value::I32(x) => Ok(x.to_string()),
         Value::U32(x) => Ok(x.to_string()),
+        // SEP-W2: shortest round-trip decimal (Rust `Display`), deterministic.
+        Value::F64(x) => Ok(x.to_string()),
         Value::Quad(q) => Ok(match q {
             QuadVal::N => "N",
             QuadVal::T => "T",
@@ -7559,7 +7561,7 @@ fn value_to_text(v: Value) -> Result<String, RuntimeError> {
         }
         .to_string()),
         other => Err(RuntimeError::TypeMismatchRuntime(format!(
-            "builtin 'to_text' currently supports text, bool, i32, u32, and quad; got {:?}",
+            "builtin 'to_text' currently supports text, bool, i32, u32, f64, and quad; got {:?}",
             other
         ))),
     }

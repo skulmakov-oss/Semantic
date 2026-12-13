@@ -355,6 +355,98 @@ fn tokenize_line(
                 );
                 i = end;
             }
+            b'f' if bytes.get(i + 1) == Some(&b'"') => {
+                // SEP-W2: `f"a{expr}b"` desugars to `("a" + to_text(expr) + "b")`.
+                let body_start = i + 2;
+                let Some(len) = line_text[body_start..].find('"') else {
+                    return Err(fmt_mark_error(
+                        "E0004",
+                        line_no,
+                        col,
+                        line_text,
+                        "unterminated string literal",
+                        abs_pos,
+                        Some(abs_pos..line_start + line_text.trim_end_matches('\r').len()),
+                    ));
+                };
+                let body = &line_text[body_start..body_start + len];
+                let bad = |message: &str| {
+                    fmt_mark_error("E0004", line_no, col, line_text, message, abs_pos, None)
+                };
+                push_tok(out, TokenKind::LParen, "(", abs_pos, line_no, col);
+                let mut literal = String::new();
+                let mut parts = 0usize;
+                let flush = |out: &mut Vec<Token>, literal: &mut String, parts: &mut usize| {
+                    if *parts > 0 {
+                        push_tok(out, TokenKind::Plus, "+", abs_pos, line_no, col);
+                    }
+                    let quoted = format!("\"{literal}\"");
+                    push_tok(out, TokenKind::String, &quoted, abs_pos, line_no, col);
+                    literal.clear();
+                    *parts += 1;
+                };
+                let mut chars = body.char_indices().peekable();
+                while let Some((at, c)) = chars.next() {
+                    match c {
+                        '{' if chars.peek().map(|p| p.1) == Some('{') => {
+                            chars.next();
+                            literal.push('{');
+                        }
+                        '}' if chars.peek().map(|p| p.1) == Some('}') => {
+                            chars.next();
+                            literal.push('}');
+                        }
+                        '}' => return Err(bad("unmatched '}' in f-string (write '}}')")),
+                        '{' => {
+                            let mut depth = 1usize;
+                            let mut end = None;
+                            for (j, d) in chars.by_ref() {
+                                match d {
+                                    '{' => depth += 1,
+                                    '}' => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            end = Some(j);
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let Some(end) = end else {
+                                return Err(bad("unterminated '{' in f-string"));
+                            };
+                            let expr = &body[at + 1..end];
+                            if expr.trim().is_empty() {
+                                return Err(bad("empty '{}' in f-string"));
+                            }
+                            let inner = lex_tokens(expr.trim())
+                                .map_err(|_| bad("invalid expression in f-string"))?;
+                            if !literal.is_empty() || parts == 0 {
+                                flush(out, &mut literal, &mut parts);
+                            }
+                            push_tok(out, TokenKind::Plus, "+", abs_pos, line_no, col);
+                            push_tok(out, TokenKind::Ident, "to_text", abs_pos, line_no, col);
+                            push_tok(out, TokenKind::LParen, "(", abs_pos, line_no, col);
+                            for tok in inner.iter().filter(|t| {
+                                !matches!(
+                                    t.kind,
+                                    TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent
+                                )
+                            }) {
+                                push_tok(out, tok.kind, &tok.text, abs_pos, line_no, col);
+                            }
+                            push_tok(out, TokenKind::RParen, ")", abs_pos, line_no, col);
+                        }
+                        other => literal.push(other),
+                    }
+                }
+                if !literal.is_empty() || parts == 0 {
+                    flush(out, &mut literal, &mut parts);
+                }
+                push_tok(out, TokenKind::RParen, ")", abs_pos, line_no, col);
+                i = body_start + len + 1;
+            }
             a if a.is_ascii_alphabetic() => {
                 i += 1;
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {

@@ -4321,7 +4321,7 @@ fn infer_expr_type(
                     impl_list,
                 )?;
                 match &arg_ty {
-                    Type::Text | Type::Bool | Type::I32 | Type::U32 | Type::Quad => {
+                    Type::Text | Type::Bool | Type::I32 | Type::U32 | Type::Quad | Type::F64 => {
                         return Ok(Type::Text);
                     }
                     Type::Record(sym) => {
@@ -4339,7 +4339,7 @@ fn infer_expr_type(
                             detail: None,
                             pos: 0,
                             message: format!(
-                                "builtin 'to_text' currently supports text, bool, i32, u32, and quad; got {:?}",
+                                "builtin 'to_text' currently supports text, bool, i32, u32, f64, and quad; got {:?}",
                                 other
                             ),
                         });
