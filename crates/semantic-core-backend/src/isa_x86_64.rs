@@ -32,11 +32,163 @@ pub enum Reg64 {
 }
 
 impl Reg64 {
+    pub const ALL: [Reg64; 16] = [
+        Reg64::Rax,
+        Reg64::Rcx,
+        Reg64::Rdx,
+        Reg64::Rbx,
+        Reg64::Rsp,
+        Reg64::Rbp,
+        Reg64::Rsi,
+        Reg64::Rdi,
+        Reg64::R8,
+        Reg64::R9,
+        Reg64::R10,
+        Reg64::R11,
+        Reg64::R12,
+        Reg64::R13,
+        Reg64::R14,
+        Reg64::R15,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        const NAMES: [&str; 16] = [
+            "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11",
+            "r12", "r13", "r14", "r15",
+        ];
+        NAMES[self as usize]
+    }
+
     fn low3(self) -> u8 {
         self as u8 & 7
     }
     fn ext(self) -> bool {
         self as u8 >= 8
+    }
+}
+
+/// SEP-W3 R2: a 64-bit memory operand. `Mem` is `[base + index*scale + disp]`
+/// (each part optional; `scale` is 1, 2, 4 or 8, and `rsp` cannot be an index).
+/// `Rip(disp)` is relative to the end of the instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Addr {
+    Mem {
+        base: Option<Reg64>,
+        index: Option<(Reg64, u8)>,
+        disp: i32,
+    },
+    Rip(i32),
+}
+
+impl core::fmt::Display for Addr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (base, index, disp) = match *self {
+            Addr::Rip(disp) => (Some("rip"), None, disp),
+            Addr::Mem { base, index, disp } => (base.map(Reg64::name), index, disp),
+        };
+        f.write_str("[")?;
+        let mut first = true;
+        if let Some(base) = base {
+            f.write_str(base)?;
+            first = false;
+        }
+        if let Some((reg, scale)) = index {
+            if !first {
+                f.write_str(" + ")?;
+            }
+            write!(f, "{}*{scale}", reg.name())?;
+            first = false;
+        }
+        if first {
+            write!(f, "{disp}")?;
+        } else if disp != 0 {
+            let sign = if disp < 0 { '-' } else { '+' };
+            write!(f, " {sign} {}", disp.unsigned_abs())?;
+        }
+        f.write_str("]")
+    }
+}
+
+/// Group-1 ALU operations; the value is the ModRM `/digit` extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AluOp {
+    Add = 0,
+    Or = 1,
+    And = 4,
+    Sub = 5,
+    Xor = 6,
+    Cmp = 7,
+}
+
+impl AluOp {
+    pub const ALL: [AluOp; 6] = [
+        AluOp::Add,
+        AluOp::Or,
+        AluOp::And,
+        AluOp::Sub,
+        AluOp::Xor,
+        AluOp::Cmp,
+    ];
+    const fn mnemonic(self) -> &'static str {
+        match self {
+            AluOp::Add => "add",
+            AluOp::Or => "or",
+            AluOp::And => "and",
+            AluOp::Sub => "sub",
+            AluOp::Xor => "xor",
+            AluOp::Cmp => "cmp",
+        }
+    }
+}
+
+/// Condition codes in hardware `cc` order (`Jcc` = `0F 80+cc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Cond {
+    O = 0,
+    No,
+    B,
+    Ae,
+    E,
+    Ne,
+    Be,
+    A,
+    S,
+    Ns,
+    P,
+    Np,
+    L,
+    Ge,
+    Le,
+    G,
+}
+
+impl Cond {
+    pub const ALL: [Cond; 16] = [
+        Cond::O,
+        Cond::No,
+        Cond::B,
+        Cond::Ae,
+        Cond::E,
+        Cond::Ne,
+        Cond::Be,
+        Cond::A,
+        Cond::S,
+        Cond::Ns,
+        Cond::P,
+        Cond::Np,
+        Cond::L,
+        Cond::Ge,
+        Cond::Le,
+        Cond::G,
+    ];
+    const fn jcc(self) -> &'static str {
+        const NAMES: [&str; 16] = [
+            "jo", "jno", "jb", "jae", "je", "jne", "jbe", "ja", "js", "jns", "jp", "jnp", "jl",
+            "jge", "jle", "jg",
+        ];
+        NAMES[self as usize]
     }
 }
 
@@ -143,10 +295,14 @@ pub struct InstInfo {
     /// Same inputs give the same architectural result on every conforming CPU.
     pub deterministic: bool,
     pub reads_memory: bool,
+    /// SEP-W3 R2: stores and `call` (pushes the return address).
+    pub writes_memory: bool,
 }
 
-/// Typed instruction forms of this slice. Register-register and
-/// register-immediate only (no memory operands yet).
+/// Typed instruction forms. W2: register-register and register-immediate.
+/// W3 R2: memory operands (`Load`/`Store`/`Lea`), group-1 ALU immediates,
+/// and rel32 control transfer (relative to the end of the instruction; always
+/// the rel32 form, never relaxed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum X86Inst {
     Add(Reg64, Reg64),
@@ -165,6 +321,17 @@ pub enum X86Inst {
     Tzcnt(Reg64, Reg64),
     /// `dst = !src1 & src2`.
     Andn(Reg64, Reg64, Reg64),
+    /// `mov r64, qword ptr [addr]`.
+    Load(Reg64, Addr),
+    /// `mov qword ptr [addr], r64`.
+    Store(Addr, Reg64),
+    /// `lea r64, [addr]`: address arithmetic, no memory access.
+    Lea(Reg64, Addr),
+    /// `op r64, imm` (imm8 sign-extended when it fits, else imm32).
+    AluImm(AluOp, Reg64, i32),
+    Jcc(Cond, i32),
+    Jmp(i32),
+    Call(i32),
     Nop,
     Ret,
     /// Modeled, refused by default: time-stamp counter is nondeterministic.
@@ -182,6 +349,10 @@ pub enum IsaError {
     Nondeterministic(&'static str),
     /// Shift count must be in `0..64`: hardware would mask it silently.
     ShiftCountOutOfRange(u8),
+    /// SIB scale must be 1, 2, 4 or 8.
+    InvalidScale(u8),
+    /// `rsp` is not encodable as a SIB index (index 100 means "none").
+    IndexIsRsp,
 }
 
 /// Admission policy for instructions outside the deterministic user subset.
@@ -234,6 +405,19 @@ impl X86Inst {
             X86Inst::Lzcnt(..) => ("lzcnt", X::Lzcnt, F::CountZeros),
             X86Inst::Tzcnt(..) => ("tzcnt", X::Bmi1, F::CountZeros),
             X86Inst::Andn(..) => ("andn", X::Bmi1, F::Andn),
+            X86Inst::Load(..) | X86Inst::Store(..) => ("mov", X::Base, F::None),
+            X86Inst::Lea(..) => ("lea", X::Base, F::None),
+            X86Inst::AluImm(op, ..) => (
+                op.mnemonic(),
+                X::Base,
+                match op {
+                    AluOp::And | AluOp::Or | AluOp::Xor => F::Logic,
+                    _ => F::Arithmetic,
+                },
+            ),
+            X86Inst::Jcc(cond, _) => (cond.jcc(), X::Base, F::None),
+            X86Inst::Jmp(_) => ("jmp", X::Base, F::None),
+            X86Inst::Call(_) => ("call", X::Base, F::None),
             X86Inst::Nop => ("nop", X::Base, F::None),
             X86Inst::Ret => ("ret", X::Base, F::None),
             X86Inst::Rdtsc => ("rdtsc", X::Base, F::None),
@@ -249,7 +433,8 @@ impl X86Inst {
             },
             flags,
             deterministic: !matches!(self, X86Inst::Rdtsc | X86Inst::Cpuid),
-            reads_memory: matches!(self, X86Inst::Ret),
+            reads_memory: matches!(self, X86Inst::Ret | X86Inst::Load(..)),
+            writes_memory: matches!(self, X86Inst::Store(..) | X86Inst::Call(_)),
         }
     }
 
@@ -288,9 +473,12 @@ impl X86Inst {
                 return Err(IsaError::ShiftCountOutOfRange(count));
             }
             out.push(0x48 | u8::from(reg.ext()));
-            out.push(0xC1);
+            // Count 1 uses the shorter `D1 /ext` form, as assemblers do.
+            out.push(if count == 1 { 0xD1 } else { 0xC1 });
             out.push(0xC0 | (ext << 3) | reg.low3());
-            out.push(count);
+            if count != 1 {
+                out.push(count);
+            }
             Ok(())
         };
         match *self {
@@ -324,6 +512,39 @@ impl X86Inst {
                 out.push(0xF2);
                 out.push(0xC0 | (d.low3() << 3) | s2.low3());
             }
+            X86Inst::Load(r, addr) => mem_form(&mut out, 0x8B, r as u8, addr)?,
+            X86Inst::Store(addr, r) => mem_form(&mut out, 0x89, r as u8, addr)?,
+            X86Inst::Lea(r, addr) => mem_form(&mut out, 0x8D, r as u8, addr)?,
+            X86Inst::AluImm(op, r, imm) => {
+                out.push(0x48 | u8::from(r.ext()));
+                if let Ok(imm8) = i8::try_from(imm) {
+                    out.push(0x83);
+                    out.push(0xC0 | ((op as u8) << 3) | r.low3());
+                    out.push(imm8 as u8);
+                } else {
+                    if r == Reg64::Rax {
+                        // Accumulator short form `op rax, imm32`.
+                        out.push(((op as u8) << 3) | 0x05);
+                    } else {
+                        out.push(0x81);
+                        out.push(0xC0 | ((op as u8) << 3) | r.low3());
+                    }
+                    push_i32(&mut out, imm);
+                }
+            }
+            X86Inst::Jcc(cond, rel) => {
+                out.push(0x0F);
+                out.push(0x80 | cond as u8);
+                push_i32(&mut out, rel);
+            }
+            X86Inst::Jmp(rel) => {
+                out.push(0xE9);
+                push_i32(&mut out, rel);
+            }
+            X86Inst::Call(rel) => {
+                out.push(0xE8);
+                push_i32(&mut out, rel);
+            }
             X86Inst::Nop => out.push(0x90),
             X86Inst::Ret => out.push(0xC3),
             X86Inst::Rdtsc => {
@@ -337,6 +558,111 @@ impl X86Inst {
             X86Inst::Hlt => out.push(0xF4),
         }
         Ok(out)
+    }
+}
+
+fn push_i32(out: &mut Encoded, value: i32) {
+    for byte in value.to_le_bytes() {
+        out.push(byte);
+    }
+}
+
+/// `REX.W op /r` with a memory r/m: ModRM, optional SIB, and disp0/8/32 as
+/// the shortest valid form (`rbp`/`r13` bases need a displacement byte,
+/// `rsp`/`r12` bases need a SIB). Operands are validated before any byte is
+/// emitted.
+fn mem_form(out: &mut Encoded, op: u8, reg: u8, addr: Addr) -> Result<(), IsaError> {
+    let (base, index, disp) = match addr {
+        Addr::Rip(disp) => (None, None, disp),
+        Addr::Mem { base, index, disp } => (base, index, disp),
+    };
+    let sib_index = match index {
+        None => None,
+        Some((Reg64::Rsp, _)) => return Err(IsaError::IndexIsRsp),
+        Some((r, scale)) => {
+            let ss = match scale {
+                1 => 0,
+                2 => 1,
+                4 => 2,
+                8 => 3,
+                _ => return Err(IsaError::InvalidScale(scale)),
+            };
+            Some((ss << 6) | (r.low3() << 3))
+        }
+    };
+    let x = index.is_some_and(|(r, _)| r.ext());
+    let b = base.is_some_and(Reg64::ext);
+    out.push(0x48 | (((reg >> 3) & 1) << 2) | (u8::from(x) << 1) | u8::from(b));
+    out.push(op);
+    let reg3 = (reg & 7) << 3;
+    const NO_INDEX: u8 = 0b100 << 3;
+    match (addr, base) {
+        (Addr::Rip(_), _) => {
+            out.push(reg3 | 0b101);
+            push_i32(out, disp);
+        }
+        (_, None) => {
+            // mod 00, r/m 100, SIB base 101: `[index*scale + disp32]` or `[disp32]`.
+            out.push(reg3 | 0b100);
+            out.push(sib_index.unwrap_or(NO_INDEX) | 0b101);
+            push_i32(out, disp);
+        }
+        (_, Some(base)) => {
+            let md: u8 = if disp == 0 && base.low3() != 0b101 {
+                0
+            } else if i8::try_from(disp).is_ok() {
+                1
+            } else {
+                2
+            };
+            if sib_index.is_some() || base.low3() == 0b100 {
+                out.push((md << 6) | reg3 | 0b100);
+                out.push(sib_index.unwrap_or(NO_INDEX) | base.low3());
+            } else {
+                out.push((md << 6) | reg3 | base.low3());
+            }
+            match md {
+                1 => out.push(disp as i8 as u8),
+                2 => push_i32(out, disp),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Intel syntax, as LLVM's assembler accepts it (rel32 targets are printed as
+/// `.+N`, N measured from the start of the instruction; LLVM accepts that
+/// form only in AT&T mode, so the oracle emitter switches syntax around it).
+impl core::fmt::Display for X86Inst {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let m = self.info().mnemonic;
+        match *self {
+            X86Inst::Add(d, s)
+            | X86Inst::Sub(d, s)
+            | X86Inst::And(d, s)
+            | X86Inst::Or(d, s)
+            | X86Inst::Xor(d, s)
+            | X86Inst::Cmp(d, s)
+            | X86Inst::Mov(d, s)
+            | X86Inst::Popcnt(d, s)
+            | X86Inst::Lzcnt(d, s)
+            | X86Inst::Tzcnt(d, s) => write!(f, "{m} {}, {}", d.name(), s.name()),
+            X86Inst::MovImm64(d, imm) => write!(f, "movabs {}, {imm:#x}", d.name()),
+            X86Inst::Shl(r, n) | X86Inst::Shr(r, n) | X86Inst::Sar(r, n) => {
+                write!(f, "{m} {}, {n}", r.name())
+            }
+            X86Inst::Andn(d, a, b) => write!(f, "andn {}, {}, {}", d.name(), a.name(), b.name()),
+            X86Inst::Load(r, a) => write!(f, "mov {}, qword ptr {a}", r.name()),
+            X86Inst::Store(a, r) => write!(f, "mov qword ptr {a}, {}", r.name()),
+            X86Inst::Lea(r, a) => write!(f, "lea {}, {a}", r.name()),
+            X86Inst::AluImm(_, r, imm) => write!(f, "{m} {}, {imm}", r.name()),
+            X86Inst::Jcc(_, rel) => write!(f, "{m} .{:+}", i64::from(rel) + 6),
+            X86Inst::Jmp(rel) | X86Inst::Call(rel) => write!(f, "{m} .{:+}", i64::from(rel) + 5),
+            X86Inst::Nop | X86Inst::Ret | X86Inst::Rdtsc | X86Inst::Cpuid | X86Inst::Hlt => {
+                f.write_str(m)
+            }
+        }
     }
 }
 
@@ -398,6 +724,168 @@ mod tests {
         );
         assert_eq!(enc(X86Inst::Nop), [0x90]);
         assert_eq!(enc(X86Inst::Ret), [0xC3]);
+    }
+
+    /// SEP-W3 R2: the oracle case list. Each case's Intel text is assembled by
+    /// LLVM (`clang -c`, x86_64-unknown-linux-gnu) and the resulting bytes are
+    /// committed in `docs/isa/oracle/x86_64_llvm_oracle.tsv`; regenerate it with
+    /// `docs/isa/oracle/regenerate.mjs` (offline: Visual Studio's bundled LLVM).
+    fn oracle_cases() -> Vec<X86Inst> {
+        let mut cases = Vec::new();
+        let pairs = [(Rax, Rbx), (R8, Rdx), (Rsp, R15), (R13, R12), (Rdi, Rsi)];
+        for (d, s) in pairs {
+            cases.extend([
+                X86Inst::Add(d, s),
+                X86Inst::Sub(d, s),
+                X86Inst::And(d, s),
+                X86Inst::Or(d, s),
+                X86Inst::Xor(d, s),
+                X86Inst::Cmp(d, s),
+                X86Inst::Mov(d, s),
+                X86Inst::Popcnt(d, s),
+                X86Inst::Lzcnt(d, s),
+                X86Inst::Tzcnt(d, s),
+                X86Inst::Andn(d, s, R10),
+                X86Inst::Andn(s, R9, d),
+            ]);
+        }
+        for r in [Rax, R11, Rsp] {
+            for n in [0, 1, 7, 63] {
+                cases.extend([X86Inst::Shl(r, n), X86Inst::Shr(r, n), X86Inst::Sar(r, n)]);
+            }
+            for imm in [0, 0x7f, 0x8000_0000, u64::MAX] {
+                cases.push(X86Inst::MovImm64(r, imm));
+            }
+        }
+        let mem = |base, index, disp| Addr::Mem { base, index, disp };
+        let addrs = [
+            mem(Some(Rax), None, 0),
+            mem(Some(Rsp), None, 0),
+            mem(Some(Rbp), None, 0),
+            mem(Some(R12), None, 0),
+            mem(Some(R13), None, 0),
+            mem(Some(Rbx), None, 8),
+            mem(Some(Rbx), None, -128),
+            mem(Some(Rbx), None, 127),
+            mem(Some(Rbx), None, 128),
+            mem(Some(Rbx), None, -129),
+            mem(Some(R15), None, 0x1234_5678),
+            mem(Some(Rbx), Some((Rcx, 1)), 0),
+            mem(Some(R12), Some((R13, 2)), 16),
+            mem(Some(Rbp), Some((Rax, 4)), 0),
+            mem(Some(R13), Some((R14, 8)), -1000),
+            mem(Some(Rsp), Some((Rbp, 8)), 1),
+            mem(None, Some((Rcx, 8)), 16),
+            mem(None, Some((R9, 2)), -4),
+            mem(None, None, 0x1000),
+            Addr::Rip(16),
+            Addr::Rip(-4096),
+        ];
+        for r in [Rax, Rcx, R9, R15] {
+            for a in addrs {
+                cases.extend([
+                    X86Inst::Load(r, a),
+                    X86Inst::Store(a, r),
+                    X86Inst::Lea(r, a),
+                ]);
+            }
+        }
+        for op in AluOp::ALL {
+            for r in [Rax, Rcx, R11] {
+                for imm in [1, -1, 127, -128, 128, -129, i32::MAX, i32::MIN] {
+                    cases.push(X86Inst::AluImm(op, r, imm));
+                }
+            }
+        }
+        for rel in [300, -1000, 0x1234_5678] {
+            for cond in Cond::ALL {
+                cases.push(X86Inst::Jcc(cond, rel));
+            }
+            cases.extend([X86Inst::Jmp(rel), X86Inst::Call(rel)]);
+        }
+        cases.extend([
+            X86Inst::Nop,
+            X86Inst::Ret,
+            X86Inst::Rdtsc,
+            X86Inst::Cpuid,
+            X86Inst::Hlt,
+        ]);
+        cases
+    }
+
+    fn admit_all(inst: X86Inst) -> Vec<u8> {
+        let admit = EncodePolicy {
+            allow_nondeterministic: true,
+            allow_privileged: true,
+        };
+        inst.encode(&ALL, &admit)
+            .expect("oracle case encodes")
+            .as_bytes()
+            .to_vec()
+    }
+
+    /// Writes the oracle assembly for `regenerate.mjs` (not a check).
+    #[cfg(feature = "std")]
+    #[test]
+    #[ignore]
+    fn emit_llvm_oracle_assembly() {
+        let path = std::env::var("SM_ISA_ORACLE_ASM").expect("SM_ISA_ORACLE_ASM");
+        let mut asm = String::from(".intel_syntax noprefix\n");
+        for inst in oracle_cases() {
+            if matches!(inst, X86Inst::Jcc(..) | X86Inst::Jmp(_) | X86Inst::Call(_)) {
+                asm.push_str(&format!(".att_syntax\n{inst}\n.intel_syntax noprefix\n"));
+            } else {
+                asm.push_str(&format!("{inst}\n"));
+            }
+        }
+        std::fs::write(path, asm).expect("write oracle asm");
+    }
+
+    /// Every oracle case encodes to exactly the bytes LLVM produced for its
+    /// Intel text, and the committed fixture covers exactly this case list.
+    #[cfg(feature = "std")]
+    #[test]
+    fn encodings_match_the_llvm_oracle() {
+        let fixture = include_str!("../../../docs/isa/oracle/x86_64_llvm_oracle.tsv");
+        let rows: Vec<(&str, &str)> = fixture
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+            .map(|l| l.split_once('\t').expect("asm<TAB>hex"))
+            .collect();
+        let cases = oracle_cases();
+        assert_eq!(rows.len(), cases.len(), "fixture is stale: regenerate it");
+        for (inst, (asm, hex)) in cases.into_iter().zip(rows) {
+            assert_eq!(format!("{inst}"), asm, "case list and fixture diverged");
+            let ours: String = admit_all(inst).iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(ours, hex, "{asm}");
+        }
+    }
+
+    #[test]
+    fn memory_operand_validation_refuses_unencodable_forms() {
+        let policy = EncodePolicy::default();
+        let rsp_index = Addr::Mem {
+            base: Some(Rax),
+            index: Some((Rsp, 1)),
+            disp: 0,
+        };
+        assert_eq!(
+            X86Inst::Load(Rax, rsp_index).encode(&ALL, &policy),
+            Err(IsaError::IndexIsRsp)
+        );
+        let bad_scale = Addr::Mem {
+            base: Some(Rax),
+            index: Some((Rcx, 3)),
+            disp: 0,
+        };
+        assert_eq!(
+            X86Inst::Lea(Rax, bad_scale).encode(&ALL, &policy),
+            Err(IsaError::InvalidScale(3))
+        );
+        let info = X86Inst::Store(Addr::Rip(0), Rax).info();
+        assert!(info.writes_memory && !info.reads_memory);
+        assert!(X86Inst::Call(0).info().writes_memory);
+        assert!(!X86Inst::Lea(Rax, Addr::Rip(0)).info().reads_memory);
     }
 
     #[test]
