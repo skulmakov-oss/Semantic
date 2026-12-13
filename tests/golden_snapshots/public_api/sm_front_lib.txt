@@ -1,6 +1,7 @@
 source: crates/sm-front/src/lib.rs
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod calls;
+#[cfg(any(feature = "alloc", feature = "std"))]
 pub mod contract_static;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod hello_parser;
