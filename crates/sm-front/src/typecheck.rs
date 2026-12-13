@@ -3861,6 +3861,63 @@ fn infer_expr_type(
                     })
                 });
             }
+            // SEP-W2: builtin map_remove(Map(K, V), K) -> Map(K, V), user-shadowable
+            // like the other post-v0 Map calls.
+            if call_name == "map_remove" && !table.contains_key(name) {
+                if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message:
+                            "builtin 'map_remove' takes exactly two positional arguments (map, key)"
+                                .to_string(),
+                    });
+                }
+                let map_ty = infer_expr_type(
+                    args[0].value,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                )?;
+                let Type::Map(ref map_type) = map_ty else {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "builtin 'map_remove' first argument must be Map, got {map_ty:?}"
+                        ),
+                    });
+                };
+                check_map_key_type(&map_type.key, record_table, arena, "map_remove")?;
+                let key_ty = infer_expr_type_with_expected(
+                    args[1].value,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    Some(map_type.key.as_ref().clone()),
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                )?;
+                if key_ty != *map_type.key {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "builtin 'map_remove' key type {key_ty:?} does not match map key type {:?}",
+                            map_type.key
+                        ),
+                    });
+                }
+                return Ok(map_ty);
+            }
             // builtin map_empty() — requires contextual Map type; handled in
             // infer_expr_type_with_expected. If we reach here, context is absent.
             if resolve_symbol_name(arena, *name)? == "map_empty" {
@@ -4771,7 +4828,9 @@ fn infer_expr_type(
                                 .to_string(),
                         });
                     }
-                    if !supports_stable_equality_type(&lt, record_table, adt_table, arena)? {
+                    if !structural_equality_type(&lt, record_table, adt_table, arena)?
+                        && !supports_stable_equality_type(&lt, record_table, adt_table, arena)?
+                    {
                         let message = if matches!(lt, Type::Record(_)) {
                             "record equality is allowed only when every field type already supports stable equality"
                         } else {
@@ -16970,6 +17029,26 @@ fn ensure_storage_type_supported(
                 "qvec is a reserved type and is not admitted as a storage type in {context}"
             ),
         }),
+    }
+}
+
+/// SEP-W2: Bytes, and Maps whose values compare (stably or structurally),
+/// compare by deep value through `$structural_eq` (rev30). Only the top-level
+/// operand family is widened: a Bytes field inside a record or sequence still
+/// lowers to CMP_EQ, which keeps rejecting it.
+fn structural_equality_type(
+    ty: &Type,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    arena: &AstArena,
+) -> Result<bool, FrontendError> {
+    match ty.erase_units() {
+        Type::Bytes => Ok(true),
+        Type::Map(map) => Ok(
+            structural_equality_type(&map.val, record_table, adt_table, arena)?
+                || supports_stable_equality_type(&map.val, record_table, adt_table, arena)?,
+        ),
+        _ => Ok(false),
     }
 }
 

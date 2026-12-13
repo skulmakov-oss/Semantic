@@ -5,15 +5,15 @@ extern crate std;
 
 #[cfg(feature = "std")]
 use sm_format::semcode_format::{
-    read_f64_le, read_i32_le, read_u16_le, read_u32_le, read_u8, structural_map_builtin_arity,
-    CapabilityBits, Opcode, SemcodeFormatError, SemcodeHeaderSpec, CAP_ARGS_READ, CAP_BYTES_ENDIAN,
-    CAP_BYTES_VALUES, CAP_CLOCK_READ, CAP_CLOSURE_VALUES, CAP_DEBUG_SYMBOLS, CAP_EVENT_POST,
-    CAP_F64_MATH, CAP_FS_READ, CAP_FS_WRITE, CAP_FX_MATH, CAP_FX_VALUES, CAP_GATE_SURFACE,
-    CAP_MAP_OBSERVATION, CAP_MAP_VALUES, CAP_OWNERSHIP_ADT_BORROW_PATHS, CAP_OWNERSHIP_FIELD_PATHS,
-    CAP_OWNERSHIP_PATHS, CAP_OWNERSHIP_SEQUENCE_PATHS, CAP_PATH_INSPECT, CAP_PRNG,
-    CAP_SEQUENCE_ITERATION, CAP_SEQUENCE_VALUES, CAP_STATE_QUERY, CAP_STATE_UPDATE,
-    CAP_STDERR_WRITE, CAP_STDIN_READ_TEXT, CAP_STDOUT, CAP_STDOUT_WRITE, CAP_STRUCTURAL_MAP_KEYS,
-    CAP_TEXT_VALUES, CAP_TIME_DURATION,
+    read_f64_le, read_i32_le, read_u16_le, read_u32_le, read_u8, rev30_builtin,
+    structural_map_builtin_arity, CapabilityBits, Opcode, SemcodeFormatError, SemcodeHeaderSpec,
+    CAP_ARGS_READ, CAP_BYTES_ENDIAN, CAP_BYTES_VALUES, CAP_CLOCK_READ, CAP_CLOSURE_VALUES,
+    CAP_DEBUG_SYMBOLS, CAP_EVENT_POST, CAP_F64_MATH, CAP_FS_READ, CAP_FS_WRITE, CAP_FX_MATH,
+    CAP_FX_VALUES, CAP_GATE_SURFACE, CAP_MAP_OBSERVATION, CAP_MAP_VALUES,
+    CAP_OWNERSHIP_ADT_BORROW_PATHS, CAP_OWNERSHIP_FIELD_PATHS, CAP_OWNERSHIP_PATHS,
+    CAP_OWNERSHIP_SEQUENCE_PATHS, CAP_PATH_INSPECT, CAP_PRNG, CAP_SEQUENCE_ITERATION,
+    CAP_SEQUENCE_VALUES, CAP_STATE_QUERY, CAP_STATE_UPDATE, CAP_STDERR_WRITE, CAP_STDIN_READ_TEXT,
+    CAP_STDOUT, CAP_STDOUT_WRITE, CAP_STRUCTURAL_MAP_KEYS, CAP_TEXT_VALUES, CAP_TIME_DURATION,
 };
 use sm_runtime_core::RuntimeQuotas;
 use std::collections::HashSet;
@@ -1039,6 +1039,7 @@ pub fn verify_semcode_token_with_quotas_and_limits(
                         ),
                     ));
                 } else if let Some(expected) = structural_map_builtin_arity(callee)
+                    .or_else(|| rev30_builtin(callee).map(|(arity, _)| arity))
                     .or_else(|| matches!(callee.as_str(), "map_len" | "map_keys").then_some(1))
                 {
                     if *argc != Some(expected) {
@@ -4694,6 +4695,7 @@ fn builtin_call_required_capabilities(name: &str) -> Option<u64> {
         _ if structural_map_builtin_arity(name).is_some() => {
             Some(CAP_MAP_VALUES | CAP_STRUCTURAL_MAP_KEYS)
         }
+        _ if rev30_builtin(name).is_some() => rev30_builtin(name).map(|(_, caps)| caps),
         _ => None,
     }
 }

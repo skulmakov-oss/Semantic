@@ -9,7 +9,8 @@ use prom_abi::{
 use prom_cap::{CapabilityChecker, CapabilityDenied};
 use semantic_core_quad::{QuadState, QuadroReg32};
 use sm_format::semcode_format::{
-    structural_map_builtin_arity, CapabilityBits, CAP_MAP_OBSERVATION, CAP_STRUCTURAL_MAP_KEYS,
+    rev30_builtin, structural_map_builtin_arity, CapabilityBits, CAP_MAP_OBSERVATION,
+    CAP_MAP_REMOVE, CAP_STRUCTURAL_MAP_KEYS,
 };
 use sm_runtime_core::hello_observation_sink::{
     HelloObservationClass, HelloObservationEvent, HelloObservationSequenceIndex,
@@ -6454,6 +6455,11 @@ fn map_builtin_arity(capabilities: CapabilityBits, name: &str) -> Option<usize> 
             return Some(arity);
         }
     }
+    if capabilities.contains(CapabilityBits::from_bits(CAP_MAP_REMOVE))
+        && matches!(name, "map_remove" | "$map_record_remove")
+    {
+        return rev30_builtin(name).map(|(arity, _)| arity);
+    }
     (capabilities.contains(CapabilityBits::from_bits(CAP_MAP_OBSERVATION))
         && matches!(name, "map_len" | "map_keys"))
     .then_some(1)
@@ -6474,6 +6480,21 @@ fn eval_map_builtin(
     if regs.len() == 1 {
         let record_keys = name.starts_with("$map_record_");
         return eval_map_observation(vm, &map, name.ends_with("_len"), record_keys);
+    }
+    if name == "map_remove" {
+        let key = map_key_from_value(get_reg(vm, frame_idx, regs[1])?)?;
+        if map
+            .root_key()
+            .is_some_and(|root| !same_map_key_family(root, &key))
+        {
+            return Err(RuntimeError::TypeMismatchRuntime(
+                "map_remove key must match the map's scalar key family".to_string(),
+            ));
+        }
+        // One search path, as for the structural calls below.
+        charge_steps(vm, map.height() + 2)?;
+        map.remove(&key);
+        return Ok(Value::Map(map));
     }
 
     let Value::Record(record) = get_reg_ref(vm, frame_idx, regs[1])? else {
@@ -6516,6 +6537,10 @@ fn eval_map_builtin(
         "$map_record_set" => {
             let value = get_reg(vm, frame_idx, regs[2])?;
             map.insert(key, value);
+            Ok(Value::Map(map))
+        }
+        "$map_record_remove" => {
+            map.remove(&key);
             Ok(Value::Map(map))
         }
         _ => unreachable!("the versioned Map call table limits the names"),
@@ -6895,6 +6920,17 @@ fn sequence_membership(items: &[Value], search: &Value) -> Result<bool, RuntimeE
 }
 
 fn compare_values(a: &Value, b: &Value, mode: EqualityMode) -> Result<bool, RuntimeError> {
+    compare_values_counted(a, b, mode, &mut 0)
+}
+
+/// `work` counts one unit per visited value pair plus one per 32 compared
+/// text/byte octets; `$structural_eq` charges it to Steps (SEP-W2).
+fn compare_values_counted(
+    a: &Value,
+    b: &Value,
+    mode: EqualityMode,
+    work: &mut usize,
+) -> Result<bool, RuntimeError> {
     // Iterative left-to-right DFS preserves the old short-circuit and error
     // order without recursive comparison stack growth. Frames retain
     // iterators rather than enqueueing every child of a wide container.
@@ -6905,11 +6941,16 @@ fn compare_values(a: &Value, b: &Value, mode: EqualityMode) -> Result<bool, Runt
         if let Some((a, b)) = pending.take() {
             #[cfg(test)]
             VM_TEST_EQUALITY_VISITS.with(|c| c.set(c.get() + 1));
+            *work = work.saturating_add(1);
             let equal = match (a, b) {
                 (Value::Quad(x), Value::Quad(y)) => x == y,
                 (Value::Bool(x), Value::Bool(y)) => x == y,
-                (Value::Text(x), Value::Text(y)) => x == y,
+                (Value::Text(x), Value::Text(y)) => {
+                    *work = work.saturating_add(x.len().min(y.len()) / 32);
+                    x == y
+                }
                 (Value::Bytes(x), Value::Bytes(y)) => {
+                    *work = work.saturating_add(x.len().min(y.len()) / 32);
                     if mode == EqualityMode::Comparable {
                         return Err(RuntimeError::TypeMismatchRuntime(
                             "Bytes values are not comparable with CmpEq/CmpNe".to_string(),
@@ -7043,6 +7084,14 @@ fn try_eval_builtin_call<'a, H: VmHostBridge>(
             Value::F64(lhs.powf(rhs))
         }
         "to_text" => Value::Text(value_to_text(expect_builtin_to_text_arg(name, args)?)?),
+        "$structural_eq" => {
+            expect_builtin_arity(name, args, 2)?;
+            let mut work = 0;
+            let equal =
+                compare_values_counted(&args[0], &args[1], EqualityMode::Membership, &mut work)?;
+            charge_steps(vm, work)?;
+            Value::Bool(equal)
+        }
         "text_len" | "text_byte_at" | "text_slice" | "text_starts_with" | "text_ends_with"
         | "text_find" | "text_is_empty" => eval_compiler_text_builtin(vm, name, args)?,
         "bytes_empty" | "bytes_len" | "bytes_push" | "bytes_extend" | "bytes_get"

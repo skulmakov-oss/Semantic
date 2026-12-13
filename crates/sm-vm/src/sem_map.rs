@@ -206,6 +206,18 @@ impl SemMap {
         }
     }
 
+    /// SEP-W2: removes the binding for `key`; returns whether one existed.
+    /// O(log n): a missing key copies no node, a present key copies (or
+    /// updates in place, when unshared) only the nodes on one search path.
+    pub fn remove(&mut self, key: &MapKey) -> bool {
+        if !self.contains_key(key) {
+            return false;
+        }
+        remove(&mut self.root, key);
+        self.len -= 1;
+        true
+    }
+
     /// Entries in ascending key order.
     pub fn iter(&self) -> Iter<'_> {
         let mut iter = Iter { stack: Vec::new() };
@@ -253,6 +265,45 @@ fn insert(link: &mut Link, key: MapKey, value: Value) -> bool {
         rebalance(link);
     }
     added
+}
+
+/// Removes `key`, which must be present below `link`.
+fn remove(link: &mut Link, key: &MapKey) {
+    let node = Arc::make_mut(link.as_mut().expect("remove: key is present"));
+    match key.cmp(&node.entry.0) {
+        Ordering::Less => remove(&mut node.left, key),
+        Ordering::Greater => remove(&mut node.right, key),
+        Ordering::Equal => match (node.left.take(), node.right.take()) {
+            (None, None) => {
+                *link = None;
+                return;
+            }
+            (Some(child), None) | (None, Some(child)) => {
+                *link = Some(child);
+                return;
+            }
+            (left, mut right) => {
+                node.entry = take_min(&mut right);
+                node.left = left;
+                node.right = right;
+            }
+        },
+    }
+    rebalance(link);
+}
+
+/// Detaches the smallest entry of a non-empty subtree.
+fn take_min(link: &mut Link) -> Arc<Entry> {
+    let node = Arc::make_mut(link.as_mut().expect("take_min: non-empty subtree"));
+    if node.left.is_some() {
+        let entry = take_min(&mut node.left);
+        rebalance(link);
+        return entry;
+    }
+    let entry = Arc::clone(&node.entry);
+    let right = node.right.take();
+    *link = right;
+    entry
 }
 
 /// Restores the height and AVL balance of the (already unshared) node in `link`.
@@ -401,6 +452,39 @@ mod tests {
         assert_eq!(m.get(&k(1)), Some(&Value::I32(10)));
         assert_eq!(format!("{m:?}"), "[(I32(1), I32(10)), (I32(2), I32(21))]");
         m.check_invariants();
+    }
+
+    #[test]
+    fn remove_matches_btreemap_and_preserves_snapshots() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut map = SemMap::new();
+        let mut model = BTreeMap::new();
+        let mut snapshots: Vec<(SemMap, BTreeMap<MapKey, Value>)> = Vec::new();
+        for step in 0..20_000 {
+            let key = k((next(&mut state) % 300) as i32);
+            if next(&mut state) % 2 == 0 {
+                assert_eq!(map.remove(&key), model.remove(&key).is_some());
+            } else {
+                map.insert(key.clone(), Value::I32(step));
+                model.insert(key, Value::I32(step));
+            }
+            if step % 991 == 0 {
+                map.check_invariants();
+                snapshots.push((map.clone(), model.clone()));
+            }
+        }
+        map.check_invariants();
+        assert!(map.iter().eq(model.iter()));
+        for (old, old_model) in &snapshots {
+            old.check_invariants();
+            assert!(old.iter().eq(old_model.iter()));
+        }
+        while let Some(key) = model.keys().next().cloned() {
+            model.remove(&key);
+            assert!(map.remove(&key));
+        }
+        assert!(map.is_empty());
+        map.check_invariants();
     }
 
     #[test]

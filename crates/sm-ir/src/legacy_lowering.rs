@@ -2,16 +2,17 @@ use super::*;
 use crate::generics::{plan_instances, GenericContext, MAX_INSTANCE_INSTRUCTIONS};
 use crate::semcode_decode::{MAX_FUNCTIONS, MAX_SIGNATURE_PARAMETERS_PER_FUNCTION};
 use crate::semcode_format::{
-    header_spec_from_magic, structural_map_builtin_arity, write_f64_le, write_i32_le, write_u16_le,
-    write_u32_le, AdtDescriptorTable, CallableValueFamily, Opcode, ACTIVATION_MODE_FRAME_ENTRY,
-    ACTIVATION_MODE_STORE_VAR_SITE, MAGIC0, MAGIC1, MAGIC10, MAGIC11, MAGIC12, MAGIC13, MAGIC14,
-    MAGIC15, MAGIC16, MAGIC17, MAGIC18, MAGIC2, MAGIC20, MAGIC21, MAGIC22, MAGIC23, MAGIC24,
-    MAGIC25, MAGIC27, MAGIC28, MAGIC3, MAGIC4, MAGIC5, MAGIC6, MAGIC7, MAGIC8, MAGIC9,
-    OWNERSHIP_EVENT_KIND_BORROW, OWNERSHIP_EVENT_KIND_WRITE, OWNERSHIP_PATH_COMPONENT_FIELD_SYMBOL,
-    OWNERSHIP_PATH_COMPONENT_SEQUENCE_INDEX, OWNERSHIP_PATH_COMPONENT_TUPLE_INDEX,
-    OWNERSHIP_SECTION_TAG, SEMCODE_ADT_DESCRIPTOR_MIN_REVISION,
-    SEMCODE_OWNERSHIP_ANCHOR_MIN_REVISION, SEMCODE_SIGNATURE_MIN_REVISION, SIGNATURE_SECTION_TAG,
-    WRITE_EXECUTION_MODE_MAKE_RECORD_SITE, WRITE_EXECUTION_MODE_STORE_VAR_SITE,
+    header_spec_from_magic, rev30_builtin, structural_map_builtin_arity, write_f64_le,
+    write_i32_le, write_u16_le, write_u32_le, AdtDescriptorTable, CallableValueFamily, Opcode,
+    ACTIVATION_MODE_FRAME_ENTRY, ACTIVATION_MODE_STORE_VAR_SITE, MAGIC0, MAGIC1, MAGIC10, MAGIC11,
+    MAGIC12, MAGIC13, MAGIC14, MAGIC15, MAGIC16, MAGIC17, MAGIC18, MAGIC2, MAGIC20, MAGIC21,
+    MAGIC22, MAGIC23, MAGIC24, MAGIC25, MAGIC27, MAGIC28, MAGIC29, MAGIC3, MAGIC4, MAGIC5, MAGIC6,
+    MAGIC7, MAGIC8, MAGIC9, OWNERSHIP_EVENT_KIND_BORROW, OWNERSHIP_EVENT_KIND_WRITE,
+    OWNERSHIP_PATH_COMPONENT_FIELD_SYMBOL, OWNERSHIP_PATH_COMPONENT_SEQUENCE_INDEX,
+    OWNERSHIP_PATH_COMPONENT_TUPLE_INDEX, OWNERSHIP_SECTION_TAG,
+    SEMCODE_ADT_DESCRIPTOR_MIN_REVISION, SEMCODE_OWNERSHIP_ANCHOR_MIN_REVISION,
+    SEMCODE_SIGNATURE_MIN_REVISION, SIGNATURE_SECTION_TAG, WRITE_EXECUTION_MODE_MAKE_RECORD_SITE,
+    WRITE_EXECUTION_MODE_STORE_VAR_SITE,
 };
 use sm_front::types::{
     AdtCtorExpr, ClosureCapturePolicy, ClosureLiteral, ClosureType, ClosureValueFamily, IfLetExpr,
@@ -1930,7 +1931,10 @@ fn emit_semcode(
     // requirements at once.
     // Endian calls need their own admission authority; core Bytes programs
     // retain V24 and every other program retains its previous header floor.
-    if has_external_call(funcs, |name| structural_map_builtin_arity(name).is_some()) {
+    if has_external_call(funcs, |name| rev30_builtin(name).is_some()) {
+        opcode_driven_magic = MAGIC29;
+        opcode_driven_require_ownership_section = true;
+    } else if has_external_call(funcs, |name| structural_map_builtin_arity(name).is_some()) {
         opcode_driven_magic = MAGIC28;
         opcode_driven_require_ownership_section = true;
     } else if has_external_call(funcs, |name| matches!(name, "map_len" | "map_keys")) {
@@ -3782,6 +3786,7 @@ const CLOSURE_CALLEE_INTRINSIC_NAMES: &[&str] = &[
     "pop",
     "map_len",
     "map_keys",
+    "map_remove",
     "map_empty",
     "map_contains",
     "map_get",
@@ -5387,6 +5392,71 @@ fn lower_expr_with_expected(
                 };
                 return Ok((dst, result));
             }
+            // SEP-W2: builtin map_remove(Map(K, V), K) -> Map(K, V) (rev30).
+            if call_name == "map_remove" && !fn_table.contains_key(name) {
+                if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: "builtin 'map_remove' takes exactly two positional arguments"
+                            .to_string(),
+                    });
+                }
+                let (map_reg, map_ty) = lower_expr_with_expected(
+                    args[0].value,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    None,
+                    ret_ty.clone(),
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                let Type::Map(ref map_type) = map_ty else {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "builtin 'map_remove' first argument must be Map, got {map_ty:?}"
+                        ),
+                    });
+                };
+                let key_ty = map_type.key.as_ref().clone();
+                let target = if matches!(key_ty, Type::Record(_)) {
+                    "$map_record_remove"
+                } else {
+                    "map_remove"
+                };
+                let (key_reg, _) = lower_expr_with_expected(
+                    args[1].value,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    Some(key_ty),
+                    ret_ty,
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                let dst = alloc(next)?;
+                out.push(IrInstr::Call {
+                    dst: Some(dst),
+                    name: target.to_string(),
+                    args: vec![map_reg, key_reg],
+                });
+                return Ok((dst, map_ty));
+            }
             // builtin map_empty() — contextual type required
             if resolve_symbol_name(arena, *name)? == "map_empty" {
                 if !args.is_empty() {
@@ -6179,6 +6249,21 @@ fn lower_expr_with_expected(
                         rhs: rr,
                     });
                     return Ok((dst, Type::Quad));
+                }
+                // SEP-W2: Map and Bytes compare structurally through the rev30
+                // `$structural_eq` call; every other family keeps CMP_EQ/CMP_NE.
+                BinaryOp::Eq | BinaryOp::Ne if matches!(erased_lt, Type::Bytes | Type::Map(_)) => {
+                    let negate = matches!(op, BinaryOp::Ne);
+                    let eq = if negate { alloc(next)? } else { dst };
+                    out.push(IrInstr::Call {
+                        dst: Some(eq),
+                        name: "$structural_eq".to_string(),
+                        args: vec![lr, rr],
+                    });
+                    if negate {
+                        out.push(IrInstr::BoolNot { dst, src: eq });
+                    }
+                    return Ok((dst, Type::Bool));
                 }
                 BinaryOp::Eq => {
                     out.push(IrInstr::CmpEq {

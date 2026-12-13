@@ -219,6 +219,8 @@ const BUILTIN_NAMESPACE: &[(&str, BuiltinNamePolicy)] = &[
     ("map_set", BuiltinNamePolicy::Reserved),
     ("map_len", BuiltinNamePolicy::UserShadowable),
     ("map_keys", BuiltinNamePolicy::UserShadowable),
+    // SEP-W2: native persistent-tree removal (rev30), user-first like map_len.
+    ("map_remove", BuiltinNamePolicy::UserShadowable),
     ("print", BuiltinNamePolicy::Reserved),
     ("to_text", BuiltinNamePolicy::Reserved),
     // SHF-1B (#2004): compiler-grade UTF-8 byte inspection
