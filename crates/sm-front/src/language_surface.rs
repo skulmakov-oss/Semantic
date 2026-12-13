@@ -211,10 +211,14 @@ pub const LANGUAGE_FEATURES: &[LanguageFeature] = &[
     },
     LanguageFeature {
         id: "item.const.top_level",
-        release_state: ReleaseState::Unsupported,
-        stages: PARSE_REJECTED,
-        probe: "const LIMIT: i32 = 3;\nfn main() {\n    return;\n}\n",
-        negative_probe: None,
+        // SEP-W5 / GAP-09: compile-time evaluated, see metaprogramming_v1.md.
+        release_state: ReleaseState::CurrentMainExperimental,
+        stages: EXECUTABLE,
+        probe: "const LIMIT: i32 = 3 * 4;\nfn main() {\n    assert(LIMIT == 12);\n    return;\n}\n",
+        negative_probe: Some((
+            "const BAD: i32 = 1 / 0;\nfn main() {\n    return;\n}\n",
+            Stage::Parse,
+        )),
         evidence_suite: EVIDENCE,
         surface: SourceSurface::RustLike,
     },

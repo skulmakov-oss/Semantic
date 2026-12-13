@@ -3219,7 +3219,7 @@ where
             Opcode::MakeSequence => {
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let count = read_u16_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
-                let dead_ops = plan.dead_operands_at(&func_name, pc);
+                let dead_ops = plan.dead_operands_at(func_name, pc);
                 let mut srcs = Vec::with_capacity(count);
                 for _ in 0..count {
                     srcs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
@@ -3234,7 +3234,7 @@ where
                 let sid = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let count = read_u16_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
                 let function_name = lookup_str(f, sid)?.to_string();
-                let dead_ops = plan.dead_operands_at(&func_name, pc);
+                let dead_ops = plan.dead_operands_at(func_name, pc);
                 let mut srcs = Vec::with_capacity(count);
                 for _ in 0..count {
                     srcs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
@@ -3254,7 +3254,7 @@ where
             Opcode::MakeTuple => {
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let count = read_u16_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
-                let dead_ops = plan.dead_operands_at(&func_name, pc);
+                let dead_ops = plan.dead_operands_at(func_name, pc);
                 let mut srcs = Vec::with_capacity(count);
                 for _ in 0..count {
                     srcs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
@@ -3268,7 +3268,7 @@ where
                 let sid = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let count = read_u16_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
                 let type_name = lookup_str(f, sid)?.to_string();
-                let dead_ops = plan.dead_operands_at(&func_name, pc);
+                let dead_ops = plan.dead_operands_at(func_name, pc);
                 let mut srcs = Vec::with_capacity(count);
                 for _ in 0..count {
                     srcs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
@@ -3290,7 +3290,7 @@ where
                 let count = read_u16_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
                 let type_name = lookup_str(f, sid)?.to_string();
                 let variant_name = lookup_str(f, variant_sid)?.to_string();
-                let dead_ops = plan.dead_operands_at(&func_name, pc);
+                let dead_ops = plan.dead_operands_at(func_name, pc);
                 let mut srcs = Vec::with_capacity(count);
                 for _ in 0..count {
                     srcs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
@@ -3391,7 +3391,7 @@ where
                 // actual alias) retains its own RecordCarrier and Arc handle untouched,
                 // so Arc::make_mut still clones automatically whenever truly aliased.
                 let mut moved_item = None;
-                if let Some(site) = plan.field_move_at(&func_name, pc) {
+                if let Some(site) = plan.field_move_at(func_name, pc) {
                     if site.field_idx == index {
                         let frame = &mut vm.callstack[frame_idx];
                         let local_matches = match frame.locals.get(&site.local_symbol) {
@@ -3544,8 +3544,8 @@ where
                 // Model D (OD-03): charge 1 deterministic logical element-append work
                 // unit before consuming operands or mutating (independent of Arc refcount).
                 charge_materialization_work(vm, 1, 0)?;
-                let dead_ops = plan.dead_operands_at(&func_name, pc);
-                let sequence = if plan.site(&func_name, pc) == Some(ConsumeSite::SequenceOperand)
+                let dead_ops = plan.dead_operands_at(func_name, pc);
+                let sequence = if plan.site(func_name, pc) == Some(ConsumeSite::SequenceOperand)
                     || (seq_reg != val_reg && dead_ops.is_some_and(|ops| ops.contains(&seq_reg)))
                 {
                     take_reg(vm, frame_idx, seq_reg)?
@@ -3616,9 +3616,9 @@ where
                 // The logical Steps contract is unchanged. A proven dead operand
                 // can be moved instead of cloning its Arc; a true alias still
                 // forces COW. The accumulator plan restores the consumed local.
-                let sequence = if plan.site(&func_name, pc) == Some(ConsumeSite::SequenceOperand)
+                let sequence = if plan.site(func_name, pc) == Some(ConsumeSite::SequenceOperand)
                     || plan
-                        .dead_operands_at(&func_name, pc)
+                        .dead_operands_at(func_name, pc)
                         .is_some_and(|ops| ops.contains(&src))
                 {
                     take_reg(vm, frame_idx, src)?
@@ -3757,9 +3757,9 @@ where
                 // move takes the local into the register; it is restored by the paired
                 // STORE_VAR. A GM-15 liveness move takes a local that is dead on every
                 // CFG path after this load (no restore needed). Same error if absent.
-                let val = if plan.site(&func_name, pc) == Some(ConsumeSite::Local)
-                    || plan.call_local_move_at(&func_name, pc) == Some(ConsumeSite::Local)
-                    || plan.liveness_move_at(&func_name, pc)
+                let val = if plan.site(func_name, pc) == Some(ConsumeSite::Local)
+                    || plan.call_local_move_at(func_name, pc) == Some(ConsumeSite::Local)
+                    || plan.liveness_move_at(func_name, pc)
                 {
                     vm.callstack[frame_idx]
                         .locals
@@ -3779,10 +3779,10 @@ where
                 let sid = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let src = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let symbol = lookup_symbol(f, sid)?;
-                let val = if plan.site(&func_name, pc) == Some(ConsumeSite::StoreSource)
-                    || plan.call_local_move_at(&func_name, pc) == Some(ConsumeSite::StoreSource)
+                let val = if plan.site(func_name, pc) == Some(ConsumeSite::StoreSource)
+                    || plan.call_local_move_at(func_name, pc) == Some(ConsumeSite::StoreSource)
                     || plan
-                        .dead_operands_at(&func_name, pc)
+                        .dead_operands_at(func_name, pc)
                         .is_some_and(|ops| ops.contains(&src))
                 {
                     take_reg(vm, frame_idx, src)?
@@ -4037,7 +4037,7 @@ where
                     // the call operand list BEFORE pushing the callee frame (internal calls
                     // `continue` past the post-dispatch E1 dead-operand cleanup, so clearing
                     // here drops the caller's Arc handle while the callee executes).
-                    let dead_ops = plan.dead_operands_at(&func_name, pc);
+                    let dead_ops = plan.dead_operands_at(func_name, pc);
                     let args = TemporaryValues(collect_register_values(
                         vm, frame_idx, &arg_regs, dead_ops,
                     )?);
