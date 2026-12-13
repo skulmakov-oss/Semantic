@@ -388,6 +388,128 @@ pub fn quad_lattice_operator_sites(p: &Program) -> Result<Vec<usize>, FrontendEr
         .map(|context| context.quad_lattice_operators.into_iter().collect())
 }
 
+/// SEP-W3: the built-in marker trait bound admitting `==`/`!=` on a type
+/// parameter (a trait name, not a callable builtin).
+const BUILTIN_EQ_BOUND: &str = "Eq";
+
+/// SEP-W3: a local annotation in a template body may name the function's own
+/// type parameters (opaque); in an instance re-check they are substituted.
+fn local_annotation_type(
+    ann: &Type,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    arena: &AstArena,
+    context: &TypeCheckContext,
+) -> Result<Type, FrontendError> {
+    if context.instance_substitution.is_empty() {
+        canonicalize_declared_type_generic(
+            ann,
+            record_table,
+            adt_table,
+            arena,
+            &context.type_params,
+        )
+    } else {
+        canonicalize_declared_type(
+            &substitute_type_variables(ann, &context.instance_substitution),
+            record_table,
+            adt_table,
+            arena,
+        )
+    }
+}
+
+/// SEP-W3 sound substitution: the template body of a generic function is
+/// checked once with opaque type parameters, which admits operations whose
+/// validity depends on the argument (Map keys, equality, trait calls, storage).
+/// Every instance reachable from concrete code is therefore re-checked with its
+/// substituted signature and local annotations; generic calls recorded while
+/// re-checking an instance are concrete and extend the worklist. A failing
+/// instance is a compile error naming it. Expansion stops at the lowering
+/// specialization limit, which rejects larger programs itself.
+fn recheck_generic_instances(
+    p: &Program,
+    table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    context: &TypeCheckContext,
+) -> Result<(), FrontendError> {
+    const MAX_RECHECKED_INSTANCES: usize = 64;
+    // Each item carries the generic functions on its expansion path: a callee
+    // already on the path is recursive expansion, which lowering rejects with
+    // its own diagnostic, so it is not re-checked (or expanded) here.
+    let mut work: Vec<(SymbolId, Vec<Type>, Vec<SymbolId>)> = context
+        .generic_calls
+        .values()
+        .filter(|site| site.caller_template.is_none())
+        .map(|site| (site.callee, site.type_arguments.clone(), Vec::new()))
+        .collect();
+    let mut seen = BTreeSet::new();
+    while let Some((callee, arguments, path)) = work.pop() {
+        if path.contains(&callee) {
+            continue;
+        }
+        if seen.len() == MAX_RECHECKED_INSTANCES {
+            break;
+        }
+        if !seen.insert(format!("{callee:?}{arguments:?}")) {
+            continue;
+        }
+        let Some(template) = p.functions.iter().find(|f| f.name == callee) else {
+            continue;
+        };
+        let substitution: BTreeMap<SymbolId, Type> = template
+            .type_params
+            .iter()
+            .copied()
+            .zip(arguments.iter().cloned())
+            .collect();
+        let mut function = template.clone();
+        function.type_params.clear();
+        function.trait_bounds.clear();
+        for (_, ty) in &mut function.params {
+            *ty = substitute_type_variables(ty, &substitution);
+        }
+        function.ret = substitute_type_variables(&function.ret, &substitution);
+        let mut instance_context = TypeCheckContext {
+            contract_pure_callees: context.contract_pure_callees.clone(),
+            instance_substitution: substitution,
+            ..Default::default()
+        };
+        type_check_function_with_tables(
+            &function,
+            &p.arena,
+            table,
+            record_table,
+            adt_table,
+            &p.impls,
+            &mut instance_context,
+        )
+        .map_err(|mut e| {
+            let args = arguments
+                .iter()
+                .map(|t| format!("{t:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            e.message = format!(
+                "in generic instance '{}<{args}>': {}",
+                resolve_symbol_name(&p.arena, callee).unwrap_or("<unknown>"),
+                e.message
+            );
+            e
+        })?;
+        let mut next_path = path.clone();
+        next_path.push(callee);
+        work.extend(
+            instance_context
+                .generic_calls
+                .values()
+                .map(|site| (site.callee, site.type_arguments.clone(), next_path.clone())),
+        );
+    }
+    Ok(())
+}
+
 fn type_check_program_context(p: &Program) -> Result<TypeCheckContext, FrontendError> {
     // SEP-EVO-W1-G / GAP-02: one choke point names nominal types in every
     // type-check failure, so no message (or detail item) leaks SymbolId(n).
@@ -476,6 +598,7 @@ fn type_check_program_context_inner(p: &Program) -> Result<TypeCheckContext, Fro
             )?;
         }
     }
+    recheck_generic_instances(p, &table, &record_table, &adt_table, &context)?;
     Ok(context)
 }
 
@@ -572,6 +695,13 @@ fn type_check_function_with_tables(
 ) -> Result<(), FrontendError> {
     validate_function_generic_arity(func, arena)?;
     loop_stack.caller_template = (!func.type_params.is_empty()).then_some(func.name);
+    loop_stack.type_params = func.type_params.clone();
+    loop_stack.eq_bounded = func
+        .trait_bounds
+        .iter()
+        .filter(|b| resolve_symbol_name(arena, b.bound).ok() == Some(BUILTIN_EQ_BOUND))
+        .map(|b| b.param)
+        .collect();
     if func.params.len() != func.param_defaults.len() {
         return Err(FrontendError {
             detail: None,
@@ -1178,6 +1308,20 @@ pub fn validate_generic_argument(ty: &Type) -> Result<(), &'static str> {
 #[derive(Default)]
 struct TypeCheckContext {
     loops: Vec<LoopTypeFrame>,
+    /// SEP-W3: the type parameters of the function being checked; local
+    /// annotations may name them (opaque in the template body).
+    type_params: Vec<SymbolId>,
+    /// SEP-W3: set by generic call inference immediately before checking a
+    /// closure-literal argument whose result type variable is still unbound;
+    /// the next closure literal takes it and infers its result from the body.
+    infer_closure_result: bool,
+    /// SEP-W3: type parameters of the checked function bounded by the
+    /// built-in `Eq` marker; `==`/`!=` are admitted on them and each call
+    /// site proves the concrete argument supports equality.
+    eq_bounded: Vec<SymbolId>,
+    /// SEP-W3: non-empty only while re-checking a monomorphized instance
+    /// (`type_check_generic_instances`); local annotations are substituted.
+    instance_substitution: BTreeMap<SymbolId, Type>,
     caller_template: Option<SymbolId>,
     generic_calls: BTreeMap<ExprId, InferredGenericCall>,
     generic_call_checks: usize,
@@ -1850,14 +1994,18 @@ fn check_stmt(
                     format!("const '{}'", resolve_symbol_name(arena, *name)?),
                 )?;
                 ensure_storage_type_supported(
-                    &canonicalize_declared_type(ann, record_table, adt_table, arena)?,
+                    &opaque_type_params_as_storage(
+                        &local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?,
+                        &loop_stack.type_params,
+                    ),
                     arena,
                     format!("const '{}'", resolve_symbol_name(arena, *name)?),
                 )?;
             }
             ensure_const_initializer_safe(*value, arena, env)?;
             let final_ty = if let Some(ann) = ty {
-                let expected_ty = canonicalize_declared_type(ann, record_table, adt_table, arena)?;
+                let expected_ty =
+                    local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?;
                 let vt = infer_expr_type_with_expected(
                     *value,
                     arena,
@@ -1910,13 +2058,17 @@ fn check_stmt(
                     format!("let '{}'", resolve_symbol_name(arena, *name)?),
                 )?;
                 ensure_storage_type_supported(
-                    &canonicalize_declared_type(ann, record_table, adt_table, arena)?,
+                    &opaque_type_params_as_storage(
+                        &local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?,
+                        &loop_stack.type_params,
+                    ),
                     arena,
                     format!("let '{}'", resolve_symbol_name(arena, *name)?),
                 )?;
             }
             let final_ty = if let Some(ann) = ty {
-                let expected_ty = canonicalize_declared_type(ann, record_table, adt_table, arena)?;
+                let expected_ty =
+                    local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?;
                 let vt = infer_expr_type_with_expected(
                     *value,
                     arena,
@@ -1969,13 +2121,17 @@ fn check_stmt(
                     "tuple destructuring bind".to_string(),
                 )?;
                 ensure_storage_type_supported(
-                    &canonicalize_declared_type(ann, record_table, adt_table, arena)?,
+                    &opaque_type_params_as_storage(
+                        &local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?,
+                        &loop_stack.type_params,
+                    ),
                     arena,
                     "tuple destructuring bind".to_string(),
                 )?;
             }
             let final_ty = if let Some(ann) = ty {
-                let expected_ty = canonicalize_declared_type(ann, record_table, adt_table, arena)?;
+                let expected_ty =
+                    local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?;
                 let vt = infer_expr_type_with_expected(
                     *value,
                     arena,
@@ -2254,7 +2410,10 @@ fn check_stmt(
                     "let-else tuple destructuring bind".to_string(),
                 )?;
                 ensure_storage_type_supported(
-                    &canonicalize_declared_type(ann, record_table, adt_table, arena)?,
+                    &opaque_type_params_as_storage(
+                        &local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?,
+                        &loop_stack.type_params,
+                    ),
                     arena,
                     "let-else tuple destructuring bind".to_string(),
                 )?;
@@ -2271,7 +2430,8 @@ fn check_stmt(
                 impl_list,
             )?;
             let final_ty = if let Some(ann) = ty {
-                let expected_ty = canonicalize_declared_type(ann, record_table, adt_table, arena)?;
+                let expected_ty =
+                    local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?;
                 ensure_binding_value_type(
                     expected_ty.clone(),
                     vt,
@@ -2344,7 +2504,7 @@ fn check_stmt(
                         "discard binding".to_string(),
                     )?;
                     let expected_ty =
-                        canonicalize_declared_type(ann, record_table, adt_table, arena)?;
+                        local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?;
                     ensure_storage_type_supported(
                         &expected_ty,
                         arena,
@@ -3196,7 +3356,10 @@ fn check_map_key_type(
     arena: &AstArena,
     operation: &str,
 ) -> Result<(), FrontendError> {
-    if is_scalar_map_key(key) {
+    // SEP-W3: a template body's own type parameter (the only TypeVar that
+    // survives annotation canonicalization); each instance is re-checked
+    // with the concrete key by `type_check_generic_instances`.
+    if is_scalar_map_key(key) || matches!(key, Type::TypeVar(_)) {
         return Ok(());
     }
     let message = if let Type::Record(name) = key {
@@ -4756,6 +4919,16 @@ fn infer_expr_type(
                     collect_generic_constraints(&sig.params[i], &at, arena, &mut subst)?;
                 }
                 for (i, arg) in deferred {
+                    let expected = substitute_type_variables(&sig.params[i], &subst);
+                    // The closure's result may be the only constraint on a
+                    // type parameter (`seq_map(xs, (x => to_text(x)))`).
+                    loop_stack.infer_closure_result = matches!(
+                        &expected,
+                        Type::Closure(c) if matches!(
+                            c.ret.as_ref(),
+                            Type::TypeVar(v) if sig.type_params.contains(v) && !subst.contains_key(v)
+                        )
+                    );
                     let at = infer_expr_type_with_expected(
                         arg,
                         arena,
@@ -4763,11 +4936,12 @@ fn infer_expr_type(
                         table,
                         record_table,
                         adt_table,
-                        Some(substitute_type_variables(&sig.params[i], &subst)),
+                        Some(expected),
                         ret_ty.clone(),
                         loop_stack,
                         impl_list,
                     )?;
+                    loop_stack.infer_closure_result = false;
                     collect_generic_constraints(&sig.params[i], &at, arena, &mut subst)?;
                 }
                 // Every declared type parameter must have been bound by at
@@ -4799,10 +4973,26 @@ fn infer_expr_type(
                 // T: TraitName is satisfied by the concrete type substituted for T.
                 for bound in &sig.trait_bounds {
                     if let Some(concrete_ty) = subst.get(&bound.param) {
-                        let satisfied = impl_list.iter().any(|imp| {
-                            imp.trait_name == bound.bound
-                                && concrete_type_matches_impl_for(concrete_ty, imp.for_type)
-                        });
+                        // SEP-W3: `Eq` is a built-in marker bound satisfied
+                        // by every type with stable or structural equality.
+                        let builtin_eq = resolve_symbol_name(arena, bound.bound)?
+                            == BUILTIN_EQ_BOUND
+                            && (supports_stable_equality_type(
+                                concrete_ty,
+                                record_table,
+                                adt_table,
+                                arena,
+                            )? || structural_equality_type(
+                                concrete_ty,
+                                record_table,
+                                adt_table,
+                                arena,
+                            )?);
+                        let satisfied = builtin_eq
+                            || impl_list.iter().any(|imp| {
+                                imp.trait_name == bound.bound
+                                    && concrete_type_matches_impl_for(concrete_ty, imp.for_type)
+                            });
                         if !satisfied {
                             return Err(FrontendError {
                                 detail: None,
@@ -5074,7 +5264,10 @@ fn infer_expr_type(
                                 .to_string(),
                         });
                     }
-                    if !structural_equality_type(&lt, record_table, adt_table, arena)?
+                    let eq_bounded =
+                        matches!(&lt, Type::TypeVar(p) if loop_stack.eq_bounded.contains(p));
+                    if !eq_bounded
+                        && !structural_equality_type(&lt, record_table, adt_table, arena)?
                         && !supports_stable_equality_type(&lt, record_table, adt_table, arena)?
                     {
                         let message = if matches!(lt, Type::Record(_)) {
@@ -17297,6 +17490,15 @@ pub(crate) fn ensure_executable_type_supported(
 /// it is included because exhaustiveness requires a decision for every
 /// variant regardless of reachability. `Type::QVec` remains reserved and
 /// not yet promoted, as it is for executable admission.
+/// SEP-W3: a template body's own type parameter is storable: every instance
+/// substitutes an argument already admitted by `validate_generic_argument`, and
+/// the instance is lowered with concrete types. Only the function's declared
+/// parameters are erased here; any other type variable still fails below.
+fn opaque_type_params_as_storage(ty: &Type, type_params: &[SymbolId]) -> Type {
+    let erase = type_params.iter().map(|p| (*p, Type::I32)).collect();
+    substitute_type_variables(ty, &erase)
+}
+
 fn ensure_storage_type_supported(
     ty: &Type,
     arena: &AstArena,
@@ -18465,9 +18667,26 @@ fn infer_closure_literal_type(
         }
     }
 
+    let infer_result = core::mem::take(&mut loop_stack.infer_closure_result);
     let mut closure_env = env.clone();
     closure_env.push_scope();
     closure_env.insert(closure.param, expected_closure.param.as_ref().clone());
+    if infer_result {
+        let body_ty = infer_expr_type(
+            closure.body,
+            arena,
+            &mut closure_env,
+            table,
+            record_table,
+            adt_table,
+            ret_ty,
+            loop_stack,
+            impl_list,
+        )?;
+        let mut inferred = expected_closure.clone();
+        inferred.ret = Box::new(body_ty);
+        return Ok(Type::Closure(inferred));
+    }
     let body_ty = infer_expr_type_with_expected(
         closure.body,
         arena,
