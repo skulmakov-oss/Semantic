@@ -60,3 +60,15 @@ Coverage honesty: stdarch lists the instructions *reachable through intrinsics*.
 - **R6** Native artifact format plus verifier (structural checks, feature manifest). An OWNER decision is needed before any execution path.
 
 Downloads (ARM XML, riscv-opcodes, XED) and an LLVM toolchain install were not authorized in this GO. R2–R4 sources are named, not fetched.
+
+## SEP-W4 update (2026-12-13)
+
+| Capability | x86-64 | AArch64 | RISC-V 64 |
+|---|---|---|---|
+| Full machine-readable instruction table | **DONE: Intel XED v2026.11.29, 1983 iclasses / 266 ISA sets / CPUID bits** | BLOCKED (ARM XML not fetchable, see catalog/PROVENANCE.md); LLVM MC vectors (2089) imported | **DONE: riscv-opcodes, 1010 rows / 86 extensions** |
+| Typed encoder + validation | W2/W3 forms (39 mnemonics in the oracle) + XED iclass/CPL consistency test | **NEW `isa_aarch64`: 63 mnemonics** (add/sub reg+imm, logical, movz/movn/movk, div/shifts/smulh/umulh, rbit/rev/clz/cls, CSSC ctz/cnt/abs, madd/msub, csel family×14 conds, ldr/str b/h/w/x, LSE ldadd/ldclr/ldeor/ldset/swp, b/bl/b.cond/cbz/cbnz/br/blr/ret, nop; wfi/eret/svc/brk/mrs cntvct modeled and refused) | **NEW `isa_riscv64`: RV64I + M + Zba + Zbb + Zbs complete except fence/fence.tso**, Zicntr counters (refused as nondeterministic), ecall/ebreak/wfi/mret refused |
+| Byte-level oracle | 563 LLVM cases (W3) | **780 cases byte-identical to LLVM 19.1.5** (`oracle/aarch64_llvm_oracle.tsv`) + 23 pinned forms equal to upstream LLVM MC CHECK vectors | **riscv-opcodes match/mask + field decode on every case (>600)**; 10 manual vectors |
+| Feature gating, no fallback | DONE | DONE (lse, cssc; names checked against the rustc Apple and Linux feature catalogs) | DONE (m, zba, zbb, zbs, zicntr) |
+| Apple distinction | — | **`Aarch64Target::APPLE_M1`: LSE on, CSSC off, x18 reserved → `ReservedRegister(18)`** | — |
+| Source-level intrinsics (R5) | TODO (design in R2 doc) | TODO | TODO |
+| Native execution | NOT AUTHORIZED | NOT AUTHORIZED | NOT AUTHORIZED |

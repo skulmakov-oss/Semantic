@@ -962,6 +962,67 @@ mod tests {
         }
     }
 
+    /// SEP-W4: every modeled form names an Intel XED iclass (imported, pinned table
+    /// `docs/isa/catalog/x86_64_xed_iclasses.tsv`), and the encoder's privilege
+    /// agrees with XED's CPL. Reports coverage of the full XED iclass universe.
+    #[test]
+    fn forms_exist_in_the_xed_iclass_table() {
+        let xed = include_str!("../../../docs/isa/catalog/x86_64_xed_iclasses.tsv");
+        let rows: Vec<Vec<&str>> = xed
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| l.split('\t').collect())
+            .collect();
+        // XED names conditional jumps by the "not" spelling and near forms explicitly.
+        let alias = |m: &str| -> String {
+            match m {
+                "jae" => "JNB",
+                "je" => "JZ",
+                "jne" => "JNZ",
+                "ja" => "JNBE",
+                "jge" => "JNL",
+                "jg" => "JNLE",
+                "call" => "CALL_NEAR",
+                "ret" => "RET_NEAR",
+                other => return other.to_ascii_uppercase(),
+            }
+            .to_string()
+        };
+        let mut modeled = std::collections::BTreeSet::new();
+        for inst in oracle_cases() {
+            let info = inst.info();
+            let name = alias(info.mnemonic);
+            let base: Vec<&Vec<&str>> = rows
+                .iter()
+                .filter(|r| r[0] == name && !r[2].starts_with("APX"))
+                .collect();
+            assert!(
+                !base.is_empty(),
+                "{} ({name}) not an XED iclass",
+                info.mnemonic
+            );
+            let kernel = base.iter().all(|r| r[4] == "0");
+            assert_eq!(
+                kernel,
+                info.privilege == Privilege::Kernel,
+                "{name}: XED CPL vs encoder"
+            );
+            modeled.insert(name);
+        }
+        let universe: std::collections::BTreeSet<&str> = rows.iter().map(|r| r[0]).collect();
+        assert!(
+            universe.len() > 1900,
+            "XED table truncated: {}",
+            universe.len()
+        );
+        assert!(
+            modeled.len() >= 30,
+            "modeled {} of {} XED iclasses",
+            modeled.len(),
+            universe.len()
+        );
+    }
+
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     #[test]
     fn host_detection_only_reports_and_never_executes() {
