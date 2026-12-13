@@ -3952,6 +3952,62 @@ fn infer_expr_type(
                     target
                 });
             }
+            // SEP-W4: `unwrap(x)` / `x.unwrap()`, `expect(x, msg)` on Option/Result
+            // and `panic(msg)`; failure traps AssertionFailed. User functions of
+            // the same name take precedence.
+            let builtin_name = resolve_symbol_name(arena, *name)?;
+            if matches!(builtin_name, "unwrap" | "expect" | "panic") && !table.contains_key(name) {
+                let arity = if builtin_name == "expect" { 2 } else { 1 };
+                if args.len() != arity || args.iter().any(|arg| arg.name.is_some()) {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "builtin '{builtin_name}' takes exactly {arity} positional argument(s)"
+                        ),
+                    });
+                }
+                let mut arg_tys = Vec::with_capacity(arity);
+                for arg in args {
+                    arg_tys.push(infer_expr_type(
+                        arg.value,
+                        arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                    )?);
+                }
+                let message_ty = if builtin_name == "unwrap" {
+                    &Type::Text
+                } else {
+                    &arg_tys[arity - 1]
+                };
+                if *message_ty != Type::Text {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!("builtin '{builtin_name}' message must be text"),
+                    });
+                }
+                if builtin_name == "panic" {
+                    return Ok(Type::Unit);
+                }
+                return match &arg_tys[0] {
+                    Type::Option(inner) | Type::Result(inner, _) => Ok(inner.as_ref().clone()),
+                    other => Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "builtin '{builtin_name}' requires an Option(T) or Result(T, E) value, got {}",
+                            diagnostic_type_text(other, arena)
+                        ),
+                    }),
+                };
+            }
             // builtin len(sequence) -> i32
             if resolve_symbol_name(arena, *name)? == "len" {
                 if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {

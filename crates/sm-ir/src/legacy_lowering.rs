@@ -5276,6 +5276,86 @@ fn lower_expr_with_expected(
                 };
                 return Ok((dst, ty));
             }
+            // SEP-W4: unwrap/expect/panic lower to ADT_TAG + ASSERT + ADT_GET
+            // (no new opcodes); a failed check traps AssertionFailed.
+            let builtin_name = resolve_symbol_name(arena, *name)?;
+            if matches!(builtin_name, "unwrap" | "expect" | "panic") && !fn_table.contains_key(name)
+            {
+                let mut regs = Vec::with_capacity(args.len());
+                for arg in args {
+                    regs.push(lower_expr_with_expected(
+                        arg.value,
+                        arena,
+                        next,
+                        out,
+                        env,
+                        loop_stack,
+                        fn_table,
+                        record_table,
+                        adt_table,
+                        None,
+                        ret_ty.clone(),
+                        closure_state,
+                        ownership_events,
+                        lowered_locals,
+                    )?);
+                }
+                if builtin_name == "panic" {
+                    let cond = alloc(next)?;
+                    out.push(IrInstr::LoadBool {
+                        dst: cond,
+                        val: false,
+                    });
+                    out.push(IrInstr::Assert { cond });
+                    let dst = alloc(next)?;
+                    out.push(IrInstr::LoadBool { dst, val: false });
+                    return Ok((dst, Type::Unit));
+                }
+                let (src, ty) = regs.first().cloned().ok_or(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!("builtin '{builtin_name}' requires a value"),
+                })?;
+                let (adt_name, ok_tag, payload_ty) = match ty {
+                    Type::Option(inner) => ("Option", 1, *inner),
+                    Type::Result(inner, _) => ("Result", 0, *inner),
+                    other => {
+                        return Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!(
+                                "builtin '{builtin_name}' requires Option(T) or Result(T, E), got {other:?}"
+                            ),
+                        })
+                    }
+                };
+                let tag = alloc(next)?;
+                let expected_tag = alloc(next)?;
+                let ok = alloc(next)?;
+                let dst = alloc(next)?;
+                out.push(IrInstr::AdtTag {
+                    dst: tag,
+                    src,
+                    adt_name: adt_name.to_string(),
+                });
+                out.push(IrInstr::LoadI32 {
+                    dst: expected_tag,
+                    val: ok_tag,
+                });
+                out.push(IrInstr::CmpEq {
+                    dst: ok,
+                    lhs: tag,
+                    rhs: expected_tag,
+                });
+                out.push(IrInstr::Assert { cond: ok });
+                out.push(IrInstr::AdtGet {
+                    dst,
+                    src,
+                    adt_name: adt_name.to_string(),
+                    index: 0,
+                });
+                return Ok((dst, payload_ty));
+            }
             // builtin len(sequence) -> i32
             if resolve_symbol_name(arena, *name)? == "len" {
                 if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {
@@ -12496,6 +12576,31 @@ fn lower_expr_stmt_with_parts(
 ) -> Result<(), FrontendError> {
     let expr = arena.expr(expr_id);
     if let Expr::Call(name, args) = expr {
+        // SEP-W4: statement `panic(..)` / `unwrap(..)` / `expect(..)` share the
+        // expression lowering (the value, if any, is discarded).
+        if matches!(
+            resolve_symbol_name(arena, *name)?,
+            "unwrap" | "expect" | "panic"
+        ) && !fn_table.contains_key(name)
+        {
+            lower_expr_with_expected(
+                expr_id,
+                arena,
+                next,
+                out,
+                env,
+                loop_stack,
+                fn_table,
+                record_table,
+                adt_table,
+                None,
+                ret_ty,
+                closure_state,
+                ownership_events,
+                lowered_locals,
+            )?;
+            return Ok(());
+        }
         if is_builtin_assert_name(*name, arena, fn_table)? {
             if args.iter().any(|a| a.name.is_some()) {
                 return Err(FrontendError {

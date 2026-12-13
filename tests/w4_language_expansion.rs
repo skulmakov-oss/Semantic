@@ -296,6 +296,95 @@ fn generic_type_negatives_are_precise() {
     );
 }
 
+// ---- SEP-W4 Priority 2: statement if-let, unwrap/expect/panic ----
+
+const ERGONOMICS: &str = r#"fn first_even(xs: Sequence(i32)) -> Option(i32) {
+    for x in xs {
+        if x % 2 == 0 { return Option::Some(x); }
+    }
+    return Option::None;
+}
+
+fn main() {
+    let o: Option(i32) = Option::Some(3);
+    let mut hits = 0;
+    if let Option::Some(v) = o { hits = hits + v; }
+    let o2: Option(i32) = Option::Some(4);
+    if let Option::None = o2 { hits = 100; }
+    let r: Result(i32, text) = Result::Ok(9);
+    let none: Option(i32) = Option::None;
+    if let Option::Some(v) = none {
+        hits = v;
+    } else if let Result::Ok(w) = r {
+        hits = hits + w;
+    } else {
+        hits = 0;
+    }
+    assert(hits == 12);
+    assert(first_even([1, 3, 4, 6]).expect("has even") == 4);
+    let res: Result(u64, text) = Result::Ok(7u64);
+    assert(res.unwrap() + 1 == 8u64);
+    if hits == 13 { panic("unreachable"); }
+    return;
+}
+"#;
+
+#[test]
+fn w4_statement_if_let_and_unwrap_expect_panic() {
+    let dir = mk_temp_dir("ergonomics");
+    program(&dir, ERGONOMICS);
+    runs(&dir);
+    // A user-defined `unwrap` shadows the builtin (call and method syntax).
+    let dir = mk_temp_dir("unwrap_shadow");
+    program(
+        &dir,
+        "fn unwrap(x: i32) -> i32 { return x * 10; }\nfn main() { assert(unwrap(5) == 50); let y = 4; assert(y.unwrap() == 40); return; }\n",
+    );
+    runs(&dir);
+    for (name, body) in [
+        (
+            "unwrap_none",
+            "let o: Option(i32) = Option::None; let v = o.unwrap();",
+        ),
+        (
+            "unwrap_err",
+            "let r: Result(i32, text) = Result::Err(\"e\"); let v = r.unwrap();",
+        ),
+        (
+            "expect_none",
+            "let o: Option(i32) = Option::None; let v = o.expect(\"boom\");",
+        ),
+        ("panic", "panic(\"bad state\");"),
+    ] {
+        let dir = mk_temp_dir(name);
+        program(&dir, &format!("fn main() {{ {body} return; }}\n"));
+        let compile = smc(&dir, &["compile", "main.sm", "-o", "t.smc"]);
+        assert!(compile.status.success(), "{name}: {}", text(&compile));
+        let run = smc(&dir, &["run-smc", "t.smc"]);
+        assert!(!run.status.success(), "{name} must trap");
+        assert!(
+            text(&run).contains("assertion failed"),
+            "{name}: {}",
+            text(&run)
+        );
+    }
+    rejects(
+        "unwrap_scalar",
+        "fn main() { let a = 5; let b = a.unwrap(); return; }\n",
+        "requires an Option(T) or Result(T, E)",
+    );
+    rejects(
+        "expect_msg",
+        "fn main() { let o: Option(i32) = Option::Some(1); let b = o.expect(5); return; }\n",
+        "message must be text",
+    );
+    rejects(
+        "panic_arity",
+        "fn main() { panic(); return; }\n",
+        "takes exactly 1 positional argument",
+    );
+}
+
 // ---- SEP-W4 Priority 2: i8/i16/i64/u8/u16/u64 and checked conversions ----
 
 const INT_WIDTHS: &str = r#"record Acc { total: u64, count: u16 }

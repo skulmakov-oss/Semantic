@@ -1683,6 +1683,10 @@ impl<'a> Parser<'a> {
             }));
         }
         if self.eat(TokenKind::KwIf) {
+            if self.check(TokenKind::KwLet) {
+                let stmt = self.parse_if_after_kw_if()?;
+                return Ok(self.arena.alloc_stmt(stmt));
+            }
             let condition = self.parse_if_head_expr()?;
             let then_block = self.parse_block()?;
             let else_block = if self.eat(TokenKind::KwElse) {
@@ -2016,6 +2020,33 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_if_after_kw_if(&mut self) -> Result<Stmt, FrontendError> {
+        // SEP-W4: statement `if let P = e { .. } [else ..]` is a statement
+        // match with one arm and a (possibly empty) default arm.
+        if self.eat(TokenKind::KwLet) {
+            let pat = self.parse_match_pattern()?;
+            self.expect(TokenKind::Assign, "expected '=' after pattern in if-let")?;
+            let scrutinee = self.parse_if_head_expr()?;
+            let block = self.parse_block()?;
+            let default = if self.eat(TokenKind::KwElse) {
+                if self.eat(TokenKind::KwIf) {
+                    let nested = self.parse_if_after_kw_if()?;
+                    vec![self.arena.alloc_stmt(nested)]
+                } else {
+                    self.parse_block()?
+                }
+            } else {
+                Vec::new()
+            };
+            return Ok(Stmt::Match {
+                scrutinee,
+                arms: vec![MatchArm {
+                    pat,
+                    guard: None,
+                    block,
+                }],
+                default: Some(default),
+            });
+        }
         let condition = self.parse_if_head_expr()?;
         let then_block = self.parse_block()?;
         let else_block = if self.eat(TokenKind::KwElse) {
