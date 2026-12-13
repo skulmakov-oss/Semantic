@@ -1915,6 +1915,17 @@ pub fn compile_program_to_semcode_with_assert_origins(
     Ok((bytes, origins))
 }
 
+/// SEP-W5R / GAP-07: the bytes of [`compile_program_to_semcode_with_options`]
+/// together with the exact IR they were emitted from.
+pub fn compile_program_to_semcode_and_ir(
+    input: &str,
+    profile: CompileProfile,
+    opt: OptLevel,
+) -> Result<(Vec<u8>, Vec<IrFunction>), CompilePipelineError> {
+    let (bytes, ir) = compile_semcode_with_ir(input, profile, opt, false)?;
+    Ok((bytes, ir.functions().to_vec()))
+}
+
 fn clause_index(index: usize) -> Result<u16, FrontendError> {
     u16::try_from(index).map_err(|_| FrontendError {
         detail: None,

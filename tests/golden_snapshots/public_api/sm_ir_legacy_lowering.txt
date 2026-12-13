@@ -163,5 +163,6 @@ pub fn compile_program_to_semcode_with_options( input: &str, profile: CompilePro
 pub fn compile_program_to_semcode_with_options_debug( input: &str, profile: CompileProfile, opt: OptLevel, debug_symbols: bool, ) -> Result<Vec<u8>, CompilePipelineError> {
 pub type FunctionAssertOrigins = (String, Vec<AssertOrigin>);
 pub fn compile_program_to_semcode_with_assert_origins( input: &str, profile: CompileProfile, opt: OptLevel, ) -> Result<(Vec<u8>, Vec<FunctionAssertOrigins>), CompilePipelineError> {
+pub fn compile_program_to_semcode_and_ir( input: &str, profile: CompileProfile, opt: OptLevel, ) -> Result<(Vec<u8>, Vec<IrFunction>), CompilePipelineError> {
 pub fn emit_ir_to_semcode(funcs: &[IrFunction], debug_symbols: bool) -> Result<Vec<u8>, IrError> {
 pub fn emit_ir_to_semcode_with_adt_descriptors( funcs: &[IrFunction], adt_descriptors: &AdtDescriptorTable, debug_symbols: bool, ) -> Result<Vec<u8>, IrError> {

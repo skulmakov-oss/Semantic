@@ -1520,6 +1520,33 @@ pub fn run_verified_function_semcode_observing_asserts(
     (result, seen)
 }
 
+/// SEP-W5R / GAP-07: the VM's own quad operator tables (indices 0..3 are
+/// N, F, T, S), so symbolic encoders reuse exactly the VM's semantics.
+/// `op` is one of `and`, `or`, `implies`, `truth_and`, `truth_or`,
+/// `truth_implies`, `not`, `truth_not`; unary tables ignore the second index.
+pub fn quad_op_table(op: &str) -> Option<[[u8; 4]; 4]> {
+    let all = [QuadVal::N, QuadVal::F, QuadVal::T, QuadVal::S];
+    let index = |v: QuadVal| all.iter().position(|x| *x == v).unwrap_or(0) as u8;
+    let f: fn(QuadVal, QuadVal) -> QuadVal = match op {
+        "and" => quad_and,
+        "or" => quad_or,
+        "implies" => quad_implies,
+        "truth_and" => quad_truth_and,
+        "truth_or" => quad_truth_or,
+        "truth_implies" => quad_truth_implies,
+        "not" => |a, _| quad_not(a),
+        "truth_not" => |a, _| quad_truth_not(a),
+        _ => return None,
+    };
+    let mut table = [[0u8; 4]; 4];
+    for (i, a) in all.iter().enumerate() {
+        for (j, b) in all.iter().enumerate() {
+            table[i][j] = index(f(*a, *b));
+        }
+    }
+    Some(table)
+}
+
 /// SEP-W5R / GAP-07: every `ASSERT` site of an artifact, as `(function, pc)`,
 /// functions in name order and sites in bytecode order.
 pub fn semcode_assert_sites(bytes: &[u8]) -> Result<Vec<(String, usize)>, RuntimeError> {

@@ -662,6 +662,11 @@ fn cmd_contracts_scp2(
     if let Some(path) = cert {
         let body = certificate_body(&a);
         let digest = sm_format::sha256::sha256_prefixed_hex(body.as_bytes());
+        std::fs::write(
+            format!("{path}.rup"),
+            crate::contract_proof::proof_stream(&a),
+        )
+        .map_err(|e| format!("cannot write proof file '{path}.rup': {e}"))?;
         std::fs::write(path, format!("{body}digest {digest}\n"))
             .map_err(|e| format!("cannot write certificate '{path}': {e}"))?;
     }
@@ -856,7 +861,8 @@ fn cmd_contracts_verify(args: &[String]) -> Result<(), String> {
         .replace("\r\n", "\n");
     if cert.starts_with(crate::contract_proof::CERT_HEADER) {
         let (source, program) = contracts_program(input)?;
-        let r = crate::contract_proof::check_certificate(&cert, &source, &program)?;
+        let proofs = std::fs::read_to_string(format!("{cert_path}.rup")).unwrap_or_default();
+        let r = crate::contract_proof::check_certificate(&cert, &source, &program, &proofs)?;
         println!(
             "certificate VALID (scp-2): {} sites; {} proved and {} refuted claims re-checked in the VM, {} unknown",
             r.sites, r.proved, r.refuted, r.unknown

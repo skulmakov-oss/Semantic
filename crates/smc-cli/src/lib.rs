@@ -10,6 +10,8 @@ mod api_contract;
 #[cfg(feature = "std")]
 mod app;
 mod contract_proof;
+mod contract_symbolic;
+mod sat;
 #[cfg(feature = "std")]
 mod application_host;
 #[cfg(feature = "std")]

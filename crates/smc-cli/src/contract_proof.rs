@@ -16,10 +16,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::contract_symbolic::{
+    explore, param_types, parse_witness, render_args, CheckerOracle, ProverOracle, SymLimits,
+};
+
 use sm_front::contract_static::{finite_param_points, ParamPoint};
 use sm_front::types::{Function, Program};
 use sm_ir::{
-    compile_program_to_semcode_with_assert_origins, AssertOrigin, CompileProfile, OptLevel,
+    compile_program_to_semcode_and_ir, AssertOrigin, CompileProfile, IrFunction, IrInstr, OptLevel,
 };
 use sm_runtime_core::{ExecutionConfig, ExecutionContext, RuntimeTrap};
 use sm_verify::verify_semcode_token_with_quotas;
@@ -123,6 +127,8 @@ impl Default for Limits {
 
 pub(crate) struct Analysis {
     pub config: ExecutionConfig,
+    /// Per scope, the oracle log of a `sym-sat` exploration (RUP proofs).
+    pub sym_proofs: BTreeMap<String, String>,
     pub source: String,
     pub artifact: Vec<u8>,
     pub opt: OptLevel,
@@ -157,10 +163,26 @@ fn opt_name(opt: OptLevel) -> &'static str {
 }
 
 /// Compiles `source` exactly as `smc compile` does and lists its sites.
-fn compile_sites(source: &str, opt: OptLevel) -> Result<(Vec<u8>, Vec<Site>), String> {
-    let (bytes, origins) =
-        compile_program_to_semcode_with_assert_origins(source, CompileProfile::RustLike, opt)
-            .map_err(|e| e.to_string())?;
+/// The artifact bytes, its sites and the IR they were emitted from.
+type Compiled = (Vec<u8>, Vec<Site>, Vec<IrFunction>);
+
+fn compile_sites(source: &str, opt: OptLevel) -> Result<Compiled, String> {
+    let (bytes, ir) = compile_program_to_semcode_and_ir(source, CompileProfile::RustLike, opt)
+        .map_err(|e| e.to_string())?;
+    let origins: Vec<(String, Vec<AssertOrigin>)> = ir
+        .iter()
+        .map(|f| {
+            let list = f
+                .instrs
+                .iter()
+                .filter_map(|i| match i {
+                    IrInstr::Assert { origin, .. } => Some(*origin),
+                    _ => None,
+                })
+                .collect();
+            (f.name.clone(), list)
+        })
+        .collect();
     let raw = semcode_assert_sites(&bytes).map_err(|e| e.to_string())?;
     let by_fn: BTreeMap<&str, &Vec<AssertOrigin>> =
         origins.iter().map(|(n, o)| (n.as_str(), o)).collect();
@@ -185,7 +207,7 @@ fn compile_sites(source: &str, opt: OptLevel) -> Result<(Vec<u8>, Vec<Site>), St
         });
     }
     attribute(source, &mut sites);
-    Ok((bytes, sites))
+    Ok((bytes, sites, ir))
 }
 
 /// Runs `analysis` of `source` (the bundled, effective source).
@@ -196,8 +218,9 @@ pub(crate) fn analyze(
     limits: Limits,
     config: ExecutionConfig,
 ) -> Result<Analysis, String> {
-    let (artifact, sites) = compile_sites(source, opt)?;
+    let (artifact, sites, ir) = compile_sites(source, opt)?;
     let mut findings = Vec::new();
+    let mut sym_proofs = BTreeMap::new();
     if let Some(main) = find_fn(program, "main") {
         if main.params.is_empty() {
             program_scope(&artifact, &sites, config, &mut findings)?;
@@ -211,19 +234,18 @@ pub(crate) fn analyze(
         if !sites.iter().any(|s| s.function == name && !is_requires(s)) {
             continue;
         }
-        function_scope(
+        let ctx = ScopeCtx {
             program,
-            f,
-            &name,
-            &artifact,
-            &sites,
+            artifact: &artifact,
+            sites: &sites,
+            ir: &ir,
             config,
-            limits,
-            &mut findings,
-        )?;
+        };
+        function_scope(&ctx, f, &name, limits, &mut findings, &mut sym_proofs)?;
     }
     Ok(Analysis {
         config,
+        sym_proofs,
         source: source.to_string(),
         artifact,
         opt,
@@ -414,17 +436,33 @@ fn point_count(domains: &[Vec<ParamPoint>]) -> u64 {
         .fold(1u64, |acc, d| acc.saturating_mul(d.len() as u64))
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ScopeCtx<'a> {
+    program: &'a Program,
+    artifact: &'a [u8],
+    sites: &'a [Site],
+    ir: &'a [IrFunction],
+    config: ExecutionConfig,
+}
+
+/// `(function, assert ordinal)` -> site index.
+fn site_index(sites: &[Site], function: &str, ordinal: usize) -> Option<usize> {
+    sites
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.function == function)
+        .nth(ordinal)
+        .map(|(i, _)| i)
+}
+
 fn function_scope(
-    program: &Program,
+    ctx: &ScopeCtx<'_>,
     f: &Function,
     name: &str,
-    artifact: &[u8],
-    sites: &[Site],
-    config: ExecutionConfig,
     limits: Limits,
     out: &mut Vec<Finding>,
+    sym_proofs: &mut BTreeMap<String, String>,
 ) -> Result<(), String> {
+    let (program, artifact, sites, config) = (ctx.program, ctx.artifact, ctx.sites, ctx.config);
     let scope = format!("fn {name}");
     let own: Vec<usize> = (0..sites.len())
         .filter(|&i| sites[i].function == name && !is_requires(&sites[i]))
@@ -447,20 +485,14 @@ fn function_scope(
         }
     };
     let domains = match finite_param_points(program, f) {
-        Ok(d) => d,
-        Err(reason) => {
-            unknown_all(out, format!("limit-domain: {reason}"));
-            return Ok(());
+        Ok(d) if point_count(&d) <= limits.max_points => d,
+        Ok(d) => {
+            let why = format!("{} points exceed {}", point_count(&d), limits.max_points);
+            return symbolic_scope(ctx, name, &own, &pre, &why, out, sym_proofs);
         }
+        Err(reason) => return symbolic_scope(ctx, name, &own, &pre, &reason, out, sym_proofs),
     };
     let total = point_count(&domains);
-    if total > limits.max_points {
-        unknown_all(
-            out,
-            format!("limit-domain: {total} points exceed {}", limits.max_points),
-        );
-        return Ok(());
-    }
     let token = match verify_semcode_token_with_quotas(artifact, config.quotas) {
         Ok(t) => t,
         Err(e) => return Err(format!("artifact not admitted: {e:?}")),
@@ -582,6 +614,139 @@ fn function_scope(
         });
     }
     Ok(())
+}
+
+/// Method `sym-sat` for a scope without a finite domain (`why`).
+fn symbolic_scope(
+    ctx: &ScopeCtx<'_>,
+    name: &str,
+    own: &[usize],
+    pre: &BTreeSet<(String, usize)>,
+    why: &str,
+    out: &mut Vec<Finding>,
+    sym_proofs: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let scope = format!("fn {name}");
+    let types = param_types(ctx.program, name).ok_or("no parameter types")?;
+    let limits = SymLimits::default();
+    let mut oracle = ProverOracle {
+        log: String::new(),
+        max_conflicts: limits.max_conflicts,
+    };
+    let x = explore(ctx.ir, name, &types, &mut oracle, limits);
+    let mut report: BTreeSet<usize> = own.iter().copied().collect();
+    for (f, k) in x.reached.keys().chain(x.failing.keys()) {
+        if let Some(i) = site_index(ctx.sites, f, *k) {
+            report.insert(i);
+        }
+    }
+    let token = verify_semcode_token_with_quotas(ctx.artifact, ctx.config.quotas)
+        .map_err(|e| format!("artifact not admitted: {e:?}"))?;
+    let entry = token
+        .require_entry(name)
+        .map_err(|e| format!("'{name}' is not an admissible entry: {e:?}"))?;
+    let mut any_proof = false;
+    for i in report {
+        let s = &ctx.sites[i];
+        let key = (s.function.clone(), s.pc);
+        if pre.contains(&key) {
+            continue;
+        }
+        let ordinal = ctx.sites[..i]
+            .iter()
+            .filter(|t| t.function == s.function)
+            .count();
+        let skey = (s.function.clone(), ordinal);
+        let (verdict, witness, detail) = match x.failing.get(&skey) {
+            Some(Some(args)) => {
+                let (_, seen) = run_verified_function_semcode_observing_asserts(
+                    &entry,
+                    args.clone(),
+                    ctx.config,
+                );
+                let w = render_args(args);
+                if seen.failed.as_ref() == Some(&key) {
+                    (
+                        Verdict::Refuted,
+                        Some(w.clone()),
+                        format!(
+                            "fails for admissible arguments {w} (solver model replayed in the VM)"
+                        ),
+                    )
+                } else {
+                    (
+                        Verdict::Unknown,
+                        None,
+                        format!("encoder-disagreement: model {w} does not fail here in the VM"),
+                    )
+                }
+            }
+            Some(None) => (
+                Verdict::Unknown,
+                None,
+                "counterexample needs a value the engine does not model".to_string(),
+            ),
+            None => match &x.aborted {
+                Some(reason) => (
+                    Verdict::Unknown,
+                    None,
+                    format!("{reason} (no finite domain: {why})"),
+                ),
+                None => {
+                    any_proof = true;
+                    match x.reached.get(&skey) {
+                        Some(n) => (
+                            Verdict::Proved,
+                            None,
+                            format!("holds on all {n} feasible symbolic paths (bit-precise, RUP-checked)"),
+                        ),
+                        None => (
+                            Verdict::Proved,
+                            None,
+                            "unreachable on every feasible symbolic path".to_string(),
+                        ),
+                    }
+                }
+            },
+        };
+        out.push(Finding {
+            scope: scope.clone(),
+            site: i,
+            verdict,
+            method: "sym-sat",
+            witness,
+            detail,
+        });
+    }
+    if any_proof {
+        sym_proofs.insert(scope, oracle.log);
+    }
+    Ok(())
+}
+
+/// The side file of a certificate: every `sym-sat` oracle log, by scope.
+pub(crate) fn proof_stream(a: &Analysis) -> String {
+    let mut s = String::new();
+    for (scope, log) in &a.sym_proofs {
+        s.push_str(&format!("scope {scope}\n{log}end\n"));
+    }
+    s
+}
+
+fn stream_section<'s>(stream: &'s str, scope: &str) -> Option<&'s str> {
+    let head = format!("scope {scope}\n");
+    let start = stream.find(&head)? + head.len();
+    let rest = &stream[start..];
+    let end = rest.find("end\n")?;
+    Some(&rest[..end])
+}
+
+fn sym_limits_line() -> String {
+    let l = SymLimits::default();
+    format!(
+        "sym paths={} steps={} depth={} conflicts={} vars={} queries={}",
+        l.max_paths, l.max_steps_per_path, l.max_depth, l.max_conflicts, l.max_vars, l.max_queries
+    )
 }
 
 // ---------------------------------------------------------------- attribution
@@ -730,6 +895,12 @@ pub(crate) fn certificate_body(a: &Analysis) -> String {
         a.limits.max_points,
         a.limits.max_steps,
     );
+    body.push_str(&sym_limits_line());
+    body.push('\n');
+    body.push_str(&format!(
+        "proofs {}\n",
+        sm_format::sha256::sha256_prefixed_hex(proof_stream(a).as_bytes())
+    ));
     for (i, s) in a.sites.iter().enumerate() {
         body.push_str(&s.line(i));
         body.push('\n');
@@ -759,6 +930,7 @@ pub(crate) fn check_certificate(
     cert: &str,
     source: &str,
     program: &Program,
+    proofs: &str,
 ) -> Result<CheckReport, String> {
     let cert = cert.replace("\r\n", "\n");
     let Some((body, digest)) = cert.trim_end_matches('\n').rsplit_once('\n') else {
@@ -791,7 +963,7 @@ pub(crate) fn check_certificate(
         Some((_, "O1")) => OptLevel::O1,
         _ => return reject("bad artifact line"),
     };
-    let (artifact, sites) =
+    let (artifact, sites, ir) =
         compile_sites(source, opt).map_err(|e| format!("certificate REJECTED: {e}"))?;
     let expected = format!(
         "artifact {} opt={}",
@@ -815,6 +987,18 @@ pub(crate) fn check_certificate(
     let limits_line = lines.next().unwrap_or("");
     if !limits_line.starts_with("limits ") {
         return reject("bad limits line");
+    }
+    if lines.next() != Some(sym_limits_line().as_str()) {
+        return reject("unsupported symbolic limits");
+    }
+    let proofs = proofs.replace("\r\n", "\n");
+    if lines.next()
+        != Some(&format!(
+            "proofs {}",
+            sm_format::sha256::sha256_prefixed_hex(proofs.as_bytes())
+        ))
+    {
+        return reject("the proof side file is missing or does not match");
     }
     let mut listed = 0usize;
     let mut claims: Vec<Vec<&str>> = Vec::new();
@@ -842,6 +1026,7 @@ pub(crate) fn check_certificate(
     };
     let mut main_run: Option<(Result<Value, RuntimeError>, AssertObservation)> = None;
     let mut enumerated: BTreeMap<String, Enumeration> = BTreeMap::new();
+    let mut explored: BTreeMap<String, crate::contract_symbolic::Exploration> = BTreeMap::new();
     for cols in claims {
         let (scope, verdict) = (cols[1], cols[3]);
         let index: usize = cols[2]
@@ -875,6 +1060,50 @@ pub(crate) fn check_certificate(
                     !failed_here
                         && !matches!(end, End::Input(_) | End::Other(_))
                         && (reached || !matches!(end, End::Resource(_)))
+                }
+                _ => false,
+            }
+        } else if let (Some(name), "sym-sat") = (scope.strip_prefix("fn "), cols[4]) {
+            let types =
+                param_types(program, name).ok_or("certificate REJECTED: no such function")?;
+            let pre: BTreeSet<(String, usize)> = sites
+                .iter()
+                .filter(|s| s.function == name && is_requires(s))
+                .map(|s| (s.function.clone(), s.pc))
+                .collect();
+            match verdict {
+                "refuted" => {
+                    let Some(args) = parse_witness(cols[5], &types) else {
+                        return reject("unparsable witness");
+                    };
+                    let (_, seen) = run(&artifact, name, args, config)
+                        .map_err(|e| format!("certificate REJECTED: {e}"))?;
+                    seen.failed.as_ref() == Some(&key)
+                        && !seen.failed.as_ref().is_some_and(|s| pre.contains(s))
+                }
+                "proved" => {
+                    if !explored.contains_key(name) {
+                        let Some(section) = stream_section(&proofs, scope) else {
+                            return reject(format!("no proofs for scope '{scope}'"));
+                        };
+                        let mut oracle = CheckerOracle {
+                            lines: section.lines(),
+                        };
+                        let x = explore(&ir, name, &types, &mut oracle, SymLimits::default());
+                        if let Some(reason) = &x.aborted {
+                            return reject(format!(
+                                "sym-sat proofs of '{scope}' do not check: {reason}"
+                            ));
+                        }
+                        explored.insert(name.to_string(), x);
+                    }
+                    let x = &explored[name];
+                    let ordinal = sites[..index]
+                        .iter()
+                        .filter(|t| t.function == site.function)
+                        .count();
+                    x.aborted.is_none()
+                        && !x.failing.contains_key(&(site.function.clone(), ordinal))
                 }
                 _ => false,
             }

@@ -173,10 +173,105 @@ fn function_scope_enumerates_admissible_points_only() {
         "{}",
         text(&o)
     );
-    // Unbounded i32 parameters are not enumerable (symbolic engine: later stage).
+    // Unbounded i32 parameters are not enumerable: method sym-sat decides
+    // P06a's ensures, which is false under i32 wrap (VM-replayed witness).
     let v = findings(&d, "P06a_contracts_ok.sm", &[]);
-    let u = of(&v, "fn bounded_add", "unknown");
-    assert!(u[0]["detail"].as_str().unwrap().starts_with("limit-domain"));
+    let r = of(&v, "fn bounded_add", "refuted");
+    assert_eq!(r.len(), 1, "{v}");
+    assert_eq!(r[0]["method"], "sym-sat");
+    assert_eq!(r[0]["kind"], "ensures");
+    assert!(of(&v, "fn bounded_add", "unknown").is_empty());
+}
+
+#[test]
+fn symbolic_proofs_travel_in_a_checked_side_file() {
+    let d = work();
+    let v = findings(&d, "sym.sm", &[]);
+    assert!(of(&v, "fn clamp", "unknown").is_empty(), "{v}");
+    assert!(of(&v, "fn clamp", "refuted").is_empty(), "{v}");
+    assert!(!of(&v, "fn clamp", "proved").is_empty(), "{v}");
+    assert_eq!(
+        of(&v, "fn absdiff", "refuted").len(),
+        2,
+        "both subtractions wrap: {v}"
+    );
+    let pick = of(&v, "fn pick", "refuted");
+    assert_eq!(pick.len(), 1, "{v}");
+    assert_eq!(pick[0]["witness"], "(Some(-2147483648))");
+    assert!(!of(&v, "fn pick", "proved").is_empty());
+
+    let cert = certify(&d, "sym.sm", "sym.proof", &[]);
+    let o = verify(&d, "sym.sm", "sym.proof");
+    assert!(o.status.success(), "{}", text(&o));
+    let rup = fs::read_to_string(d.join("sym.proof.rup")).unwrap();
+    assert!(rup.contains("scope fn clamp\n") && rup.contains("unsat "));
+
+    // The side file is bound by hash: removing it is rejected ...
+    fs::remove_file(d.join("sym.proof.rup")).unwrap();
+    let o = verify(&d, "sym.sm", "sym.proof");
+    assert!(
+        !o.status.success() && text(&o).contains("proof side file"),
+        "{}",
+        text(&o)
+    );
+
+    // ... and a side file whose lemmas are gutted, re-bound by a resealed
+    // certificate, fails the RUP check itself.
+    let mut gutted = String::new();
+    let mut skip = 0usize;
+    for l in rup.lines() {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        if let Some(n) = l.strip_prefix("unsat ") {
+            skip = n.parse().unwrap();
+            gutted.push_str("unsat 0\n");
+        } else {
+            gutted.push_str(l);
+            gutted.push('\n');
+        }
+    }
+    assert_ne!(gutted, rup);
+    fs::write(d.join("sym.proof.rup"), &gutted).unwrap();
+    let h = sm_format::sha256::sha256_prefixed_hex(gutted.as_bytes());
+    let forged = reseal(&cert, |b| {
+        b.lines()
+            .map(|l| {
+                if l.starts_with("proofs ") {
+                    format!("proofs {h}\n")
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect()
+    });
+    fs::write(d.join("sym.proof"), forged).unwrap();
+    let o = verify(&d, "sym.sm", "sym.proof");
+    assert!(
+        !o.status.success() && text(&o).contains("RUP"),
+        "{}",
+        text(&o)
+    );
+
+    // A refutation re-labelled as proved is rejected against honest proofs.
+    fs::write(d.join("sym.proof.rup"), &rup).unwrap();
+    let forged = reseal(&cert, |b| {
+        b.lines()
+            .map(|l| {
+                if l.starts_with("p\tfn pick\t") && l.contains("\trefuted\t") {
+                    let c: Vec<&str> = l.split('\t').collect();
+                    format!("p\t{}\t{}\tproved\tsym-sat\t-\tforged\n", c[1], c[2])
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect()
+    });
+    assert_ne!(forged, cert);
+    fs::write(d.join("sym.proof"), forged).unwrap();
+    let o = verify(&d, "sym.sm", "sym.proof");
+    assert!(!o.status.success(), "{}", text(&o));
 }
 
 #[test]
@@ -186,9 +281,11 @@ fn certificates_bind_source_artifact_and_profile() {
     assert!(cert.starts_with("SEMANTIC-CONTRACT-PROOF/2\ncalculus scp-2\n"));
     let o = verify(&d, "A01_main.sm", "a01.proof");
     assert!(o.status.success(), "{}", text(&o));
-    assert!(text(&o).contains("17 proved"));
+    assert!(text(&o).contains("18 proved and 1 refuted"));
 
     let rejected = |name: &str, body: String, why: &str| {
+        // Keep the honest proof side file, so only the edited claim is wrong.
+        fs::copy(d.join("a01.proof.rup"), d.join(format!("{name}.rup"))).unwrap();
         fs::write(d.join(name), body).unwrap();
         let o = verify(&d, "A01_main.sm", name);
         assert!(!o.status.success(), "{name} accepted");

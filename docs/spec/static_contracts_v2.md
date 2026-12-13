@@ -103,7 +103,68 @@ For a function `F` whose parameters have a finite candidate box `D` (`finite_par
 
 No rule turns an `unknown` into a claim.
 
+## 3b. Rules (stage B: method `sym-sat`)
+
+Used for a function scope `fn F` whose parameters have no finite admissible
+box (or more than `max_points` points).
+
+**Encoding.** The engine executes the *IR the artifact is emitted from*
+(`compile_program_to_semcode_and_ir`; the k-th `Assert` of a function is the
+k-th site of that function, the same ordinal correspondence `compile_sites`
+already checks against the bytecode). Values: `bool` → a literal; `i32`/`u32`
+→ 32 literals; `quad` → 2 literals with the VM's own operator tables
+(`sm_vm::quad_op_table`); tuples, records and ADT carriers are structural.
+`Option`/`Result` parameters are split into one initial path per variant with
+symbolic payloads. Gates are structurally hashed, so equal sub-circuits are one
+literal.
+
+**VM semantics carried into the encoding.** i32 `+ - *` wrap. u32 `+ - *`
+overflow and every `/ %` by zero or `i32::MIN / -1` **trap**: the encoder adds
+"no trap" to the path condition, because a trapping execution ends and can
+never fail a later site (a trap is a run-time outcome, not a contract failure).
+`JmpIf` forks only into satisfiable branches. Calls to user functions are
+inlined (depth ≤ `max_depth`). Any other instruction (host calls, sequences,
+maps, text, closures…) aborts the exploration: **unknown**, never proved.
+
+**Judgements at a site** `s` reached with path condition π and condition c:
+`F`'s own `requires` sites are assumptions (π := π ∧ c); for every other site
+the oracle is asked SAT(π ∧ ¬c).
+
+| outcome | verdict |
+|---|---|
+| some path SAT, model replays in the VM and fails at `s` | **refuted** (witness = the model's arguments) |
+| some path SAT, replay disagrees | unknown (`encoder-disagreement`) |
+| some path SAT, model needs an unmodelled value | unknown |
+| every path UNSAT and exploration finished | **proved** |
+| any limit or unsupported instruction | unknown (`limit-*` / `unsupported*`) |
+
+Limits (part of the certificate): `paths=4096 steps=20000 depth=64
+conflicts=100000 vars=4000000 queries=2000`; all deterministic, so the checker
+re-derives exactly the prover's sequence of queries.
+
+**Soundness of proved.** Every UNSAT answer is accompanied by a RUP proof
+(each lemma follows from the formula plus earlier lemmas by unit propagation,
+ending in the empty clause). The checker (`sat::check_rup`, written
+independently of the CDCL solver) validates each proof against the CNF it
+re-encodes itself. Hence a proved site rests on: (1) the encoder agreeing with
+the VM — tested differentially on edge grids (`contract_symbolic::tests`) and
+cross-checked by replaying every model; (2) the RUP checker. The CDCL solver is
+not trusted.
+
+**Known limit (negative result).** Non-linear 32-bit identities such as
+`(a / b) * b + a % b == a` exceed the conflict budget: **unknown**. Raising the
+budget is an OWNER decision, not a silent default.
+
 ## 4. Certificates and the independent checker
+
+Stage B adds two lines after `limits`: `sym paths=… queries=…` (must equal the
+checker's own limits) and `proofs sha256:<h>`, the hash of the side file
+`<cert>.rup` that holds, per proved `sym-sat` scope, the oracle log
+(`sat` / `unsat <n>` + n lemma lines). The checker rejects a missing or
+mismatching side file; it re-explores the scope with an oracle that answers
+**only** from the log and accepts an UNSAT only if its proof checks; a
+`refuted` sym-sat claim is re-checked by replaying its witness in the VM.
+
 
 ```
 SEMANTIC-CONTRACT-PROOF/2
@@ -145,7 +206,13 @@ digest:
 
 They are unchanged in stage A. Elision is specified in §7 once delivered.
 
-## 6. Original witnesses (stage A)
+## 6. Original witnesses
+
+Stage B: P06a `bounded_add`'s ensures is **refuted** by sym-sat at
+`(1073741824, 2147483647)` (i32 wrap; replayed). A01 `unwrap_alg` (fn scope):
+`assert` refuted at `(None)`, the later site proved unreachable.
+
+### Stage A
 
 | witness | result |
 |---|---|
