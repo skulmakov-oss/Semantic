@@ -191,6 +191,99 @@ fn foundation_generic_exports_higher_order_helpers_and_key_intern() {
     runs(&dir);
 }
 
+const METHOD_SC: &str = r#"record Counter { n: i32 }
+
+fn bump(c: Counter, by: i32) -> Counter {
+    return Counter { n: c.n + by };
+}
+
+fn get(c: Counter) -> i32 {
+    return c.n;
+}
+
+fn main() {
+    let c = Counter { n: 1 };
+    assert(c.bump(2).bump(3).get() == 6);
+    let xs: Sequence(i32) = [];
+    assert(!(len(xs) > 0 and xs[0] == 1));
+    assert(len(xs) == 0 or xs[0] == 1);
+    print("ok");
+}
+"#;
+
+const WHILE_LET: &str = r#"fn take_first(xs: Sequence(i32)) -> Option((i32, Sequence(i32))) {
+    if len(xs) == 0 {
+        return Option::None;
+    }
+    let mut rest: Sequence(i32) = [];
+    let mut i = 1;
+    while i < len(xs) {
+        rest = push(rest, xs[i]);
+        i = i + 1;
+    }
+    return Option::Some((xs[0], rest));
+}
+
+fn main() {
+    let mut stack: Sequence(i32) = [1, 2, 3, 4];
+    let mut total = 0;
+    while let Option::Some(pair) = take_first(stack) {
+        let (head, rest) = pair;
+        stack = rest;
+        if head == 2 {
+            continue;
+        }
+        total = total + head;
+    }
+    assert(total == 8);
+    let and = 1;
+    let or = and + 1;
+    assert(or == 2);
+    print("ok");
+}
+"#;
+
+/// UFCS method calls chain; `and`/`or` short-circuit (the out-of-bounds
+/// read is never evaluated) while `&&` keeps eager evaluation.
+#[test]
+fn method_calls_and_explicit_short_circuit() {
+    let dir = mk_temp_dir("method_sc");
+    program(&dir, METHOD_SC);
+    runs(&dir);
+    rejects(
+        "sc_non_bool",
+        &METHOD_SC.replace("assert(len(xs) == 0 or xs[0] == 1);", "assert(1 or true);"),
+        "condition must be bool",
+    );
+    // `&&` is unchanged: eager evaluation still reads xs[0] and traps.
+    let eager = METHOD_SC.replace("len(xs) > 0 and xs[0] == 1", "len(xs) > 0 && xs[0] == 1");
+    let dir = mk_temp_dir("eager");
+    program(&dir, &eager);
+    let run = smc(&dir, &["run", "main.sm"]);
+    assert!(
+        !run.status.success(),
+        "eager && must still trap: {}",
+        text(&run)
+    );
+}
+
+/// `while let` re-evaluates its scrutinee each iteration; `continue` works;
+/// `and`/`or` remain usable as identifiers.
+#[test]
+fn while_let_loops_until_the_pattern_fails() {
+    let dir = mk_temp_dir("while_let");
+    program(&dir, WHILE_LET);
+    runs(&dir);
+    rejects(
+        "while_let_no_eq",
+        &WHILE_LET.replace(
+            "while let Option::Some(pair) = take_first(stack)",
+            "while let Option::Some(pair) take_first(stack)",
+        ),
+        "expected '=' after pattern in while-let",
+    );
+}
+
 /// `seq_map`/`seq_filter` written in Semantic: `Sequence(B)` locals in a
 /// generic body, and `B` bound only by the closure result.
 #[test]

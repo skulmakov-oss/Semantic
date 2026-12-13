@@ -1613,6 +1613,29 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat(TokenKind::KwWhile) {
+            // SEP-W3: `while let P = e { body }` is
+            // `loop { match e { P => { body } _ => { break; } } }`; `e` is
+            // re-evaluated each iteration, `continue`/`break` keep their
+            // loop meaning.
+            if self.eat(TokenKind::KwLet) {
+                let pat = self.parse_match_pattern()?;
+                self.expect(TokenKind::Assign, "expected '=' after pattern in while-let")?;
+                let scrutinee = self.parse_if_head_expr()?;
+                let block = self.parse_block()?;
+                let exit = self.arena.alloc_stmt(Stmt::Break(None));
+                let matched = self.arena.alloc_stmt(Stmt::Match {
+                    scrutinee,
+                    arms: vec![MatchArm {
+                        pat,
+                        guard: None,
+                        block,
+                    }],
+                    default: Some(vec![exit]),
+                });
+                return Ok(self.arena.alloc_stmt(Stmt::Loop {
+                    body: vec![matched],
+                }));
+            }
             let condition = self.parse_expr()?;
             let body = self.parse_block()?;
             return Ok(self.arena.alloc_stmt(Stmt::While { condition, body }));
@@ -2045,10 +2068,55 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
+    /// SEP-W3: `a and b` / `a or b` are the explicit short-circuit
+    /// operators on bool: they desugar to `if a { b } else { false }` /
+    /// `if a { true } else { b }`, so `b` is evaluated only when needed.
+    /// `&&`/`||` keep their existing eager evaluation and quad lattice
+    /// meaning. `and`/`or` are contextual: only an identifier in infix
+    /// position (never valid there before), so they stay usable as names.
+    fn eat_contextual_infix(&mut self, word: &str) -> bool {
+        let idx = self.next_non_layout_idx();
+        let is_word = self
+            .tokens
+            .get(idx)
+            .is_some_and(|t| t.kind == TokenKind::Ident && t.text == word);
+        if is_word {
+            self.eat(TokenKind::Ident)
+        } else {
+            false
+        }
+    }
+
+    fn short_circuit(&mut self, left: ExprId, right: ExprId, is_and: bool) -> ExprId {
+        let constant = self.arena.alloc_expr(Expr::BoolLiteral(!is_and));
+        let (then_tail, else_tail) = if is_and {
+            (right, constant)
+        } else {
+            (constant, right)
+        };
+        self.arena.alloc_expr(Expr::If(IfExpr {
+            condition: left,
+            then_block: BlockExpr {
+                statements: Vec::new(),
+                tail: then_tail,
+            },
+            else_block: BlockExpr {
+                statements: Vec::new(),
+                tail: else_tail,
+            },
+        }))
+    }
+
     fn parse_or(&mut self) -> Result<ExprId, FrontendError> {
         let mut left = self.parse_and()?;
         loop {
             let op_pos = self.pos();
+            if self.eat_contextual_infix("or") {
+                let right = self.parse_and()?;
+                left = self.short_circuit(left, right, false);
+                self.arena.set_operator_anchor(left, op_pos);
+                continue;
+            }
             if !self.eat(TokenKind::OrOr) {
                 break;
             }
@@ -2065,6 +2133,12 @@ impl<'a> Parser<'a> {
         let mut left = self.parse_eq()?;
         loop {
             let op_pos = self.pos();
+            if self.eat_contextual_infix("and") {
+                let right = self.parse_eq()?;
+                left = self.short_circuit(left, right, true);
+                self.arena.set_operator_anchor(left, op_pos);
+                continue;
+            }
             if !self.eat(TokenKind::AndAnd) {
                 break;
             }
