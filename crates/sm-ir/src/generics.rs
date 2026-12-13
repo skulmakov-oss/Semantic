@@ -247,6 +247,7 @@ fn encode_type(ty: &Type, arena: &AstArena, name: &mut String) -> Result<(), &'s
     let atom = match ty {
         Type::I32 => "i32",
         Type::U32 => "u32",
+        Type::Int(kind) => kind.name(),
         Type::Bool => "bool",
         Type::Quad => "quad",
         Type::Text => "text",

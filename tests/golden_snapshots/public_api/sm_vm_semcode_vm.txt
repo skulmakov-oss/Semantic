@@ -26,6 +26,7 @@ Closure(ClosureValue),
 I32(i32),
 F64(f64),
 U32(u32),
+Int(WideInt),
 Fx(i32),
 Tuple(Vec<Value>),
 Record(RecordCarrier<Value>),
@@ -174,3 +175,9 @@ pub fn run_semcode_with_entry_and_config( bytes: &[u8], entry: &str, config: Exe
 pub fn disasm_semcode(bytes: &[u8]) -> Result<String, RuntimeError> {
 pub fn deterministic_prng_next(state: u64) -> u64 {
 pub fn deterministic_prng_step(state: &mut u64) -> u64 {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WideInt {
+pub code: u8,
+pub bits: u64,
+pub fn is_signed(self) -> bool {
+pub fn value(self) -> i128 {

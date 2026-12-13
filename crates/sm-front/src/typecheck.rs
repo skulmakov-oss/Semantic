@@ -1,14 +1,15 @@
 #![allow(clippy::too_many_arguments)] // Internal typechecker helpers carry explicit semantic context
 
+use crate::nominal_generics::{
+    close_nominal_substitution, instantiate_program, is_nominal_template, nominal_base,
+    program_has_generic_nominals,
+};
+use crate::types::{int_cast_target, int_literal_value, IntKind};
 use crate::types::{
     AdtCtorExpr, AdtMatchPattern, AdtPatternItem, BindingPlan, BindingPlanItem, CaptureMode,
     MatchPattern, NumericLiteral, PathAvailability, PatternPath, RecordPatternTarget, ScrutineeUse,
 };
 use crate::*;
-use crate::nominal_generics::{
-    close_nominal_substitution, instantiate_program, is_nominal_template, nominal_base,
-    program_has_generic_nominals,
-};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -519,7 +520,8 @@ fn type_check_program_context(p: &Program) -> Result<TypeCheckContext, FrontendE
     // SEP-EVO-W1-G / GAP-02: one choke point names nominal types in every
     // type-check failure, so no message (or detail item) leaks SymbolId(n).
     if !program_has_generic_nominals(p) {
-        return type_check_program_context_inner(p).map_err(|e| name_symbol_ids_in_error(e, &p.arena));
+        return type_check_program_context_inner(p)
+            .map_err(|e| name_symbol_ids_in_error(e, &p.arena));
     }
     // SEP-W4: instances that only inference reveals are materialized on a
     // private copy; lowering runs the same driver on the program it lowers.
@@ -534,7 +536,13 @@ fn type_check_program_context(p: &Program) -> Result<TypeCheckContext, FrontendE
 #[doc(hidden)]
 pub fn type_check_program_generic_facts(
     p: &Program,
-) -> Result<(BTreeMap<ExprId, InferredGenericCall>, BTreeMap<ExprId, Type>), FrontendError> {
+) -> Result<
+    (
+        BTreeMap<ExprId, InferredGenericCall>,
+        BTreeMap<ExprId, Type>,
+    ),
+    FrontendError,
+> {
     type_check_program_context_inner(p)
         .map(|context| (context.generic_calls, context.nominal_exprs))
         .map_err(|e| name_symbol_ids_in_error(e, &p.arena))
@@ -1306,7 +1314,7 @@ pub fn validate_generic_argument(ty: &Type) -> Result<(), &'static str> {
             .ok_or("type size exceeds 64 nodes")?;
         let next = depth + 1;
         match ty {
-            Type::I32 | Type::U32 | Type::Bool | Type::Quad | Type::Text | Type::Record(_) | Type::TypeVar(_) => {}
+            Type::I32 | Type::U32 | Type::Int(_) | Type::Bool | Type::Quad | Type::Text | Type::Record(_) | Type::TypeVar(_) => {}
             Type::Tuple(items) => {
                 for item in items {
                     visit(item, next, remaining)?;
@@ -3119,6 +3127,7 @@ pub fn substitute_type_variables(ty: &Type, subst: &BTreeMap<SymbolId, Type>) ->
         | Type::Bytes
         | Type::I32
         | Type::U32
+        | Type::Int(_)
         | Type::Fx
         | Type::F64
         | Type::RangeI32
@@ -3255,6 +3264,7 @@ fn ensure_typevars_declared(
         | Type::Bytes
         | Type::I32
         | Type::U32
+        | Type::Int(_)
         | Type::Fx
         | Type::F64
         | Type::RangeI32
@@ -3406,7 +3416,10 @@ fn collect_generic_constraints(
                 Type::Record(id) | Type::Adt(id) => *id,
                 _ => unreachable!(),
             };
-            if let (Some(e), Some(a)) = (arena.nominal_app(*expected_id), arena.nominal_app(actual_id)) {
+            if let (Some(e), Some(a)) = (
+                arena.nominal_app(*expected_id),
+                arena.nominal_app(actual_id),
+            ) {
                 if e.base == a.base && e.args.len() == a.args.len() {
                     let pairs: Vec<(Type, Type)> =
                         e.args.iter().cloned().zip(a.args.iter().cloned()).collect();
@@ -3430,6 +3443,7 @@ fn collect_generic_constraints(
         | Type::Bytes
         | Type::I32
         | Type::U32
+        | Type::Int(_)
         | Type::Fx
         | Type::F64
         | Type::RangeI32
@@ -3560,6 +3574,14 @@ fn infer_expr_type(
         Expr::NumericLiteral(literal) => match literal {
             NumericLiteral::I32(_) => Ok(Type::I32),
             NumericLiteral::U32(_) => Ok(Type::U32),
+            NumericLiteral::Int(kind, value) => int_literal_in_range(*kind, *value),
+            NumericLiteral::Unsuffixed(value) => Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!(
+                    "integer literal {value} does not fit i32; give it an integer type (e.g. '{value}i64' or 'let x: u64 = {value}')"
+                ),
+            }),
             NumericLiteral::F64(_) => Ok(Type::F64),
             NumericLiteral::Fx(_) => Ok(Type::Fx),
         },
@@ -3886,6 +3908,49 @@ fn infer_expr_type(
                 if let Some(pos) = arena.expr_anchor(expr_id) {
                     loop_stack.quad_lattice_operators.insert(pos);
                 }
+            }
+            // SEP-W4: `x as T` / `x as? T` between integer families.
+            if let Some((checked, target)) = int_cast_target(resolve_symbol_name(arena, *name)?) {
+                if args.len() != 1 || args[0].name.is_some() {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: "integer conversion takes exactly one operand".to_string(),
+                    });
+                }
+                let source = match int_literal_value(args[0].value, arena) {
+                    // An unsuffixed literal operand is already the target value.
+                    Some((None, value)) => match &target {
+                        Type::Int(kind) => int_literal_in_range(*kind, value)?,
+                        _ => Type::I32,
+                    },
+                    _ => infer_expr_type(
+                        args[0].value,
+                        arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                    )?,
+                };
+                if !matches!(source, Type::I32 | Type::U32 | Type::Int(_)) {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "'as' converts only between integer types, got {}",
+                            diagnostic_type_text(&source, arena)
+                        ),
+                    });
+                }
+                return Ok(if checked {
+                    Type::Option(Box::new(target))
+                } else {
+                    target
+                });
             }
             // builtin len(sequence) -> i32
             if resolve_symbol_name(arena, *name)? == "len" {
@@ -4594,7 +4659,13 @@ fn infer_expr_type(
                     impl_list,
                 )?;
                 match &arg_ty {
-                    Type::Text | Type::Bool | Type::I32 | Type::U32 | Type::Quad | Type::F64 => {
+                    Type::Text
+                    | Type::Bool
+                    | Type::I32
+                    | Type::U32
+                    | Type::Int(_)
+                    | Type::Quad
+                    | Type::F64 => {
                         return Ok(Type::Text);
                     }
                     Type::Record(sym) => {
@@ -5258,6 +5329,10 @@ fn infer_expr_type(
             Ok(sig.ret.clone())
         }
         Expr::Unary(op, inner) => {
+            // SEP-W4: `-128i8` is one literal; check the signed value.
+            if let Some((Some(kind), value)) = int_literal_value(expr_id, arena) {
+                return int_literal_in_range(kind, value);
+            }
             let t = infer_expr_type(
                 *inner,
                 arena,
@@ -5280,7 +5355,7 @@ fn infer_expr_type(
                     }),
                 },
                 UnaryOp::BitNot => {
-                    if matches!(t, Type::I32 | Type::U32) {
+                    if matches!(t, Type::I32 | Type::U32 | Type::Int(_)) {
                         Ok(t)
                     } else {
                         Err(FrontendError {
@@ -5293,6 +5368,8 @@ fn infer_expr_type(
                 UnaryOp::Pos | UnaryOp::Neg => {
                     if t == Type::I32 {
                         Ok(Type::I32)
+                    } else if matches!(t, Type::Int(kind) if kind.is_signed()) {
+                        Ok(t)
                     } else if t == Type::F64 {
                         Ok(Type::F64)
                     } else if t == Type::Fx {
@@ -5324,21 +5401,45 @@ fn infer_expr_type(
             }
         }
         Expr::Binary(l, op, r) => {
-            let lt = infer_expr_type(
-                *l,
-                arena,
-                env,
-                table,
-                record_table,
-                adt_table,
-                ret_ty.clone(),
-                loop_stack,
-                impl_list,
-            )?;
+            // SEP-W4: an unsuffixed integer literal operand adopts the other
+            // operand's integer family (`x + 1`, `1 < x`); lowering mirrors it.
+            let left_untyped = matches!(int_literal_value(*l, arena), Some((None, _)));
+            let right_untyped = matches!(int_literal_value(*r, arena), Some((None, _)));
+            let peer = if left_untyped && !right_untyped {
+                Some(infer_expr_type(
+                    *r,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                )?)
+            } else {
+                None
+            };
+            let lt = match peer {
+                Some(Type::Int(kind)) => adopt_int_literal(*l, kind, arena)?,
+                _ => infer_expr_type(
+                    *l,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                )?,
+            };
             // SEP-EVO-W1-D / GAP-06: a right operand of `==`/`!=` that only a
             // context can type (`Option::None`, `[]`, `map_empty()`) takes the
             // left operand's type, exactly as lowering does.
-            let rt = if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+            let rt = if let (true, Type::Int(kind)) = (right_untyped, &lt) {
+                adopt_int_literal(*r, *kind, arena)?
+            } else if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
                 && is_contextual_equality_operand(*r, arena)?
             {
                 infer_expr_type_with_expected(
@@ -5409,14 +5510,14 @@ fn infer_expr_type(
                 | BinaryOp::BitXor
                 | BinaryOp::Shl
                 | BinaryOp::Shr => {
-                    if lt == rt && matches!(lt, Type::I32 | Type::U32) {
+                    if lt == rt && matches!(lt, Type::I32 | Type::U32 | Type::Int(_)) {
                         Ok(lt)
                     } else {
                         Err(FrontendError {
                             detail: None,
                             pos: 0,
                             message: format!(
-                                "bit operators require two operands of the same plain integer family (i32 or u32); got {} and {}",
+                                "bit operators require two operands of the same plain integer family (i8..i64 or u8..u64); got {} and {}",
                                 diagnostic_type_text(&lt, arena),
                                 diagnostic_type_text(&rt, arena)
                             ),
@@ -5432,6 +5533,7 @@ fn infer_expr_type(
                         || (lt == Type::U32 && rt == Type::U32)
                         || (lt == Type::F64 && rt == Type::F64)
                         || (lt == Type::Fx && rt == Type::Fx)
+                        || (lt == rt && matches!(lt, Type::Int(_)))
                     {
                         Ok(Type::Bool)
                     } else if lt == rt {
@@ -5509,6 +5611,10 @@ fn infer_expr_type(
                                 "text concatenation currently admits only text + text operands"
                                     .to_string(),
                         });
+                    }
+                    if lt == rt && matches!(lt, Type::Int(_)) {
+                        // SEP-W4: checked same-family arithmetic (rev32).
+                        return Ok(lt);
                     }
                     if lt == Type::U32 && rt == Type::U32 {
                         // SHF-3A2 (#2008): checked plain-u32 arithmetic.
@@ -5595,6 +5701,39 @@ fn infer_expr_type(
                 }
             }
         }
+    }
+}
+
+/// SEP-W4: a literal's value must fit its integer family.
+fn int_literal_in_range(kind: IntKind, value: i128) -> Result<Type, FrontendError> {
+    if kind.contains(value) {
+        Ok(Type::Int(kind))
+    } else {
+        let (lo, hi) = kind.range();
+        Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!(
+                "integer literal {value} is out of range for {} ({lo}..={hi})",
+                kind.name()
+            ),
+        })
+    }
+}
+
+/// SEP-W4: types an unsuffixed literal-like expression as `kind`.
+fn adopt_int_literal(
+    expr_id: ExprId,
+    kind: IntKind,
+    arena: &AstArena,
+) -> Result<Type, FrontendError> {
+    match int_literal_value(expr_id, arena) {
+        Some((_, value)) => int_literal_in_range(kind, value),
+        None => Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: "expected an integer literal".to_string(),
+        }),
     }
 }
 
@@ -6030,11 +6169,14 @@ mod tests {
         ] {
             typecheck_source(src).expect("generic template declaration is admitted");
         }
-        let err = typecheck_source(
-            "record Box<T> { value: T, junk: Nope }\nfn main() { return; }\n",
-        )
-        .expect_err("a template's fields must still resolve");
-        assert!(err.message.contains("Nope"), "unexpected error: {}", err.message);
+        let err =
+            typecheck_source("record Box<T> { value: T, junk: Nope }\nfn main() { return; }\n")
+                .expect_err("a template's fields must still resolve");
+        assert!(
+            err.message.contains("Nope"),
+            "unexpected error: {}",
+            err.message
+        );
     }
 
     #[test]
@@ -17411,6 +17553,7 @@ pub(crate) fn ensure_executable_type_supported(
         | Type::Bytes
         | Type::I32
         | Type::U32
+        | Type::Int(_)
         | Type::Fx
         | Type::F64
         | Type::Unit
@@ -17583,6 +17726,7 @@ fn ensure_storage_type_supported(
         | Type::Bytes
         | Type::I32
         | Type::U32
+        | Type::Int(_)
         | Type::Fx
         | Type::F64
         | Type::Unit => Ok(()),
@@ -17911,6 +18055,7 @@ fn supports_stable_equality_type_inner(
         | Type::Text
         | Type::I32
         | Type::U32
+        | Type::Int(_)
         | Type::Fx
         | Type::F64
         | Type::Unit => Ok(true),
@@ -17964,8 +18109,7 @@ fn supports_stable_equality_type_inner(
                 // P1A0-R1P-D4: declared field types are stored raw (a named
                 // enum is spelled `Record`), so resolve them through the
                 // canonical authority before classifying them.
-                let field_ty =
-                    canonicalize_member_type(&field.ty, record_table, adt_table, arena)?;
+                let field_ty = canonicalize_member_type(&field.ty, record_table, adt_table, arena)?;
                 if !supports_stable_equality_type_inner(
                     &field_ty,
                     record_table,
@@ -18073,16 +18217,14 @@ fn infer_record_literal_type(
             .nominal_exprs
             .insert(expr_id, Type::Record(literal_name));
     }
-    let record = record_table
-        .get(&literal_name)
-        .ok_or(FrontendError {
-            detail: None,
-            pos: 0,
-            message: format!(
-                "unknown record type '{}' in record literal",
-                resolve_symbol_name(arena, literal_name)?
-            ),
-        })?;
+    let record = record_table.get(&literal_name).ok_or(FrontendError {
+        detail: None,
+        pos: 0,
+        message: format!(
+            "unknown record type '{}' in record literal",
+            resolve_symbol_name(arena, literal_name)?
+        ),
+    })?;
     let record_name = resolve_symbol_name(arena, literal_name)?;
     let mut field_types = BTreeMap::new();
     for field in &record.fields {
@@ -18199,7 +18341,9 @@ fn resolve_template_instance(
         let Some(arg) = subst.get(param) else {
             return Err(FrontendError {
                 detail: None,
-                pos: arena.expr_anchor(members.first().map_or(ExprId(0), |m| m.0)).unwrap_or(0),
+                pos: arena
+                    .expr_anchor(members.first().map_or(ExprId(0), |m| m.0))
+                    .unwrap_or(0),
                 message: format!(
                     "cannot infer type argument '{}' of generic {family} '{base_name}'; \
                      give the binding a type such as '{base_name}<..>'",
@@ -18501,7 +18645,9 @@ fn infer_adt_ctor_type(
             loop_stack,
             impl_list,
         )?;
-        loop_stack.nominal_exprs.insert(expr_id, Type::Adt(adt_name));
+        loop_stack
+            .nominal_exprs
+            .insert(expr_id, Type::Adt(adt_name));
     }
     let adt = adt_table.get(&adt_name).ok_or(FrontendError {
         detail: None,
@@ -18585,6 +18731,12 @@ fn infer_expr_type_with_expected(
     loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
+    // SEP-W4: an unsuffixed integer literal takes an expected integer family.
+    if let (Some(Type::Int(kind)), Some((None, _))) =
+        (expected.as_ref(), int_literal_value(expr_id, arena))
+    {
+        return adopt_int_literal(expr_id, *kind, arena);
+    }
     match arena.expr(expr_id) {
         Expr::Tuple(items) => {
             let expected_items = match expected.as_ref() {

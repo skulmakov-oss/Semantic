@@ -49,6 +49,7 @@ impl From<Type> for SemanticType {
             Type::Sequence(_) => SemanticType::Unknown,
             Type::Closure(_) => SemanticType::Unknown,
             Type::U32 => SemanticType::U32,
+            Type::Int(_) => SemanticType::Unknown,
             Type::Unit => SemanticType::Unit,
             Type::Measured(base, _) => SemanticType::from((*base).clone()),
             Type::RangeI32 => SemanticType::Unknown,

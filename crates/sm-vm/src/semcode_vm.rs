@@ -75,6 +75,8 @@ pub enum Value {
     I32(i32),
     F64(f64),
     U32(u32),
+    /// SEP-W4 (rev32): an i8/i16/i64/u8/u16/u64 value.
+    Int(WideInt),
     Fx(i32),
     Tuple(Vec<Value>),
     Record(RecordCarrier<Value>),
@@ -169,6 +171,7 @@ fn clone_part(value: &Value) -> ClonePart<'_> {
         Value::I32(x) => Value::I32(*x),
         Value::F64(x) => Value::F64(*x),
         Value::U32(x) => Value::U32(*x),
+        Value::Int(x) => Value::Int(*x),
         Value::Fx(x) => Value::Fx(*x),
         Value::Unit => Value::Unit,
     };
@@ -263,6 +266,7 @@ fn retire_value(mut value: Value) {
             | Value::I32(_)
             | Value::F64(_)
             | Value::U32(_)
+            | Value::Int(_)
             | Value::Fx(_)
             | Value::Unit => None,
         };
@@ -4235,6 +4239,10 @@ fn value_to_abi(value: Value) -> Result<AbiValue, RuntimeError> {
         Value::I32(v) => Ok(AbiValue::I32(v)),
         Value::F64(v) => Ok(AbiValue::F64(v)),
         Value::U32(v) => Ok(AbiValue::U32(v)),
+        Value::Int(_) => Err(RuntimeError::TypeMismatchRuntime(
+            "i8/i16/i64/u8/u16/u64 values are not part of the PROMETHEUS host ABI surface"
+                .to_string(),
+        )),
         Value::Fx(v) => Ok(AbiValue::Fx(v)),
         Value::Tuple(_) => Err(RuntimeError::TypeMismatchRuntime(
             "tuple values are not part of the PROMETHEUS host ABI surface".to_string(),
@@ -4286,6 +4294,7 @@ fn value_family(value: &Value) -> CallableValueFamily {
         Value::I32(_) => CallableValueFamily::I32,
         Value::F64(_) => CallableValueFamily::F64,
         Value::U32(_) => CallableValueFamily::U32,
+        Value::Int(_) => CallableValueFamily::Int,
         Value::Fx(_) => CallableValueFamily::Fx,
         Value::Tuple(_) => CallableValueFamily::Tuple,
         Value::Record(_) => CallableValueFamily::Record,
@@ -7002,6 +7011,7 @@ fn compare_values_counted(
                 (Value::I32(x), Value::I32(y)) => x == y,
                 (Value::F64(x), Value::F64(y)) => x == y,
                 (Value::U32(x), Value::U32(y)) => x == y,
+                (Value::Int(x), Value::Int(y)) => x == y,
                 (Value::Fx(x), Value::Fx(y)) => x == y,
                 (Value::Tuple(xs), Value::Tuple(ys)) => {
                     if xs.len() != ys.len() {
@@ -7062,6 +7072,176 @@ fn compare_values_counted(
         }
         if pending.is_none() {
             return Ok(true);
+        }
+    }
+}
+
+/// SEP-W4 (`semantic.compiler.int_widths/0.1`): an i8/i16/i64/u8/u16/u64
+/// value. `bits` is canonical: signed families hold the sign-extended two's
+/// complement, unsigned families the zero-extended value, so derived
+/// equality is value equality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WideInt {
+    /// Portable width code (1 i8, 2 i16, 4 i64, 5 u8, 6 u16, 8 u64).
+    pub code: u8,
+    pub bits: u64,
+}
+
+impl WideInt {
+    pub fn is_signed(self) -> bool {
+        matches!(self.code, 1 | 2 | 4)
+    }
+
+    pub fn value(self) -> i128 {
+        if self.is_signed() {
+            i128::from(self.bits as i64)
+        } else {
+            i128::from(self.bits)
+        }
+    }
+}
+
+/// `(min, max, bit width)` of a portable width code; 3 is i32, 7 is u32.
+fn int_width(code: u32) -> Option<(i128, i128, u32)> {
+    Some(match code {
+        1 => (i128::from(i8::MIN), i128::from(i8::MAX), 8),
+        2 => (i128::from(i16::MIN), i128::from(i16::MAX), 16),
+        3 => (i128::from(i32::MIN), i128::from(i32::MAX), 32),
+        4 => (i128::from(i64::MIN), i128::from(i64::MAX), 64),
+        5 => (0, i128::from(u8::MAX), 8),
+        6 => (0, i128::from(u16::MAX), 16),
+        7 => (0, i128::from(u32::MAX), 32),
+        8 => (0, i128::from(u64::MAX), 64),
+        _ => return None,
+    })
+}
+
+fn int_operand(value: &Value) -> Option<(u32, i128)> {
+    match value {
+        Value::I32(x) => Some((3, i128::from(*x))),
+        Value::U32(x) => Some((7, i128::from(*x))),
+        Value::Int(x) => Some((u32::from(x.code), x.value())),
+        _ => None,
+    }
+}
+
+/// Exact value -> carrier of `code`; out of range traps (no wrapping).
+fn make_int(code: u32, value: i128) -> Result<Value, RuntimeError> {
+    let (min, max, _) = int_width(code).ok_or_else(|| {
+        RuntimeError::TypeMismatchRuntime(format!("unknown integer width code {code}"))
+    })?;
+    if value < min || value > max {
+        return Err(RuntimeError::Trap(RuntimeTrap::ArithmeticOverflow));
+    }
+    Ok(match code {
+        3 => Value::I32(value as i32),
+        7 => Value::U32(value as u32),
+        _ => Value::Int(WideInt {
+            code: code as u8,
+            bits: value as u64,
+        }),
+    })
+}
+
+/// Truncates a bit pattern to the family width and re-canonicalizes it.
+fn int_from_bits(code: u32, bits: u64) -> Result<Value, RuntimeError> {
+    let (min, _, width) = int_width(code).ok_or_else(|| {
+        RuntimeError::TypeMismatchRuntime(format!("unknown integer width code {code}"))
+    })?;
+    let shift = 64 - width;
+    let value = if min < 0 {
+        i128::from(((bits << shift) as i64) >> shift)
+    } else {
+        i128::from((bits << shift) >> shift)
+    };
+    make_int(code, value)
+}
+
+/// SEP-W4 rev32 `$int_*` calls. Operands of binary operations share one
+/// wide family; arithmetic is exact and traps on overflow, division by zero
+/// traps, shifts trap unless `0 <= amount < width`; `>>` is arithmetic for
+/// signed and logical for unsigned families.
+fn eval_int_builtin(name: &str, args: &[Value]) -> Result<Value, RuntimeError> {
+    let (arity, _) = sm_format::semcode_format::rev32_builtin(name).unwrap_or((0, 0));
+    expect_builtin_arity(name, args, arity)?;
+    let mismatch = || {
+        RuntimeError::TypeMismatchRuntime(format!(
+            "builtin '{name}' got operands outside its integer family: {args:?}"
+        ))
+    };
+    let code_arg = |value: &Value| match value {
+        Value::U32(code) => Ok(*code),
+        _ => Err(mismatch()),
+    };
+    match name {
+        "$int_const" => {
+            let code = code_arg(&args[0])?;
+            let bits = (u64::from(code_arg(&args[1])?) << 32) | u64::from(code_arg(&args[2])?);
+            int_from_bits(code, bits)
+        }
+        "$int_cast" | "$int_try_cast" => {
+            let (_, value) = int_operand(&args[0]).ok_or_else(mismatch)?;
+            let converted = make_int(code_arg(&args[1])?, value);
+            if name == "$int_cast" {
+                return converted;
+            }
+            match converted {
+                Ok(value) => Ok(option_value(Some(value))),
+                Err(RuntimeError::Trap(RuntimeTrap::ArithmeticOverflow)) => Ok(option_value(None)),
+                Err(other) => Err(other),
+            }
+        }
+        "$int_neg" | "$int_not" => {
+            let Value::Int(x) = args[0] else {
+                return Err(mismatch());
+            };
+            let code = u32::from(x.code);
+            if name == "$int_neg" {
+                make_int(code, -x.value())
+            } else {
+                int_from_bits(code, !x.bits)
+            }
+        }
+        _ => {
+            let (Value::Int(a), Value::Int(b)) = (&args[0], &args[1]) else {
+                return Err(mismatch());
+            };
+            if a.code != b.code {
+                return Err(mismatch());
+            }
+            let code = u32::from(a.code);
+            let (x, y) = (a.value(), b.value());
+            let overflow = RuntimeError::Trap(RuntimeTrap::ArithmeticOverflow);
+            let shift_amount = || {
+                let (_, _, width) = int_width(code).ok_or_else(mismatch)?;
+                if (0..i128::from(width)).contains(&y) {
+                    Ok(y as u32)
+                } else {
+                    Err(RuntimeError::Trap(RuntimeTrap::ArithmeticOverflow))
+                }
+            };
+            match name {
+                "$int_add" => make_int(code, x + y),
+                "$int_sub" => make_int(code, x - y),
+                "$int_mul" => make_int(code, x.checked_mul(y).ok_or(overflow)?),
+                "$int_div" | "$int_mod" => {
+                    if y == 0 {
+                        return Err(RuntimeError::Trap(RuntimeTrap::DivisionByZero));
+                    }
+                    make_int(code, if name == "$int_div" { x / y } else { x % y })
+                }
+                "$int_lt" => Ok(Value::Bool(x < y)),
+                "$int_le" => Ok(Value::Bool(x <= y)),
+                "$int_and" => int_from_bits(code, a.bits & b.bits),
+                "$int_or" => int_from_bits(code, a.bits | b.bits),
+                "$int_xor" => int_from_bits(code, a.bits ^ b.bits),
+                "$int_shl" => int_from_bits(code, a.bits << shift_amount()?),
+                // Canonical bits: sign-extended (arithmetic) or zero-extended (logical).
+                _ if a.is_signed() => {
+                    int_from_bits(code, ((a.bits as i64) >> shift_amount()?) as u64)
+                }
+                _ => int_from_bits(code, a.bits >> shift_amount()?),
+            }
         }
     }
 }
@@ -7133,6 +7313,9 @@ fn try_eval_builtin_call<'a, H: VmHostBridge>(
         "$bit_and" | "$bit_or" | "$bit_xor" | "$bit_shl" | "$bit_shr" => {
             expect_builtin_arity(name, args, 2)?;
             eval_bit_builtin(name, &args[0], &args[1])?
+        }
+        _ if sm_format::semcode_format::rev32_builtin(name).is_some() => {
+            eval_int_builtin(name, args)?
         }
         "$real_lt" | "$real_le" => {
             expect_builtin_arity(name, args, 2)?;
@@ -7551,6 +7734,7 @@ fn value_to_text(v: Value) -> Result<String, RuntimeError> {
         Value::Bool(b) => Ok(if b { "true" } else { "false" }.to_string()),
         Value::I32(x) => Ok(x.to_string()),
         Value::U32(x) => Ok(x.to_string()),
+        Value::Int(x) => Ok(x.value().to_string()),
         // SEP-W2: shortest round-trip decimal (Rust `Display`), deterministic.
         Value::F64(x) => Ok(x.to_string()),
         Value::Quad(q) => Ok(match q {

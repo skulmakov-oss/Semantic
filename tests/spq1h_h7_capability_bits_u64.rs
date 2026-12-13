@@ -10,7 +10,7 @@ use sm_format::semcode_format::{
     CAP_OWNERSHIP_PATHS, CAP_OWNERSHIP_SEQUENCE_PATHS, CAP_PATH_INSPECT, CAP_PRNG,
     CAP_SEQUENCE_ITERATION, CAP_SEQUENCE_VALUES, CAP_STATE_QUERY, CAP_STATE_UPDATE,
     CAP_STDERR_WRITE, CAP_STDIN_READ_TEXT, CAP_STDOUT, CAP_STDOUT_WRITE, CAP_STRUCTURAL_MAP_KEYS,
-    CAP_TEXT_VALUES, CAP_TIME_DURATION, HEADER_V0, HEADER_V28, HEADER_V29, HEADER_V30,
+    CAP_TEXT_VALUES, CAP_TIME_DURATION, HEADER_V0, HEADER_V28, HEADER_V29, HEADER_V30, HEADER_V31,
 };
 use sm_verify::verify_semcode_token;
 use sm_vm::run_verified_entry_semcode_collecting_hello_observations;
@@ -65,9 +65,13 @@ fn all_32_frozen_capability_bits_preserve_exact_positions_and_header_v0_to_v28()
 
     // SEMCODE0..SEMCOD28 keep exactly the low 32 bits. SEP-W2 appends
     // SEMCOD29 (rev30: bits 32, 33) and SEMCOD30 (rev31: bits 34, 35); those
-    // are the only headers allowed to claim bits in 32..=63.
+    // are the only headers allowed to claim bits in 32..=63. SEP-W4 appends
+    // SEMCOD31 (rev32: bit 36).
     let headers = supported_headers();
-    assert_eq!(headers.len(), 31);
+    assert_eq!(headers.len(), 32);
+    assert_eq!(headers[31], HEADER_V31);
+    assert_eq!(HEADER_V31.capabilities >> 32, 0b11111);
+    assert_eq!(HEADER_V31.capabilities & u64::from(u32::MAX), all_32.bits());
     assert_eq!(headers[0], HEADER_V0);
     assert_eq!(headers[28], HEADER_V28);
     assert_eq!(headers[29], HEADER_V29);
@@ -132,7 +136,8 @@ fn synthetic_high_bits_32_through_63_work_without_narrowing_or_truncation() {
 fn unknown_header_magic_is_rejected_and_o0_o1_parity_preserved() {
     assert_eq!(header_spec_from_magic(b"SEMCOD29"), Some(HEADER_V29));
     assert_eq!(header_spec_from_magic(b"SEMCOD30"), Some(HEADER_V30));
-    assert_eq!(header_spec_from_magic(b"SEMCOD31"), None);
+    assert_eq!(header_spec_from_magic(b"SEMCOD31"), Some(HEADER_V31));
+    assert_eq!(header_spec_from_magic(b"SEMCOD32"), None);
     assert_eq!(header_spec_from_magic(b"SEMCOD99"), None);
     assert_eq!(header_spec_from_magic(b"NOTSEMC!"), None);
 
@@ -165,7 +170,8 @@ fn main() {
 
     // Mutating magic to an unknown header fails verification closed.
     let mut malformed = o0.clone();
-    // (SEMCOD29/30 are valid supersets since SEP-W2; SEMCOD31 is unknown.)
-    malformed[..8].copy_from_slice(b"SEMCOD31");
+    // (SEMCOD29/30 are valid supersets since SEP-W2, SEMCOD31 since SEP-W4;
+    // SEMCOD32 is unknown.)
+    malformed[..8].copy_from_slice(b"SEMCOD32");
     assert!(verify_semcode_token(&malformed).is_err());
 }

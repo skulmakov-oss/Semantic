@@ -86,7 +86,6 @@ fn program(dir: &Path, src: &str) {
     std::fs::write(dir.join("main.sm"), src).expect("write");
 }
 
-
 const GENERIC_BASICS: &str = r#"record Pair<A, B> { first: A, second: B }
 
 enum Opt<T> { Some(T), None }
@@ -172,7 +171,10 @@ fn main() {
 #[test]
 fn p03c_generic_record_declaration_is_admitted() {
     let dir = mk_temp_dir("p03c");
-    program(&dir, "record Box<T> {\n    val: T,\n}\n\nfn main() {\n    return;\n}\n");
+    program(
+        &dir,
+        "record Box<T> {\n    val: T,\n}\n\nfn main() {\n    return;\n}\n",
+    );
     runs(&dir);
 }
 
@@ -203,15 +205,21 @@ fn generic_instances_destructure_and_key_maps() {
 #[test]
 fn generic_types_cross_module_boundaries() {
     let dir = mk_temp_dir("generic_xmod");
-    std::fs::write(dir.join("pair.sm"), r#"record Pair<A, B> { first: A, second: B }
+    std::fs::write(
+        dir.join("pair.sm"),
+        r#"record Pair<A, B> { first: A, second: B }
 
 enum Opt<T> { Some(T), None }
 
 fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> {
     return Pair { first: p.second, second: p.first };
 }
-"#).expect("write");
-    program(&dir, r#"Import "pair.sm"
+"#,
+    )
+    .expect("write");
+    program(
+        &dir,
+        r#"Import "pair.sm"
 
 fn first_or<T>(o: Opt<T>, d: T) -> T {
     match o {
@@ -231,7 +239,8 @@ fn main() {
     assert(first_or(n, Pair { first: "d", second: 0 }).first == "d");
     print("ok");
 }
-"#);
+"#,
+    );
     runs(&dir);
 }
 
@@ -245,7 +254,9 @@ fn generic_type_negatives_are_precise() {
     );
     rejects(
         "arity",
-        &format!("{pair}fn main() {{ let p: Pair<i32> = Pair {{ first: 1, second: 2 }}; return; }}\n"),
+        &format!(
+            "{pair}fn main() {{ let p: Pair<i32> = Pair {{ first: 1, second: 2 }}; return; }}\n"
+        ),
         "generic type 'Pair' expects 2 type argument(s), got 1",
     );
     rejects(
@@ -283,4 +294,197 @@ fn generic_type_negatives_are_precise() {
         "fn main() { let c: Foo<i32> = 1; return; }\n",
         "unknown generic type 'Foo'",
     );
+}
+
+// ---- SEP-W4 Priority 2: i8/i16/i64/u8/u16/u64 and checked conversions ----
+
+const INT_WIDTHS: &str = r#"record Acc { total: u64, count: u16 }
+
+enum Reading { Small(u8), Big(i64) }
+
+record Pair<A, B> { a: A, b: B }
+
+fn add_all(xs: Sequence(u8)) -> u64 {
+    let mut total = 0u64;
+    for x in xs {
+        total = total + (x as u64);
+    }
+    return total;
+}
+
+fn fib(n: u16) -> u64 {
+    let mut a = 0u64;
+    let mut b = 1u64;
+    let mut i = 0u16;
+    while i < n {
+        let t = a + b;
+        a = b;
+        b = t;
+        i = i + 1;
+    }
+    return a;
+}
+
+fn weight(r: Reading) -> i64 {
+    match r {
+        Reading::Small(v) => { return v as i64; }
+        Reading::Big(v) => { return v; }
+    }
+    return 0;
+}
+
+fn main() {
+    let a: i64 = 5000000000;
+    let c = a * 3 + 1;
+    assert(to_text(c) == "15000000001");
+    assert(c / 7 % 5 == 3);
+    assert(-c == -15000000001);
+    assert(1 < c);
+    let d: u8 = 200;
+    assert(d + 55 == 255u8);
+    let f: i8 = -128;
+    assert(f == -128i8);
+    let h: u64 = 18446744073709551615;
+    assert(to_text(h) == "18446744073709551615");
+    assert(h >> 60 == 15);
+    let s: i16 = -32768;
+    assert(s >> 15 == -1);
+    assert((0xF0u8 & 0x3Cu8) | 1u8 == 49u8);
+    assert(~0u16 == 65535u16);
+    assert(0x7Fi8 ^ 1i8 == 126i8);
+    assert(1u64 << 63 == 9223372036854775808u64);
+    let x = 300;
+    assert(x as u16 == 300u16);
+    assert(x as i64 * 1000000000 == 300000000000i64);
+    let none: Option(u8) = x as? u8;
+    assert(none == Option::None);
+    assert(200 as? u8 == Option::Some(200u8));
+    assert((-1i64) as? u64 == Option::None);
+    assert(65535u16 as i32 == 65535);
+    assert(add_all([250, 5, 1]) == 256);
+    assert(fib(90) == 2880067194370816120);
+    assert(Acc { total: 7, count: 2 } == Acc { total: 7u64, count: 2u16 });
+    assert(weight(Reading::Small(9)) + weight(Reading::Big(-10000000000)) == -9999999991);
+    let p = Pair { a: 1i64, b: 2u8 };
+    let q: Pair<i64, u8> = Pair { a: 1, b: 2 };
+    assert(p == q);
+    let (m, n): (i16, u64) = (-5, 5);
+    assert(to_text(m) + " " + to_text(n) == "-5 5");
+    return;
+}
+"#;
+
+#[test]
+fn w4_integer_widths_arithmetic_bits_conversions_and_storage() {
+    let dir = mk_temp_dir("ints");
+    program(&dir, INT_WIDTHS);
+    let artifact = runs(&dir);
+    assert_eq!(&artifact[..8], b"SEMCOD31");
+    // Programs without the new families keep their previous header.
+    program(
+        &dir,
+        "fn main() { let a = 1u32 + 2u32; assert(a == 3u32); return; }\n",
+    );
+    assert_ne!(&runs(&dir)[..8], b"SEMCOD31");
+}
+
+#[test]
+fn w4_integer_width_traps_are_deterministic() {
+    for (name, body, trap) in [
+        (
+            "u8_add",
+            "let a: u8 = 255; let b = a + 1;",
+            "ArithmeticOverflow",
+        ),
+        (
+            "i64_add",
+            "let a = 9223372036854775807i64; let b = a + 1;",
+            "ArithmeticOverflow",
+        ),
+        (
+            "u16_sub",
+            "let a = 0u16; let b = a - 1;",
+            "ArithmeticOverflow",
+        ),
+        (
+            "u64_mul",
+            "let a = 18446744073709551615u64; let b = a * 2;",
+            "ArithmeticOverflow",
+        ),
+        (
+            "div0",
+            "let a = 5i64; let z = 0i64; let b = a / z;",
+            "DivisionByZero",
+        ),
+        (
+            "shl_width",
+            "let a = 1u64; let b = a << 64;",
+            "ArithmeticOverflow",
+        ),
+        (
+            "as_range",
+            "let a = 300; let b = a as u8;",
+            "ArithmeticOverflow",
+        ),
+        (
+            "as_sign",
+            "let a = -1i64; let b = a as u64;",
+            "ArithmeticOverflow",
+        ),
+        (
+            "neg_min",
+            "let a = -128i8; let b = -a;",
+            "ArithmeticOverflow",
+        ),
+        (
+            "i64_div_min",
+            "let a = -9223372036854775808i64; let b = a / -1;",
+            "ArithmeticOverflow",
+        ),
+    ] {
+        let dir = mk_temp_dir(name);
+        program(&dir, &format!("fn main() {{ {body} return; }}\n"));
+        let compile = smc(&dir, &["compile", "main.sm", "-o", "t.smc"]);
+        assert!(compile.status.success(), "{name}: {}", text(&compile));
+        let run = smc(&dir, &["run-smc", "t.smc"]);
+        assert!(!run.status.success(), "{name} must trap");
+        assert!(text(&run).contains(trap), "{name}: {}", text(&run));
+    }
+}
+
+#[test]
+fn w4_integer_width_negatives() {
+    for (name, body, fragment) in [
+        ("range", "let a: u8 = 256;", "out of range for u8"),
+        ("suffix_range", "let a = 200i8;", "out of range for i8"),
+        ("unsuffixed_big", "let a = 5000000000;", "does not fit i32"),
+        (
+            "mixed",
+            "let a = 1i64; let b: i32 = 2; let c = a + b;",
+            "same admitted family",
+        ),
+        (
+            "mixed_cmp",
+            "let a = 1u8; let b = 1u16; let c = a < b;",
+            "cannot compare",
+        ),
+        (
+            "mixed_bits",
+            "let a = 1u8 << 1u16;",
+            "same plain integer family",
+        ),
+        ("neg_unsigned", "let a = 1u16; let b = -a;", "unsupported"),
+        (
+            "as_text",
+            "let t = \"x\"; let a = t as i64;",
+            "converts only between integer types",
+        ),
+        (
+            "as_float",
+            "let a = 1.5 as i64;",
+            "converts only between integer types",
+        ),
+    ] {
+        rejects(name, &format!("fn main() {{ {body} return; }}\n"), fragment);
+    }
 }

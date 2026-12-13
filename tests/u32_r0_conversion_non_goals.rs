@@ -1,7 +1,9 @@
 //! R0 conversion non-goals for plain `u32` (`docs/spec/compiler_u32_v0.md` §14).
 //!
 //! `semantic.compiler.u32/0.1` admits no conversion between `u32` and `i32`,
-//! `f64` or `fx`, and no `as` cast syntax. These vectors pin that every such
+//! `f64` or `fx`, and no `as` cast syntax (SEP-W4 later admits `as` as an
+//! explicit, checked conversion between integer families only; see
+//! `d_csyn_as_cast_is_integer_only`). These vectors pin that every such
 //! program stays rejected at both optimisation levels, and at which frontend
 //! stage: unsupported `as` syntax and out-of-range literals are parser
 //! rejections, implicit binding/return/argument conversions and mixed-family
@@ -92,21 +94,29 @@ fn d_fx_no_u32_fx_conversion() {
     }
 }
 
+/// SEP-W4 (`semantic.compiler.int_widths/0.1`) supersedes the R0 `as`
+/// non-goal for integer pairs only: `as` is an explicit conversion that traps
+/// when the value is out of range. Real-number casts stay rejected - a
+/// non-integer target at parse, a non-integer source at typecheck.
 #[test]
-fn d_csyn_no_as_cast_syntax() {
-    for (from, to) in [
-        ("i32", "u32"),
-        ("u32", "i32"),
-        ("u32", "f64"),
-        ("f64", "u32"),
-        ("u32", "fx"),
-        ("fx", "u32"),
-        ("u32", "u32"),
-    ] {
-        let src = program(&format!(
+fn d_csyn_as_cast_is_integer_only() {
+    let cast = |from: &str, to: &str| {
+        program(&format!(
             "fn probe(a: {from}) -> {to} {{\n    let x: {to} = a as {to};\n    return x;\n}}"
-        ));
-        assert_rejected(Stage::Parse, &src);
+        ))
+    };
+    for (from, to) in [("i32", "u32"), ("u32", "i32"), ("u32", "u32")] {
+        let src = cast(from, to);
+        let parsed = parse_program(&src).expect("integer 'as' parses");
+        type_check_program(&parsed).expect("integer 'as' typechecks");
+    }
+    for (from, to, stage) in [
+        ("u32", "f64", Stage::Parse),
+        ("u32", "fx", Stage::Parse),
+        ("f64", "u32", Stage::Typecheck),
+        ("fx", "u32", Stage::Typecheck),
+    ] {
+        assert_rejected(stage, &cast(from, to));
     }
 }
 

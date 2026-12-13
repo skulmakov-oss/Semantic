@@ -120,6 +120,7 @@ fn retire_entry_value(value: Value) {
                     | Value::I32(_)
                     | Value::F64(_)
                     | Value::U32(_)
+                    | Value::Int(_)
                     | Value::Fx(_)
                     | Value::Unit => None,
                 };

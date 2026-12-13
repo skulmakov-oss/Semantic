@@ -223,7 +223,7 @@ fn family_can_carry_callable(family: CallableValueFamily) -> bool {
     use CallableValueFamily::*;
     match family {
         Closure | Tuple | Record | Adt | Sequence | Map => true,
-        Quad | Bool | Text | I32 | U32 | Fx | F64 | Unit | Bytes => false,
+        Quad | Bool | Text | I32 | U32 | Int | Fx | F64 | Unit | Bytes => false,
     }
 }
 

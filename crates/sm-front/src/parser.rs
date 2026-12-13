@@ -3,9 +3,9 @@ use crate::types::{
     AdtCtorExpr, AdtDecl, AdtMatchPattern, AdtPatternItem, AdtVariant, AstArena, BinaryOp,
     BlockExpr, CallArg, CaptureMode, ClosureCapturePolicy, ClosureLiteral, ClosureValueFamily,
     ExecutableImport, ExecutableImportSelectItem, Expr, ExprId, FrontendError, FrontendErrorDetail,
-    FrontendErrorItem, Function, GrammarAdmission, IfExpr, IfLetExpr, ImplDecl, IntRangePattern,
-    IterableLoopDesugaring, LogosAtom, LogosCompareOp, LogosCondition, LogosEntity,
-    LogosEntityField, LogosEntityFieldKind, LogosEvidenceOp, LogosImport, LogosLaw,
+    FrontendErrorItem, Function, GrammarAdmission, IfExpr, IfLetExpr, ImplDecl, IntKind,
+    IntRangePattern, IterableLoopDesugaring, LogosAtom, LogosCompareOp, LogosCondition,
+    LogosEntity, LogosEntityField, LogosEntityFieldKind, LogosEvidenceOp, LogosImport, LogosLaw,
     LogosLegacyDirective, LogosLegacyDirectiveKind, LogosProgram, LogosSystem, LogosWhen, LoopExpr,
     MapType, MatchArm, MatchExpr, MatchExprArm, MatchPattern, NumericLiteral, Program, QuadVal,
     RangeExpr, RecordDecl, RecordField, RecordFieldExpr, RecordInitField, RecordLiteralExpr,
@@ -2305,24 +2305,24 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_mul(&mut self) -> Result<ExprId, FrontendError> {
-        let mut left = self.parse_unary()?;
+        let mut left = self.parse_cast()?;
         loop {
             if self.eat(TokenKind::Star) {
-                let right = self.parse_unary()?;
+                let right = self.parse_cast()?;
                 left = self
                     .arena
                     .alloc_expr(Expr::Binary(left, BinaryOp::Mul, right));
                 continue;
             }
             if self.eat(TokenKind::Slash) {
-                let right = self.parse_unary()?;
+                let right = self.parse_cast()?;
                 left = self
                     .arena
                     .alloc_expr(Expr::Binary(left, BinaryOp::Div, right));
                 continue;
             }
             if self.eat(TokenKind::Percent) {
-                let right = self.parse_unary()?;
+                let right = self.parse_cast()?;
                 left = self
                     .arena
                     .alloc_expr(Expr::Binary(left, BinaryOp::Mod, right));
@@ -2331,6 +2331,41 @@ impl<'a> Parser<'a> {
             break;
         }
         Ok(left)
+    }
+
+    /// SEP-W4: `expr as T` (checked, traps when out of range) and
+    /// `expr as? T` (`Option<T>`) between integer families. Binds tighter
+    /// than `*` and looser than unary operators, as in Rust. Desugars to the
+    /// compiler-internal calls `$as_<T>` / `$try_as_<T>`.
+    fn parse_cast(&mut self) -> Result<ExprId, FrontendError> {
+        let mut expr = self.parse_unary()?;
+        while self.check(TokenKind::Ident) && self.tokens[self.next_non_layout_idx()].text == "as" {
+            let _ = self.advance();
+            let checked = self.eat(TokenKind::Question);
+            let target = match self.parse_type()? {
+                Type::I32 => "i32",
+                Type::U32 => "u32",
+                Type::Int(kind) => kind.name(),
+                _ => {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: self.pos(),
+                        message: "'as' converts only between integer types (i8..i64, u8..u64)"
+                            .to_string(),
+                    })
+                }
+            };
+            let prefix = if checked { "$try_as_" } else { "$as_" };
+            let name = self.arena.intern_symbol(&format!("{prefix}{target}"));
+            expr = self.arena.alloc_expr(Expr::Call(
+                name,
+                vec![CallArg {
+                    name: None,
+                    value: expr,
+                }],
+            ));
+        }
+        Ok(expr)
     }
 
     fn parse_unary(&mut self) -> Result<ExprId, FrontendError> {
@@ -3930,6 +3965,9 @@ impl<'a> Parser<'a> {
             } else if t == "Bytes" {
                 let _ = self.advance();
                 Type::Bytes
+            } else if let Some(kind) = IntKind::from_name(&t) {
+                let _ = self.advance();
+                Type::Int(kind)
             } else {
                 let record_name = self.expect_symbol()?;
                 // If the name matches a type parameter in scope, emit TypeVar
@@ -4890,6 +4928,10 @@ impl<'a> Parser<'a> {
                 NumericLiteral::F64(parse_decimal_f64_literal(core, "f64", pos)?)
             }
             Some("fx") => NumericLiteral::Fx(parse_decimal_f64_literal(core, "fx", pos)?),
+            Some(name) if IntKind::from_name(name).is_some() => {
+                let kind = IntKind::from_name(name).expect("checked above");
+                NumericLiteral::Int(kind, parse_wide_int_literal(core, name, pos)?)
+            }
             Some(_) => {
                 return Err(FrontendError {
                     detail: None,
@@ -4901,7 +4943,15 @@ impl<'a> Parser<'a> {
                 self.require_f64_feature("f64 literals are disabled by profile policy")?;
                 NumericLiteral::F64(parse_decimal_f64_literal(core, "f64", pos)?)
             }
-            None => NumericLiteral::I32(parse_i32_literal(core, pos)?),
+            // SEP-W4: an unsuffixed literal outside i32 takes its family from
+            // the expected integer type.
+            None => match parse_i32_literal(core, pos) {
+                Ok(value) => NumericLiteral::I32(value),
+                Err(err) => match parse_wide_int_literal(core, "integer", pos) {
+                    Ok(value) => NumericLiteral::Unsuffixed(value),
+                    Err(_) => return Err(err),
+                },
+            },
         };
         Ok(self.arena.alloc_expr(Expr::NumericLiteral(literal)))
     }
@@ -5178,7 +5228,9 @@ fn parse_i64_pattern_bound(text: &str, pos: usize) -> Result<i64, FrontendError>
 }
 
 fn split_numeric_suffix(text: &str) -> (&str, Option<&str>) {
-    for suffix in ["i32", "u32", "f64", "fx"] {
+    for suffix in [
+        "i32", "u32", "f64", "i16", "u16", "i64", "u64", "fx", "i8", "u8",
+    ] {
         if let Some(core) = text.strip_suffix(suffix) {
             return (core, Some(suffix));
         }
@@ -5212,6 +5264,25 @@ fn parse_i32_literal(text: &str, pos: usize) -> Result<i32, FrontendError> {
         pos,
         message: "invalid i32 literal".to_string(),
     })
+}
+
+/// SEP-W4: an integer magnitude up to `u64::MAX`; the family range is
+/// checked by the type checker (so `-128i8` is admitted).
+fn parse_wide_int_literal(text: &str, family: &str, pos: usize) -> Result<i128, FrontendError> {
+    let error = || FrontendError {
+        detail: None,
+        pos,
+        message: format!("invalid {family} literal"),
+    };
+    if text.contains('.') {
+        return Err(error());
+    }
+    let parsed = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        u64::from_str_radix(&strip_digit_separators(hex), 16)
+    } else {
+        strip_digit_separators(text).parse::<u64>()
+    };
+    parsed.map(i128::from).map_err(|_| error())
 }
 
 fn parse_u32_literal(text: &str, pos: usize) -> Result<u32, FrontendError> {
@@ -10089,7 +10160,7 @@ mod grammar_admission_tests {
     #[test]
     fn i32_literal_errors_use_the_numeric_token_position() {
         for (bad, message) in [
-            ("99999999999", "invalid i32 literal"),
+            ("99999999999999999999999", "invalid i32 literal"),
             ("0x", "invalid i32 hexadecimal literal"),
             ("1.5i32", "i32 literal cannot contain decimal point"),
         ] {
@@ -10173,9 +10244,9 @@ mod grammar_admission_tests {
     fn numeric_error_position_is_a_utf8_byte_offset() {
         let src = format!(
             "// \u{e9}\u{4e2d}\n{}",
-            numeric_stmt_source("let a: i32 = 99999999999;")
+            numeric_stmt_source("let a: i32 = 99999999999999999999999;")
         );
-        let expected = src.find("99999999999").unwrap();
+        let expected = src.find("99999999999999999999999").unwrap();
         assert_ne!(
             src[..expected].len(),
             src[..expected].chars().count(),
@@ -10188,10 +10259,10 @@ mod grammar_admission_tests {
 
     #[test]
     fn numeric_error_position_follows_the_actual_line_endings() {
-        let lf = numeric_stmt_source("let a: i32 = 99999999999;");
+        let lf = numeric_stmt_source("let a: i32 = 99999999999999999999999;");
         let crlf = lf.replace('\n', "\r\n");
-        let lf_expected = lf.find("99999999999").unwrap();
-        let crlf_expected = crlf.find("99999999999").unwrap();
+        let lf_expected = lf.find("99999999999999999999999").unwrap();
+        let crlf_expected = crlf.find("99999999999999999999999").unwrap();
         assert_ne!(lf_expected, crlf_expected, "CRLF shifts the byte offset");
         assert_eq!(numeric_parse_error(&lf).pos, lf_expected);
         assert_eq!(numeric_parse_error(&crlf).pos, crlf_expected);

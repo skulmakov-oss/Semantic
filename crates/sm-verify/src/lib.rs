@@ -6,10 +6,10 @@ extern crate std;
 #[cfg(feature = "std")]
 use sm_format::semcode_format::{
     read_f64_le, read_i32_le, read_u16_le, read_u32_le, read_u8, rev30_builtin, rev31_builtin,
-    structural_map_builtin_arity, CapabilityBits, Opcode, SemcodeFormatError, SemcodeHeaderSpec,
-    CAP_ARGS_READ, CAP_BYTES_ENDIAN, CAP_BYTES_VALUES, CAP_CLOCK_READ, CAP_CLOSURE_VALUES,
-    CAP_DEBUG_SYMBOLS, CAP_EVENT_POST, CAP_F64_MATH, CAP_FS_READ, CAP_FS_WRITE, CAP_FX_MATH,
-    CAP_FX_VALUES, CAP_GATE_SURFACE, CAP_MAP_OBSERVATION, CAP_MAP_VALUES,
+    rev32_builtin, structural_map_builtin_arity, CapabilityBits, Opcode, SemcodeFormatError,
+    SemcodeHeaderSpec, CAP_ARGS_READ, CAP_BYTES_ENDIAN, CAP_BYTES_VALUES, CAP_CLOCK_READ,
+    CAP_CLOSURE_VALUES, CAP_DEBUG_SYMBOLS, CAP_EVENT_POST, CAP_F64_MATH, CAP_FS_READ, CAP_FS_WRITE,
+    CAP_FX_MATH, CAP_FX_VALUES, CAP_GATE_SURFACE, CAP_MAP_OBSERVATION, CAP_MAP_VALUES,
     CAP_OWNERSHIP_ADT_BORROW_PATHS, CAP_OWNERSHIP_FIELD_PATHS, CAP_OWNERSHIP_PATHS,
     CAP_OWNERSHIP_SEQUENCE_PATHS, CAP_PATH_INSPECT, CAP_PRNG, CAP_SEQUENCE_ITERATION,
     CAP_SEQUENCE_VALUES, CAP_STATE_QUERY, CAP_STATE_UPDATE, CAP_STDERR_WRITE, CAP_STDIN_READ_TEXT,
@@ -1041,6 +1041,7 @@ pub fn verify_semcode_token_with_quotas_and_limits(
                 } else if let Some(expected) = structural_map_builtin_arity(callee)
                     .or_else(|| rev30_builtin(callee).map(|(arity, _)| arity))
                     .or_else(|| rev31_builtin(callee).map(|(arity, _)| arity))
+                    .or_else(|| rev32_builtin(callee).map(|(arity, _)| arity))
                     .or_else(|| matches!(callee.as_str(), "map_len" | "map_keys").then_some(1))
                 {
                     if *argc != Some(expected) {
@@ -4698,6 +4699,7 @@ fn builtin_call_required_capabilities(name: &str) -> Option<u64> {
         }
         _ if rev30_builtin(name).is_some() => rev30_builtin(name).map(|(_, caps)| caps),
         _ if rev31_builtin(name).is_some() => rev31_builtin(name).map(|(_, caps)| caps),
+        _ if rev32_builtin(name).is_some() => rev32_builtin(name).map(|(_, caps)| caps),
         _ => None,
     }
 }

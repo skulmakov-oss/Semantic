@@ -2,18 +2,20 @@ use super::*;
 use crate::generics::{plan_instances, GenericContext, MAX_INSTANCE_INSTRUCTIONS};
 use crate::semcode_decode::{MAX_FUNCTIONS, MAX_SIGNATURE_PARAMETERS_PER_FUNCTION};
 use crate::semcode_format::{
-    header_spec_from_magic, rev30_builtin, rev31_builtin, structural_map_builtin_arity,
-    write_f64_le, write_i32_le, write_u16_le, write_u32_le, AdtDescriptorTable,
-    CallableValueFamily, Opcode, ACTIVATION_MODE_FRAME_ENTRY, ACTIVATION_MODE_STORE_VAR_SITE,
-    MAGIC0, MAGIC1, MAGIC10, MAGIC11, MAGIC12, MAGIC13, MAGIC14, MAGIC15, MAGIC16, MAGIC17,
-    MAGIC18, MAGIC2, MAGIC20, MAGIC21, MAGIC22, MAGIC23, MAGIC24, MAGIC25, MAGIC27, MAGIC28,
-    MAGIC29, MAGIC3, MAGIC30, MAGIC4, MAGIC5, MAGIC6, MAGIC7, MAGIC8, MAGIC9,
-    OWNERSHIP_EVENT_KIND_BORROW, OWNERSHIP_EVENT_KIND_WRITE, OWNERSHIP_PATH_COMPONENT_FIELD_SYMBOL,
-    OWNERSHIP_PATH_COMPONENT_SEQUENCE_INDEX, OWNERSHIP_PATH_COMPONENT_TUPLE_INDEX,
-    OWNERSHIP_SECTION_TAG, SEMCODE_ADT_DESCRIPTOR_MIN_REVISION,
-    SEMCODE_OWNERSHIP_ANCHOR_MIN_REVISION, SEMCODE_SIGNATURE_MIN_REVISION, SIGNATURE_SECTION_TAG,
-    WRITE_EXECUTION_MODE_MAKE_RECORD_SITE, WRITE_EXECUTION_MODE_STORE_VAR_SITE,
+    header_spec_from_magic, rev30_builtin, rev31_builtin, rev32_builtin,
+    structural_map_builtin_arity, write_f64_le, write_i32_le, write_u16_le, write_u32_le,
+    AdtDescriptorTable, CallableValueFamily, Opcode, ACTIVATION_MODE_FRAME_ENTRY,
+    ACTIVATION_MODE_STORE_VAR_SITE, MAGIC0, MAGIC1, MAGIC10, MAGIC11, MAGIC12, MAGIC13, MAGIC14,
+    MAGIC15, MAGIC16, MAGIC17, MAGIC18, MAGIC2, MAGIC20, MAGIC21, MAGIC22, MAGIC23, MAGIC24,
+    MAGIC25, MAGIC27, MAGIC28, MAGIC29, MAGIC3, MAGIC30, MAGIC31, MAGIC4, MAGIC5, MAGIC6, MAGIC7,
+    MAGIC8, MAGIC9, OWNERSHIP_EVENT_KIND_BORROW, OWNERSHIP_EVENT_KIND_WRITE,
+    OWNERSHIP_PATH_COMPONENT_FIELD_SYMBOL, OWNERSHIP_PATH_COMPONENT_SEQUENCE_INDEX,
+    OWNERSHIP_PATH_COMPONENT_TUPLE_INDEX, OWNERSHIP_SECTION_TAG,
+    SEMCODE_ADT_DESCRIPTOR_MIN_REVISION, SEMCODE_OWNERSHIP_ANCHOR_MIN_REVISION,
+    SEMCODE_SIGNATURE_MIN_REVISION, SIGNATURE_SECTION_TAG, WRITE_EXECUTION_MODE_MAKE_RECORD_SITE,
+    WRITE_EXECUTION_MODE_STORE_VAR_SITE,
 };
+use sm_front::types::{int_cast_target, int_literal_value, IntKind};
 use sm_front::types::{
     AdtCtorExpr, ClosureCapturePolicy, ClosureLiteral, ClosureType, ClosureValueFamily, IfLetExpr,
     MatchExprArm, MatchPattern, NumericLiteral, RecordPatternItem, RecordPatternTarget,
@@ -658,6 +660,7 @@ fn callable_family_for_type(ty: &Type) -> Result<CallableValueFamily, CompilePip
         Type::Closure(_) => Ok(CallableValueFamily::Closure),
         Type::I32 => Ok(CallableValueFamily::I32),
         Type::U32 => Ok(CallableValueFamily::U32),
+        Type::Int(_) => Ok(CallableValueFamily::Int),
         Type::Fx => Ok(CallableValueFamily::Fx),
         Type::F64 => Ok(CallableValueFamily::F64),
         // #1773: a unit annotation is compile-time-only (parser restricts it
@@ -767,6 +770,7 @@ fn try_encode_fx_literal_expr(
                         .to_string(),
                 })
                 .map(Some),
+            NumericLiteral::Int(..) | NumericLiteral::Unsuffixed(_) => Ok(None),
             NumericLiteral::U32(value) => {
                 let value = i32::try_from(*value).map_err(|_| FrontendError {
                     detail: None,
@@ -1987,7 +1991,14 @@ fn emit_semcode(
     // requirements at once.
     // Endian calls need their own admission authority; core Bytes programs
     // retain V24 and every other program retains its previous header floor.
-    if has_external_call(funcs, |name| rev31_builtin(name).is_some()) {
+    if has_external_call(funcs, |name| rev32_builtin(name).is_some())
+        || funcs
+            .iter()
+            .any(|f| f.params.contains(&CallableValueFamily::Int))
+    {
+        opcode_driven_magic = MAGIC31;
+        opcode_driven_require_ownership_section = true;
+    } else if has_external_call(funcs, |name| rev31_builtin(name).is_some()) {
         opcode_driven_magic = MAGIC30;
         opcode_driven_require_ownership_section = true;
     } else if has_external_call(funcs, |name| rev30_builtin(name).is_some()) {
@@ -4326,6 +4337,18 @@ fn lower_expr_with_expected(
     ownership_events: &mut Vec<OwnershipPathEvent>,
     lowered_locals: &mut LoweredLocalEnv,
 ) -> Result<(u16, Type), FrontendError> {
+    // SEP-W4: suffixed wide literals, and unsuffixed ones the checker typed
+    // from an expected integer family, load through `$int_const`.
+    if let Some((suffix, value)) = int_literal_value(expr_id, arena) {
+        let kind = match (suffix, expected.as_ref()) {
+            (Some(kind), _) => Some(kind),
+            (None, Some(Type::Int(kind))) => Some(*kind),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            return emit_int_const(kind, value, next, out);
+        }
+    }
     match arena.expr(expr_id) {
         Expr::QuadLiteral(v) => {
             let r = alloc(next)?;
@@ -4565,16 +4588,14 @@ fn lower_expr_with_expected(
                 Some(Type::Record(instance)) => instance,
                 _ => record_literal.name,
             };
-            let record = record_table
-                .get(&literal_name)
-                .ok_or(FrontendError {
-                    detail: None,
-                    pos: 0,
-                    message: format!(
-                        "unknown record type '{}' in record literal lowering",
-                        resolve_symbol_name(arena, literal_name)?
-                    ),
-                })?;
+            let record = record_table.get(&literal_name).ok_or(FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!(
+                    "unknown record type '{}' in record literal lowering",
+                    resolve_symbol_name(arena, literal_name)?
+                ),
+            })?;
             // #2120: same reservation and reclamation as the literal-only
             // `SequenceLiteral` arm above.
             let reserved_dst = if closure_state.reclaim_literal_aggregate_registers
@@ -4935,6 +4956,15 @@ fn lower_expr_with_expected(
             ownership_events,
             lowered_locals,
         ),
+        // SEP-W4: suffixed wide literals returned above; an unsuffixed one
+        // outside i32 without an expected integer family is rejected.
+        Expr::NumericLiteral(NumericLiteral::Int(..) | NumericLiteral::Unsuffixed(_)) => {
+            Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: "integer literal does not fit i32 and has no integer type".to_string(),
+            })
+        }
         Expr::NumericLiteral(NumericLiteral::I32(n)) => {
             let r = alloc(next)?;
             let expected_erased = erased_expected(expected.as_ref());
@@ -5195,6 +5225,56 @@ fn lower_expr_with_expected(
                         "assert builtin is statement-only and cannot be used as expression value"
                             .to_string(),
                 });
+            }
+            // SEP-W4: `x as T` / `x as? T` -> `$int_cast` / `$int_try_cast`.
+            if let Some((checked, target)) = int_cast_target(resolve_symbol_name(arena, *name)?) {
+                let operand = args.first().map(|arg| arg.value).ok_or(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: "integer conversion takes exactly one operand".to_string(),
+                })?;
+                let operand_expected = match int_literal_value(operand, arena) {
+                    Some((None, _)) if matches!(target, Type::Int(_)) => Some(target.clone()),
+                    _ => None,
+                };
+                let (src, _) = lower_expr_with_expected(
+                    operand,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    operand_expected,
+                    ret_ty,
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                let code = alloc(next)?;
+                out.push(IrInstr::LoadU32 {
+                    dst: code,
+                    val: int_family_code(&target),
+                });
+                let dst = alloc(next)?;
+                out.push(IrInstr::Call {
+                    dst: Some(dst),
+                    name: if checked {
+                        "$int_try_cast"
+                    } else {
+                        "$int_cast"
+                    }
+                    .to_string(),
+                    args: vec![src, code],
+                });
+                let ty = if checked {
+                    Type::Option(Box::new(target))
+                } else {
+                    target
+                };
+                return Ok((dst, ty));
             }
             // builtin len(sequence) -> i32
             if resolve_symbol_name(arena, *name)? == "len" {
@@ -6255,6 +6335,24 @@ fn lower_expr_with_expected(
                 ownership_events,
                 lowered_locals,
             )?;
+            // SEP-W4: wide-integer negation and complement (rev32).
+            if matches!(ty, Type::Int(_)) && !matches!(op, UnaryOp::Not) {
+                if matches!(op, UnaryOp::Pos) {
+                    return Ok((src, ty));
+                }
+                let dst = alloc(next)?;
+                let name = if matches!(op, UnaryOp::Neg) {
+                    "$int_neg"
+                } else {
+                    "$int_not"
+                };
+                out.push(IrInstr::Call {
+                    dst: Some(dst),
+                    name: name.to_string(),
+                    args: vec![src],
+                });
+                return Ok((dst, ty));
+            }
             match op {
                 UnaryOp::Not => {
                     let dst = alloc(next)?;
@@ -6356,48 +6454,96 @@ fn lower_expr_with_expected(
             }
         }
         Expr::Binary(left, op, right) => {
-            let (lr, lt) = lower_expr_with_expected(
-                *left,
-                arena,
-                next,
-                out,
-                env,
-                loop_stack,
-                fn_table,
-                record_table,
-                adt_table,
-                expected.clone(),
-                ret_ty.clone(),
-                closure_state,
-                ownership_events,
-                lowered_locals,
-            )?;
-            // SEP-EVO-W1-D / GAP-06: mirrors the checker - a contextual right
-            // operand of `==`/`!=` (`Option::None`, `[]`, `map_empty()`) is
-            // lowered against the left operand's type.
-            let right_expected = if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
-                && is_contextual_equality_operand(*right, arena)?
-            {
-                Some(lt.clone())
+            // SEP-W4: mirrors the checker - an unsuffixed integer literal
+            // operand adopts the other operand's wide integer family. A literal
+            // left operand is loaded after its peer (literal loads are pure).
+            let left_untyped = matches!(int_literal_value(*left, arena), Some((None, _)));
+            let right_untyped = matches!(int_literal_value(*right, arena), Some((None, _)));
+            let (lr, lt, rr, rt) = if left_untyped && !right_untyped {
+                let (rr, rt) = lower_expr_with_expected(
+                    *right,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    expected.clone(),
+                    ret_ty.clone(),
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                let left_expected = if matches!(rt, Type::Int(_)) {
+                    Some(rt.clone())
+                } else {
+                    expected
+                };
+                let (lr, lt) = lower_expr_with_expected(
+                    *left,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    left_expected,
+                    ret_ty,
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                (lr, lt, rr, rt)
             } else {
-                expected
+                let (lr, lt) = lower_expr_with_expected(
+                    *left,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    expected.clone(),
+                    ret_ty.clone(),
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                // SEP-EVO-W1-D / GAP-06: mirrors the checker - a contextual right
+                // operand of `==`/`!=` (`Option::None`, `[]`, `map_empty()`) is
+                // lowered against the left operand's type.
+                let right_expected = if (right_untyped && matches!(lt, Type::Int(_)))
+                    || (matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                        && is_contextual_equality_operand(*right, arena)?)
+                {
+                    Some(lt.clone())
+                } else {
+                    expected
+                };
+                let (rr, rt) = lower_expr_with_expected(
+                    *right,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    right_expected,
+                    ret_ty,
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                (lr, lt, rr, rt)
             };
-            let (rr, rt) = lower_expr_with_expected(
-                *right,
-                arena,
-                next,
-                out,
-                env,
-                loop_stack,
-                fn_table,
-                record_table,
-                adt_table,
-                right_expected,
-                ret_ty,
-                closure_state,
-                ownership_events,
-                lowered_locals,
-            )?;
             if lt != rt {
                 return Err(FrontendError {
                     detail: None,
@@ -6407,6 +6553,35 @@ fn lower_expr_with_expected(
             }
             let dst = alloc(next)?;
             let erased_lt = lt.erase_units();
+            // SEP-W4 (rev32): wide-integer arithmetic, bits and ordering are
+            // checked native calls; `==`/`!=` stay CMP_EQ/CMP_NE.
+            if matches!(lt, Type::Int(_)) {
+                let call = match op {
+                    BinaryOp::Add => Some(("$int_add", lr, rr, lt.clone())),
+                    BinaryOp::Sub => Some(("$int_sub", lr, rr, lt.clone())),
+                    BinaryOp::Mul => Some(("$int_mul", lr, rr, lt.clone())),
+                    BinaryOp::Div => Some(("$int_div", lr, rr, lt.clone())),
+                    BinaryOp::Mod => Some(("$int_mod", lr, rr, lt.clone())),
+                    BinaryOp::BitAnd => Some(("$int_and", lr, rr, lt.clone())),
+                    BinaryOp::BitOr => Some(("$int_or", lr, rr, lt.clone())),
+                    BinaryOp::BitXor => Some(("$int_xor", lr, rr, lt.clone())),
+                    BinaryOp::Shl => Some(("$int_shl", lr, rr, lt.clone())),
+                    BinaryOp::Shr => Some(("$int_shr", lr, rr, lt.clone())),
+                    BinaryOp::Lt => Some(("$int_lt", lr, rr, Type::Bool)),
+                    BinaryOp::Le => Some(("$int_le", lr, rr, Type::Bool)),
+                    BinaryOp::Gt => Some(("$int_lt", rr, lr, Type::Bool)),
+                    BinaryOp::Ge => Some(("$int_le", rr, lr, Type::Bool)),
+                    _ => None,
+                };
+                if let Some((name, lhs, rhs, ty)) = call {
+                    out.push(IrInstr::Call {
+                        dst: Some(dst),
+                        name: name.to_string(),
+                        args: vec![lhs, rhs],
+                    });
+                    return Ok((dst, ty));
+                }
+            }
             match op {
                 BinaryOp::AndAnd => match lt {
                     Type::Quad => out.push(IrInstr::QAnd {
@@ -21679,4 +21854,52 @@ mod pb05_ir_safety_tests {
             "{out:?}"
         );
     }
+}
+
+/// SEP-W4: the portable width code of an integer family (see `rev32_builtin`).
+fn int_family_code(ty: &Type) -> u32 {
+    match ty {
+        Type::I32 => 3,
+        Type::U32 => 7,
+        Type::Int(kind) => kind.code(),
+        _ => 0,
+    }
+}
+
+/// SEP-W4: `$int_const(code, hi, lo)`, the two's-complement bit pattern of
+/// `value` split into u32 halves.
+fn emit_int_const(
+    kind: IntKind,
+    value: i128,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+) -> Result<(u16, Type), FrontendError> {
+    if !kind.contains(value) {
+        return Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!(
+                "integer literal {value} is out of range for {}",
+                kind.name()
+            ),
+        });
+    }
+    let bits = if kind.is_signed() {
+        value as i64 as u64
+    } else {
+        value as u64
+    };
+    let mut args = Vec::with_capacity(3);
+    for val in [kind.code(), (bits >> 32) as u32, bits as u32] {
+        let dst = alloc(next)?;
+        out.push(IrInstr::LoadU32 { dst, val });
+        args.push(dst);
+    }
+    let dst = alloc(next)?;
+    out.push(IrInstr::Call {
+        dst: Some(dst),
+        name: "$int_const".to_string(),
+        args,
+    });
+    Ok((dst, Type::Int(kind)))
 }

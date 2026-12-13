@@ -348,6 +348,8 @@ fn numeric_literal_type(lit: &NumericLiteral) -> SemanticType {
         NumericLiteral::U32(_) => SemanticType::U32,
         NumericLiteral::F64(_) => SemanticType::F64,
         NumericLiteral::Fx(_) => SemanticType::Fx,
+        // SEP-W4: the wider integer families have no Logos semantic type.
+        NumericLiteral::Int(..) | NumericLiteral::Unsuffixed(_) => SemanticType::Unknown,
     }
 }
 

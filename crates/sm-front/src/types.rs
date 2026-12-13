@@ -18,6 +18,8 @@ pub enum Type {
     Closure(ClosureType),
     I32,
     U32,
+    /// SEP-W4: the additional fixed-width integer families (rev32).
+    Int(IntKind),
     Fx,
     F64,
     Measured(Box<Type>, SymbolId),
@@ -123,6 +125,12 @@ pub enum BinaryOp {
 pub enum NumericLiteral {
     I32(i32),
     U32(u32),
+    /// SEP-W4: suffixed literal (`7i64`); the magnitude is range-checked by
+    /// the checker so `-128i8` is admitted.
+    Int(IntKind, i128),
+    /// SEP-W4: unsuffixed literal outside the i32 range; it needs an expected
+    /// integer type.
+    Unsuffixed(i128),
     F64(f64),
     Fx(f64),
 }
@@ -1608,6 +1616,7 @@ impl AstArena {
             Type::Bytes => out.push_str("Bytes"),
             Type::I32 => out.push_str("i32"),
             Type::U32 => out.push_str("u32"),
+            Type::Int(kind) => out.push_str(kind.name()),
             Type::Fx => out.push_str("fx"),
             Type::F64 => out.push_str("f64"),
             Type::RangeI32 => out.push_str("RangeI32"),
@@ -2416,4 +2425,105 @@ mod tests {
             SurfaceAuthority::Ambiguous { .. }
         ));
     }
+}
+
+/// SEP-W4 (`semantic.compiler.int_widths/0.1`): integer families beyond
+/// the original i32/u32. Values are exact; arithmetic traps on overflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum IntKind {
+    I8,
+    I16,
+    I64,
+    U8,
+    U16,
+    U64,
+}
+
+impl IntKind {
+    pub const ALL: [IntKind; 6] = [
+        IntKind::I8,
+        IntKind::I16,
+        IntKind::I64,
+        IntKind::U8,
+        IntKind::U16,
+        IntKind::U64,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            IntKind::I8 => "i8",
+            IntKind::I16 => "i16",
+            IntKind::I64 => "i64",
+            IntKind::U8 => "u8",
+            IntKind::U16 => "u16",
+            IntKind::U64 => "u64",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<IntKind> {
+        IntKind::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
+    /// The portable width code shared with SemCode `$int_*` calls
+    /// (1 i8, 2 i16, 3 i32, 4 i64, 5 u8, 6 u16, 7 u32, 8 u64).
+    pub fn code(self) -> u32 {
+        match self {
+            IntKind::I8 => 1,
+            IntKind::I16 => 2,
+            IntKind::I64 => 4,
+            IntKind::U8 => 5,
+            IntKind::U16 => 6,
+            IntKind::U64 => 8,
+        }
+    }
+
+    pub fn range(self) -> (i128, i128) {
+        match self {
+            IntKind::I8 => (i8::MIN as i128, i8::MAX as i128),
+            IntKind::I16 => (i16::MIN as i128, i16::MAX as i128),
+            IntKind::I64 => (i64::MIN as i128, i64::MAX as i128),
+            IntKind::U8 => (0, u8::MAX as i128),
+            IntKind::U16 => (0, u16::MAX as i128),
+            IntKind::U64 => (0, u64::MAX as i128),
+        }
+    }
+
+    pub fn is_signed(self) -> bool {
+        matches!(self, IntKind::I8 | IntKind::I16 | IntKind::I64)
+    }
+
+    pub fn contains(self, value: i128) -> bool {
+        let (lo, hi) = self.range();
+        (lo..=hi).contains(&value)
+    }
+}
+
+/// SEP-W4: the integer value of a literal-like expression (`5`, `-5`,
+/// `300u16`, `-128i8`) and its suffix family, if any. `None` for every
+/// other expression, including i32/u32-suffixed literals.
+pub fn int_literal_value(expr_id: ExprId, arena: &AstArena) -> Option<(Option<IntKind>, i128)> {
+    match arena.expr(expr_id) {
+        Expr::NumericLiteral(NumericLiteral::I32(n)) => Some((None, i128::from(*n))),
+        Expr::NumericLiteral(NumericLiteral::Unsuffixed(n)) => Some((None, *n)),
+        Expr::NumericLiteral(NumericLiteral::Int(kind, n)) => Some((Some(*kind), *n)),
+        Expr::Unary(UnaryOp::Neg, inner) => {
+            int_literal_value(*inner, arena).map(|(kind, n)| (kind, -n))
+        }
+        Expr::Unary(UnaryOp::Pos, inner) => int_literal_value(*inner, arena),
+        _ => None,
+    }
+}
+
+/// SEP-W4: `$as_T` / `$try_as_T` → (checked, target).
+pub fn int_cast_target(name: &str) -> Option<(bool, Type)> {
+    let (checked, target) = match name.strip_prefix("$try_as_") {
+        Some(target) => (true, target),
+        None => (false, name.strip_prefix("$as_")?),
+    };
+    let ty = match target {
+        "i32" => Type::I32,
+        "u32" => Type::U32,
+        other => Type::Int(IntKind::from_name(other)?),
+    };
+    Some((checked, ty))
 }

@@ -326,13 +326,19 @@ fn tokenize_line(
                 }
                 // Byte comparison: `i` is a byte offset and the suffix bytes
                 // are ASCII, so no `&str` slice may land inside a scalar.
-                if bytes.get(i..i + 2) == Some(b"fx".as_slice()) {
-                    i += 2;
-                } else if matches!(
+                if matches!(
                     bytes.get(i..i + 3),
-                    Some(b"i32") | Some(b"u32") | Some(b"f64")
+                    Some(b"i32")
+                        | Some(b"u32")
+                        | Some(b"f64")
+                        | Some(b"i16")
+                        | Some(b"u16")
+                        | Some(b"i64")
+                        | Some(b"u64")
                 ) {
                     i += 3;
+                } else if matches!(bytes.get(i..i + 2), Some(b"fx") | Some(b"i8") | Some(b"u8")) {
+                    i += 2;
                 }
                 push_tok(
                     out,
