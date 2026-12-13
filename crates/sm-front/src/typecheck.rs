@@ -433,8 +433,10 @@ fn type_check_program_context_inner(p: &Program) -> Result<TypeCheckContext, Fro
             p.arena.function_anchor(main_id),
         ));
     }
-    let mut context = TypeCheckContext::default();
-    context.contract_pure_callees = contract_pure_callees(p);
+    let mut context = TypeCheckContext {
+        contract_pure_callees: contract_pure_callees(p),
+        ..Default::default()
+    };
     for f in &p.functions {
         context.bound_trait_methods = f
             .trait_bounds

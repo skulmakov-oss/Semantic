@@ -462,7 +462,7 @@ mod tests {
         let mut snapshots: Vec<(SemMap, BTreeMap<MapKey, Value>)> = Vec::new();
         for step in 0..20_000 {
             let key = k((next(&mut state) % 300) as i32);
-            if next(&mut state) % 2 == 0 {
+            if next(&mut state).is_multiple_of(2) {
                 assert_eq!(map.remove(&key), model.remove(&key).is_some());
             } else {
                 map.insert(key.clone(), Value::I32(step));

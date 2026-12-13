@@ -43,13 +43,6 @@ fn text(out: &Output) -> String {
     .replace("\r\n", "\n")
 }
 
-fn stage(dir: &Path, module: &str) {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("stdlib/foundation_collections/src")
-        .join(module);
-    std::fs::copy(src, dir.join(module)).expect("stage module");
-}
-
 /// check -> compile -> verify -> run at O0 and O1; returns the O0 artifact.
 fn runs(dir: &Path) -> Vec<u8> {
     let check = smc(dir, &["check", "main.sm"]);
