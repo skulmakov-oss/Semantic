@@ -4977,17 +4977,19 @@ fn infer_expr_type(
                         // by every type with stable or structural equality.
                         let builtin_eq = resolve_symbol_name(arena, bound.bound)?
                             == BUILTIN_EQ_BOUND
-                            && (supports_stable_equality_type(
-                                concrete_ty,
-                                record_table,
-                                adt_table,
-                                arena,
-                            )? || structural_equality_type(
-                                concrete_ty,
-                                record_table,
-                                adt_table,
-                                arena,
-                            )?);
+                            && (matches!(concrete_ty, Type::TypeVar(p) if loop_stack.eq_bounded.contains(p))
+                                || supports_stable_equality_type(
+                                    concrete_ty,
+                                    record_table,
+                                    adt_table,
+                                    arena,
+                                )?
+                                || structural_equality_type(
+                                    concrete_ty,
+                                    record_table,
+                                    adt_table,
+                                    arena,
+                                )?);
                         let satisfied = builtin_eq
                             || impl_list.iter().any(|imp| {
                                 imp.trait_name == bound.bound

@@ -6,7 +6,7 @@ This package is the reusable Foundation Collections 0.1 source library on curren
 
 | Module | API |
 |---|---|
-| `src/foundation_generic.sm` | Bounded executable generic collection helpers: `empty_like`, `member_by`, `set_equal_by`, `insert_by`, `union_by`, `checked_replace`, and `put`. |
+| `src/foundation_generic.sm` | Bounded executable generic collection helpers: `empty_like`, `member_by`, `set_equal_by`, `insert_by`, `union_by`, `checked_replace`, `put`; SEP-W3: `seq_map`, `seq_filter`, `seq_fold`, `seq_contains` (`T: Eq`) and `key_intern(Map(K, i32), K) -> (Map(K, i32), i32)`. |
 | `src/foundation_sets.sm` | `fl_i32_*`, `fl_quad_*`, `fl_text_*`. Suffixes are `empty()`, `insert(s,x)`, `contains(s,x)`, `union(a,b)`, `equal(a,b)`, `len(s)`, and `items(s)`. Concrete `Sequence(i32/quad/text)` carriers backed by `foundation_generic.sm`. |
 | `src/foundation_text.sm` | `fl_text_less(a:text,b:text) -> bool`. Unsigned UTF-8 byte lexicographic order. Proper prefix precedes longer text. Equal bytes compare false in both directions. |
 | `src/foundation_identity.sm` | Nominal `KeyV1 { scope:text, subject:text, predicate:text, epoch:i32 }`. `fl_key_equal`, `fl_key_less`, `fl_key_find(keys,key) -> Option(i32)`, `fl_keys_unique`, `fl_key_items`. |

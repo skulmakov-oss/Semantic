@@ -154,6 +154,43 @@ fn main() {
 }
 "#;
 
+const STDLIB_HOF: &str = r##"Import "foundation_generic.sm" { seq_map, seq_filter, seq_fold, seq_contains, key_intern }
+
+record CK { entity: text, ctx: i32 }
+
+fn main() {
+    let xs: Sequence(i32) = [1, 2, 3, 4];
+    let doubled: Sequence(i32) = seq_map(xs, (x => x * 2));
+    assert(doubled == [2, 4, 6, 8]);
+    let labels: Sequence(text) = seq_map(xs, (x => f"#{x}"));
+    assert(labels[3] == "#4");
+    assert(seq_filter(xs, (x => x > 2)) == [3, 4]);
+    assert(seq_fold(xs, 0, ((acc, x) => acc + x)) == 10);
+    assert(seq_contains(labels, "#2"));
+    assert(!seq_contains(xs, 7));
+    let ids: Map(CK, i32) = map_empty();
+    let (ids1, a) = key_intern(ids, CK { entity: "Pump", ctx: 7 });
+    let (ids2, b) = key_intern(ids1, CK { entity: "Valve", ctx: 7 });
+    let (_, c) = key_intern(ids2, CK { entity: "Pump", ctx: 7 });
+    assert(a == 0 && b == 1 && c == 0);
+    print("ok");
+}
+"##;
+
+/// The W3 helpers ship in the foundation package and import selectively.
+#[test]
+fn foundation_generic_exports_higher_order_helpers_and_key_intern() {
+    let dir = mk_temp_dir("stdlib_hof");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("stdlib/foundation_collections/src/foundation_generic.sm"),
+        dir.join("foundation_generic.sm"),
+    )
+    .expect("stage module");
+    program(&dir, STDLIB_HOF);
+    runs(&dir);
+}
+
 /// `seq_map`/`seq_filter` written in Semantic: `Sequence(B)` locals in a
 /// generic body, and `B` bound only by the closure result.
 #[test]
