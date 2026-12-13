@@ -28,6 +28,8 @@ pub const MAGIC25: [u8; 8] = *b"SEMCOD25";
 pub const MAGIC26: [u8; 8] = *b"SEMCOD26";
 pub const MAGIC27: [u8; 8] = *b"SEMCOD27";
 pub const MAGIC28: [u8; 8] = *b"SEMCOD28";
+pub const MAGIC29: [u8; 8] = *b"SEMCOD29";
+pub const MAGIC30: [u8; 8] = *b"SEMCOD30";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct CapabilityBits(pub u64);
 pub const EMPTY: Self = Self(0);
@@ -76,6 +78,10 @@ pub const HEADER_V26: SemcodeHeaderSpec = SemcodeHeaderSpec { magic: MAGIC26, ep
 pub const SEMCODE_EVR0_MIN_REVISION: u16 = HEADER_V26.rev;
 pub const HEADER_V27: SemcodeHeaderSpec = SemcodeHeaderSpec { magic: MAGIC27, epoch: 0, rev: 28, capabilities: HEADER_V25.capabilities | CAP_MAP_OBSERVATION, };
 pub const HEADER_V28: SemcodeHeaderSpec = SemcodeHeaderSpec { magic: MAGIC28, epoch: 0, rev: 29, capabilities: HEADER_V27.capabilities | CAP_STRUCTURAL_MAP_KEYS, };
+pub const HEADER_V29: SemcodeHeaderSpec = SemcodeHeaderSpec { magic: MAGIC29, epoch: 0, rev: 30, capabilities: HEADER_V28.capabilities | CAP_MAP_REMOVE | CAP_STRUCTURAL_EQUALITY, };
+pub const HEADER_V30: SemcodeHeaderSpec = SemcodeHeaderSpec { magic: MAGIC30, epoch: 0, rev: 31, capabilities: HEADER_V29.capabilities | CAP_INTEGER_BITS | CAP_REAL_ORDERING, };
+pub fn rev30_builtin(name: &str) -> Option<(usize, u64)> {
+pub fn rev31_builtin(name: &str) -> Option<(usize, u64)> {
 pub fn structural_map_builtin_arity(name: &str) -> Option<usize> {
 pub fn supported_headers() -> &'static [SemcodeHeaderSpec] {
 pub fn header_spec_from_magic(magic: &[u8; 8]) -> Option<SemcodeHeaderSpec> {

@@ -1,5 +1,7 @@
 source: crates/sm-front/src/lib.rs
 #[cfg(any(feature = "alloc", feature = "std"))]
+pub mod calls;
+#[cfg(any(feature = "alloc", feature = "std"))]
 pub mod hello_parser;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod hello_sema;
@@ -81,6 +83,8 @@ pub fn build_trait_table(program: &Program) -> Result<TraitTable, FrontendError>
 pub fn build_schema_table(program: &Program) -> Result<SchemaTable, FrontendError> {
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub fn canonicalize_declared_type( ty: &Type, record_table: &RecordTable, adt_table: &AdtTable, arena: &AstArena, ) -> Result<Type, FrontendError> {
+#[cfg(any(feature = "alloc", feature = "std"))]
+pub fn resolve_trait_method<'a>( arena: &AstArena, impls: &'a [ImplDecl], method: SymbolId, receiver: &Type, ) -> Result<Option<(&'a ImplDecl, &'a Function)>, FrontendError> {
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub fn canonicalize_declared_type_generic( ty: &Type, record_table: &RecordTable, adt_table: &AdtTable, arena: &AstArena, type_params: &[SymbolId], ) -> Result<Type, FrontendError> {
 #[cfg(any(feature = "alloc", feature = "std"))]
