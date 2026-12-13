@@ -1,6 +1,7 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 mod arm;
+pub mod isa_x86_64;
 mod scalar;
 mod x86;
 
