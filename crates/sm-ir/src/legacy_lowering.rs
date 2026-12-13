@@ -7340,9 +7340,15 @@ fn assign_tuple_items(
     Ok(())
 }
 
+/// SEP-W3 (GAP-04 loop cost): `static_inclusive` is `Some` when the range
+/// operand is a literal `a..b` / `a..=b`; the loop then tests only the one
+/// bound that applies instead of branching on the runtime inclusive flag every
+/// iteration (5 fewer instructions per exclusive iteration, 3 per inclusive).
+/// Same iteration sequence and the same overflow-free stop rule.
 fn lower_for_range_stmt_from_reg(
     name: SymbolId,
     range_reg: u16,
+    static_inclusive: Option<bool>,
     body: &[StmtId],
     arena: &AstArena,
     ctx: &mut LoweringCtx,
@@ -7372,11 +7378,13 @@ fn lower_for_range_stmt_from_reg(
         src: range_reg,
         index: 1,
     });
-    ctx.instrs.push(IrInstr::TupleGet {
-        dst: inclusive_reg,
-        src: range_reg,
-        index: 2,
-    });
+    if static_inclusive.is_none() {
+        ctx.instrs.push(IrInstr::TupleGet {
+            dst: inclusive_reg,
+            src: range_reg,
+            index: 2,
+        });
+    }
     ctx.instrs.push(IrInstr::LoadI32 {
         dst: one_reg,
         val: 1,
@@ -7402,45 +7410,71 @@ fn lower_for_range_stmt_from_reg(
         dst: current_reg,
         name: current_name.clone(),
     });
-    ctx.instrs.push(IrInstr::JmpIf {
-        cond: inclusive_reg,
-        label: inclusive_label.clone(),
-    });
-    ctx.instrs.push(IrInstr::Jmp {
-        label: exclusive_label.clone(),
-    });
+    match static_inclusive {
+        Some(inclusive) => {
+            ctx.instrs.push(if inclusive {
+                IrInstr::CmpI32Le {
+                    dst: cmp_reg,
+                    lhs: current_reg,
+                    rhs: end_reg,
+                }
+            } else {
+                IrInstr::CmpI32Lt {
+                    dst: cmp_reg,
+                    lhs: current_reg,
+                    rhs: end_reg,
+                }
+            });
+            ctx.instrs.push(IrInstr::JmpIf {
+                cond: cmp_reg,
+                label: body_label.clone(),
+            });
+            ctx.instrs.push(IrInstr::Jmp {
+                label: end_label.clone(),
+            });
+        }
+        None => {
+            ctx.instrs.push(IrInstr::JmpIf {
+                cond: inclusive_reg,
+                label: inclusive_label.clone(),
+            });
+            ctx.instrs.push(IrInstr::Jmp {
+                label: exclusive_label.clone(),
+            });
 
-    ctx.instrs.push(IrInstr::Label {
-        name: inclusive_label,
-    });
-    ctx.instrs.push(IrInstr::CmpI32Le {
-        dst: cmp_reg,
-        lhs: current_reg,
-        rhs: end_reg,
-    });
-    ctx.instrs.push(IrInstr::JmpIf {
-        cond: cmp_reg,
-        label: body_label.clone(),
-    });
-    ctx.instrs.push(IrInstr::Jmp {
-        label: end_label.clone(),
-    });
+            ctx.instrs.push(IrInstr::Label {
+                name: inclusive_label,
+            });
+            ctx.instrs.push(IrInstr::CmpI32Le {
+                dst: cmp_reg,
+                lhs: current_reg,
+                rhs: end_reg,
+            });
+            ctx.instrs.push(IrInstr::JmpIf {
+                cond: cmp_reg,
+                label: body_label.clone(),
+            });
+            ctx.instrs.push(IrInstr::Jmp {
+                label: end_label.clone(),
+            });
 
-    ctx.instrs.push(IrInstr::Label {
-        name: exclusive_label,
-    });
-    ctx.instrs.push(IrInstr::CmpI32Lt {
-        dst: cmp_reg,
-        lhs: current_reg,
-        rhs: end_reg,
-    });
-    ctx.instrs.push(IrInstr::JmpIf {
-        cond: cmp_reg,
-        label: body_label.clone(),
-    });
-    ctx.instrs.push(IrInstr::Jmp {
-        label: end_label.clone(),
-    });
+            ctx.instrs.push(IrInstr::Label {
+                name: exclusive_label,
+            });
+            ctx.instrs.push(IrInstr::CmpI32Lt {
+                dst: cmp_reg,
+                lhs: current_reg,
+                rhs: end_reg,
+            });
+            ctx.instrs.push(IrInstr::JmpIf {
+                cond: cmp_reg,
+                label: body_label.clone(),
+            });
+            ctx.instrs.push(IrInstr::Jmp {
+                label: end_label.clone(),
+            });
+        }
+    }
 
     ctx.instrs.push(IrInstr::Label { name: body_label });
     let mut body_env = env.clone();
@@ -7475,20 +7509,38 @@ fn lower_for_range_stmt_from_reg(
         dst: reload_reg,
         name: current_name.clone(),
     });
-    ctx.instrs.push(IrInstr::CmpEq {
-        dst: stop_cmp_reg,
-        lhs: reload_reg,
-        rhs: end_reg,
-    });
-    ctx.instrs.push(IrInstr::BoolAnd {
-        dst: stop_reg,
-        lhs: stop_cmp_reg,
-        rhs: inclusive_reg,
-    });
-    ctx.instrs.push(IrInstr::JmpIf {
-        cond: stop_reg,
-        label: end_label.clone(),
-    });
+    match static_inclusive {
+        // Exclusive: `current < end` held at the test, so `current + 1`
+        // cannot overflow and the next test stops the loop.
+        Some(false) => {}
+        Some(true) => {
+            ctx.instrs.push(IrInstr::CmpEq {
+                dst: stop_cmp_reg,
+                lhs: reload_reg,
+                rhs: end_reg,
+            });
+            ctx.instrs.push(IrInstr::JmpIf {
+                cond: stop_cmp_reg,
+                label: end_label.clone(),
+            });
+        }
+        None => {
+            ctx.instrs.push(IrInstr::CmpEq {
+                dst: stop_cmp_reg,
+                lhs: reload_reg,
+                rhs: end_reg,
+            });
+            ctx.instrs.push(IrInstr::BoolAnd {
+                dst: stop_reg,
+                lhs: stop_cmp_reg,
+                rhs: inclusive_reg,
+            });
+            ctx.instrs.push(IrInstr::JmpIf {
+                cond: stop_reg,
+                label: end_label.clone(),
+            });
+        }
+    }
     ctx.instrs.push(IrInstr::AddI32 {
         dst: next_reg,
         lhs: reload_reg,
@@ -7540,9 +7592,14 @@ fn lower_for_range_stmt(
             message: "for-range currently requires i32 range expression".to_string(),
         });
     }
+    let static_inclusive = match arena.expr(range) {
+        Expr::Range(range_expr) => Some(range_expr.inclusive),
+        _ => None,
+    };
     lower_for_range_stmt_from_reg(
         name,
         range_reg,
+        static_inclusive,
         body,
         arena,
         ctx,
@@ -7719,9 +7776,14 @@ fn lower_for_each_stmt(
         &mut ctx.lowered_locals,
     )?;
     if iterable_ty == Type::RangeI32 {
+        let static_inclusive = match arena.expr(iterable) {
+            Expr::Range(range_expr) => Some(range_expr.inclusive),
+            _ => None,
+        };
         return lower_for_range_stmt_from_reg(
             name,
             iterable_reg,
+            static_inclusive,
             body,
             arena,
             ctx,
@@ -17288,10 +17350,15 @@ mod opt_tests {
             .instrs
             .iter()
             .any(|instr| matches!(instr, IrInstr::CmpI32Le { .. })));
-        assert!(main
+        // SEP-W3: a literal inclusive range tests only its own bound.
+        assert!(!main
             .instrs
             .iter()
             .any(|instr| matches!(instr, IrInstr::CmpI32Lt { .. })));
+        assert!(!main
+            .instrs
+            .iter()
+            .any(|instr| matches!(instr, IrInstr::BoolAnd { .. })));
         assert!(main
             .instrs
             .iter()
@@ -17327,6 +17394,11 @@ mod opt_tests {
             .instrs
             .iter()
             .any(|instr| matches!(instr, IrInstr::CmpI32Le { .. })));
+        // A runtime range keeps the dynamic inclusive/exclusive dispatch.
+        assert!(main
+            .instrs
+            .iter()
+            .any(|instr| matches!(instr, IrInstr::CmpI32Lt { .. })));
     }
 
     #[test]

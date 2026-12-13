@@ -284,6 +284,44 @@ fn while_let_loops_until_the_pattern_fails() {
     );
 }
 
+const RANGE_EDGES: &str = r#"fn main() {
+    let mut a = 0;
+    for i in 2147483640..2147483647 { a = a + 1; }
+    assert(a == 7);
+    let mut b = 0;
+    for i in 2147483640..=2147483647 { b = b + 1; }
+    assert(b == 8);
+    let mut c = 0;
+    for i in 5..5 { c = c + 1; }
+    for i in 6..=5 { c = c + 1; }
+    assert(c == 0);
+    let mut d = 0;
+    for i in 3..=3 { d = d + i; }
+    assert(d == 3);
+    let mut e = 0;
+    for i in 0..10 { if i % 2 == 1 { e = e + i; } }
+    assert(e == 25);
+    let r = 0..4;
+    let mut f = 0;
+    for i in r { f = f + i; }
+    assert(f == 6);
+    let mut g = 0;
+    let lo = -2147483647 - 1;
+    for i in lo..=lo + 2 { g = g + 1; }
+    assert(g == 3);
+    print("ok");
+}
+"#;
+
+/// GAP-04: literal ranges lower to a single-bound test; iteration counts at
+/// the i32 extremes, empty/singleton ranges and runtime ranges are unchanged.
+#[test]
+fn literal_range_loops_keep_exact_iteration_semantics() {
+    let dir = mk_temp_dir("range_edges");
+    program(&dir, RANGE_EDGES);
+    runs(&dir);
+}
+
 /// `seq_map`/`seq_filter` written in Semantic: `Sequence(B)` locals in a
 /// generic body, and `B` bound only by the closure result.
 #[test]
