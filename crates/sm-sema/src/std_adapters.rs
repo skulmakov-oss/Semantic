@@ -2625,7 +2625,10 @@ Law "Alpha" [priority 7]:
         let base =
             "fn main() {\n    let q: i32 = 1;\n    let a: i32 = 99999999999999999999999;\n    return;\n}\n";
         assert_numeric_diag_maps_to_token(&base.replace('\n', "\r\n"), "99999999999999999999999");
-        assert_numeric_diag_maps_to_token(&format!("// \u{e9}\u{4e2d}\n{base}"), "99999999999999999999999");
+        assert_numeric_diag_maps_to_token(
+            &format!("// \u{e9}\u{4e2d}\n{base}"),
+            "99999999999999999999999",
+        );
     }
 
     #[test]
