@@ -19,4 +19,4 @@ match: a binding capture moves the payload path (use `ref` to borrow).
 ## Not in this wave (OWNER/ADR, see evidence diffs/attempts_reverted_p2.md)
 - break/continue targeting `for` (contract #2045 defines them as transparent).
 - Copy semantics for scalar payload captures.
-- Or-patterns, match guards on statement if-let, while-let, let-else.
+- Or-patterns, match guards on statement if-let, let-else (while-let landed in W3, 1850b6b).
