@@ -1,0 +1,294 @@
+//! SEP-W5R / GAP-07: contract calculus scp-2 on the original witnesses.
+//!
+//! Obligations are the ASSERT sites of the compiled artifact; verdicts come
+//! from the VM. Certificates bind source, artifact and execution profile and
+//! are re-checked by an independent checker, which must reject forged, stale,
+//! incomplete or re-profiled certificates.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static N: AtomicUsize = AtomicUsize::new(0);
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/w5r_scp2")
+}
+
+/// A private copy of the fixtures (certificates are written next to them).
+fn work() -> PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "w5r_scp2_{}_{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    fs::create_dir_all(&d).unwrap();
+    for e in fs::read_dir(fixtures()).unwrap() {
+        let e = e.unwrap();
+        fs::copy(e.path(), d.join(e.file_name())).unwrap();
+    }
+    d
+}
+
+fn smc(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_smc"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("smc")
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+fn findings(dir: &Path, input: &str, extra: &[&str]) -> serde_json::Value {
+    let mut args = vec!["contracts", input, "--calculus", "scp-2", "--json"];
+    args.extend_from_slice(extra);
+    let o = smc(dir, &args);
+    assert!(o.status.success(), "{}", text(&o));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).expect("json");
+    assert_eq!(v["schema"], "semantic.contracts.v2");
+    assert_eq!(v["runtime_checks"], "unchanged");
+    v
+}
+
+fn of<'a>(v: &'a serde_json::Value, scope: &str, verdict: &str) -> Vec<&'a serde_json::Value> {
+    v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["scope"] == scope && f["verdict"] == verdict)
+        .collect()
+}
+
+fn certify(dir: &Path, input: &str, cert: &str, extra: &[&str]) -> String {
+    let mut args = vec!["contracts", input, "--calculus", "scp-2", "--cert", cert];
+    args.extend_from_slice(extra);
+    let o = smc(dir, &args);
+    assert!(o.status.success(), "{}", text(&o));
+    fs::read_to_string(dir.join(cert)).unwrap()
+}
+
+fn verify(dir: &Path, input: &str, cert: &str) -> Output {
+    smc(dir, &["contracts-verify", input, cert])
+}
+
+/// Re-seals an edited certificate body so only the semantic checks can reject it.
+fn reseal(cert: &str, edit: impl Fn(&str) -> String) -> String {
+    let body: String = cert
+        .lines()
+        .filter(|l| !l.starts_with("digest "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let body = edit(&body);
+    let digest = sm_format::sha256::sha256_prefixed_hex(body.as_bytes());
+    format!("{body}digest {digest}\n")
+}
+
+#[test]
+fn original_a01_witnesses_are_decided_without_rewriting() {
+    let d = work();
+    // The false law: the original assert is refuted at its own site.
+    let v = findings(&d, "A01_neg_false_law.sm", &[]);
+    let refuted = of(&v, "program", "refuted");
+    assert_eq!(refuted.len(), 1, "{v}");
+    assert_eq!(refuted[0]["kind"], "assert");
+    assert_eq!(of(&v, "program", "unknown").len(), 0);
+    // Closure composition: proved.
+    let v = findings(&d, "A01_counterexample_closure_compose.sm", &[]);
+    assert_eq!(of(&v, "program", "proved").len(), 1);
+    // A01_main needs 124 446 Steps: unknown under the 100k profile ...
+    let v = findings(&d, "A01_main.sm", &[]);
+    let unknown = of(&v, "program", "unknown");
+    assert_eq!(unknown.len(), 17, "{v}");
+    assert!(unknown
+        .iter()
+        .all(|f| f["detail"].as_str().unwrap().starts_with("limit-quota")));
+    // ... and every site is decided under an explicit 200k profile.
+    let v = findings(&d, "A01_main.sm", &["--max-steps", "200000"]);
+    assert_eq!(of(&v, "program", "proved").len(), 17, "{v}");
+    assert_eq!(
+        of(&v, "program", "refuted").len() + of(&v, "program", "unknown").len(),
+        0
+    );
+    let laws = of(&v, "program", "proved")
+        .into_iter()
+        .filter(|f| f["kind"] == "assert" && f["detail"].as_str().unwrap().starts_with("holds"))
+        .count();
+    assert_eq!(laws, 7, "the seven law asserts are executed and hold");
+}
+
+#[test]
+fn program_scope_follows_the_unique_execution() {
+    let d = work();
+    let v = findings(&d, "input.sm", &[]);
+    let u = of(&v, "program", "unknown");
+    assert_eq!(u.len(), 1);
+    assert!(u[0]["detail"]
+        .as_str()
+        .unwrap()
+        .starts_with("input-dependent"));
+    let v = findings(&d, "trap_first.sm", &[]);
+    let p = of(&v, "program", "proved");
+    assert_eq!(p.len(), 1);
+    assert!(p[0]["detail"].as_str().unwrap().contains("DivisionByZero"));
+    let v = findings(&d, "P06b_contracts_violation_trap.sm", &[]);
+    assert_eq!(of(&v, "program", "refuted")[0]["kind"], "requires");
+}
+
+#[test]
+fn function_scope_enumerates_admissible_points_only() {
+    let d = work();
+    let v = findings(&d, "enum_ok.sm", &[]);
+    assert!(!of(&v, "fn nand", "proved").is_empty());
+    assert!(of(&v, "fn nand", "refuted").is_empty());
+    let v = findings(&d, "enum_bad.sm", &[]);
+    let r = of(&v, "fn imp", "refuted");
+    assert_eq!(r.len(), 1, "{v}");
+    assert_eq!(r[0]["witness"], "(S, 0)");
+    assert_eq!(r[0]["kind"], "ensures");
+    // The function's own precondition is not an obligation of its scope.
+    assert!(v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|f| !(f["scope"] == "fn imp" && f["kind"] == "requires")));
+    // The counterexample really fails in the VM: the same call traps.
+    fs::write(
+        d.join("replay.sm"),
+        fs::read_to_string(d.join("enum_bad.sm"))
+            .unwrap()
+            .replace("assert(imp(T, 1) == 1)", "let _ = imp(S, 0)"),
+    )
+    .unwrap();
+    let o = smc(&d, &["run", "replay.sm"]);
+    assert!(
+        !o.status.success() && text(&o).contains("assert"),
+        "{}",
+        text(&o)
+    );
+    // Unbounded i32 parameters are not enumerable (symbolic engine: later stage).
+    let v = findings(&d, "P06a_contracts_ok.sm", &[]);
+    let u = of(&v, "fn bounded_add", "unknown");
+    assert!(u[0]["detail"].as_str().unwrap().starts_with("limit-domain"));
+}
+
+#[test]
+fn certificates_bind_source_artifact_and_profile() {
+    let d = work();
+    let cert = certify(&d, "A01_main.sm", "a01.proof", &["--max-steps", "200000"]);
+    assert!(cert.starts_with("SEMANTIC-CONTRACT-PROOF/2\ncalculus scp-2\n"));
+    let o = verify(&d, "A01_main.sm", "a01.proof");
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("17 proved"));
+
+    let rejected = |name: &str, body: String, why: &str| {
+        fs::write(d.join(name), body).unwrap();
+        let o = verify(&d, "A01_main.sm", name);
+        assert!(!o.status.success(), "{name} accepted");
+        assert!(text(&o).contains(why), "{name}: {}", text(&o));
+    };
+    // Same claims under the default 100k profile: the run stops before the
+    // laws, so "proved" does not re-check.
+    rejected(
+        "profile.proof",
+        reseal(&cert, |b| b.replace("max_steps=200000", "max_steps=100000")),
+        "does not re-check",
+    );
+    // A forged refutation of a law that holds.
+    let forged = reseal(&cert, |b| {
+        let mut done = false;
+        b.lines()
+            .map(|l| {
+                if !done
+                    && l.starts_with("p\tprogram\t")
+                    && l.contains("\tproved\t")
+                    && l.contains("holds")
+                {
+                    done = true;
+                    format!("{}\n", l.replacen("\tproved\t", "\trefuted\t", 1))
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect()
+    });
+    rejected("forged.proof", forged, "does not re-check");
+    // A site dropped from the listing.
+    let dropped = reseal(&cert, |b| {
+        let mut skipped = false;
+        b.lines()
+            .filter(|l| {
+                if !skipped && l.starts_with("s\t") {
+                    skipped = true;
+                    return false;
+                }
+                true
+            })
+            .map(|l| format!("{l}\n"))
+            .collect()
+    });
+    rejected("dropped.proof", dropped, "REJECTED");
+    // Tampering without resealing, a different opt level, an unknown profile.
+    rejected(
+        "tamper.proof",
+        cert.replace("proved", "refuted"),
+        "digest mismatch",
+    );
+    rejected(
+        "opt.proof",
+        reseal(&cert, |b| b.replace(" opt=O0", " opt=O1")),
+        "certified artifact",
+    );
+    rejected(
+        "ctx.proof",
+        reseal(&cert, |b| b.replace("max_calls=", "max_calls=1")),
+        "unsupported execution profile",
+    );
+    // The certificate is for this source only.
+    let other = d.join("A01_main.sm");
+    fs::write(&other, fs::read_to_string(&other).unwrap() + "\n").unwrap();
+    let o = verify(&d, "A01_main.sm", "a01.proof");
+    assert!(text(&o).contains("different source"), "{}", text(&o));
+}
+
+#[test]
+fn function_scope_refutations_are_rechecked_with_their_witness() {
+    let d = work();
+    let cert = certify(&d, "enum_bad.sm", "bad.proof", &[]);
+    assert!(verify(&d, "enum_bad.sm", "bad.proof").status.success());
+    let moved = reseal(&cert, |b| b.replace("\t(S, 0)\t", "\t(S, 1)\t"));
+    fs::write(d.join("moved.proof"), moved).unwrap();
+    let o = verify(&d, "enum_bad.sm", "moved.proof");
+    assert!(text(&o).contains("does not re-check"), "{}", text(&o));
+    let flipped = reseal(&cert, |b| {
+        b.lines()
+            .map(|l| {
+                if l.starts_with("p\tfn imp\t") && l.contains("\trefuted\t") {
+                    format!("{}\n", l.replacen("\trefuted\t", "\tproved\t", 1))
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect()
+    });
+    fs::write(d.join("flipped.proof"), flipped).unwrap();
+    let o = verify(&d, "enum_bad.sm", "flipped.proof");
+    assert!(text(&o).contains("does not re-check"), "{}", text(&o));
+}
+
+#[test]
+fn certified_artifact_is_the_published_artifact() {
+    let d = work();
+    let cert = certify(&d, "A01_main.sm", "id.proof", &[]);
+    let o = smc(&d, &["compile", "A01_main.sm", "-o", "a01.smc"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let sha = sm_format::sha256::sha256_prefixed_hex(&fs::read(d.join("a01.smc")).unwrap());
+    assert!(cert.contains(&format!("artifact {sha} opt=O0")), "{cert}");
+}

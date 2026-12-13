@@ -1,0 +1,985 @@
+//! SEP-W5R / GAP-07: contract proof calculus `scp-2`.
+//!
+//! Normative description: `docs/spec/static_contracts_v2.md`. Obligations are
+//! the `ASSERT` sites of the exact compiled artifact (every run-time check the
+//! compiler emits is one). Verdicts come from deterministic execution of that
+//! artifact in the trusted VM under a fixed execution profile:
+//!
+//! * scope `program`: the unique execution of a parameterless `main`
+//!   (no host input is available, so any read of host input makes the
+//!   verdict `unknown`);
+//! * scope `fn F`: every admissible argument point of `F`, enumerated
+//!   over a finite domain and filtered through `F`'s own `requires`.
+//!
+//! The checker (`check_certificate`) is written separately from the prover. It
+//! shares only the compiler (for artifact identity), the domain box and the VM.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use sm_front::contract_static::{finite_param_points, ParamPoint};
+use sm_front::types::{Function, Program};
+use sm_ir::{
+    compile_program_to_semcode_with_assert_origins, AssertOrigin, CompileProfile, OptLevel,
+};
+use sm_runtime_core::{ExecutionConfig, ExecutionContext, RuntimeTrap};
+use sm_verify::verify_semcode_token_with_quotas;
+use sm_vm::{
+    run_verified_function_semcode_observing_asserts, semcode_assert_sites, AssertObservation,
+    QuadVal, RuntimeError, Value, WideInt,
+};
+
+pub(crate) const CALCULUS: &str = "scp-2";
+pub(crate) const CERT_HEADER: &str = "SEMANTIC-CONTRACT-PROOF/2";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Proved,
+    Refuted,
+    Unknown,
+}
+
+impl Verdict {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Proved => "proved",
+            Self::Refuted => "refuted",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// One `ASSERT` of the artifact.
+#[derive(Debug, Clone)]
+pub(crate) struct Site {
+    pub function: String,
+    pub pc: usize,
+    /// `None` when lowering and the artifact disagree on the function's
+    /// assert count (then no attribution is claimed).
+    pub origin: Option<AssertOrigin>,
+    /// Byte offset of the construct in the bundled source (best effort).
+    pub anchor: Option<usize>,
+}
+
+impl Site {
+    pub(crate) fn kind(&self) -> &'static str {
+        self.origin.map_or("unattributed", AssertOrigin::kind)
+    }
+    fn line(&self, index: usize) -> String {
+        let clause = self
+            .origin
+            .and_then(AssertOrigin::clause)
+            .map_or("-".to_string(), |c| c.to_string());
+        format!(
+            "s\t{index}\t{}\t{}\t{}\t{clause}",
+            self.function,
+            self.pc,
+            self.kind()
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Finding {
+    /// `program` or `fn <name>`.
+    pub scope: String,
+    pub site: usize,
+    pub verdict: Verdict,
+    pub method: &'static str,
+    /// The arguments of a function-scope counterexample, rendered.
+    pub witness: Option<String>,
+    pub detail: String,
+}
+
+impl Finding {
+    fn line(&self) -> String {
+        format!(
+            "p\t{}\t{}\t{}\t{}\t{}\t{}",
+            self.scope,
+            self.site,
+            self.verdict.as_str(),
+            self.method,
+            self.witness.as_deref().unwrap_or("-"),
+            self.detail.replace(['\t', '\n'], " ")
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits {
+    /// Most argument points enumerated per function scope.
+    pub max_points: u64,
+    /// Most VM Steps spent over all points of one function scope.
+    pub max_steps: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_points: 65_536,
+            max_steps: 200_000_000,
+        }
+    }
+}
+
+pub(crate) struct Analysis {
+    pub config: ExecutionConfig,
+    pub source: String,
+    pub artifact: Vec<u8>,
+    pub opt: OptLevel,
+    pub limits: Limits,
+    pub sites: Vec<Site>,
+    pub findings: Vec<Finding>,
+}
+
+/// The verified-local profile of `smc run-smc`, optionally with an explicit
+/// Step quota (the proof is about executions under exactly this profile).
+pub(crate) fn exec_config(max_steps: Option<usize>) -> ExecutionConfig {
+    let mut c = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+    if let Some(n) = max_steps {
+        c.quotas.max_steps = n;
+    }
+    c
+}
+
+fn profile_line(c: &ExecutionConfig) -> String {
+    let q = &c.quotas;
+    format!(
+        "exec context=verified-local max_steps={} max_calls={} max_stack_depth={} max_frames={} max_effect_calls={} cost_model={}",
+        q.max_steps, q.max_calls, q.max_stack_depth, q.max_frames, q.max_effect_calls, c.cost_model.name()
+    )
+}
+
+fn opt_name(opt: OptLevel) -> &'static str {
+    match opt {
+        OptLevel::O0 => "O0",
+        _ => "O1",
+    }
+}
+
+/// Compiles `source` exactly as `smc compile` does and lists its sites.
+fn compile_sites(source: &str, opt: OptLevel) -> Result<(Vec<u8>, Vec<Site>), String> {
+    let (bytes, origins) =
+        compile_program_to_semcode_with_assert_origins(source, CompileProfile::RustLike, opt)
+            .map_err(|e| e.to_string())?;
+    let raw = semcode_assert_sites(&bytes).map_err(|e| e.to_string())?;
+    let by_fn: BTreeMap<&str, &Vec<AssertOrigin>> =
+        origins.iter().map(|(n, o)| (n.as_str(), o)).collect();
+    let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+    for (f, _) in &raw {
+        *count.entry(f.as_str()).or_insert(0) += 1;
+    }
+    let mut ordinal: BTreeMap<String, usize> = BTreeMap::new();
+    let mut sites = Vec::with_capacity(raw.len());
+    for (function, pc) in &raw {
+        let k = ordinal.entry(function.clone()).or_insert(0);
+        let origin = by_fn
+            .get(function.as_str())
+            .filter(|o| o.len() == count[function.as_str()])
+            .map(|o| o[*k]);
+        *k += 1;
+        sites.push(Site {
+            function: function.clone(),
+            pc: *pc,
+            origin,
+            anchor: None,
+        });
+    }
+    attribute(source, &mut sites);
+    Ok((bytes, sites))
+}
+
+/// Runs `analysis` of `source` (the bundled, effective source).
+pub(crate) fn analyze(
+    source: &str,
+    program: &Program,
+    opt: OptLevel,
+    limits: Limits,
+    config: ExecutionConfig,
+) -> Result<Analysis, String> {
+    let (artifact, sites) = compile_sites(source, opt)?;
+    let mut findings = Vec::new();
+    if let Some(main) = find_fn(program, "main") {
+        if main.params.is_empty() {
+            program_scope(&artifact, &sites, config, &mut findings)?;
+        }
+    }
+    for f in &program.functions {
+        let name = program.arena.symbol_name(f.name).to_string();
+        if name == "main" || f.params.is_empty() || !f.type_params.is_empty() {
+            continue;
+        }
+        if !sites.iter().any(|s| s.function == name && !is_requires(s)) {
+            continue;
+        }
+        function_scope(
+            program,
+            f,
+            &name,
+            &artifact,
+            &sites,
+            config,
+            limits,
+            &mut findings,
+        )?;
+    }
+    Ok(Analysis {
+        config,
+        source: source.to_string(),
+        artifact,
+        opt,
+        limits,
+        sites,
+        findings,
+    })
+}
+
+fn find_fn<'p>(program: &'p Program, name: &str) -> Option<&'p Function> {
+    program
+        .functions
+        .iter()
+        .find(|f| program.arena.symbol_name(f.name) == name)
+}
+
+fn is_requires(s: &Site) -> bool {
+    matches!(s.origin, Some(AssertOrigin::Requires(_)))
+}
+
+enum End {
+    Normal,
+    AssertFailed,
+    Trap(String),
+    Resource(String),
+    Input(String),
+    Other(String),
+}
+
+fn end_of(r: &Result<Value, RuntimeError>) -> End {
+    match r {
+        Ok(_) => End::Normal,
+        Err(RuntimeError::Trap(RuntimeTrap::AssertionFailed)) => End::AssertFailed,
+        Err(RuntimeError::Trap(t)) => End::Trap(format!("{t:?}")),
+        Err(RuntimeError::QuotaExceeded(q)) => End::Resource(format!("{q:?}")),
+        Err(e @ (RuntimeError::HostAbi(_) | RuntimeError::CapabilityDenied(_))) => {
+            End::Input(e.to_string())
+        }
+        Err(e) => End::Other(e.to_string()),
+    }
+}
+
+fn describe(end: &End) -> String {
+    match end {
+        End::Normal => "normal return".to_string(),
+        End::AssertFailed => "assertion failure".to_string(),
+        End::Trap(t) => format!("trap {t}"),
+        End::Resource(q) => format!("quota {q}"),
+        End::Input(e) => format!("host input unavailable: {e}"),
+        End::Other(e) => format!("vm error: {e}"),
+    }
+}
+
+fn run(
+    artifact: &[u8],
+    function: &str,
+    args: Vec<Value>,
+    config: ExecutionConfig,
+) -> Result<(Result<Value, RuntimeError>, AssertObservation), String> {
+    let token = verify_semcode_token_with_quotas(artifact, config.quotas)
+        .map_err(|e| format!("artifact not admitted: {e:?}"))?;
+    let entry = token
+        .require_entry(function)
+        .map_err(|e| format!("'{function}' is not an admissible entry: {e:?}"))?;
+    Ok(run_verified_function_semcode_observing_asserts(
+        &entry, args, config,
+    ))
+}
+
+fn program_scope(
+    artifact: &[u8],
+    sites: &[Site],
+    config: ExecutionConfig,
+    out: &mut Vec<Finding>,
+) -> Result<(), String> {
+    let (result, seen) = run(artifact, "main", Vec::new(), config)?;
+    let end = end_of(&result);
+    for (index, s) in sites.iter().enumerate() {
+        let key = (s.function.clone(), s.pc);
+        let held = seen.held.get(&key).copied().unwrap_or(0);
+        let (verdict, detail) = if seen.failed.as_ref() == Some(&key) {
+            (
+                Verdict::Refuted,
+                format!(
+                    "fails in the unique execution of main after {held} passing executions ({} steps)",
+                    seen.steps
+                ),
+            )
+        } else {
+            match &end {
+                End::Input(e) => (Verdict::Unknown, format!("input-dependent: {e}")),
+                End::Other(e) => (Verdict::Unknown, format!("vm-error: {e}")),
+                _ if held > 0 => (
+                    Verdict::Proved,
+                    format!(
+                        "holds in all {held} executions of the unique run (run ends: {})",
+                        describe(&end)
+                    ),
+                ),
+                End::Normal => (
+                    Verdict::Proved,
+                    "unreachable: the unique run never executes it".to_string(),
+                ),
+                End::AssertFailed | End::Trap(_) => (
+                    Verdict::Proved,
+                    format!(
+                        "unreachable: the unique run ends earlier ({})",
+                        describe(&end)
+                    ),
+                ),
+                End::Resource(q) => (
+                    Verdict::Unknown,
+                    format!("limit-quota: the run stopped ({q}) before reaching it"),
+                ),
+            }
+        };
+        out.push(Finding {
+            scope: "program".to_string(),
+            site: index,
+            verdict,
+            method: "eval-closed",
+            witness: None,
+            detail,
+        });
+    }
+    Ok(())
+}
+
+fn point_value(p: ParamPoint) -> Value {
+    match p {
+        ParamPoint::Bool(b) => Value::Bool(b),
+        ParamPoint::Quad(q) => Value::Quad(match q {
+            0 => QuadVal::N,
+            1 => QuadVal::F,
+            2 => QuadVal::T,
+            _ => QuadVal::S,
+        }),
+        ParamPoint::Int { code: 3, value } => Value::I32(value as i32),
+        ParamPoint::Int { code: 7, value } => Value::U32(value as u32),
+        ParamPoint::Int { code, value } => Value::Int(WideInt {
+            code,
+            bits: if matches!(code, 1 | 2 | 4) {
+                value as i64 as u64
+            } else {
+                value as u64
+            },
+        }),
+    }
+}
+
+fn render_point(p: ParamPoint) -> String {
+    match p {
+        ParamPoint::Bool(b) => b.to_string(),
+        ParamPoint::Quad(q) => ["N", "F", "T", "S"][usize::from(q.min(3))].to_string(),
+        ParamPoint::Int { value, .. } => value.to_string(),
+    }
+}
+
+/// Every point of the product of `domains`, first parameter fastest.
+fn for_each_point(domains: &[Vec<ParamPoint>], mut visit: impl FnMut(&[ParamPoint]) -> bool) {
+    if domains.iter().any(Vec::is_empty) {
+        return;
+    }
+    let mut idx = vec![0usize; domains.len()];
+    loop {
+        let point: Vec<ParamPoint> = idx.iter().zip(domains).map(|(i, d)| d[*i]).collect();
+        if !visit(&point) {
+            return;
+        }
+        let mut k = 0;
+        loop {
+            if k == idx.len() {
+                return;
+            }
+            idx[k] += 1;
+            if idx[k] < domains[k].len() {
+                break;
+            }
+            idx[k] = 0;
+            k += 1;
+        }
+    }
+}
+
+fn point_count(domains: &[Vec<ParamPoint>]) -> u64 {
+    domains
+        .iter()
+        .fold(1u64, |acc, d| acc.saturating_mul(d.len() as u64))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn function_scope(
+    program: &Program,
+    f: &Function,
+    name: &str,
+    artifact: &[u8],
+    sites: &[Site],
+    config: ExecutionConfig,
+    limits: Limits,
+    out: &mut Vec<Finding>,
+) -> Result<(), String> {
+    let scope = format!("fn {name}");
+    let own: Vec<usize> = (0..sites.len())
+        .filter(|&i| sites[i].function == name && !is_requires(&sites[i]))
+        .collect();
+    let pre: BTreeSet<(String, usize)> = sites
+        .iter()
+        .filter(|s| s.function == name && is_requires(s))
+        .map(|s| (s.function.clone(), s.pc))
+        .collect();
+    let unknown_all = |out: &mut Vec<Finding>, detail: String| {
+        for &i in &own {
+            out.push(Finding {
+                scope: scope.clone(),
+                site: i,
+                verdict: Verdict::Unknown,
+                method: "eval-enum",
+                witness: None,
+                detail: detail.clone(),
+            });
+        }
+    };
+    let domains = match finite_param_points(program, f) {
+        Ok(d) => d,
+        Err(reason) => {
+            unknown_all(out, format!("limit-domain: {reason}"));
+            return Ok(());
+        }
+    };
+    let total = point_count(&domains);
+    if total > limits.max_points {
+        unknown_all(
+            out,
+            format!("limit-domain: {total} points exceed {}", limits.max_points),
+        );
+        return Ok(());
+    }
+    let token = match verify_semcode_token_with_quotas(artifact, config.quotas) {
+        Ok(t) => t,
+        Err(e) => return Err(format!("artifact not admitted: {e:?}")),
+    };
+    let entry = match token.require_entry(name) {
+        Ok(e) => e,
+        Err(e) => {
+            unknown_all(out, format!("not-an-entry: {e:?}"));
+            return Ok(());
+        }
+    };
+    let mut held: BTreeMap<(String, usize), u64> = BTreeMap::new();
+    let mut failed: BTreeMap<(String, usize), String> = BTreeMap::new();
+    let (mut admissible, mut resource_points, mut steps) = (0u64, 0u64, 0u64);
+    let mut blocked: Option<String> = None;
+    let mut exhausted = false;
+    for_each_point(&domains, |point| {
+        let args = point.iter().map(|p| point_value(*p)).collect();
+        let (result, seen) = run_verified_function_semcode_observing_asserts(&entry, args, config);
+        steps = steps.saturating_add(seen.steps as u64);
+        if seen.failed.as_ref().is_some_and(|s| pre.contains(s)) {
+            return steps <= limits.max_steps || {
+                exhausted = true;
+                false
+            };
+        }
+        admissible += 1;
+        for (k, n) in seen.held {
+            *held.entry(k).or_insert(0) += n;
+        }
+        match end_of(&result) {
+            End::Input(e) | End::Other(e) => {
+                blocked = Some(e);
+                return false;
+            }
+            End::Resource(_) => resource_points += 1,
+            _ => {}
+        }
+        if let Some(site) = seen.failed {
+            failed.entry(site).or_insert_with(|| {
+                format!(
+                    "({})",
+                    point
+                        .iter()
+                        .map(|p| render_point(*p))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            });
+        }
+        if steps > limits.max_steps {
+            exhausted = true;
+            return false;
+        }
+        true
+    });
+    let mut report: BTreeSet<usize> = own.iter().copied().collect();
+    for (i, s) in sites.iter().enumerate() {
+        let key = (s.function.clone(), s.pc);
+        if !pre.contains(&key) && (held.contains_key(&key) || failed.contains_key(&key)) {
+            report.insert(i);
+        }
+    }
+    let vacuous = if admissible == 0 {
+        " (vacuous: requires admits no point of the domain)"
+    } else {
+        ""
+    };
+    for i in report {
+        let key = (sites[i].function.clone(), sites[i].pc);
+        let n = held.get(&key).copied().unwrap_or(0);
+        let (verdict, witness, detail) = if let Some(args) = failed.get(&key) {
+            (
+                Verdict::Refuted,
+                Some(args.clone()),
+                format!("fails for admissible arguments {args}"),
+            )
+        } else if let Some(e) = &blocked {
+            (Verdict::Unknown, None, format!("input-dependent: {e}"))
+        } else if exhausted {
+            (
+                Verdict::Unknown,
+                None,
+                format!("limit-work: enumeration stopped after {steps} steps"),
+            )
+        } else if n > 0 {
+            let note = if resource_points > 0 {
+                format!(" ({resource_points} points stopped by quota)")
+            } else {
+                String::new()
+            };
+            (
+                Verdict::Proved,
+                None,
+                format!("holds at all {n} executions over all {admissible} admissible points of {total}{note}"),
+            )
+        } else if resource_points > 0 {
+            (
+                Verdict::Unknown,
+                None,
+                format!(
+                    "limit-quota: {resource_points} points stopped by quota before reaching it"
+                ),
+            )
+        } else {
+            (
+                Verdict::Proved,
+                None,
+                format!("unreachable for all {admissible} admissible points of {total}{vacuous}"),
+            )
+        };
+        out.push(Finding {
+            scope: scope.clone(),
+            site: i,
+            verdict,
+            method: "eval-enum",
+            witness,
+            detail,
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- attribution
+
+/// `src` with comments and string/char literal contents blanked (same length).
+fn masked(src: &str) -> Vec<u8> {
+    let b = src.as_bytes();
+    let mut m = b.to_vec();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                m[i] = b' ';
+                i += 1;
+            }
+        } else if b[i] == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' {
+                    m[i] = b' ';
+                    i += 1;
+                }
+                if i < b.len() {
+                    m[i] = b' ';
+                    i += 1;
+                }
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    m
+}
+
+fn is_ident(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// Occurrences of identifier `word` in `m[from..to]`; with `call`, only those
+/// followed by `(`.
+fn words(m: &[u8], from: usize, to: usize, word: &str, call: bool) -> Vec<usize> {
+    let w = word.as_bytes();
+    let mut found = Vec::new();
+    let mut i = from;
+    while i + w.len() <= to {
+        if &m[i..i + w.len()] == w
+            && (i == 0 || !is_ident(m[i - 1]))
+            && m.get(i + w.len()).is_none_or(|c| !is_ident(*c))
+        {
+            let mut j = i + w.len();
+            while j < to && m[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if !call || m.get(j) == Some(&b'(') {
+                found.push(i);
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// `(start of fn, body open brace, end)` of function `name`.
+fn fn_span(m: &[u8], name: &str) -> Option<(usize, usize, usize)> {
+    for start in words(m, 0, m.len(), "fn", false) {
+        let mut j = start + 2;
+        while j < m.len() && m[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let n = name.as_bytes();
+        if m.len() < j + n.len()
+            || &m[j..j + n.len()] != n
+            || m.get(j + n.len()).is_some_and(|c| is_ident(*c))
+        {
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut k = j + n.len();
+        while k < m.len() {
+            match m[k] {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth -= 1,
+                b'{' if depth == 0 => break,
+                _ => {}
+            }
+            k += 1;
+        }
+        let open = k;
+        let mut braces = 0i32;
+        while k < m.len() {
+            match m[k] {
+                b'{' => braces += 1,
+                b'}' => {
+                    braces -= 1;
+                    if braces == 0 {
+                        return Some((start, open, k));
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        return Some((start, open, m.len()));
+    }
+    None
+}
+
+fn attribute(src: &str, sites: &mut [Site]) {
+    let m = masked(src);
+    let mut seen: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
+    for s in sites.iter_mut() {
+        let Some(origin) = s.origin else { continue };
+        let Some((start, open, end)) = fn_span(&m, &s.function) else {
+            continue;
+        };
+        let k = seen.entry((s.function.clone(), origin.kind())).or_insert(0);
+        let ordinal = *k;
+        *k += 1;
+        s.anchor = match origin {
+            AssertOrigin::Assert => words(&m, open, end, "assert", true).get(ordinal).copied(),
+            AssertOrigin::Panic => words(&m, open, end, "panic", true).get(ordinal).copied(),
+            AssertOrigin::Requires(c) => words(&m, start, open, "requires", false)
+                .get(usize::from(c))
+                .copied(),
+            AssertOrigin::Ensures(c) => words(&m, start, open, "ensures", false)
+                .get(usize::from(c))
+                .copied(),
+            AssertOrigin::Invariant { clause, .. } => words(&m, start, open, "invariant", false)
+                .get(usize::from(clause))
+                .copied(),
+            _ => Some(start),
+        };
+    }
+}
+
+// ---------------------------------------------------------------- certificate
+
+pub(crate) fn certificate_body(a: &Analysis) -> String {
+    let mut body = format!(
+        "{CERT_HEADER}\ncalculus {CALCULUS}\nsource {}\nartifact {} opt={}\n{}\nlimits points={} steps={}\n",
+        sm_format::sha256::sha256_prefixed_hex(a.source.as_bytes()),
+        sm_format::sha256::sha256_prefixed_hex(&a.artifact),
+        opt_name(a.opt),
+        profile_line(&a.config),
+        a.limits.max_points,
+        a.limits.max_steps,
+    );
+    for (i, s) in a.sites.iter().enumerate() {
+        body.push_str(&s.line(i));
+        body.push('\n');
+    }
+    for f in &a.findings {
+        body.push_str(&f.line());
+        body.push('\n');
+    }
+    body
+}
+
+/// What an accepted certificate establishes.
+pub(crate) struct CheckReport {
+    pub sites: usize,
+    pub proved: usize,
+    pub refuted: usize,
+    pub unknown: usize,
+}
+
+fn reject<T>(why: impl Into<String>) -> Result<T, String> {
+    Err(format!("certificate REJECTED: {}", why.into()))
+}
+
+/// Independent checker for `SEMANTIC-CONTRACT-PROOF/2`. `cert` is the whole
+/// certificate text, `source`/`program` the bundled input.
+pub(crate) fn check_certificate(
+    cert: &str,
+    source: &str,
+    program: &Program,
+) -> Result<CheckReport, String> {
+    let cert = cert.replace("\r\n", "\n");
+    let Some((body, digest)) = cert.trim_end_matches('\n').rsplit_once('\n') else {
+        return reject("truncated");
+    };
+    let body = format!("{body}\n");
+    if digest
+        != format!(
+            "digest {}",
+            sm_format::sha256::sha256_prefixed_hex(body.as_bytes())
+        )
+    {
+        return reject("digest mismatch (tampered or truncated)");
+    }
+    let mut lines = body.lines();
+    if lines.next() != Some(CERT_HEADER) || lines.next() != Some(&format!("calculus {CALCULUS}")) {
+        return reject("unknown format or calculus");
+    }
+    if lines.next()
+        != Some(&format!(
+            "source {}",
+            sm_format::sha256::sha256_prefixed_hex(source.as_bytes())
+        ))
+    {
+        return reject("it was issued for a different source");
+    }
+    let artifact_line = lines.next().unwrap_or("");
+    let opt = match artifact_line.rsplit_once(" opt=") {
+        Some((_, "O0")) => OptLevel::O0,
+        Some((_, "O1")) => OptLevel::O1,
+        _ => return reject("bad artifact line"),
+    };
+    let (artifact, sites) =
+        compile_sites(source, opt).map_err(|e| format!("certificate REJECTED: {e}"))?;
+    let expected = format!(
+        "artifact {} opt={}",
+        sm_format::sha256::sha256_prefixed_hex(&artifact),
+        opt_name(opt)
+    );
+    if artifact_line != expected {
+        return reject("the source no longer compiles to the certified artifact");
+    }
+    // The only profile parameter a certificate may choose is the Step quota;
+    // everything else must be the verified-local profile.
+    let profile = lines.next().unwrap_or("");
+    let steps = profile
+        .split(' ')
+        .find_map(|p| p.strip_prefix("max_steps="))
+        .and_then(|v| v.parse::<usize>().ok());
+    let config = exec_config(steps);
+    if steps.is_none() || profile != profile_line(&config) {
+        return reject("unsupported execution profile");
+    }
+    let limits_line = lines.next().unwrap_or("");
+    if !limits_line.starts_with("limits ") {
+        return reject("bad limits line");
+    }
+    let mut listed = 0usize;
+    let mut claims: Vec<Vec<&str>> = Vec::new();
+    for line in lines {
+        let cols: Vec<&str> = line.split('\t').collect();
+        match cols.first() {
+            Some(&"s") => {
+                if sites.get(listed).map(|s| s.line(listed)) != Some(line.to_string()) {
+                    return reject(format!("site line {listed} does not match the artifact"));
+                }
+                listed += 1;
+            }
+            Some(&"p") if cols.len() == 7 => claims.push(cols),
+            _ => return reject(format!("malformed line: {line}")),
+        }
+    }
+    if listed != sites.len() {
+        return reject("the certificate does not list every site of the artifact");
+    }
+    let mut report = CheckReport {
+        sites: sites.len(),
+        proved: 0,
+        refuted: 0,
+        unknown: 0,
+    };
+    let mut main_run: Option<(Result<Value, RuntimeError>, AssertObservation)> = None;
+    let mut enumerated: BTreeMap<String, Enumeration> = BTreeMap::new();
+    for cols in claims {
+        let (scope, verdict) = (cols[1], cols[3]);
+        let index: usize = cols[2]
+            .parse()
+            .map_err(|_| "certificate REJECTED: bad site index".to_string())?;
+        let Some(site) = sites.get(index) else {
+            return reject("site index out of range");
+        };
+        let key = (site.function.clone(), site.pc);
+        if verdict == "unknown" {
+            report.unknown += 1;
+            continue;
+        }
+        let ok = if scope == "program" {
+            if cols[4] != "eval-closed" {
+                return reject("unknown method");
+            }
+            if main_run.is_none() {
+                main_run = Some(
+                    run(&artifact, "main", Vec::new(), config)
+                        .map_err(|e| format!("certificate REJECTED: {e}"))?,
+                );
+            }
+            let (result, seen) = main_run.as_ref().expect("main run");
+            let end = end_of(result);
+            let failed_here = seen.failed.as_ref() == Some(&key);
+            let reached = seen.held.contains_key(&key);
+            match verdict {
+                "refuted" => failed_here,
+                "proved" => {
+                    !failed_here
+                        && !matches!(end, End::Input(_) | End::Other(_))
+                        && (reached || !matches!(end, End::Resource(_)))
+                }
+                _ => false,
+            }
+        } else if let Some(name) = scope.strip_prefix("fn ") {
+            if cols[4] != "eval-enum" {
+                return reject("unknown method");
+            }
+            let Some(f) = find_fn(program, name) else {
+                return reject(format!("no function '{name}'"));
+            };
+            if !enumerated.contains_key(name) {
+                let e = enumerate(program, f, name, &artifact, &sites, config)
+                    .map_err(|e| format!("certificate REJECTED: {e}"))?;
+                enumerated.insert(name.to_string(), e);
+            }
+            let e = &enumerated[name];
+            match verdict {
+                "refuted" => e.failures.get(&key).is_some_and(|w| w == cols[5]),
+                "proved" => {
+                    !e.blocked
+                        && !e.failures.contains_key(&key)
+                        && (e.held.contains(&key) || e.resource_points == 0)
+                }
+                _ => false,
+            }
+        } else {
+            return reject(format!("unknown scope '{scope}'"));
+        };
+        if !ok {
+            return reject(format!(
+                "claim '{verdict}' for site {index} in scope '{scope}' does not re-check"
+            ));
+        }
+        if verdict == "proved" {
+            report.proved += 1;
+        } else {
+            report.refuted += 1;
+        }
+    }
+    Ok(report)
+}
+
+struct Enumeration {
+    held: BTreeSet<(String, usize)>,
+    /// Every failing site and the arguments of its first failure.
+    failures: BTreeMap<(String, usize), String>,
+    resource_points: u64,
+    blocked: bool,
+}
+
+/// The checker's own enumeration: no step budget (a certificate whose prover
+/// ran out of budget claims nothing it could not decide).
+fn enumerate(
+    program: &Program,
+    f: &Function,
+    name: &str,
+    artifact: &[u8],
+    sites: &[Site],
+    config: ExecutionConfig,
+) -> Result<Enumeration, String> {
+    let pre: BTreeSet<(String, usize)> = sites
+        .iter()
+        .filter(|s| s.function == name && is_requires(s))
+        .map(|s| (s.function.clone(), s.pc))
+        .collect();
+    let domains = finite_param_points(program, f)?;
+    let token = verify_semcode_token_with_quotas(artifact, config.quotas)
+        .map_err(|e| format!("artifact not admitted: {e:?}"))?;
+    let entry = token
+        .require_entry(name)
+        .map_err(|e| format!("not an entry: {e:?}"))?;
+    let mut e = Enumeration {
+        held: BTreeSet::new(),
+        failures: BTreeMap::new(),
+        resource_points: 0,
+        blocked: false,
+    };
+    for_each_point(&domains, |point| {
+        let args = point.iter().map(|p| point_value(*p)).collect();
+        let (result, seen) = run_verified_function_semcode_observing_asserts(&entry, args, config);
+        if seen.failed.as_ref().is_some_and(|s| pre.contains(s)) {
+            return true;
+        }
+        e.held.extend(seen.held.into_keys());
+        match end_of(&result) {
+            End::Input(_) | End::Other(_) => {
+                e.blocked = true;
+                return false;
+            }
+            End::Resource(_) => e.resource_points += 1,
+            _ => {}
+        }
+        if let Some(site) = seen.failed {
+            e.failures.entry(site).or_insert_with(|| {
+                format!(
+                    "({})",
+                    point
+                        .iter()
+                        .map(|p| render_point(*p))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            });
+        }
+        true
+    });
+    Ok(e)
+}

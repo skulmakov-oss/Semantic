@@ -129,6 +129,13 @@ pub fn run_verified_entry_semcode_with_config( token: &VerifiedEntrySemCode<'_, 
 pub fn run_verified_entry_semcode_collecting_hello_observations_with_config( token: &VerifiedEntrySemCode<'_, '_>, config: ExecutionConfig, ) -> Result<Vec<HelloObservationEvent>, RuntimeError> {
 pub fn run_verified_function_semcode_with_args( token: &VerifiedEntrySemCode<'_, '_>, args: Vec<Value>, ) -> Result<Value, RuntimeError> {
 pub fn run_verified_function_semcode_with_args_and_config( token: &VerifiedEntrySemCode<'_, '_>, args: Vec<Value>, config: ExecutionConfig, ) -> Result<Value, RuntimeError> {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssertObservation {
+pub held: BTreeMap<(String, usize), u64>,
+pub failed: Option<(String, usize)>,
+pub steps: usize,
+pub fn run_verified_function_semcode_observing_asserts( token: &VerifiedEntrySemCode<'_, '_>, args: Vec<Value>, config: ExecutionConfig, ) -> (Result<Value, RuntimeError>, AssertObservation) {
+pub fn semcode_assert_sites(bytes: &[u8]) -> Result<Vec<(String, usize)>, RuntimeError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostMathFreeGrant {
 pub fn draft1() -> Self {

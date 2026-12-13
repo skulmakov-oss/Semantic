@@ -1,4 +1,16 @@
 source: crates/sm-ir/src/legacy_lowering.rs
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AssertOrigin {
+Assert,
+Requires(u16),
+Ensures(u16),
+Invariant { clause: u16, exit: bool },
+Panic,
+AdtPayload,
+MatchFallthrough,
+Synthetic,
+pub fn kind(self) -> &'static str {
+pub fn clause(self) -> Option<u16> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum IrInstr {
 Label { name: String },
@@ -72,7 +84,7 @@ MulF64 { dst: u16, lhs: u16, rhs: u16 },
 DivF64 { dst: u16, lhs: u16, rhs: u16 },
 Jmp { label: String },
 JmpIf { cond: u16, label: String },
-Assert { cond: u16 },
+Assert { cond: u16, origin: AssertOrigin },
 Call { dst: Option<u16>, name: String, args: Vec<u16> },
 GateRead { dst: u16, device_id: u16, port: u16 },
 GateWrite { device_id: u16, port: u16, src: u16 },
@@ -149,5 +161,7 @@ pub fn validate_ir(f: &IrFunction) -> Result<(), IrError> {
 pub fn compile_program_to_semcode(input: &str) -> Result<Vec<u8>, CompilePipelineError> {
 pub fn compile_program_to_semcode_with_options( input: &str, profile: CompileProfile, opt: OptLevel, ) -> Result<Vec<u8>, CompilePipelineError> {
 pub fn compile_program_to_semcode_with_options_debug( input: &str, profile: CompileProfile, opt: OptLevel, debug_symbols: bool, ) -> Result<Vec<u8>, CompilePipelineError> {
+pub type FunctionAssertOrigins = (String, Vec<AssertOrigin>);
+pub fn compile_program_to_semcode_with_assert_origins( input: &str, profile: CompileProfile, opt: OptLevel, ) -> Result<(Vec<u8>, Vec<FunctionAssertOrigins>), CompilePipelineError> {
 pub fn emit_ir_to_semcode(funcs: &[IrFunction], debug_symbols: bool) -> Result<Vec<u8>, IrError> {
 pub fn emit_ir_to_semcode_with_adt_descriptors( funcs: &[IrFunction], adt_descriptors: &AdtDescriptorTable, debug_symbols: bool, ) -> Result<Vec<u8>, IrError> {

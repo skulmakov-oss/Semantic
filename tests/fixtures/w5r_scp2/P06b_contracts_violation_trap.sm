@@ -1,0 +1,11 @@
+fn bounded_add(a: i32, b: i32) -> i32
+    requires(a >= 0 && b >= 0)
+{
+    return a + b;
+}
+
+fn main() {
+    let r = bounded_add(-1, 4);
+    print(to_text(r));
+    return;
+}

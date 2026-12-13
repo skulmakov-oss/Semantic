@@ -638,6 +638,68 @@ fn param_domain(p: &Program, f: &Function, sym: SymbolId, ty: &Type) -> Option<V
     Some((lo..=hi).map(|v| Val::N(fam, v)).collect())
 }
 
+/// SEP-W5R / GAP-07 (scp-2): one candidate argument for exhaustive evaluation
+/// of a function in the VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamPoint {
+    Bool(bool),
+    /// `0` N, `1` F, `2` T, `3` S.
+    Quad(u8),
+    /// An integer with the VM's portable width code
+    /// (1 i8, 2 i16, 3 i32, 4 i64, 5 u8, 6 u16, 7 u32, 8 u64).
+    Int {
+        code: u8,
+        value: i128,
+    },
+}
+
+/// SEP-W5R / GAP-07 (scp-2): finite candidate values for every parameter of
+/// `f`, or why a parameter has none.
+///
+/// `bool` and `quad` are enumerated completely. An integer parameter gets the
+/// box read from literal comparisons in the top-level `&&` conjuncts of
+/// `requires`, clipped to its type. Every admissible argument lies in that box,
+/// because each conjunct must hold for it. The box may also contain
+/// inadmissible points, so callers must still filter each point through the
+/// real `requires`.
+pub fn finite_param_points(p: &Program, f: &Function) -> Result<Vec<Vec<ParamPoint>>, String> {
+    f.params
+        .iter()
+        .map(|(sym, ty)| {
+            if *ty == Type::Quad {
+                return Ok((0..4).map(ParamPoint::Quad).collect());
+            }
+            let values = param_domain(p, f, *sym, ty).ok_or_else(|| {
+                format!(
+                    "parameter '{}' of type {:?} has no finite domain",
+                    p.arena.symbol_name(*sym),
+                    ty
+                )
+            })?;
+            Ok(values
+                .into_iter()
+                .map(|v| match v {
+                    Val::B(b) => ParamPoint::Bool(b),
+                    Val::N(fam, value) => ParamPoint::Int {
+                        code: match fam {
+                            Fam::I32 => 3,
+                            Fam::U32 => 7,
+                            Fam::W(IntKind::I8) => 1,
+                            Fam::W(IntKind::I16) => 2,
+                            Fam::W(IntKind::I64) => 4,
+                            Fam::W(IntKind::U8) => 5,
+                            Fam::W(IntKind::U16) => 6,
+                            Fam::W(IntKind::U64) => 8,
+                        },
+                        value,
+                    },
+                    Val::Unit => ParamPoint::Bool(false),
+                })
+                .collect())
+        })
+        .collect()
+}
+
 fn universal(p: &Program, f: &Function, limits: ProverLimits, out: &mut Vec<Obligation>) {
     let probe = Interp::new(p, limits);
     let entry: Vec<(usize, ExprId)> = f

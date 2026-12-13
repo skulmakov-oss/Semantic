@@ -171,7 +171,10 @@ fn compat_v4_header_and_state_query_run() {
                     lhs: 0,
                     rhs: 1,
                 },
-                IrInstr::Assert { cond: 2 },
+                IrInstr::Assert {
+                    cond: 2,
+                    origin: sm_ir::AssertOrigin::Synthetic,
+                },
                 IrInstr::Ret { src: None },
             ],
             ownership_events: Vec::new(),
@@ -277,7 +280,10 @@ fn compat_v7_header_and_clock_read_run() {
                     lhs: 0,
                     rhs: 1,
                 },
-                IrInstr::Assert { cond: 2 },
+                IrInstr::Assert {
+                    cond: 2,
+                    origin: sm_ir::AssertOrigin::Synthetic,
+                },
                 IrInstr::Ret { src: None },
             ],
             ownership_events: Vec::new(),

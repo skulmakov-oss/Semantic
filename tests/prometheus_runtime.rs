@@ -41,7 +41,10 @@ fn state_query_program() -> Vec<IrFunction> {
                 lhs: 0,
                 rhs: 1,
             },
-            IrInstr::Assert { cond: 2 },
+            IrInstr::Assert {
+                cond: 2,
+                origin: sm_ir::AssertOrigin::Synthetic,
+            },
             IrInstr::Ret { src: None },
         ],
         ownership_events: Vec::new(),
@@ -90,7 +93,10 @@ fn clock_read_program() -> Vec<IrFunction> {
                 lhs: 0,
                 rhs: 1,
             },
-            IrInstr::Assert { cond: 2 },
+            IrInstr::Assert {
+                cond: 2,
+                origin: sm_ir::AssertOrigin::Synthetic,
+            },
             IrInstr::Ret { src: None },
         ],
         ownership_events: Vec::new(),

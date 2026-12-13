@@ -583,6 +583,10 @@ fn vm_test_format_terminal_observable(
 }
 trait OpcodeProfileSink {
     fn record_opcode(&mut self, opcode: Opcode);
+    /// SEP-W5R / GAP-07: an `ASSERT` at `pc` of `function` evaluated its
+    /// condition. No-op except for the contract prover's observer.
+    #[inline(always)]
+    fn record_assert(&mut self, _function: &str, _pc: usize, _holds: bool) {}
 }
 struct NoopOpcodeProfile;
 
@@ -1444,6 +1448,95 @@ pub fn run_verified_function_semcode_with_args_and_config(
     let mut host = UnavailableVmHost;
     let mut observation = HelloObservationRuntime::discard();
     exec_loop(&mut vm, &mut host, &mut observation)
+}
+
+/// SEP-W5R / GAP-07: the `ASSERT` instructions one run executed.
+///
+/// Sites are `(function, pc)` with `pc` the offset of the `ASSERT` opcode
+/// in the function's instruction stream, as listed by [`semcode_assert_sites`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssertObservation {
+    /// Per site, how many executions found the condition true.
+    pub held: BTreeMap<(String, usize), u64>,
+    /// The site whose condition was false. The run trapped there.
+    pub failed: Option<(String, usize)>,
+    /// Steps the run charged.
+    pub steps: usize,
+}
+
+impl OpcodeProfileSink for AssertObservation {
+    fn record_opcode(&mut self, _opcode: Opcode) {}
+    fn record_assert(&mut self, function: &str, pc: usize, holds: bool) {
+        let site = (function.to_string(), pc);
+        if holds {
+            *self.held.entry(site).or_insert(0) += 1;
+        } else {
+            self.failed = Some(site);
+        }
+    }
+}
+
+/// SEP-W5R / GAP-07: [`run_verified_function_semcode_with_args_and_config`]
+/// that also reports every executed `ASSERT`. Execution, charging and the
+/// result are identical: the observer only records. The host is
+/// unavailable and `print` output is discarded, so a run that needs host input
+/// fails instead of reading it.
+pub fn run_verified_function_semcode_observing_asserts(
+    token: &VerifiedEntrySemCode<'_, '_>,
+    args: Vec<Value>,
+    config: ExecutionConfig,
+) -> (Result<Value, RuntimeError>, AssertObservation) {
+    let mut seen = AssertObservation::default();
+    let program = match prepare_verified_execution(token, config.quotas) {
+        Ok(program) => program,
+        Err(e) => return (Err(e), seen),
+    };
+    let func_name = token.entry();
+    if !program.functions.contains_key(func_name) {
+        return (
+            Err(RuntimeError::UnknownFunction(func_name.to_string())),
+            seen,
+        );
+    }
+    let mut vm = VM {
+        functions: program.functions,
+        callstack: Vec::new(),
+        config,
+        effect_calls: 0,
+        steps: 0,
+        calls: 0,
+        symbols: program.runtime_symbols,
+        prng_state: 0,
+        peak_frames: 0,
+        arg_governor: None,
+    };
+    if let Err(e) = push_frame(&mut vm, func_name, args, None) {
+        return (Err(e), seen);
+    }
+    let mut host = UnavailableVmHost;
+    let mut observation = HelloObservationRuntime::discard();
+    let result = exec_loop_with_profile(&mut vm, &mut host, &mut observation, &mut seen);
+    seen.steps = vm.steps;
+    (result, seen)
+}
+
+/// SEP-W5R / GAP-07: every `ASSERT` site of an artifact, as `(function, pc)`,
+/// functions in name order and sites in bytecode order.
+pub fn semcode_assert_sites(bytes: &[u8]) -> Result<Vec<(String, usize)>, RuntimeError> {
+    let program = parse_semcode(bytes)?;
+    let mut names: Vec<&String> = program.functions.keys().collect();
+    names.sort();
+    let mut sites = Vec::new();
+    for name in names {
+        let mut ops = Vec::new();
+        scan_function_bytecode(&program.functions[name], Some(&mut ops))?;
+        sites.extend(
+            ops.iter()
+                .filter(|op| op.opcode == Some(Opcode::Assert))
+                .map(|op| (name.clone(), op.pc)),
+        );
+    }
+    Ok(sites)
 }
 
 /// Explicit selection of the `HOST_MATH_FREE@draft1` strict profile by trusted
@@ -4108,9 +4201,11 @@ where
                 let cond = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 match get_reg(vm, frame_idx, cond)? {
                     Value::Bool(true) => {
+                        profile.record_assert(func_name, pc, true);
                         next_pc = cur - f.instr_start;
                     }
                     Value::Bool(false) => {
+                        profile.record_assert(func_name, pc, false);
                         return Err(RuntimeError::Trap(RuntimeTrap::AssertionFailed));
                     }
                     other => {
@@ -12238,13 +12333,19 @@ fn main() {
                 name: "main".to_string(),
                 instrs: vec![
                     IrInstr::LoadBool { dst: 0, val: true },
-                    IrInstr::Assert { cond: 0 },
+                    IrInstr::Assert {
+                        cond: 0,
+                        origin: sm_ir::AssertOrigin::Synthetic,
+                    },
                     IrInstr::Call {
                         dst: None,
                         name: "helper".to_string(),
                         args: vec![],
                     },
-                    IrInstr::Assert { cond: 0 },
+                    IrInstr::Assert {
+                        cond: 0,
+                        origin: sm_ir::AssertOrigin::Synthetic,
+                    },
                     IrInstr::Ret { src: None },
                 ],
                 ownership_events: Vec::new(),
@@ -12276,13 +12377,19 @@ fn main() {
                         name: "closure_target".to_string(),
                         captures: vec![],
                     },
-                    IrInstr::Assert { cond: 0 },
+                    IrInstr::Assert {
+                        cond: 0,
+                        origin: sm_ir::AssertOrigin::Synthetic,
+                    },
                     IrInstr::ClosureCall {
                         dst: None,
                         closure: 1,
                         arg: 3,
                     },
-                    IrInstr::Assert { cond: 0 },
+                    IrInstr::Assert {
+                        cond: 0,
+                        origin: sm_ir::AssertOrigin::Synthetic,
+                    },
                     IrInstr::Ret { src: None },
                 ],
                 ownership_events: Vec::new(),
@@ -12307,13 +12414,19 @@ fn main() {
             name: "main".to_string(),
             instrs: vec![
                 IrInstr::LoadBool { dst: 0, val: true },
-                IrInstr::Assert { cond: 0 },
+                IrInstr::Assert {
+                    cond: 0,
+                    origin: sm_ir::AssertOrigin::Synthetic,
+                },
                 IrInstr::Call {
                     dst: None,
                     name: "bytes_empty".to_string(),
                     args: vec![],
                 },
-                IrInstr::Assert { cond: 0 },
+                IrInstr::Assert {
+                    cond: 0,
+                    origin: sm_ir::AssertOrigin::Synthetic,
+                },
                 IrInstr::Ret { src: None },
             ],
             ownership_events: Vec::new(),
@@ -16382,7 +16495,10 @@ fn main() {
                     lhs: 8,
                     rhs: 9,
                 },
-                I::Assert { cond: 13 },
+                I::Assert {
+                    cond: 13,
+                    origin: sm_ir::AssertOrigin::Synthetic,
+                },
                 I::Ret { src: None },
             ];
             let bytes = ir_main(instrs).expect("emit");
@@ -16733,7 +16849,10 @@ fn main() {
                     lhs: 21,
                     rhs: 22,
                 },
-                I::Assert { cond: 23 },
+                I::Assert {
+                    cond: 23,
+                    origin: sm_ir::AssertOrigin::Synthetic,
+                },
                 I::Ret { src: None },
                 I::Label {
                     name: "update".into(),
@@ -17048,7 +17167,10 @@ mod godmode_equality_tests {
         } else {
             I::CmpNe { dst, lhs, rhs }
         });
-        instrs.push(I::Assert { cond: dst });
+        instrs.push(I::Assert {
+            cond: dst,
+            origin: sm_ir::AssertOrigin::Synthetic,
+        });
         instrs.push(I::Ret { src: None });
         emit_ir_to_semcode(
             &[IrFunction {
@@ -17354,6 +17476,7 @@ mod godmode_equality_tests {
         }
         instrs.push(I::Assert {
             cond: dst + u16::from(!present),
+            origin: sm_ir::AssertOrigin::Synthetic,
         });
         instrs.push(I::Ret { src: None });
         emit_ir_to_semcode(

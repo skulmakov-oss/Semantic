@@ -27,6 +27,56 @@ use sm_front::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// SEP-W5R / GAP-07: the source construct an `IrInstr::Assert` checks.
+///
+/// Every run-time check the compiler emits is an `Assert`; the origin names
+/// which one. Clause indices count the function's clauses of that kind in
+/// source order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AssertOrigin {
+    /// `assert(cond)` in source.
+    Assert,
+    /// The function's `requires` clause with this index.
+    Requires(u16),
+    /// The function's `ensures` clause with this index.
+    Ensures(u16),
+    /// The function's `invariant` clause with this index, at entry or exit.
+    Invariant { clause: u16, exit: bool },
+    /// `panic(..)`: always fails when reached.
+    Panic,
+    /// Payload extraction of an ADT variant checks the variant tag.
+    AdtPayload,
+    /// A `match` without a catch-all that fell through every arm.
+    MatchFallthrough,
+    /// Hand-written IR (tests, tools) without a source construct.
+    Synthetic,
+}
+
+impl AssertOrigin {
+    /// Stable kind name used in reports and proof certificates.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Assert => "assert",
+            Self::Requires(_) => "requires",
+            Self::Ensures(_) => "ensures",
+            Self::Invariant { exit: false, .. } => "invariant-entry",
+            Self::Invariant { exit: true, .. } => "invariant-exit",
+            Self::Panic => "panic",
+            Self::AdtPayload => "adt-payload",
+            Self::MatchFallthrough => "match-fallthrough",
+            Self::Synthetic => "synthetic",
+        }
+    }
+
+    /// The clause index for contract clauses.
+    pub fn clause(self) -> Option<u16> {
+        match self {
+            Self::Requires(i) | Self::Ensures(i) | Self::Invariant { clause: i, .. } => Some(i),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum IrInstr {
     Label {
@@ -385,6 +435,10 @@ pub enum IrInstr {
     },
     Assert {
         cond: u16,
+        /// SEP-W5R / GAP-07: why lowering emitted this check. Not encoded in
+        /// SemCode; carried through passes so obligation sites in an artifact
+        /// can be attributed (see `compile_program_to_semcode_with_assert_origins`).
+        origin: AssertOrigin,
     },
     Call {
         dst: Option<u16>,
@@ -1064,7 +1118,7 @@ fn lower_function_to_ir_with_tables_mode(
             write_site: None,
         });
     }
-    for condition in &func.requires {
+    for (clause, condition) in func.requires.iter().enumerate() {
         let (cond_reg, cond_ty) = lower_expr(
             *condition,
             arena,
@@ -1090,7 +1144,10 @@ fn lower_function_to_ir_with_tables_mode(
                 ),
             }));
         }
-        ctx.instrs.push(IrInstr::Assert { cond: cond_reg });
+        ctx.instrs.push(IrInstr::Assert {
+            cond: cond_reg,
+            origin: AssertOrigin::Requires(clause_index(clause)?),
+        });
     }
     lower_invariant_clauses(
         &ctx.invariants,
@@ -1823,6 +1880,55 @@ pub fn compile_program_to_semcode_with_options_debug(
     opt: OptLevel,
     debug_symbols: bool,
 ) -> Result<Vec<u8>, CompilePipelineError> {
+    compile_semcode_with_ir(input, profile, opt, debug_symbols).map(|(bytes, _)| bytes)
+}
+
+/// The run-time checks of one emitted function, in bytecode order.
+pub type FunctionAssertOrigins = (String, Vec<AssertOrigin>);
+
+/// SEP-W5R / GAP-07: compiles exactly as
+/// [`compile_program_to_semcode_with_options`] (same bytes) and also returns,
+/// per emitted function, the origin of each `Assert` in bytecode order. The
+/// origins are read from the very IR that was emitted, so the k-th `ASSERT`
+/// opcode of a function in the artifact is the k-th origin of that function.
+pub fn compile_program_to_semcode_with_assert_origins(
+    input: &str,
+    profile: CompileProfile,
+    opt: OptLevel,
+) -> Result<(Vec<u8>, Vec<FunctionAssertOrigins>), CompilePipelineError> {
+    let (bytes, ir) = compile_semcode_with_ir(input, profile, opt, false)?;
+    let origins = ir
+        .functions()
+        .iter()
+        .map(|f| {
+            let list = f
+                .instrs
+                .iter()
+                .filter_map(|instr| match instr {
+                    IrInstr::Assert { origin, .. } => Some(*origin),
+                    _ => None,
+                })
+                .collect();
+            (f.name.clone(), list)
+        })
+        .collect();
+    Ok((bytes, origins))
+}
+
+fn clause_index(index: usize) -> Result<u16, FrontendError> {
+    u16::try_from(index).map_err(|_| FrontendError {
+        detail: None,
+        pos: 0,
+        message: "too many contract clauses on one function".to_string(),
+    })
+}
+
+fn compile_semcode_with_ir(
+    input: &str,
+    profile: CompileProfile,
+    opt: OptLevel,
+    debug_symbols: bool,
+) -> Result<(Vec<u8>, ImmutableIrProgram), CompilePipelineError> {
     if debug_symbols && !cfg!(feature = "debug-symbols") {
         return Err(CompilePipelineError::Configuration(ConfigurationError {
             message: "debug symbols are disabled at compile time (enable feature 'debug-symbols')"
@@ -1850,11 +1956,8 @@ pub fn compile_program_to_semcode_with_options_debug(
     for f in ir.functions() {
         validate_ir(f)?;
     }
-    Ok(emit_semcode(
-        ir.functions(),
-        &adt_descriptors,
-        debug_symbols,
-    )?)
+    let bytes = emit_semcode(ir.functions(), &adt_descriptors, debug_symbols)?;
+    Ok((bytes, ir))
 }
 
 /// Emits IR as SemCode. IR carries no enum declarations, so the only ADT
@@ -2927,7 +3030,7 @@ fn emit_instr(
             })?;
             write_u32_le(out, addr);
         }
-        IrInstr::Assert { cond } => {
+        IrInstr::Assert { cond, .. } => {
             out.push(Opcode::Assert.byte());
             write_u16_le(out, *cond);
         }
@@ -5306,7 +5409,10 @@ fn lower_expr_with_expected(
                         dst: cond,
                         val: false,
                     });
-                    out.push(IrInstr::Assert { cond });
+                    out.push(IrInstr::Assert {
+                        cond,
+                        origin: AssertOrigin::Panic,
+                    });
                     let dst = alloc(next)?;
                     out.push(IrInstr::LoadBool { dst, val: false });
                     return Ok((dst, Type::Unit));
@@ -5347,7 +5453,10 @@ fn lower_expr_with_expected(
                     lhs: tag,
                     rhs: expected_tag,
                 });
-                out.push(IrInstr::Assert { cond: ok });
+                out.push(IrInstr::Assert {
+                    cond: ok,
+                    origin: AssertOrigin::AdtPayload,
+                });
                 out.push(IrInstr::AdtGet {
                     dst,
                     src,
@@ -9837,7 +9946,10 @@ fn lower_stmt(
                     dst: cond,
                     val: false,
                 });
-                ctx.instrs.push(IrInstr::Assert { cond });
+                ctx.instrs.push(IrInstr::Assert {
+                    cond,
+                    origin: AssertOrigin::MatchFallthrough,
+                });
                 ctx.instrs.push(IrInstr::Jmp {
                     label: default_label.clone(),
                 });
@@ -9850,7 +9962,10 @@ fn lower_stmt(
                     dst: cond,
                     val: false,
                 });
-                ctx.instrs.push(IrInstr::Assert { cond });
+                ctx.instrs.push(IrInstr::Assert {
+                    cond,
+                    origin: AssertOrigin::MatchFallthrough,
+                });
             } else {
                 let default = default
                     .as_ref()
@@ -10869,7 +10984,10 @@ fn lower_impossible_match_trap(
         dst: cond,
         val: false,
     });
-    out.push(IrInstr::Assert { cond });
+    out.push(IrInstr::Assert {
+        cond,
+        origin: AssertOrigin::MatchFallthrough,
+    });
     Ok(())
 }
 
@@ -10960,7 +11078,7 @@ fn lower_ensures_clauses(
         });
     }
 
-    for condition in contract_ensures {
+    for (clause, condition) in contract_ensures.iter().enumerate() {
         let (cond_reg, cond_ty) = lower_expr(
             *condition,
             arena,
@@ -10986,7 +11104,10 @@ fn lower_ensures_clauses(
                 ),
             });
         }
-        out.push(IrInstr::Assert { cond: cond_reg });
+        out.push(IrInstr::Assert {
+            cond: cond_reg,
+            origin: AssertOrigin::Ensures(clause_index(clause)?),
+        });
     }
 
     Ok(())
@@ -11036,7 +11157,7 @@ fn lower_invariant_clauses(
         }
     }
 
-    for condition in contract_invariants {
+    for (clause, condition) in contract_invariants.iter().enumerate() {
         let references_result = contract_clause_references_result(*condition, arena)?;
         if references_result && phase == ContractInvariantPhase::Entry {
             continue;
@@ -11074,7 +11195,13 @@ fn lower_invariant_clauses(
                 ),
             });
         }
-        out.push(IrInstr::Assert { cond: cond_reg });
+        out.push(IrInstr::Assert {
+            cond: cond_reg,
+            origin: AssertOrigin::Invariant {
+                clause: clause_index(clause)?,
+                exit: phase == ContractInvariantPhase::Exit,
+            },
+        });
     }
 
     Ok(())
@@ -11885,7 +12012,10 @@ fn lower_loop_expr_stmt(
                     dst: cond,
                     val: false,
                 });
-                out.push(IrInstr::Assert { cond });
+                out.push(IrInstr::Assert {
+                    cond,
+                    origin: AssertOrigin::MatchFallthrough,
+                });
             } else {
                 let default = default
                     .as_ref()
@@ -12639,7 +12769,10 @@ fn lower_expr_stmt_with_parts(
                     message: format!("assert builtin requires bool condition, got {:?}", cond_ty),
                 });
             }
-            out.push(IrInstr::Assert { cond });
+            out.push(IrInstr::Assert {
+                cond,
+                origin: AssertOrigin::Assert,
+            });
             return Ok(());
         }
         // builtin len(sequence) — allowed as statement (result discarded)
@@ -21829,7 +21962,10 @@ mod pb05_ir_safety_tests {
                 key: "k".into(),
             },
             IrInstr::ClockRead { dst: 9 },
-            IrInstr::Assert { cond: 9 },
+            IrInstr::Assert {
+                cond: 9,
+                origin: AssertOrigin::Synthetic,
+            },
         ];
         for barrier in barriers {
             assert!(is_crystalfold_barrier(&barrier), "{barrier:?}");

@@ -1,0 +1,7 @@
+fn nand(a: bool, b: bool) -> bool
+    ensures(result == !(a && b))
+{
+    if a { if b { return false; } }
+    return true;
+}
+fn main() { assert(nand(true, false)); return; }

@@ -205,8 +205,8 @@ fn fold_constants_and_identities(instrs: &mut Vec<IrInstr>) -> u32 {
             IrInstr::JmpIf { cond, label } => {
                 out.push(IrInstr::JmpIf { cond, label });
             }
-            IrInstr::Assert { cond } => {
-                out.push(IrInstr::Assert { cond });
+            IrInstr::Assert { cond, origin } => {
+                out.push(IrInstr::Assert { cond, origin });
             }
             IrInstr::Call { dst, name, args } => {
                 out.push(IrInstr::Call { dst, name, args });

@@ -588,6 +588,89 @@ fn cmd_work_prove(subject: &str, _profile: Option<&str>) -> Result<(), String> {
 
 /// SEP-W5 / GAP-07: the source a static contract analysis sees (bundled
 /// imports included), type-checked first; the prover assumes a typed program.
+/// SEP-W5R / GAP-07: `smc contracts --calculus scp-2`.
+fn cmd_contracts_scp2(
+    input: &str,
+    json: bool,
+    cert: Option<&str>,
+    deny: bool,
+    opt: OptLevel,
+    config: ExecutionConfig,
+) -> Result<(), String> {
+    use crate::contract_proof::{analyze, certificate_body, Limits, Verdict};
+    let (source, program) = contracts_program(input)?;
+    let a = analyze(&source, &program, opt, Limits::default(), config)?;
+    let count = |v| a.findings.iter().filter(|f| f.verdict == v).count();
+    let (proved, refuted, unknown) = (
+        count(Verdict::Proved),
+        count(Verdict::Refuted),
+        count(Verdict::Unknown),
+    );
+    let artifact = sm_format::sha256::sha256_prefixed_hex(&a.artifact);
+    if json {
+        let items: Vec<serde_json::Value> = a
+            .findings
+            .iter()
+            .map(|f| {
+                let s = &a.sites[f.site];
+                let pos = s.anchor.map(|x| line_col(&source, x));
+                serde_json::json!({
+                    "scope": f.scope, "function": s.function, "pc": s.pc, "kind": s.kind(),
+                    "clause": s.origin.and_then(sm_ir::AssertOrigin::clause),
+                    "verdict": f.verdict.as_str(), "method": f.method, "witness": f.witness,
+                    "line": pos.map(|p| p.0), "column": pos.map(|p| p.1), "detail": f.detail,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": "semantic.contracts.v2", "calculus": crate::contract_proof::CALCULUS,
+                "input": input, "artifact": artifact, "sites": a.sites.len(),
+                "summary": {"proved": proved, "refuted": refuted, "unknown": unknown},
+                "runtime_checks": "unchanged", "findings": items,
+            })
+        );
+    } else {
+        for f in &a.findings {
+            let s = &a.sites[f.site];
+            let at = match s.anchor.map(|x| line_col(&source, x)) {
+                Some((l, c)) => format!("{input}:{l}:{c}"),
+                None => input.to_string(),
+            };
+            let clause = s
+                .origin
+                .and_then(sm_ir::AssertOrigin::clause)
+                .map_or(String::new(), |c| format!("#{c}"));
+            println!(
+                "{at}: {} {}{clause} {}@{} [{}] ({}): {}",
+                f.verdict.as_str(),
+                s.kind(),
+                s.function,
+                s.pc,
+                f.scope,
+                f.method,
+                f.detail
+            );
+        }
+        println!(
+            "contracts (scp-2, artifact {artifact}): {} sites, {} findings: {proved} proved, {refuted} refuted, {unknown} unknown (run-time checks unchanged)",
+            a.sites.len(),
+            a.findings.len()
+        );
+    }
+    if let Some(path) = cert {
+        let body = certificate_body(&a);
+        let digest = sm_format::sha256::sha256_prefixed_hex(body.as_bytes());
+        std::fs::write(path, format!("{body}digest {digest}\n"))
+            .map_err(|e| format!("cannot write certificate '{path}': {e}"))?;
+    }
+    if deny && refuted > 0 {
+        return Err(format!("{refuted} contract obligation(s) refuted"));
+    }
+    Ok(())
+}
+
 fn contracts_program(input: &str) -> Result<(String, sm_front::types::Program), String> {
     reject_leading_unknown_flag(input)?;
     let root = work_subject_path(input)?;
@@ -639,13 +722,37 @@ fn line_col(source: &str, offset: usize) -> (usize, usize) {
 /// fails the command (not compilation) when a reachable-or-not site is refuted.
 fn cmd_contracts(args: &[String]) -> Result<(), String> {
     use sm_front::contract_static::{analyze_contracts, ContractVerdict, ProverLimits};
-    let usage = "usage: smc contracts <input.sm|project-root> [--json] [--cert <out.proof>] [--deny refuted]";
+    let usage = "usage: smc contracts <input.sm|project-root> [--json] [--cert <out.proof>] [--deny refuted] [--calculus scp-1|scp-2] [--opt-level O0|O1] [--max-steps N]";
     let input = args.first().ok_or_else(|| usage.to_string())?;
     let (mut json, mut cert, mut deny) = (false, None, false);
+    let (mut calculus, mut opt, mut max_steps) = ("scp-1".to_string(), None, None);
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
+            "--calculus" => {
+                i += 1;
+                calculus = args.get(i).ok_or_else(|| usage.to_string())?.clone();
+                if calculus != "scp-1" && calculus != crate::contract_proof::CALCULUS {
+                    return Err(format!("unknown calculus '{calculus}'\n{usage}"));
+                }
+            }
+            "--opt-level" => {
+                i += 1;
+                opt = Some(parse_opt_level(
+                    args.get(i).ok_or_else(|| usage.to_string())?,
+                )?);
+            }
+            "--max-steps" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| usage.to_string())?;
+                max_steps = Some(
+                    v.parse::<usize>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| format!("invalid --max-steps '{v}'"))?,
+                );
+            }
             "--cert" => {
                 i += 1;
                 cert = Some(args.get(i).ok_or_else(|| usage.to_string())?.clone());
@@ -660,6 +767,20 @@ fn cmd_contracts(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown flag '{other}'\n{usage}")),
         }
         i += 1;
+    }
+    if calculus == crate::contract_proof::CALCULUS {
+        let config = crate::contract_proof::exec_config(max_steps);
+        return cmd_contracts_scp2(
+            input,
+            json,
+            cert.as_deref(),
+            deny,
+            opt.unwrap_or(OptLevel::O0),
+            config,
+        );
+    }
+    if opt.is_some() || max_steps.is_some() {
+        return Err("--opt-level and --max-steps require --calculus scp-2".to_string());
     }
     let (source, program) = contracts_program(input)?;
     let limits = ProverLimits::default();
@@ -733,6 +854,15 @@ fn cmd_contracts_verify(args: &[String]) -> Result<(), String> {
     let cert = std::fs::read_to_string(cert_path)
         .map_err(|e| format!("cannot read certificate '{cert_path}': {e}"))?
         .replace("\r\n", "\n");
+    if cert.starts_with(crate::contract_proof::CERT_HEADER) {
+        let (source, program) = contracts_program(input)?;
+        let r = crate::contract_proof::check_certificate(&cert, &source, &program)?;
+        println!(
+            "certificate VALID (scp-2): {} sites; {} proved and {} refuted claims re-checked in the VM, {} unknown",
+            r.sites, r.proved, r.refuted, r.unknown
+        );
+        return Ok(());
+    }
     let (body, digest_line) = cert
         .trim_end_matches('\n')
         .rsplit_once('\n')
