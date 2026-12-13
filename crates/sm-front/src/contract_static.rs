@@ -119,7 +119,7 @@ impl Default for ProverLimits {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fam {
+pub(crate) enum Fam {
     I32,
     U32,
     W(IntKind),
@@ -148,7 +148,7 @@ impl Fam {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Val {
+pub(crate) enum Val {
     B(bool),
     N(Fam, i128),
     Unit,
@@ -1037,6 +1037,25 @@ pub fn analyze_contracts(p: &Program, limits: ProverLimits) -> Vec<Obligation> {
         universal(p, f, limits, &mut out);
     }
     out
+}
+
+/// SEP-W5 / GAP-09: compile-time evaluation of a top-level `const` initializer
+/// (bool or integer of type `ty`), with the earlier consts in `env`.
+pub(crate) fn eval_const(
+    p: &Program,
+    e: ExprId,
+    env: &[(SymbolId, Val)],
+    ty: &Type,
+) -> Result<Val, String> {
+    let mut it = Interp::new(p, ProverLimits::default());
+    let mut env = env.to_vec();
+    match it.eval(e, &mut env).and_then(|v| Interp::coerce(v, ty)) {
+        Ok(v @ Val::B(_)) if *ty == Type::Bool => Ok(v),
+        Ok(v @ Val::N(f, _)) if Fam::of(ty) == Some(f) => Ok(v),
+        Ok(_) => Err("v1 consts are bool or integer values of the declared type".into()),
+        Err(Stop::Trap(t)) => Err(format!("evaluation traps: {t}")),
+        Err(Stop::Unsupported(s)) => Err(s),
+    }
 }
 
 /// One canonical text line per obligation (used by proof certificates).

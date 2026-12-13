@@ -419,6 +419,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "verify" => cmd_verify(&args[1..]),
         "contracts" => cmd_contracts(&args[1..]),
         "contracts-verify" => cmd_contracts_verify(&args[1..]),
+        "expand" => cmd_expand(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "package" => cmd_package(&args[1..]),
         "run" => cmd_run(&args[1..]),
@@ -785,6 +786,23 @@ fn cmd_contracts_verify(args: &[String]) -> Result<(), String> {
     }
     let n = body.lines().filter(|l| l.starts_with("o\t")).count();
     println!("certificate VALID: {n} obligation(s) reproduced for {input}");
+    Ok(())
+}
+
+/// `smc expand <input.sm>`: the deterministic derive/macro expansion of one
+/// source file, followed by its sha256 (reproducibility witness).
+fn cmd_expand(args: &[String]) -> Result<(), String> {
+    let [input] = args else {
+        return Err("usage: smc expand <input.sm>".to_string());
+    };
+    let source =
+        std::fs::read_to_string(input).map_err(|e| format!("cannot read '{input}': {e}"))?;
+    let out = sm_front::meta::render_expanded(&source).map_err(|e| e.message)?;
+    print!("{out}");
+    println!(
+        "// expansion {}",
+        sm_format::sha256::sha256_prefixed_hex(out.as_bytes())
+    );
     Ok(())
 }
 
@@ -6332,6 +6350,7 @@ fn usage() -> String {
         "  smc check <input.sm|project-root> --format human|json",
         "  smc contracts <input.sm|project-root> [--json] [--cert <out.proof>] [--deny refuted]",
         "  smc contracts-verify <input.sm|project-root> <cert.proof>",
+        "  smc expand <input.sm>",
         "  smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never] [--quad-families]",
         "  smc watch <input.sm> [--metrics] [--color auto|always|never]",
         "  smc fmt [--check] <path>",

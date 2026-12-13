@@ -27,6 +27,15 @@ pub fn call_exprs(arena: &AstArena, func: &Function) -> alloc::vec::Vec<ExprId> 
 }
 
 fn visit_calls(arena: &AstArena, func: &Function, out: &mut dyn FnMut(ExprId)) {
+    visit_exprs(arena, func, &mut |id| {
+        if matches!(arena.expr(id), Expr::Call(..)) {
+            out(id)
+        }
+    });
+}
+
+/// Every expression of `func` (defaults, clauses, body), pre-order.
+pub(crate) fn visit_exprs(arena: &AstArena, func: &Function, out: &mut dyn FnMut(ExprId)) {
     for expr in func.param_defaults.iter().flatten() {
         calls_in_expr(arena, *expr, out);
     }
@@ -140,6 +149,7 @@ fn calls_in_stmt(arena: &AstArena, stmt_id: StmtId, out: &mut dyn FnMut(ExprId))
 }
 
 fn calls_in_expr(arena: &AstArena, expr_id: ExprId, out: &mut dyn FnMut(ExprId)) {
+    out(expr_id);
     match arena.expr(expr_id) {
         Expr::SequenceLiteral(sequence) => {
             for item in &sequence.items {
@@ -178,7 +188,6 @@ fn calls_in_expr(arena: &AstArena, expr_id: ExprId, out: &mut dyn FnMut(ExprId))
             }
         }
         Expr::Call(_, args) => {
-            out(expr_id);
             for arg in args {
                 calls_in_expr(arena, arg.value, out);
             }

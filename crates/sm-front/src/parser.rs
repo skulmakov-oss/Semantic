@@ -206,7 +206,7 @@ pub fn parse_rustlike_with_profile(
     profile: &ParserProfile,
 ) -> Result<Program, FrontendError> {
     canonical_profile_admission(profile)?;
-    let tokens = lex_tokens(input)?;
+    let tokens = crate::meta::expand_tokens(lex_tokens(input)?)?;
     let mut p = Parser {
         tokens,
         idx: 0,
@@ -274,8 +274,12 @@ pub fn admit_program_with_profile(
     if let Err(e) = canonical_profile_admission(profile) {
         return GrammarAdmission::Exclusive(Err(e));
     }
+    let tokens = match crate::meta::expand_tokens(tokens.to_vec()) {
+        Ok(tokens) => tokens,
+        Err(e) => return GrammarAdmission::Exclusive(Err(e)),
+    };
     let mut p = Parser {
-        tokens: tokens.to_vec(),
+        tokens,
         idx: 0,
         source: source.to_string(),
         arena: AstArena::default(),
@@ -409,6 +413,7 @@ impl<'a> Parser<'a> {
         let mut functions = Vec::new();
         let mut traits = Vec::new();
         let mut impls = Vec::new();
+        let mut consts = Vec::new();
         loop {
             let i = self.next_non_layout_idx();
             if i >= self.tokens.len() {
@@ -427,6 +432,7 @@ impl<'a> Parser<'a> {
                 TokenKind::KwSchema => schemas.push(self.parse_schema_decl()?),
                 TokenKind::KwTrait => traits.push(self.parse_trait_decl()?),
                 TokenKind::KwImpl => impls.push(self.parse_impl_decl()?),
+                TokenKind::KwConst => consts.push(self.parse_stmt()?),
                 _ => {
                     return Err(FrontendError {
                         detail: None,
@@ -448,6 +454,7 @@ impl<'a> Parser<'a> {
             traits,
             impls,
         };
+        crate::meta::apply_consts(&mut program, &consts)?;
         crate::nominal_generics::materialize_nominal_instances(&mut program)?;
         Ok(program)
     }
@@ -479,6 +486,7 @@ impl<'a> Parser<'a> {
         let mut functions = Vec::new();
         let mut traits = Vec::new();
         let mut impls = Vec::new();
+        let mut consts = Vec::new();
         let outcome: Result<Program, FrontendError> = loop {
             let i = self.next_non_layout_idx();
             if i >= self.tokens.len() {
@@ -545,6 +553,13 @@ impl<'a> Parser<'a> {
                         Err(e) => break Err(e),
                     }
                 }
+                TokenKind::KwConst => {
+                    basis.promote(EvidenceBasis::Exclusive);
+                    match self.parse_stmt() {
+                        Ok(stmt) => consts.push(stmt),
+                        Err(e) => break Err(e),
+                    }
+                }
                 _ => {
                     break Err(FrontendError {
                         detail: None,
@@ -567,6 +582,7 @@ impl<'a> Parser<'a> {
                 traits,
                 impls,
             };
+            crate::meta::apply_consts(&mut program, &consts)?;
             crate::nominal_generics::materialize_nominal_instances(&mut program)?;
             Ok(program)
         });

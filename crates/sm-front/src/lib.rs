@@ -34,6 +34,9 @@ pub mod contract_static;
 pub mod hello_parser;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod hello_sema;
+/// SEP-W5 / GAP-09 deterministic metaprogramming (const, derive, macros).
+#[cfg(any(feature = "alloc", feature = "std"))]
+pub mod meta;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod types;
 #[cfg(any(feature = "alloc", feature = "std"))]

@@ -1,0 +1,814 @@
+//! SEP-W5 / GAP-09: deterministic metaprogramming (v1).
+//!
+//! Normative description: `docs/spec/metaprogramming_v1.md`. Three mechanisms,
+//! all pure functions of the source (no host access, no plugins):
+//!
+//! * top-level `const NAME: T = expr;`: `expr` is evaluated at compile time by
+//!   the bounded, effect-free interpreter of `contract_static` (fuel and depth
+//!   limited); the value becomes a literal `const` at the head of every
+//!   function body that mentions `NAME`, so ordinary scoping and shadowing apply;
+//! * `derive(Show, Eq, Schema)` before a `record`/`enum` generates plain
+//!   functions (`Name_show`, `Name_eq`, `Name_schema`, `Name_fields` /
+//!   `Name_variants`, `Name_tag`). Generic types take one explicit closure per
+//!   type parameter (`show_T`, `eq_T`);
+//! * declarative macros `macro name(a, b) { stmts; tail }` invoked as
+//!   `name!(x, y)`: each argument is evaluated once into a hygienic binding and
+//!   every local name in the template is renamed apart (`x#m<k>`; `#` cannot
+//!   occur in source identifiers), so neither side can capture the other.
+//!
+//! Expansion is token-level and deterministic. Generated tokens carry the source
+//! position of the `derive` / invocation token (provenance), and every result
+//! is type-checked as ordinary code.
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::types::{
+    Expr, FrontendError, NumericLiteral, Program, Stmt, StmtId, SymbolId, Token, TokenKind as K,
+};
+
+/// Total macro invocations expanded per program.
+pub const MAX_MACRO_EXPANSIONS: usize = 4096;
+/// Token budget of the expanded program.
+pub const MAX_EXPANDED_TOKENS: usize = 1 << 20;
+
+fn err(pos: usize, message: String) -> FrontendError {
+    FrontendError {
+        detail: None,
+        pos,
+        message,
+    }
+}
+
+fn is_layout(k: K) -> bool {
+    matches!(k, K::Indent | K::Dedent | K::Newline)
+}
+
+/// Index of the first non-layout token at or after `i`.
+fn nx(t: &[Token], mut i: usize) -> usize {
+    while i < t.len() && is_layout(t[i].kind) {
+        i += 1;
+    }
+    i
+}
+
+fn kind_at(t: &[Token], i: usize) -> Option<K> {
+    t.get(i).map(|t| t.kind)
+}
+
+fn is_ident(t: &[Token], i: usize, text: &str) -> bool {
+    t.get(i)
+        .is_some_and(|t| t.kind == K::Ident && t.text == text)
+}
+
+/// Index of the token closing the group opened at `open`.
+fn close_of(t: &[Token], open: usize) -> Result<usize, FrontendError> {
+    let mut depth = 0i32;
+    for (j, tok) in t.iter().enumerate().skip(open) {
+        match tok.kind {
+            K::LParen | K::LBrace | K::LBracket => depth += 1,
+            K::RParen | K::RBrace | K::RBracket => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(j);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(err(
+        t[open].pos,
+        "unbalanced delimiter in macro or derive".into(),
+    ))
+}
+
+/// Splits `t[from..to]` at depth-0 commas, dropping layout tokens.
+fn split_commas(t: &[Token], from: usize, to: usize) -> Vec<Vec<Token>> {
+    let mut out = vec![Vec::new()];
+    let mut depth = 0i32;
+    for tok in &t[from..to] {
+        match tok.kind {
+            K::LParen | K::LBrace | K::LBracket | K::LAngle => depth += 1,
+            K::RParen | K::RBrace | K::RBracket | K::RAngle => depth -= 1,
+            K::Comma if depth == 0 => {
+                out.push(Vec::new());
+                continue;
+            }
+            k if is_layout(k) => continue,
+            _ => {}
+        }
+        out.last_mut().expect("non-empty").push(tok.clone());
+    }
+    if out.len() == 1 && out[0].is_empty() {
+        out.clear();
+    }
+    out
+}
+
+struct Macro {
+    params: Vec<String>,
+    body: Vec<Token>,
+}
+
+struct Decl {
+    is_enum: bool,
+    name: String,
+    tparams: Vec<String>,
+    /// record: (field, [type]); enum: (variant, payload types)
+    members: Vec<(String, Vec<Vec<String>>)>,
+}
+
+/// Expands `derive` and `macro` forms. Streams without them are returned unchanged.
+pub(crate) fn expand_tokens(tokens: Vec<Token>) -> Result<Vec<Token>, FrontendError> {
+    let has_meta = tokens.windows(2).any(|w| {
+        w[0].kind == K::Ident
+            && ((matches!(w[0].text.as_str(), "derive" | "macro")) || w[1].kind == K::Bang)
+    });
+    if !has_meta {
+        return Ok(tokens);
+    }
+    let t = tokens;
+    let mut out: Vec<Token> = Vec::with_capacity(t.len());
+    let mut macros: BTreeMap<String, Macro> = BTreeMap::new();
+    let mut derives: Vec<(Token, Vec<String>, Decl)> = Vec::new();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < t.len() {
+        let j = nx(&t, i + 1);
+        if depth == 0 && is_ident(&t, i, "macro") && kind_at(&t, j) == Some(K::Ident) {
+            let name = t[j].text.clone();
+            let lp = nx(&t, j + 1);
+            if kind_at(&t, lp) != Some(K::LParen) {
+                return Err(err(t[i].pos, format!("macro '{name}': expected '('")));
+            }
+            let rp = close_of(&t, lp)?;
+            let mut params = Vec::new();
+            for p in split_commas(&t, lp + 1, rp) {
+                match p.as_slice() {
+                    [tok] if tok.kind == K::Ident => params.push(tok.text.clone()),
+                    _ => {
+                        return Err(err(
+                            t[i].pos,
+                            format!("macro '{name}': parameters must be plain identifiers"),
+                        ))
+                    }
+                }
+            }
+            let lb = nx(&t, rp + 1);
+            if kind_at(&t, lb) != Some(K::LBrace) {
+                return Err(err(
+                    t[i].pos,
+                    format!("macro '{name}': expected a '{{ ... }}' template"),
+                ));
+            }
+            let rb = close_of(&t, lb)?;
+            let body = t[lb + 1..rb]
+                .iter()
+                .filter(|x| !is_layout(x.kind))
+                .cloned()
+                .collect();
+            if macros
+                .insert(name.clone(), Macro { params, body })
+                .is_some()
+            {
+                return Err(err(t[i].pos, format!("macro '{name}' is defined twice")));
+            }
+            i = rb + 1;
+            continue;
+        }
+        let after_fn = out.last().is_some_and(|p: &Token| p.kind == K::KwFn);
+        if depth == 0 && !after_fn && is_ident(&t, i, "derive") && kind_at(&t, j) == Some(K::LParen)
+        {
+            let rp = close_of(&t, j)?;
+            let mut traits = Vec::new();
+            for p in split_commas(&t, j + 1, rp) {
+                match p.as_slice() {
+                    [tok] if matches!(tok.text.as_str(), "Show" | "Eq" | "Schema") => {
+                        traits.push(tok.text.clone())
+                    }
+                    _ => {
+                        return Err(err(
+                            t[i].pos,
+                            "derive supports only Show, Eq and Schema".to_string(),
+                        ))
+                    }
+                }
+            }
+            let d = nx(&t, rp + 1);
+            let decl = parse_decl(&t, d).ok_or_else(|| {
+                err(
+                    t[i].pos,
+                    "derive must precede a record or enum declaration".into(),
+                )
+            })?;
+            derives.push((t[i].clone(), traits, decl));
+            i = d;
+            continue;
+        }
+        match t[i].kind {
+            K::LBrace => depth += 1,
+            K::RBrace => depth -= 1,
+            _ => {}
+        }
+        out.push(t[i].clone());
+        i += 1;
+    }
+    expand_invocations(&mut out, &macros)?;
+    let shows: BTreeSet<String> = derives
+        .iter()
+        .filter(|(_, tr, d)| d.tparams.is_empty() && tr.iter().any(|x| x == "Show"))
+        .map(|(_, _, d)| d.name.clone())
+        .collect();
+    let eqs: BTreeSet<String> = derives
+        .iter()
+        .filter(|(_, tr, d)| d.tparams.is_empty() && tr.iter().any(|x| x == "Eq"))
+        .map(|(_, _, d)| d.name.clone())
+        .collect();
+    for (origin, traits, decl) in &derives {
+        let mut text = String::new();
+        for tr in traits {
+            let src = match tr.as_str() {
+                "Show" => gen_show(decl, &shows),
+                "Eq" => gen_eq(decl, &eqs),
+                _ => Ok(gen_schema(decl)),
+            }
+            .map_err(|m| err(origin.pos, format!("derive({tr}) for '{}': {m}", decl.name)))?;
+            text.push_str(&src);
+            text.push('\n');
+        }
+        let mut gen = crate::lexer::lex_tokens(&text).map_err(|e| {
+            err(
+                origin.pos,
+                format!("derive: internal generation error: {}", e.message),
+            )
+        })?;
+        for g in &mut gen {
+            g.pos = origin.pos;
+            g.mark = origin.mark;
+        }
+        out.extend(gen);
+    }
+    if out.len() > MAX_EXPANDED_TOKENS {
+        return Err(err(
+            0,
+            format!("expanded program exceeds {MAX_EXPANDED_TOKENS} tokens"),
+        ));
+    }
+    Ok(out)
+}
+
+fn expand_invocations(
+    out: &mut Vec<Token>,
+    macros: &BTreeMap<String, Macro>,
+) -> Result<(), FrontendError> {
+    let mut count = 0usize;
+    let mut i = 0;
+    while i < out.len() {
+        let b = nx(out, i + 1);
+        let lp = nx(out, b + 1);
+        if out[i].kind == K::Ident
+            && kind_at(out, b) == Some(K::Bang)
+            && kind_at(out, lp) == Some(K::LParen)
+        {
+            let origin = out[i].clone();
+            let Some(m) = macros.get(&origin.text) else {
+                return Err(err(origin.pos, format!("unknown macro '{}'", origin.text)));
+            };
+            let rp = close_of(out, lp)?;
+            let args = split_commas(out, lp + 1, rp);
+            if args.len() != m.params.len() || args.iter().any(Vec::is_empty) {
+                return Err(err(
+                    origin.pos,
+                    format!(
+                        "macro '{}' takes {} argument(s), got {}",
+                        origin.text,
+                        m.params.len(),
+                        args.len()
+                    ),
+                ));
+            }
+            count += 1;
+            if count > MAX_MACRO_EXPANSIONS {
+                return Err(err(origin.pos, format!("macro expansion limit ({MAX_MACRO_EXPANSIONS}) exceeded (recursive macro?)")));
+            }
+            let exp = instantiate(m, args, count, &origin);
+            out.splice(i..=rp, exp);
+            if out.len() > MAX_EXPANDED_TOKENS {
+                return Err(err(
+                    origin.pos,
+                    format!("expanded program exceeds {MAX_EXPANDED_TOKENS} tokens"),
+                ));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Names that are never renamed: contextual keywords and builtin type names.
+const KEEP: [&str; 16] = [
+    "mut", "self", "Self", "as", "text", "i8", "i16", "i64", "u8", "u16", "u64", "f64", "quad",
+    "fx", "result", "_",
+];
+
+fn instantiate(m: &Macro, args: Vec<Vec<Token>>, k: usize, origin: &Token) -> Vec<Token> {
+    let at = |kind: K, text: &str| Token {
+        kind,
+        text: text.to_string(),
+        pos: origin.pos,
+        mark: origin.mark,
+    };
+    let rename = |s: &str| format!("{s}#m{k}");
+    let mut v = vec![at(K::LParen, "("), at(K::LBrace, "{")];
+    for (p, arg) in m.params.iter().zip(args) {
+        v.push(at(K::KwLet, "let"));
+        v.push(at(K::Ident, &rename(p)));
+        v.push(at(K::Assign, "="));
+        v.push(at(K::LParen, "("));
+        v.extend(arg);
+        v.push(at(K::RParen, ")"));
+        v.push(at(K::Semi, ";"));
+    }
+    let b = &m.body;
+    for (j, tok) in b.iter().enumerate() {
+        let mut tok = tok.clone();
+        tok.pos = origin.pos;
+        tok.mark = origin.mark;
+        if tok.kind == K::Ident {
+            let prev = j.checked_sub(1).map(|p| b[p].kind);
+            let next = b.get(j + 1).map(|n| n.kind);
+            let binder = matches!(prev, Some(K::KwLet | K::KwFor))
+                || (prev == Some(K::Ident)
+                    && j >= 2
+                    && b[j - 1].text == "mut"
+                    && b[j - 2].kind == K::KwLet);
+            let keep = !m.params.contains(&tok.text)
+                && !binder
+                && (matches!(prev, Some(K::Dot | K::PathSep))
+                    || matches!(next, Some(K::LParen | K::Bang | K::PathSep | K::Colon))
+                    || tok.text.starts_with(|c: char| c.is_ascii_uppercase())
+                    || KEEP.contains(&tok.text.as_str()));
+            let field = matches!(prev, Some(K::Dot | K::PathSep));
+            if !keep && !field {
+                tok.text = rename(&tok.text);
+            }
+        }
+        v.push(tok);
+    }
+    v.push(at(K::RBrace, "}"));
+    v.push(at(K::RParen, ")"));
+    v
+}
+
+fn parse_decl(t: &[Token], i: usize) -> Option<Decl> {
+    let is_enum = match kind_at(t, i)? {
+        K::KwEnum => true,
+        K::KwRecord => false,
+        _ => return None,
+    };
+    let mut j = nx(t, i + 1);
+    let name = (kind_at(t, j)? == K::Ident).then(|| t[j].text.clone())?;
+    j = nx(t, j + 1);
+    let mut tparams = Vec::new();
+    if kind_at(t, j)? == K::LAngle {
+        j = nx(t, j + 1);
+        while kind_at(t, j)? != K::RAngle {
+            match kind_at(t, j)? {
+                K::Ident | K::QuadN | K::QuadF | K::QuadT | K::QuadS => {
+                    tparams.push(t[j].text.clone())
+                }
+                K::Comma => {}
+                _ => return None,
+            }
+            j = nx(t, j + 1);
+        }
+        j = nx(t, j + 1);
+    }
+    if kind_at(t, j)? != K::LBrace {
+        return None;
+    }
+    let end = close_of(t, j).ok()?;
+    let mut members = Vec::new();
+    for item in split_commas(t, j + 1, end) {
+        let texts: Vec<String> = item.iter().map(|x| x.text.clone()).collect();
+        let (first, rest) = texts.split_first()?;
+        if is_enum {
+            let payload = if rest.is_empty() {
+                Vec::new()
+            } else {
+                if rest.first()? != "(" || rest.last()? != ")" {
+                    return None;
+                }
+                let inner = &item[2..item.len() - 1];
+                split_commas(inner, 0, inner.len())
+                    .into_iter()
+                    .map(|ty| ty.into_iter().map(|x| x.text).collect())
+                    .collect()
+            };
+            members.push((first.clone(), payload));
+        } else {
+            if rest.first()? != ":" || rest.len() < 2 {
+                return None;
+            }
+            members.push((first.clone(), vec![rest[1..].to_vec()]));
+        }
+    }
+    Some(Decl {
+        is_enum,
+        name,
+        tparams,
+        members,
+    })
+}
+
+fn pretty(ty: &[String]) -> String {
+    let mut s = String::new();
+    for x in ty {
+        match x.as_str() {
+            "," => s.push_str(", "),
+            "->" => s.push_str(" -> "),
+            _ => s.push_str(x),
+        }
+    }
+    s
+}
+
+fn self_ty(d: &Decl) -> String {
+    if d.tparams.is_empty() {
+        d.name.clone()
+    } else {
+        format!("{}<{}>", d.name, d.tparams.join(", "))
+    }
+}
+
+fn generics(d: &Decl) -> String {
+    if d.tparams.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", d.tparams.join(", "))
+    }
+}
+
+const SHOW_PRIMS: [&str; 11] = [
+    "i32", "u32", "i8", "i16", "i64", "u8", "u16", "u64", "bool", "f64", "quad",
+];
+
+fn show_of(d: &Decl, ty: &[String], v: &str, shows: &BTreeSet<String>) -> Result<String, String> {
+    if let [t] = ty {
+        if SHOW_PRIMS.contains(&t.as_str()) {
+            return Ok(format!("to_text({v})"));
+        }
+        if t == "text" {
+            return Ok(v.to_string());
+        }
+        if d.tparams.contains(t) {
+            return Ok(format!("show_{t}({v})"));
+        }
+        if shows.contains(t) {
+            return Ok(format!("{t}_show({v})"));
+        }
+    }
+    Err(format!(
+        "type '{}' has no Show (supported: primitives, text, type parameters, non-generic types deriving Show)",
+        pretty(ty)
+    ))
+}
+
+fn eq_of(
+    d: &Decl,
+    ty: &[String],
+    a: &str,
+    b: &str,
+    eqs: &BTreeSet<String>,
+) -> Result<String, String> {
+    if let [t] = ty {
+        if SHOW_PRIMS.contains(&t.as_str()) || t == "text" {
+            return Ok(format!("({a} == {b})"));
+        }
+        if d.tparams.contains(t) {
+            return Ok(format!("eq_{t}(({a}, {b}))"));
+        }
+        if eqs.contains(t) {
+            return Ok(format!("{t}_eq({a}, {b})"));
+        }
+    }
+    Err(format!(
+        "type '{}' has no Eq (supported: primitives, text, type parameters, non-generic types deriving Eq)",
+        pretty(ty)
+    ))
+}
+
+fn binders(prefix: &str, n: usize) -> String {
+    (0..n)
+        .map(|i| format!("{prefix}{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn gen_show(d: &Decl, shows: &BTreeSet<String>) -> Result<String, String> {
+    let dicts: String = d
+        .tparams
+        .iter()
+        .map(|t| format!(", show_{t}: Closure({t} -> text)"))
+        .collect();
+    let (n, g, s) = (&d.name, generics(d), self_ty(d));
+    if !d.is_enum {
+        let mut parts = Vec::new();
+        for (f, ty) in &d.members {
+            parts.push(format!(
+                "\"{f}: \" + {}",
+                show_of(d, &ty[0], &format!("v.{f}"), shows)?
+            ));
+        }
+        let body = if parts.is_empty() {
+            format!("\"{n} {{}}\"")
+        } else {
+            format!("\"{n} {{ \" + {} + \" }}\"", parts.join(" + \", \" + "))
+        };
+        return Ok(format!(
+            "fn {n}_show{g}(v: {s}{dicts}) -> text {{ return {body}; }}"
+        ));
+    }
+    let mut arms = String::new();
+    for (vn, tys) in &d.members {
+        if tys.is_empty() {
+            arms.push_str(&format!("{n}::{vn} => {{ return \"{vn}\"; }} "));
+            continue;
+        }
+        let mut parts = Vec::new();
+        for (i, ty) in tys.iter().enumerate() {
+            parts.push(show_of(d, ty, &format!("p{i}"), shows)?);
+        }
+        arms.push_str(&format!(
+            "{n}::{vn}({}) => {{ return \"{vn}(\" + {} + \")\"; }} ",
+            binders("p", tys.len()),
+            parts.join(" + \", \" + ")
+        ));
+    }
+    Ok(format!(
+        "fn {n}_show{g}(v: {s}{dicts}) -> text {{ match v {{ {arms}}} }}"
+    ))
+}
+
+fn gen_eq(d: &Decl, eqs: &BTreeSet<String>) -> Result<String, String> {
+    let dicts: String = d
+        .tparams
+        .iter()
+        .map(|t| format!(", eq_{t}: Closure(({t}, {t}) -> bool)"))
+        .collect();
+    let (n, g, s) = (&d.name, generics(d), self_ty(d));
+    if !d.is_enum {
+        let mut conj = Vec::new();
+        for (f, ty) in &d.members {
+            conj.push(eq_of(d, &ty[0], &format!("a.{f}"), &format!("b.{f}"), eqs)?);
+        }
+        let body = if conj.is_empty() {
+            "true".to_string()
+        } else {
+            conj.join(" && ")
+        };
+        return Ok(format!(
+            "fn {n}_eq{g}(a: {s}, b: {s}{dicts}) -> bool {{ return {body}; }}"
+        ));
+    }
+    let mut arms = String::new();
+    for (vn, tys) in &d.members {
+        let mut conj = Vec::new();
+        for (i, ty) in tys.iter().enumerate() {
+            conj.push(eq_of(d, ty, &format!("x{i}"), &format!("y{i}"), eqs)?);
+        }
+        let body = if conj.is_empty() {
+            "true".to_string()
+        } else {
+            conj.join(" && ")
+        };
+        let (px, py) = if tys.is_empty() {
+            (String::new(), String::new())
+        } else {
+            (
+                format!("({})", binders("x", tys.len())),
+                format!("({})", binders("y", tys.len())),
+            )
+        };
+        let other = if d.members.len() > 1 {
+            "_ => { return false; } "
+        } else {
+            ""
+        };
+        arms.push_str(&format!(
+            "{n}::{vn}{px} => {{ match b {{ {n}::{vn}{py} => {{ return {body}; }} {other}}} }} "
+        ));
+    }
+    Ok(format!(
+        "fn {n}_eq{g}(a: {s}, b: {s}{dicts}) -> bool {{ match a {{ {arms}}} }}"
+    ))
+}
+
+fn gen_schema(d: &Decl) -> String {
+    let (n, g, s) = (&d.name, generics(d), self_ty(d));
+    let names: Vec<String> = d.members.iter().map(|(m, _)| format!("\"{m}\"")).collect();
+    let members: Vec<String> = d
+        .members
+        .iter()
+        .map(|(m, tys)| {
+            if !d.is_enum {
+                format!("{m}: {}", pretty(&tys[0]))
+            } else if tys.is_empty() {
+                m.clone()
+            } else {
+                format!(
+                    "{m}({})",
+                    tys.iter().map(|t| pretty(t)).collect::<Vec<_>>().join(", ")
+                )
+            }
+        })
+        .collect();
+    let kw = if d.is_enum { "enum" } else { "record" };
+    let mut out = format!(
+        "fn {n}_schema() -> text {{ return \"{kw} {s} {{ {} }}\"; }}\n",
+        members.join(", ")
+    );
+    let list = if d.is_enum { "variants" } else { "fields" };
+    out.push_str(&format!(
+        "fn {n}_{list}() -> Sequence(text) {{ return [{}]; }}\n",
+        names.join(", ")
+    ));
+    if d.is_enum {
+        let mut arms = String::new();
+        for (i, (vn, tys)) in d.members.iter().enumerate() {
+            let pat = if tys.is_empty() {
+                String::new()
+            } else {
+                format!("({})", binders("p", tys.len()))
+            };
+            arms.push_str(&format!("{n}::{vn}{pat} => {{ return {i}; }} "));
+        }
+        out.push_str(&format!(
+            "fn {n}_tag{g}(v: {s}) -> i32 {{ match v {{ {arms}}} }}\n"
+        ));
+    }
+    out
+}
+
+fn literal_of(v: crate::contract_static::Val) -> Expr {
+    use crate::contract_static::{Fam, Val};
+    match v {
+        Val::B(b) => Expr::BoolLiteral(b),
+        Val::N(Fam::I32, x) => Expr::NumericLiteral(NumericLiteral::I32(x as i32)),
+        Val::N(Fam::U32, x) => Expr::NumericLiteral(NumericLiteral::U32(x as u32)),
+        Val::N(Fam::W(k), x) => Expr::NumericLiteral(NumericLiteral::Int(k, x)),
+        Val::Unit => Expr::BoolLiteral(false),
+    }
+}
+
+/// Evaluates top-level consts in declaration order and binds each, as a
+/// literal `const`, at the head of every function body that mentions it.
+pub(crate) fn apply_consts(p: &mut Program, consts: &[StmtId]) -> Result<(), FrontendError> {
+    let mut env: Vec<(SymbolId, crate::contract_static::Val)> = Vec::new();
+    for &s in consts {
+        let Stmt::Const { name, ty, value } = p.arena.stmt(s).clone() else {
+            continue;
+        };
+        let pos = p.arena.expr_anchor(value).unwrap_or(0);
+        let nm = p.arena.symbol_name(name).to_string();
+        let Some(ty) = ty else {
+            return Err(err(
+                pos,
+                format!("top-level const '{nm}' needs a type annotation"),
+            ));
+        };
+        if env.iter().any(|(k, _)| *k == name) || p.functions.iter().any(|f| f.name == name) {
+            return Err(err(
+                pos,
+                format!("top-level const '{nm}' is declared twice or collides with a function"),
+            ));
+        }
+        let v = crate::contract_static::eval_const(p, value, &env, &ty).map_err(|why| {
+            err(
+                pos,
+                format!("const '{nm}' is not evaluable at compile time: {why}"),
+            )
+        })?;
+        let Program {
+            arena, functions, ..
+        } = p;
+        for f in functions.iter_mut() {
+            let mut uses = false;
+            crate::calls::visit_exprs(arena, f, &mut |e| {
+                uses |= matches!(arena.expr(e), Expr::Var(v) if *v == name)
+            });
+            if uses {
+                let lit = arena.alloc_expr(literal_of(v));
+                arena.set_expr_anchor(lit, pos);
+                let stmt = arena.alloc_stmt(Stmt::Const {
+                    name,
+                    ty: Some(ty.clone()),
+                    value: lit,
+                });
+                f.body.insert(0, stmt);
+            }
+        }
+        env.push((name, v));
+    }
+    Ok(())
+}
+
+/// The expanded token stream rendered as text (`smc expand`); deterministic.
+pub fn render_expanded(input: &str) -> Result<String, FrontendError> {
+    let tokens = expand_tokens(crate::lexer::lex_tokens(input)?)?;
+    let mut s = String::new();
+    let mut depth = 0usize;
+    let mut fresh = true;
+    for t in tokens.iter().filter(|t| !is_layout(t.kind)) {
+        if t.kind == K::RBrace {
+            depth = depth.saturating_sub(1);
+            if !fresh {
+                s.push('\n');
+            }
+            fresh = true;
+        }
+        if fresh {
+            s.push_str(&"    ".repeat(depth));
+        } else {
+            s.push(' ');
+        }
+        s.push_str(&t.text);
+        fresh = false;
+        if matches!(t.kind, K::LBrace | K::Semi | K::RBrace) {
+            if t.kind == K::LBrace {
+                depth += 1;
+            }
+            s.push('\n');
+            fresh = true;
+        }
+    }
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exp(src: &str) -> Result<String, String> {
+        render_expanded(src).map_err(|e| e.message)
+    }
+
+    #[test]
+    fn plain_programs_are_untouched() {
+        let src = "fn main() { let a = 1; return; }\n";
+        let toks = crate::lexer::lex_tokens(src).unwrap();
+        assert_eq!(expand_tokens(toks.clone()).unwrap(), toks);
+    }
+
+    #[test]
+    fn macro_hygiene_renames_template_locals_and_binds_args_once() {
+        let out = exp("macro twice(x) { let t = x; t + t }\nfn main() { let t = 5; let r = twice!(t + 1); return; }\n").unwrap();
+        assert!(out.contains("let x#m1 = ( t + 1 ) ;"), "{out}");
+        assert!(out.contains("let t#m1 = x#m1 ;"), "{out}");
+        assert!(out.contains("t#m1 + t#m1"), "{out}");
+    }
+
+    #[test]
+    fn macro_errors_are_reported_at_the_invocation() {
+        let src = "macro m(a) { a }\nfn main() { let r = m!(1, 2); return; }\n";
+        let e = render_expanded(src).unwrap_err();
+        assert!(
+            e.message.contains("takes 1 argument(s), got 2"),
+            "{}",
+            e.message
+        );
+        assert_eq!(e.pos, src.find("m!(").unwrap());
+        let e = exp("fn main() { let r = nope!(1); return; }\n").unwrap_err();
+        assert!(e.contains("unknown macro 'nope'"), "{e}");
+        let e = exp("macro r(a) { r!(a) }\nfn main() { let x = r!(1); return; }\n").unwrap_err();
+        assert!(e.contains("expansion limit"), "{e}");
+    }
+
+    #[test]
+    fn expansion_is_deterministic() {
+        let src = "derive(Show, Eq, Schema) record P { x: i32, y: text }\nmacro sq(a) { a * a }\nfn main() { let z = sq!(sq!(2)); return; }\n";
+        assert_eq!(exp(src).unwrap(), exp(src).unwrap());
+    }
+
+    #[test]
+    fn derive_generates_functions_and_rejects_unsupported_fields() {
+        let out = exp("derive(Show, Schema) record P<T> { x: T, y: i32 }\nfn main() { return; }\n")
+            .unwrap();
+        assert!(
+            out.contains(
+                "fn P_show < T > ( v : P < T > , show_T : Closure ( T -> text ) ) -> text"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("\"record P<T> { x: T, y: i32 }\""), "{out}");
+        let e =
+            exp("derive(Show) record Q { s: Sequence(i32) }\nfn main() { return; }\n").unwrap_err();
+        assert!(e.contains("has no Show"), "{e}");
+        let e = exp("derive(Debug) record Q { a: i32 }\nfn main() { return; }\n").unwrap_err();
+        assert!(e.contains("only Show, Eq and Schema"), "{e}");
+    }
+}

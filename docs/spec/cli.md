@@ -57,6 +57,7 @@ Current accepted usage forms are:
 - `smc check <input.sm|project-root> --format human|json` (SSF-09 canonical path; see `diagnostics_machine_schema_v1.md`)
 - `smc contracts <input.sm|project-root> [--json] [--cert <out.proof>] [--deny refuted]` (SEP-W5 GAP-07; see `static_contracts_v1.md`)
 - `smc contracts-verify <input.sm|project-root> <cert.proof>` (SEP-W5 GAP-07; see `static_contracts_v1.md`)
+- `smc expand <input.sm>` (SEP-W5 GAP-09; see `metaprogramming_v1.md`)
 - `smc fmt [--check] <path>`
 - `smc lsp [--stdio]` (diagnostics-first language server; see `editor_lsp_baseline.md`)
 - `smc dump-ast <input.sm|project-root>`
