@@ -610,7 +610,8 @@ fn type_check_program_context_inner(p: &Program) -> Result<TypeCheckContext, Fro
             &adt_table,
             &p.impls,
             &mut context,
-        )?;
+        )
+        .map_err(|e| anchor_unlocated(e, p.arena.function_anchor(f.name)))?;
     }
     context.bound_trait_methods.clear();
     for imp in &p.impls {
@@ -2002,7 +2003,33 @@ fn run_loop_body_to_fixed_point_with_cap(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_stmt(
+    stmt_id: StmtId,
+    arena: &AstArena,
+    env: &mut ScopeEnv,
+    ret_ty: Type,
+    table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    loop_stack: &mut TypeCheckContext,
+    impl_list: &[ImplDecl],
+) -> Result<StmtFlow, FrontendError> {
+    check_stmt_unanchored(
+        stmt_id,
+        arena,
+        env,
+        ret_ty,
+        table,
+        record_table,
+        adt_table,
+        loop_stack,
+        impl_list,
+    )
+    .map_err(|e| anchor_unlocated(e, arena.stmt_anchor(stmt_id)))
+}
+
+fn check_stmt_unanchored(
     stmt_id: StmtId,
     arena: &AstArena,
     env: &mut ScopeEnv,
@@ -3508,7 +3535,46 @@ fn check_map_key_type(
     })
 }
 
+/// SEP-W5T / RO-09-1: a type error raised without a position takes the
+/// innermost enclosing expression's (then statement's, then function's)
+/// parser-recorded offset, so no checker diagnostic in a parsed program is
+/// reported unlocated when a source anchor exists. Located errors pass
+/// through untouched.
+fn anchor_unlocated(error: FrontendError, anchor: Option<usize>) -> FrontendError {
+    if error.pos == 0 && error.detail.is_none() {
+        anchor_type_error(error, anchor)
+    } else {
+        error
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn infer_expr_type(
+    expr_id: ExprId,
+    arena: &AstArena,
+    env: &mut ScopeEnv,
+    table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    ret_ty: Type,
+    loop_stack: &mut TypeCheckContext,
+    impl_list: &[ImplDecl],
+) -> Result<Type, FrontendError> {
+    infer_expr_type_unanchored(
+        expr_id,
+        arena,
+        env,
+        table,
+        record_table,
+        adt_table,
+        ret_ty,
+        loop_stack,
+        impl_list,
+    )
+    .map_err(|e| anchor_unlocated(e, arena.expr_anchor(expr_id)))
+}
+
+fn infer_expr_type_unanchored(
     expr_id: ExprId,
     arena: &AstArena,
     env: &mut ScopeEnv,

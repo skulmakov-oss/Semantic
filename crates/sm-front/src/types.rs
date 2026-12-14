@@ -1534,6 +1534,16 @@ impl AstArena {
         self.anchors.stmts.insert(id.0, offset);
     }
 
+    /// SEP-W5T / RO-09-1: the start offset of an expression or statement,
+    /// kept only when no more specific anchor was recorded for it.
+    pub(crate) fn anchor_expr_start(&mut self, id: ExprId, offset: usize) {
+        self.anchors.exprs.entry(id.0).or_insert(offset);
+    }
+
+    pub(crate) fn anchor_stmt_start(&mut self, id: StmtId, offset: usize) {
+        self.anchors.stmts.entry(id.0).or_insert(offset);
+    }
+
     /// Records the source byte offset of the name token for top-level function `name`.
     pub(crate) fn set_function_anchor(&mut self, name: SymbolId, offset: usize) {
         self.anchors.functions.entry(name).or_insert(offset);

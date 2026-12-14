@@ -259,10 +259,16 @@ fn lexer_error_keeps_lexer_code_and_exact_range() {
 #[test]
 fn unprovable_ranges_are_absent_never_fabricated() {
     let dir = fixture_dir("rootless");
-    // S2043 CP02: `type_error.sm` (a `let` binding mismatch) is now an
-    // anchored type-check family; a return-type mismatch is not.
+    // S2043 CP02: `type_error.sm` (a `let` binding mismatch) is an anchored
+    // type-check family. SEP-W5T / RO-09-1 anchors every statement, so the
+    // return-type mismatch in `type_error_unanchored.sm` is now located at its
+    // `return`; a whole-program property (no `main`) has no position.
+    let (_, json) = check_json(&dir, "type_error_unanchored.sm");
+    let d = only_diag(&json);
+    let text = fs::read_to_string(dir.join("type_error_unanchored.sm")).unwrap();
+    assert_eq!(range_text(&text, d), "return");
     for (file, code) in [
-        ("type_error_unanchored.sm", "E0201"),
+        ("whole_program_unanchored.sm", "E0201"),
         ("no_surface_claim.sm", "E0008"),
         ("ambiguous_surface.sm", "E0007"),
     ] {
@@ -809,7 +815,7 @@ fn lsp_projects_recovered_errors_as_related_information() {
 #[test]
 fn lsp_absent_range_is_marked_not_claimed() {
     let dir = fixture_dir("rootless");
-    let path = dir.join("type_error_unanchored.sm");
+    let path = dir.join("whole_program_unanchored.sm");
     let uri = file_uri(&path);
     let mut msgs = init(Some(&dir));
     msgs.push(open(&uri, 1, &fs::read_to_string(&path).unwrap()));
@@ -1572,24 +1578,30 @@ fn lsp_unsaved_rustlike_helper_is_seen_by_its_importer_over_stdio() {
         .filter(|p| p["uri"] == main_uri)
         .map(codes_of)
         .collect();
+    // SEP-W5T / RO-09-1: the unsaved helper's error is located in the
+    // helper, so the importer's check publishes it on the helper's URI; the
+    // importer's own document stays clean throughout.
+    assert_eq!(main_publishes, vec![Vec::<String>::new(); 4], "{out:#?}");
+    let located = |p: &Value| {
+        p["diagnostics"].as_array().unwrap().iter().any(|d| {
+            d["message"]
+                .as_str()
+                .unwrap()
+                .contains("return type mismatch")
+                && d["data"]["rangeAbsent"] == false
+                && d["range"]["start"]["line"] == 1
+        })
+    };
+    let helper_hits: Vec<bool> = publishes(&out)
+        .into_iter()
+        .filter(|p| p["uri"] == helper_uri)
+        .map(located)
+        .collect();
     assert_eq!(
-        main_publishes,
-        vec![
-            vec![],                    // saved helper: clean
-            vec!["E0201".to_string()], // unsaved helper error seen by importer
-            vec![],                    // helper closed: back to disk truth
-            vec!["E0201".to_string()], // reopened: overlay restored
-        ],
+        helper_hits,
+        vec![true, false, true], // unsaved, closed (disk truth), reopened
         "{out:#?}"
     );
-    let with_error = publishes(&out)
-        .into_iter()
-        .find(|p| p["uri"] == main_uri && !codes_of(p).is_empty())
-        .unwrap();
-    assert!(with_error["diagnostics"][0]["message"]
-        .as_str()
-        .unwrap()
-        .contains("return type mismatch"));
 }
 
 #[test]
@@ -1609,13 +1621,27 @@ fn lsp_rustlike_overlay_matches_cli_on_the_same_effective_sources() {
     msgs.push(open(&file_uri(&dir.join("helper.sm")), 1, broken_helper));
     msgs.extend(shutdown_exit(9));
     let (_, out) = run_lsp(&msgs);
-    let lsp = last_publish_for(&out, &main_uri)["diagnostics"][0].clone();
+    // SEP-W5T / RO-09-1: the error is located in the helper, so it is
+    // published on the helper's URI (with the same range as the CLI's).
+    let helper_uri = file_uri(&dir.join("helper.sm"));
+    let lsp_all = last_publish_for(&out, &helper_uri)["diagnostics"].clone();
     fs::write(dir.join("helper.sm"), broken_helper).unwrap();
     let (_, cli) = check_json(&dir, "main.sm");
     let cli = &cli["diagnostics"][0];
+    let lsp = lsp_all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["message"] == cli["message"])
+        .unwrap_or_else(|| panic!("{lsp_all:#}"))
+        .clone();
     assert_eq!(lsp["code"], cli["code"]);
     assert_eq!(lsp["message"], cli["message"]);
     assert_eq!(lsp["data"]["family"], cli["family"]);
+    assert_eq!(
+        lsp["range"]["start"]["line"].as_u64().map(|l| l + 1),
+        cli["range"]["start"]["line"].as_u64()
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

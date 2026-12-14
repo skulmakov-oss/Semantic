@@ -314,3 +314,72 @@ fn units_reject_incoherent_programs() {
         assert!(text(&o).contains(want), "{tag}: {}", text(&o));
     }
 }
+
+// ── RO-09-1/3/4: located checker diagnostics; structural reflection ──
+
+fn check_src(tag: &str, file: &str, src: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("w5t_gap09_{tag}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(file), src).unwrap();
+    text(&smc(&dir, &["check", file]))
+}
+
+#[test]
+fn checker_diagnostics_are_located_at_the_offending_construct() {
+    // Each case: source, expected "line:col" (the statement or expression
+    // that is wrong; never the previous line's end, never unlocated).
+    let cases: &[(&str, &str, &str)] = &[
+        ("assert", "fn main() {\n    let a: i32 = 1;\n    assert(a + 1);\n    return;\n}\n", "at line 3:5"),
+        ("print", "fn main() {\n    print(42);\n    return;\n}\n", "at line 2:5"),
+        ("printcrlf", "fn main() {\r\n    print(42);\r\n    return;\r\n}\r\n", "at line 2:5"),
+        ("cmp", "fn main() {\n    let c: bool = 1 < true;\n    return;\n}\n", "at line 2:19"),
+        ("cont", "fn main() {\n    continue;\n}\n", "at line 2:5"),
+        ("ret", "fn f() -> i32 {\n    return true;\n}\nfn main() { return; }\n", "at line 2:"),
+        ("unit", "fn main() {\n    let a: i32[m] = 7;\n    let b: i32[m] = 2;\n    let c = a % b;\n    return;\n}\n", "at line 4:"),
+    ];
+    for (tag, src, want) in cases {
+        let t = check_src(&format!("loc_{tag}"), "main.sm", src);
+        assert!(t.contains(want), "{tag}: {t}");
+        assert!(!t.contains("location unavailable"), "{tag}: {t}");
+    }
+    // An error inside an imported helper module is located in that module.
+    let dir = std::env::temp_dir().join(format!("w5t_gap09_loc_import_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lib.sm"),
+        "fn score(x: i32) -> i32 {\n    let a: i32 = 1;\n    assert(a + 1);\n    return x;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.sm"),
+        "Import \"lib.sm\"\n\nfn main() {\n    let q: i32 = score(1);\n    return;\n}\n",
+    )
+    .unwrap();
+    let t = text(&smc(&dir, &["check", "main.sm"]));
+    assert!(t.contains("at line 3:5 in lib.sm"), "{t}");
+    // A whole-program property has no single location and says so.
+    let t = check_src("loc_nomain", "main.sm", "fn helper() { return; }\n");
+    assert!(
+        t.contains("program must define fn main()") && t.contains("location unavailable"),
+        "{t}"
+    );
+}
+
+#[test]
+fn reflection_renders_composites_structurally_and_withholds_with_a_reason() {
+    let src = "record Secret { key: i32 }
+derive(Reflect) record Inner { a: i32 }
+derive(Reflect) record Outer { xs: Sequence(i32), ys: Sequence(Inner), o: Option(Sequence(i32)), n: Option(i32), q: Option(Secret), s: Secret }
+derive(Reflect) record Bag<T> { items: Sequence(T), first: Option(T) }
+fn main() {
+    let o = Outer { xs: [1, 2], ys: [Inner { a: 3 }], o: Option::Some([5, 6]), n: Option::None, q: Option::Some(Secret { key: 99 }), s: Secret { key: 1234 } };
+    let want: text = \"Outer { xs: [1, 2], ys: [Inner { a: 3 }], o: Some([5, 6]), n: None, q: <opaque Option(Secret): no Show, Reflect or Codec>, s: <opaque Secret: no Show, Reflect or Codec> }\";
+    assert(reflected_text(Outer_reflect(o)) == want);
+    let b = Bag { items: [true, false], first: Option::Some(true) };
+    assert(reflected_text(Bag_reflect(b, (x => if x { \"Y\" } else { \"N\" }))) == \"Bag { items: [Y, N], first: Some(Y) }\");
+    return;
+}
+";
+    let o = run_src("refl_composite", src);
+    assert!(o.status.success(), "{}", text(&o));
+}

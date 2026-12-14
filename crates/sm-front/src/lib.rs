@@ -2923,9 +2923,11 @@ fn main() {
             "Closure(Nope -> i32)",
             "Closure(i32 -> Nope)",
         ] {
+            // SEP-W5T / RO-09-1: the error is now anchored at the `let`;
+            // parity is about the message.
             assert_eq!(
-                d1_u10_typecheck_error("", &format!("    let x: {ann} = 1;")),
-                d1_unknown_nope("let 'x'"),
+                d1_u10_typecheck_error("", &format!("    let x: {ann} = 1;")).message,
+                d1_unknown_nope("let 'x'").message,
                 "annotation {ann}"
             );
         }

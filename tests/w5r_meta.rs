@@ -205,7 +205,7 @@ fn derive_diagnostics_carry_invocation_stack_and_exact_ranges() {
         (
             "w5s_derive_type_error.sm",
             "return type mismatch",
-            Some("generated position unavailable"),
+            Some("generated line 1, column 25"),
         ),
         (
             "w5s_derive_parse_error.sm",
@@ -215,7 +215,7 @@ fn derive_diagnostics_carry_invocation_stack_and_exact_ranges() {
         (
             "w5s_derive_nested_macro.sm",
             "return type mismatch",
-            Some("generated position unavailable"),
+            Some("generated line 1, column 34"),
         ),
         ("w5s_derive_trap.sm", "DivisionByZero", None),
     ] {
@@ -242,11 +242,11 @@ fn derive_diagnostics_carry_invocation_stack_and_exact_ranges() {
             "{file}: {d}"
         );
     }
-    // Plain user code: a type error the checker cannot locate stays
-    // unlocated (s2043 truthful diagnostics), never position 0.
+    // Plain user code: SEP-W5T / RO-09-1 locates the checker error at the
+    // offending statement (the parser anchors every statement/expression).
     let t = text(&smc(&["check", "w5s_user_type_error.sm"]));
     assert!(
-        t.contains("return type mismatch") && t.contains("location unavailable"),
+        t.contains("return type mismatch") && t.contains("at line 2:5"),
         "{t}"
     );
 }
@@ -361,7 +361,9 @@ fn derives_accept_a_trailing_member_comma() {
 /// `Show`) is rendered through its own carrier, generic types take one
 /// rendering closure per parameter, and `types` carries each member's
 /// declared type. A member whose type admitted neither `Show` nor `Reflect`
-/// is `<opaque T>`: its data never leaves through reflection.
+/// is `<opaque T: reason>`: its data never leaves through reflection.
+/// SEP-W5T / RO-09-4: `Sequence(T)`/`Option(T)` of a renderable `T` render
+/// structurally (`xs: [1, 2]`).
 #[test]
 fn structural_reflection_needs_no_show_and_hides_unadmitted_data() {
     let o = smc(&["run", "w5s_reflect_structural.sm"]);
@@ -370,11 +372,11 @@ fn structural_reflection_needs_no_show_and_hides_unadmitted_data() {
     assert_eq!(
         out.lines().collect::<Vec<_>>(),
         [
-            "Outer { i: Inner { a: 7 }, s: <opaque Secret>, xs: <opaque Sequence(i32)> }",
+            "Outer { i: Inner { a: 7 }, s: <opaque Secret: no Show, Reflect or Codec>, xs: [1, 2] }",
             "Outer: i=Inner s=Secret xs=Sequence(i32)",
             "Box { v: yes, n: 3 }",
-            "Tree::Node { 0: Inner { a: 1 }, 1: <opaque Secret> }",
-            "s = <opaque Secret>",
+            "Tree::Node { 0: Inner { a: 1 }, 1: <opaque Secret: no Show, Reflect or Codec> }",
+            "s = <opaque Secret: no Show, Reflect or Codec>",
         ]
     );
     assert!(!out.contains("1234") && !out.contains("99"), "{out}");

@@ -404,6 +404,17 @@ none; no layer substitutes a guessed one.
   value`, `cannot move from borrowed path`, etc.) at the offending variable or
   scrutinee root identifier; the range is that token's exact extent, proven
   against the analyzed source tokens
+- SEP-W5T / RO-09-1: every other checker failure is anchored too. The parser
+  records the first token of every statement and expression (layout and
+  separator tokens excluded; finer anchors such as a call's callee are kept),
+  and a checker error raised without a position takes the innermost enclosing
+  expression's, then statement's, then function's anchor. What remains
+  unlocated has no single source position: whole-program properties
+  (`program must define fn main()`), surface-claim decisions (E0007/E0008),
+  multi-file import-graph and admission errors, and a duplicate function
+  merged from two modules (anchoring it to one module's offset could name the
+  wrong file). A diagnostic located in an imported module is published on that
+  module (its own source, and its own URI in the LSP).
 - `E0201` ownership path-availability and pattern-capture diagnostics render
   ownership-specific help guidance rather than generic type-compatibility help;
   ordinary `E0201` type mismatches keep their existing type-compatibility help

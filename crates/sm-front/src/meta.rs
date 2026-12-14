@@ -717,6 +717,68 @@ fn gen_show(d: &Decl, shows: &BTreeSet<String>) -> Result<String, String> {
 pub const REFLECTED_DECL: &str = "record Reflected { type_name: text, kind: text, variant: text, names: Sequence(text), types: Sequence(text), values: Sequence(text) }\n\
 fn reflected_text(r: Reflected) -> text { let mut s: text = r.type_name; if r.variant != \"\" { s = s + \"::\" + r.variant; } s = s + \" {\"; let mut i: i32 = 0; while i < len(r.names) { if i > 0 { s = s + \",\"; } s = s + \" \" + r.names[i] + \": \" + r.values[i]; i = i + 1; } return s + \" }\"; }\n";
 
+/// Why a reflected member is withheld (RO-09-4): its type admitted no rendering.
+const OPAQUE_REASON: &str = "no Show, Reflect or Codec";
+
+/// Generated monomorphic helpers for structural reflection of one item.
+struct ReflectHelpers<'a> {
+    /// The item's name, generics (`<T>`), dictionary parameters
+    /// (`, show_T: Closure(T -> text)`) and dictionary arguments (`, show_T`).
+    item: &'a str,
+    generics: String,
+    dict_params: String,
+    dict_args: String,
+    out: core::cell::RefCell<Vec<String>>,
+}
+
+/// SEP-W5S/W5T / RO-09-4: how reflection renders a value `v` of type `ty`:
+/// its `Show`, else its own `Reflect`, else its `Codec` encoding, and
+/// structurally through `Sequence(T)` / `Option(T)` when `T` renders (one
+/// generated helper per composite type; no closures, so any nesting works).
+/// `None` means the type admitted no rendering (the member is withheld).
+fn reflect_render(
+    d: &Decl,
+    ty: &[String],
+    v: &str,
+    shows: &BTreeSet<String>,
+    reflects: &BTreeSet<String>,
+    codecs: &BTreeSet<String>,
+    h: &ReflectHelpers,
+) -> Option<String> {
+    if let Ok(s) = show_of(d, ty, v, shows) {
+        return Some(s);
+    }
+    match ty {
+        [t] if reflects.contains(t) => return Some(format!("reflected_text({t}_reflect({v}))")),
+        // SEP-W5T: a type that opted into Codec admitted its canonical
+        // encoding, which renders it structurally and reversibly.
+        [t] if codecs.contains(t) => return Some(format!("{t}_encode({v})")),
+        _ => {}
+    }
+    let (head, inner) = match ty {
+        [hd, open, inner @ .., close] if open == "(" && close == ")" => (hd.as_str(), inner),
+        _ => return None,
+    };
+    if !matches!(head, "Sequence" | "Option") {
+        return None;
+    }
+    let elem = reflect_render(d, inner, "e", shows, reflects, codecs, h)?;
+    let k = h.out.borrow().len();
+    let name = format!("{}__reflect{k}", h.item);
+    let body = if head == "Sequence" {
+        format!("let mut s: text = \"[\"; let mut i: i32 = 0; while i < len(x) {{ if i > 0 {{ s = s + \", \"; }} let e = x[i]; s = s + {elem}; i = i + 1; }} return s + \"]\";")
+    } else {
+        format!("match x {{ Option::Some(e) => {{ return \"Some(\" + {elem} + \")\"; }} Option::None => {{ return \"None\"; }} }}")
+    };
+    h.out.borrow_mut().push(format!(
+        "fn {name}{}(x: {}{}) -> text {{ {body} }}\n",
+        h.generics,
+        pretty(ty),
+        h.dict_params
+    ));
+    Some(format!("{name}({v}{})", h.dict_args))
+}
+
 /// `derive(Reflect)`: `T_reflect(v) -> Reflected` describes the value at run
 /// time (enum variant, member names, rendered member values) and
 /// `T_field(v, name) -> Option(text)` looks a member up by a run-time name.
@@ -731,20 +793,22 @@ fn gen_reflect(
     reflects: &BTreeSet<String>,
     codecs: &BTreeSet<String>,
 ) -> Result<String, String> {
-    let shows = |ty: &[String], v: &str| -> Result<String, String> {
-        Ok(show_of(d, ty, v, shows).unwrap_or_else(|_| match ty {
-            [t] if reflects.contains(t) => format!("reflected_text({t}_reflect({v}))"),
-            // SEP-W5T: a type that opted into Codec admitted its canonical
-            // encoding, which renders it structurally and reversibly.
-            [t] if codecs.contains(t) => format!("{t}_encode({v})"),
-            _ => format!("\"<opaque {}>\"", pretty(ty)),
-        }))
-    };
     let dicts: String = d
         .tparams
         .iter()
         .map(|t| format!(", show_{t}: Closure({t} -> text)"))
         .collect();
+    let helpers = ReflectHelpers {
+        item: &d.name,
+        generics: generics(d),
+        dict_params: dicts.clone(),
+        dict_args: d.tparams.iter().map(|t| format!(", show_{t}")).collect(),
+        out: core::cell::RefCell::new(Vec::new()),
+    };
+    let shows = |ty: &[String], v: &str| -> Result<String, String> {
+        Ok(reflect_render(d, ty, v, shows, reflects, codecs, &helpers)
+            .unwrap_or_else(|| format!("\"<opaque {}: {}>\"", pretty(ty), OPAQUE_REASON)))
+    };
     let (n, g, s) = (&d.name, generics(d), self_ty(d));
     let quote = |xs: Vec<String>| {
         xs.iter()
@@ -778,11 +842,15 @@ fn gen_reflect(
             .map(|(f, ty)| shows(&ty[0], &format!("v.{f}")))
             .collect::<Result<Vec<_>, _>>()?;
         let tys = d.members.iter().map(|(_, ty)| pretty(&ty[0])).collect();
-        return Ok(format!(
+        return Ok({
+            let body = format!(
             "fn {n}_reflect{g}(v: {s}{dicts}) -> Reflected {{ return {}; }}\nfn {n}_field{g}(v: {s}, name: text{dicts}) -> Option(text) {{ {} }}",
             lit(&names, tys, &vals, "record", ""),
             lookup(&names, &vals)
-        ));
+        );
+            let pre = helpers.out.borrow().concat();
+            pre + &body
+        });
     }
     let (mut ra, mut fa) = (String::new(), String::new());
     for (k, (vn, tys)) in d.members.iter().enumerate() {
@@ -811,9 +879,13 @@ fn gen_reflect(
             lookup(&names, &vals)
         ));
     }
-    Ok(format!(
+    Ok({
+        let body = format!(
         "fn {n}_reflect{g}(v: {s}{dicts}) -> Reflected {{ match v {{ {ra}}} }}\nfn {n}_field{g}(v: {s}, name: text{dicts}) -> Option(text) {{ match v {{ {fa}}} }}"
-    ))
+    );
+        let pre = helpers.out.borrow().concat();
+        pre + &body
+    })
 }
 
 /// Upper bound on the input of a generated `T_decode` (bytes).

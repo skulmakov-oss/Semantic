@@ -168,7 +168,12 @@ fn errors_inside_call_arguments_keep_their_own_location() {
     std::fs::write(dir.join("input.sm"), src).expect("write");
     let report = json_report(&dir, "input.sm");
     let diag = &report["diagnostics"][0];
-    assert!(diag["range"].is_null(), "{report}");
+    // SEP-W5T / RO-09-1: located at the argument expression itself.
+    assert_eq!(
+        diag["range"]["start"]["offset"].as_u64(),
+        Some(src.find("1 + true").unwrap() as u64),
+        "{report}"
+    );
 }
 
 #[test]
@@ -370,16 +375,17 @@ fn b08_condition_and_exhaustiveness_failures_are_located() {
         assert!(!dir.join("out.smc").exists(), "{name}");
     }
 
-    // A literal condition has no parser anchor: the error stays unlocated
+    // SEP-W5T / RO-09-1: a literal condition is located at the literal
     // (pinned by the 7hell type_invalid snapshot).
     let dir = mk_temp_dir("literal_condition");
-    std::fs::write(
-        dir.join("input.sm"),
-        "fn main() {\n    if 1 {\n        return;\n    }\n}\n",
-    )
-    .expect("write");
+    let src = "fn main() {\n    if 1 {\n        return;\n    }\n}\n";
+    std::fs::write(dir.join("input.sm"), src).expect("write");
     let report = json_report(&dir, "input.sm");
-    assert!(report["diagnostics"][0]["range"].is_null(), "{report}");
+    assert_eq!(
+        report["diagnostics"][0]["range"]["start"]["offset"].as_u64(),
+        Some(src.find("1 {").unwrap() as u64),
+        "{report}"
+    );
 }
 
 /// Byte offsets of `token` where it is not part of a longer identifier.

@@ -1460,6 +1460,31 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt(&mut self) -> Result<StmtId, FrontendError> {
+        let start = self.anchor_start();
+        let id = self.parse_stmt_unanchored()?;
+        if let Some(start) = start {
+            self.arena.anchor_stmt_start(id, start);
+        }
+        Ok(id)
+    }
+
+    /// SEP-W5T / RO-09-1: the offset of the first token of the construct
+    /// about to be parsed (separators and layout tokens are not part of it).
+    /// Anchors use this, not `pos()`: `check` looks past layout tokens, so
+    /// the raw index can still sit on the preceding line's newline.
+    fn anchor_start(&self) -> Option<usize> {
+        self.tokens[self.idx.min(self.tokens.len())..]
+            .iter()
+            .find(|t| {
+                !matches!(
+                    t.kind,
+                    TokenKind::Semi | TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent
+                )
+            })
+            .map(|t| t.pos)
+    }
+
+    fn parse_stmt_unanchored(&mut self) -> Result<StmtId, FrontendError> {
         let try_ok = core::mem::replace(&mut self.try_ok, false);
         if self.eat(TokenKind::KwConst) {
             let name = self.expect_symbol()?;
@@ -1557,7 +1582,7 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::Semi, "expected ';'")?;
                 return Ok(self.arena.alloc_stmt(Stmt::LetTuple { items, ty, value }));
             }
-            let name_pos = self.pos();
+            let name_pos = self.anchor_start().unwrap_or_else(|| self.pos());
             let name = self.expect_symbol()?;
             if self.check(TokenKind::LBrace) {
                 if let_is_mut {
@@ -2116,7 +2141,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<ExprId, FrontendError> {
-        self.parse_where()
+        let start = self.anchor_start();
+        let id = self.parse_where()?;
+        if let Some(start) = start {
+            self.arena.anchor_expr_start(id, start);
+        }
+        Ok(id)
     }
 
     fn parse_where(&mut self) -> Result<ExprId, FrontendError> {
@@ -2614,7 +2644,7 @@ impl<'a> Parser<'a> {
             return self.parse_numeric_literal_expr(&format!("{value}u32"), token.pos);
         }
         if self.check(TokenKind::Ident) {
-            let name_pos = self.pos();
+            let name_pos = self.anchor_start().unwrap_or_else(|| self.pos());
             let name = self.expect_symbol()?;
             if self.eat(TokenKind::PathSep) {
                 let variant_name = self.expect_symbol()?;
@@ -2740,7 +2770,7 @@ impl<'a> Parser<'a> {
     ) -> Result<Vec<RecordInitField>, FrontendError> {
         let mut fields = Vec::new();
         while !self.check(TokenKind::RBrace) {
-            let field_pos = self.pos();
+            let field_pos = self.anchor_start().unwrap_or_else(|| self.pos());
             let field_name = self.expect_symbol()?;
             let value = if self.eat(TokenKind::Colon) {
                 self.parse_expr()?

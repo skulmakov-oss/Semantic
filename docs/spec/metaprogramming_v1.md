@@ -266,7 +266,12 @@ each member with the first of these that applies:
    `reflected_text(r: Reflected) -> text` (`T { f: v, .. }` or
    `T::V { 0: v, .. }`). This makes `Show` unnecessary for structural
    reflection;
-3. otherwise `<opaque T>`.
+3. the member type's `Codec` encoding;
+4. structurally, for `Sequence(T)` (`[a, b]`) and `Option(T)` (`Some(a)` /
+   `None`) when `T` renders by these rules, at any nesting depth (SEP-W5T:
+   one generated monomorphic helper `R__reflectK` per composite member type;
+   a generic item's helpers take its `show_T` dictionaries);
+5. otherwise `<opaque T: no Show, Reflect or Codec>`, naming the reason.
 
 A type whose owner admitted neither `Show` nor `Reflect` therefore reveals no
 data through reflection, even as a member of an admitted type. A generic type
