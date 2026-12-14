@@ -328,7 +328,10 @@ fn derive_carriers_are_structured_preorder_type_trees() {
         smc(&["expand", "w5s_derive_tree.sm"]).stdout
     );
     // A wrong expectation about a carrier fails the derive at its invocation.
-    let src = std::fs::read_to_string(fixtures().join("w5s_derive_tree.sm")).unwrap();
+    let src = std::fs::read_to_string(fixtures().join("w5s_derive_tree.sm"))
+        .unwrap()
+        // A git worktree with core.autocrlf checks fixtures out as CRLF.
+        .replace("\r\n", "\n");
     let bad = src.replace(
         "\"c= ctor:Option/1 named:Pair/0\"",
         "\"c= ctor:Option/1 prim:Pair/0\"",
@@ -409,7 +412,10 @@ fn tagged_union_schemas_are_nominal_checked_exhaustive_and_versioned() {
             "Event::Click { 0: 5, 1: 6 }",
         ]
     );
-    let src = std::fs::read_to_string(fixtures().join("w5s_schema_union.sm")).unwrap();
+    let src = std::fs::read_to_string(fixtures().join("w5s_schema_union.sm"))
+        .unwrap()
+        // A git worktree with core.autocrlf checks fixtures out as CRLF.
+        .replace("\r\n", "\n");
     for (tag, bad, want) in [
         (
             "nonexh",
