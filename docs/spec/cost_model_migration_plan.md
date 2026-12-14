@@ -38,7 +38,10 @@ legacy-v1 accounting and the O0 compile.
   loops. The margins (v3 ≤ 88 ns/Step against ≥ 101 plain) are stated against the lowest plain
   measurement.
 
-## M2 design (SEP-W5S G4-6, prepared, not active)
+## M2 (SEP-W5T: implemented locally under OWNER GO SEP_W5_S9_RESIDUAL 2026-12-14)
+Status: implemented on the local branch (not released). Specification: project_model_v0.md, section "Optional [profile]". Tests: tests/w5t_m2_profile.rs (M2-1..M2-7). The default is unchanged (O0 + legacy-v1), and v2/v3 still need trusted-compiler (M1 is open).
+
+### Original design notes (SEP-W5S G4-6)
 An optional `semantic.toml` table selects a package's profile:
 
     [profile]

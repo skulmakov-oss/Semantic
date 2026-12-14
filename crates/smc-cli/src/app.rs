@@ -1131,7 +1131,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let mut out: Option<&str> = None;
     let mut metrics = false;
     let mut profile = CompileProfile::Auto;
-    let mut opt = OptLevel::O0;
+    let mut opt_flag: Option<OptLevel> = None;
     let mut debug_symbols = false;
     let mut i = 1usize;
     while i < args.len() {
@@ -1152,10 +1152,10 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
                 let v = args
                     .get(i)
                     .ok_or_else(|| "missing value for --opt-level".to_string())?;
-                opt = parse_opt_level(v)?;
+                opt_flag = Some(parse_opt_level(v)?);
             }
             "--opt" => {
-                opt = OptLevel::O1;
+                opt_flag = Some(OptLevel::O1);
             }
             "--debug-symbols" => {
                 debug_symbols = true;
@@ -1169,7 +1169,11 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     }
     let out = out.ok_or_else(|| "missing -o <out.smc>".to_string())?;
     let output = Path::new(out);
-    compile_and_publish(input, out, profile, opt, debug_symbols, metrics).map_err(|error| {
+    // SEP-W5 M2: CLI > semantic.toml [profile] > default (O0).
+    let manifest_profile = crate::package_manifest::manifest_profile_for_input(Path::new(input));
+    let (opt, _, package_profile) =
+        resolve_package_profile(opt_flag, None, manifest_profile.as_ref());
+    compile_and_publish(input, out, profile, opt, package_profile, debug_symbols, metrics).map_err(|error| {
         if output.is_file() {
             format!(
                 "{error}\nno artifact was written by this build; existing output '{}' was retained",
@@ -1181,11 +1185,88 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     })
 }
 
+/// SEP-W5 M2: effective opt level and cost model, by precedence CLI >
+/// `semantic.toml` `[profile]` > default (`O0` + `legacy-v1`). The
+/// provenance identity exists only when the package has a `[profile]` table.
+fn resolve_package_profile(
+    opt_flag: Option<OptLevel>,
+    cost_flag: Option<sm_runtime_core::CostModel>,
+    manifest: Option<&crate::package_manifest::ManifestProfile>,
+) -> (
+    OptLevel,
+    sm_runtime_core::CostModel,
+    Option<crate::artifact_identity::ProvenanceProfileIdentity>,
+) {
+    let (opt, opt_source) = match (opt_flag, manifest.and_then(|m| m.opt_o1)) {
+        (Some(opt), _) => (opt, "cli"),
+        (None, Some(true)) => (OptLevel::O1, "manifest"),
+        (None, Some(false)) => (OptLevel::O0, "manifest"),
+        (None, None) => (OptLevel::O0, "default"),
+    };
+    let (cost, cost_source) = match (cost_flag, manifest.and_then(|m| m.cost_model)) {
+        (Some(cost), _) => (cost, "cli"),
+        (None, Some(cost)) => (cost, "manifest"),
+        (None, None) => (sm_runtime_core::CostModel::default(), "default"),
+    };
+    let opt_name = if matches!(opt, OptLevel::O1) { "O1" } else { "O0" };
+    let identity = manifest.map(|_| crate::artifact_identity::ProvenanceProfileIdentity {
+        id: format!("{opt_name}+{}", cost.name()),
+        opt: opt_name.to_string(),
+        cost_model: cost.name().to_string(),
+        opt_source: opt_source.to_string(),
+        cost_model_source: cost_source.to_string(),
+    });
+    (opt, cost, identity)
+}
+
+/// SEP-W5 M2: the cost model a stored artifact was compiled for, from its
+/// companion provenance. Honoured only when that provenance is bound to the
+/// declared artifact identity; a profile recorded for other bytes is refused,
+/// not ignored. Provenance without a profile keeps the pre-M2 behaviour.
+fn recorded_artifact_profile(
+    input: &str,
+    expected: Option<&str>,
+) -> Result<Option<sm_runtime_core::CostModel>, String> {
+    let Some(path) = crate::artifact_identity::find_companion_provenance_path(Path::new(input))
+    else {
+        return Ok(None);
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+    let Ok(prov) = serde_json::from_str::<crate::artifact_identity::ArtifactProvenance>(&text)
+    else {
+        return Ok(None);
+    };
+    let Some(profile) = prov.profile else {
+        return Ok(None);
+    };
+    if Some(prov.artifact_hash.as_str()) != expected {
+        return Err(format!(
+            "artifact/profile mismatch: '{}' records profile {} for {}, not for the declared artifact {}",
+            path.display(),
+            profile.id,
+            prov.artifact_hash,
+            expected.unwrap_or("<none>")
+        ));
+    }
+    sm_runtime_core::CostModel::parse(&profile.cost_model)
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "'{}' records unknown cost model '{}'",
+                path.display(),
+                profile.cost_model
+            )
+        })
+}
+
 fn compile_and_publish(
     input: &str,
     out: &str,
     profile: CompileProfile,
     opt: OptLevel,
+    package_profile: Option<crate::artifact_identity::ProvenanceProfileIdentity>,
     debug_symbols: bool,
     metrics: bool,
 ) -> Result<(), String> {
@@ -1223,6 +1304,7 @@ fn compile_and_publish(
         .to_string(),
         effective_source_hash: sm_format::sha256::sha256_prefixed_hex(src.as_bytes()),
     });
+    provenance.profile = package_profile;
     crate::artifact_identity::save_artifact_and_companion_provenance_atomic(
         output,
         &bytes,
@@ -5615,7 +5697,16 @@ fn run_application(
             };
             let parser_profile = cli_profile();
             let src = effective_rustlike_source(&root, &parser_profile)?;
-            compile_program_to_semcode(&src).map_err(|e| e.to_string())?
+            if options.opt_o1 {
+                sm_ir::compile_program_to_semcode_with_options(
+                    &src,
+                    sm_ir::CompileProfile::RustLike,
+                    OptLevel::O1,
+                )
+            } else {
+                compile_program_to_semcode(&src)
+            }
+            .map_err(|e| e.to_string())?
         }
     };
     // #1762 / SHF-R: the same ExecutionConfig governs admission, execution
@@ -5892,6 +5983,8 @@ struct ApplicationRunOptions {
     duration_millis: Option<u32>,
     application_args: Vec<String>,
     envelope: RunEnvelope,
+    /// SEP-W5 M2: `smc run` of a project whose [profile] selects O1.
+    opt_o1: bool,
     /// The one effective configuration for admission, execution and metrics.
     execution_config: ExecutionConfig,
     metrics_json: bool,
@@ -6085,7 +6178,45 @@ fn parse_application_run_options(
         Some(_) => return Err(quota_range_error("--max-calls")),
         None => None,
     };
+    // SEP-W5 M2: without --cost-model, a project-root `smc run` takes the cost
+    // model from semantic.toml [profile] and `smc run-smc` the one recorded in
+    // the artifact's provenance. Neither can select an envelope, so the
+    // trusted-compiler gate below applies to the effective model.
+    let mut opt_o1 = false;
+    let mut cost_source = None;
+    if stored {
+        if let Some(recorded) = recorded_artifact_profile(&input, expected_sha256.as_deref())? {
+            match cost_model {
+                Some(flag) if flag != recorded => {
+                    return Err(format!(
+                        "artifact/profile mismatch: the artifact was compiled for cost model '{}', not '{}'",
+                        recorded.name(),
+                        flag.name()
+                    ))
+                }
+                Some(_) => {}
+                None => {
+                    cost_model = Some(recorded);
+                    cost_source = Some("the artifact's recorded profile");
+                }
+            }
+        }
+    } else if let Some(m) = crate::package_manifest::manifest_profile_for_input(Path::new(&input)) {
+        opt_o1 = m.opt_o1.unwrap_or(false);
+        if cost_model.is_none() && m.cost_model.is_some() {
+            cost_model = m.cost_model;
+            cost_source = Some("semantic.toml [profile]");
+        }
+    }
     if envelope != RunEnvelope::TrustedCompiler {
+        if let (Some(source), Some(model)) = (cost_source, cost_model) {
+            if model != sm_runtime_core::CostModel::LegacyV1 {
+                return Err(format!(
+                    "cost model '{}' selected by {source} requires --envelope trusted-compiler; a profile cannot select an execution envelope",
+                    model.name()
+                ));
+            }
+        }
         if max_steps.is_some() {
             return Err("--max-steps requires --envelope trusted-compiler".to_string());
         }
@@ -6136,6 +6267,7 @@ fn parse_application_run_options(
         duration_millis,
         application_args,
         envelope,
+        opt_o1,
         execution_config: ExecutionConfig::new(ExecutionContext::VerifiedLocal, quotas)
             .with_cost_model(cost_model.unwrap_or_default()),
         metrics_json: metrics_json.unwrap_or(false),
