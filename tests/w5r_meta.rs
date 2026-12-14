@@ -303,3 +303,50 @@ fn canonical_expansion_round_trips_and_re_expansion_is_a_fixed_point() {
     assert!(canonical.contains("let t__h1_2 = 100"), "{canonical}");
     assert!(canonical.contains("t__h1 + t__h3"), "{canonical}");
 }
+
+// ---- SEP-W5S / RO-09-3: structured typed carriers ----
+
+/// Every field type and variant payload reaches a transformer as a preorder
+/// node list (kind, name, arity): primitives, generic parameters, nominal
+/// types, built-in constructors, tuples, closures and measured units, nested.
+/// The transformer validates the forest property and each exact shape; a
+/// shape mismatch is a located derive failure, not silent text.
+#[test]
+fn derive_carriers_are_structured_preorder_type_trees() {
+    let o = smc(&["run", "w5s_derive_tree.sm"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["17", "2"]
+    );
+    // The carrier is deterministic: the same expansion every time.
+    assert_eq!(
+        smc(&["expand", "w5s_derive_tree.sm"]).stdout,
+        smc(&["expand", "w5s_derive_tree.sm"]).stdout
+    );
+    // A wrong expectation about a carrier fails the derive at its invocation.
+    let src = std::fs::read_to_string(fixtures().join("w5s_derive_tree.sm")).unwrap();
+    let bad = src.replace(
+        "\"c= ctor:Option/1 named:Pair/0\"",
+        "\"c= ctor:Option/1 prim:Pair/0\"",
+    );
+    assert_ne!(src, bad);
+    let p = std::env::temp_dir().join(format!("w5s_ro93_{}.sm", std::process::id()));
+    std::fs::write(&p, bad).unwrap();
+    let t = text(&smc(&["run", p.to_str().unwrap()]));
+    assert!(
+        t.contains("expansion: derive(Shape) at") && t.contains("transformer 'shape_of'"),
+        "{t}"
+    );
+}
+
+/// Regression (found during RO-09-3): a trailing comma after the last member
+/// is valid declaration syntax and derives accept it.
+#[test]
+fn derives_accept_a_trailing_member_comma() {
+    let o = smc(&["run", "w5s_derive_trailing_comma.sm"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("Q { a: 1, b: 2 }"), "{}", text(&o));
+}

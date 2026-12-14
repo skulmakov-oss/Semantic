@@ -407,7 +407,12 @@ fn parse_decl(t: &[Token], i: usize) -> Option<Decl> {
     }
     let end = close_of(t, j).ok()?;
     let mut members = Vec::new();
-    for item in split_commas(t, j + 1, end) {
+    let mut items = split_commas(t, j + 1, end);
+    // A trailing comma after the last member is valid declaration syntax.
+    if items.last().is_some_and(Vec::is_empty) {
+        items.pop();
+    }
+    for item in items {
         let texts: Vec<String> = item.iter().map(|x| x.text.clone()).collect();
         let (first, rest) = texts.split_first()?;
         if is_enum {
@@ -1059,8 +1064,9 @@ fn render_tokens(input: &str, canonical: bool) -> Result<String, FrontendError> 
 
 /// SEP-W5R / GAP-09 R9.1/R9.2: the typed syntax carrier a user derive
 /// receives. Injected once into any program that declares a `derive_macro`.
-pub const DERIVE_PRELUDE: &str = "record DeriveField { name: text, ty: text }\n\
-record DeriveVariant { name: text, payload: Sequence(text) }\n\
+pub const DERIVE_PRELUDE: &str = "record DeriveTypeNode { kind: text, name: text, arity: i32 }\n\
+record DeriveField { name: text, ty: text, tree: Sequence(DeriveTypeNode) }\n\
+record DeriveVariant { name: text, payload: Sequence(text), trees: Sequence(DeriveTypeNode) }\n\
 record DeriveItem { kind: text, name: text, params: Sequence(text), \
 fields: Sequence(DeriveField), variants: Sequence(DeriveVariant) }\n";
 
@@ -1253,6 +1259,108 @@ fn seq_lit(items: Vec<String>) -> String {
     format!("[{}]", items.join(", "))
 }
 
+/// SEP-W5S / RO-09-3: one node of a structured type carrier.
+type TypeNode = (String, String, usize);
+
+/// Built-in type constructors (kind `ctor`); other applications are `named`.
+const TYPE_CTORS: [&str; 5] = ["Sequence", "Map", "Option", "Result", "Closure"];
+
+/// SEP-W5S / RO-09-3: the structured carrier of a type, as its preorder node
+/// list `(kind, name, arity)`; each node is followed by its `arity`
+/// children. Kinds: `prim`, `param` (a generic parameter of the item),
+/// `named` (nominal, with type arguments as children), `ctor`, `tuple`,
+/// `measured` (children: base, `unit` leaf whose name is the unit text).
+/// Validated: a type that does not parse completely is one `opaque` leaf
+/// holding its text, never a partial tree.
+fn type_tree(ty: &[String], tparams: &[String]) -> Vec<TypeNode> {
+    let mut out = Vec::new();
+    match tree_at(ty, 0, tparams, &mut out) {
+        Some(end) if end == ty.len() => out,
+        _ => vec![("opaque".to_string(), pretty(ty), 0)],
+    }
+}
+
+fn tree_at(ty: &[String], i: usize, tp: &[String], out: &mut Vec<TypeNode>) -> Option<usize> {
+    let head = ty.get(i)?;
+    let slot = out.len();
+    out.push((String::new(), String::new(), 0));
+    let mut j;
+    if head == "(" {
+        let (n, e) = args_at(ty, i + 1, ")", tp, out)?;
+        out[slot] = ("tuple".to_string(), String::new(), n);
+        j = e;
+    } else {
+        if !head.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+            return None;
+        }
+        j = i + 1;
+        let close = match ty.get(j).map(String::as_str) {
+            Some("(") => Some(")"),
+            Some("<") => Some(">"),
+            _ => None,
+        };
+        if let Some(close) = close {
+            let (n, e) = args_at(ty, j + 1, close, tp, out)?;
+            let kind = if TYPE_CTORS.contains(&head.as_str()) {
+                "ctor"
+            } else {
+                "named"
+            };
+            out[slot] = (kind.to_string(), head.clone(), n);
+            j = e;
+        } else {
+            let kind = if tp.contains(head) {
+                "param"
+            } else if SHOW_PRIMS.contains(&head.as_str())
+                || matches!(head.as_str(), "text" | "fx" | "bytes" | "unit")
+            {
+                "prim"
+            } else {
+                "named"
+            };
+            out[slot] = (kind.to_string(), head.clone(), 0);
+        }
+    }
+    if ty.get(j).map(String::as_str) == Some("[") {
+        let end = j + ty[j..].iter().position(|t| t == "]")?;
+        out.insert(slot, ("measured".to_string(), String::new(), 2));
+        out.push(("unit".to_string(), ty[j + 1..end].concat(), 0));
+        j = end + 1;
+    }
+    Some(j)
+}
+
+fn args_at(
+    ty: &[String],
+    i: usize,
+    close: &str,
+    tp: &[String],
+    out: &mut Vec<TypeNode>,
+) -> Option<(usize, usize)> {
+    if ty.get(i)? == close {
+        return Some((0, i + 1));
+    }
+    let (mut j, mut n) = (i, 0);
+    loop {
+        j = tree_at(ty, j, tp, out)?;
+        n += 1;
+        match ty.get(j)?.as_str() {
+            "," | "->" => j += 1,
+            t if t == close => return Some((n, j + 1)),
+            _ => return None,
+        }
+    }
+}
+
+fn node_lit(n: &TypeNode) -> String {
+    format!(
+        "DeriveTypeNode {{ kind: {}, name: {}, arity: {} }}",
+        text_lit(&n.0),
+        text_lit(&n.1),
+        n.2
+    )
+}
+
 /// The `DeriveItem` value describing `d`, as source text.
 fn item_literal(d: &Decl) -> String {
     let (fields, variants) = if d.is_enum {
@@ -1261,9 +1369,16 @@ fn item_literal(d: &Decl) -> String {
             .iter()
             .map(|(v, payload)| {
                 format!(
-                    "DeriveVariant {{ name: {}, payload: {} }}",
+                    "DeriveVariant {{ name: {}, payload: {}, trees: {} }}",
                     text_lit(v),
-                    seq_lit(payload.iter().map(|ty| text_lit(&pretty(ty))).collect())
+                    seq_lit(payload.iter().map(|ty| text_lit(&pretty(ty))).collect()),
+                    seq_lit(
+                        payload
+                            .iter()
+                            .flat_map(|ty| type_tree(ty, &d.tparams))
+                            .map(|n| node_lit(&n))
+                            .collect()
+                    )
                 )
             })
             .collect();
@@ -1273,11 +1388,17 @@ fn item_literal(d: &Decl) -> String {
             .members
             .iter()
             .map(|(f, ty)| {
-                let ty = ty.first().map(|t| pretty(t)).unwrap_or_default();
+                let tokens = ty.first().cloned().unwrap_or_default();
                 format!(
-                    "DeriveField {{ name: {}, ty: {} }}",
+                    "DeriveField {{ name: {}, ty: {}, tree: {} }}",
                     text_lit(f),
-                    text_lit(&ty)
+                    text_lit(&pretty(&tokens)),
+                    seq_lit(
+                        type_tree(&tokens, &d.tparams)
+                            .iter()
+                            .map(node_lit)
+                            .collect()
+                    )
                 )
             })
             .collect();

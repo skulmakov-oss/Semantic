@@ -62,8 +62,9 @@ before the body.
 ordinary Semantic function `fn transformer(item: DeriveItem) -> text`. The
 carrier is typed:
 
-    record DeriveField { name: text, ty: text }
-    record DeriveVariant { name: text, payload: Sequence(text) }
+    record DeriveTypeNode { kind: text, name: text, arity: i32 }
+    record DeriveField { name: text, ty: text, tree: Sequence(DeriveTypeNode) }
+    record DeriveVariant { name: text, payload: Sequence(text), trees: Sequence(DeriveTypeNode) }
     record DeriveItem { kind: text, name: text, params: Sequence(text),
                         fields: Sequence(DeriveField), variants: Sequence(DeriveVariant) }
 
@@ -241,3 +242,18 @@ location is attributed to the first derive whose generated prefix fails. It is
 reported as "generated position unavailable"; no position is invented
 (truthful-diagnostics policy). Canonical `check --format json` carries the
 invocation range.
+
+**Structured type carriers (RO-09-3).** `DeriveField.tree` (and
+`DeriveVariant.trees`, the payload trees in order) holds the type as its
+preorder node list. Each node `(kind, name, arity)` is followed by its
+`arity` children. The kinds are:
+- `prim`: i32, u32, i8..u64, bool, f64, fx, quad, text, bytes, unit;
+- `param`: a generic parameter of the item;
+- `named`: a nominal type, with its type arguments as children;
+- `ctor`: Sequence, Map, Option, Result, Closure (param, ret);
+- `tuple`;
+- `measured`: children are the base and a `unit` leaf whose name is the unit text.
+
+The encoding is total and deterministic. A type whose tokens do not parse
+completely becomes a single `opaque` leaf carrying its text, never a partial
+tree. The `ty` text is kept for compatibility.

@@ -1,0 +1,73 @@
+derive_macro Shape = shape_of;
+derive_macro Payloads = payloads_of;
+
+// Enum payload carriers: one preorder forest per variant, trees in order.
+fn payloads_of(item: DeriveItem) -> text {
+    let v: DeriveVariant = item.variants[0];
+    assert(len(v.payload) == 2 && len(v.trees) == 3);
+    let a: DeriveTypeNode = v.trees[0];
+    let b: DeriveTypeNode = v.trees[1];
+    let c: DeriveTypeNode = v.trees[2];
+    assert(a.kind == "prim" && b.kind == "ctor" && b.name == "Sequence" && c.kind == "named" && c.name == "Pair");
+    let w: DeriveVariant = item.variants[1];
+    assert(len(w.trees) == 0);
+    return "fn " + item.name + "_variants() -> i32 { return " + to_text(len(item.variants)) + "; } ";
+}
+
+// Renders each field's structured carrier as "kind:name/arity" tokens,
+// checks the preorder forest property (sum of arities + 1 == node count)
+// and the expected shape; a mismatch traps the transformer (a derive error).
+fn render(f: DeriveField) -> text {
+    let mut s: text = f.name + "=";
+    let mut arities: i32 = 0;
+    let mut k: i32 = 0;
+    while k < len(f.tree) {
+        let n: DeriveTypeNode = f.tree[k];
+        s = s + " " + n.kind + ":" + n.name + "/" + to_text(n.arity);
+        arities = arities + n.arity;
+        k = k + 1;
+    }
+    assert(arities + 1 == len(f.tree));
+    return s;
+}
+
+fn shape_of(item: DeriveItem) -> text {
+    let expected: Sequence(text) = [
+        "a= prim:i32/0",
+        "b= ctor:Sequence/1 ctor:Map/2 prim:text/0 ctor:Sequence/1 param:T/0",
+        "c= ctor:Option/1 named:Pair/0",
+        "d= measured:/2 prim:f64/0 unit:m/0",
+        "e= tuple:/2 prim:i32/0 prim:bool/0",
+        "f= ctor:Closure/2 prim:i32/0 param:T/0",
+    ];
+    let mut nodes: i32 = 0;
+    let mut i: i32 = 0;
+    while i < len(item.fields) {
+        let f: DeriveField = item.fields[i];
+        assert(render(f) == expected[i]);
+        nodes = nodes + len(f.tree);
+        i = i + 1;
+    }
+    return "fn " + item.name + "_nodes() -> i32 { return " + to_text(nodes) + "; } ";
+}
+
+derive(Shape)
+record Holder<T> {
+    a: i32,
+    b: Sequence(Map(text, Sequence(T))),
+    c: Option(Pair),
+    d: f64[m],
+    e: (i32, bool),
+    f: Closure(i32 -> T),
+}
+
+record Pair { l: i32, r: i32 }
+
+derive(Payloads)
+enum Msg { Data(i32, Sequence(Pair)), Done }
+
+fn main() {
+    print(to_text(Holder_nodes()));
+    print(to_text(Msg_variants()));
+    return;
+}
