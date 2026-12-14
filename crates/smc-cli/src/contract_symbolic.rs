@@ -447,6 +447,10 @@ fn witness(model: &[bool], v: &Sv) -> Option<Value> {
     })
 }
 
+/// Relational divmod cache: (a, b, signed) -> (quotient, remainder, definition).
+type DivKey = (Vec<Lit>, Vec<Lit>, bool);
+type DivDef = (Vec<Lit>, Vec<Lit>, Lit);
+
 struct Engine<'a> {
     code: BTreeMap<&'a str, Code<'a>>,
     cnf: Cnf,
@@ -460,7 +464,7 @@ struct Engine<'a> {
     /// The instruction being executed, named in abort reasons.
     cur: (String, usize),
     /// RO-07-3: relational quotient/remainder per (dividend, divisor, signed).
-    divs: BTreeMap<(Vec<Lit>, Vec<Lit>, bool), (Vec<Lit>, Vec<Lit>, Lit)>,
+    divs: BTreeMap<DivKey, DivDef>,
 }
 
 impl Engine<'_> {
@@ -500,7 +504,7 @@ impl Engine<'_> {
             let fill = if signed { v[w - 1] } else { FALSE };
             v.iter()
                 .copied()
-                .chain(std::iter::repeat(fill).take(w))
+                .chain(std::iter::repeat_n(fill, w))
                 .collect()
         };
         // Same operand order as the MulI32/MulU32 arms, so the low half is

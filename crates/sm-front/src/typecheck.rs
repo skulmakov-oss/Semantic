@@ -16864,7 +16864,7 @@ fn validate_top_level_name_collisions(
     program: &Program,
     fn_table: &FnTable,
     _record_table: &RecordTable,
-    adt_table: &AdtTable,
+    _adt_table: &AdtTable,
     schema_table: &SchemaTable,
 ) -> Result<(), FrontendError> {
     for record in &program.records {
@@ -19677,7 +19677,7 @@ pub fn measured_product(
     let exps = |u: Option<SymbolId>| -> Result<crate::types::UnitExponents, FrontendError> {
         match u {
             None => Ok(BTreeMap::new()),
-            Some(s) => crate::types::parse_unit(&resolve_symbol_name(arena, s)?).map_err(|m| {
+            Some(s) => crate::types::parse_unit(resolve_symbol_name(arena, s)?).map_err(|m| {
                 FrontendError {
                     detail: None,
                     pos: 0,

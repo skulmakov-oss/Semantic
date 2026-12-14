@@ -238,40 +238,6 @@ impl Cnf {
         }
         acc
     }
-
-    /// Unsigned quotient and remainder (restoring division). Meaningless
-    /// when `b` is zero; callers exclude that case.
-    pub(crate) fn udivmod(&mut self, a: &[Lit], b: &[Lit]) -> (Vec<Lit>, Vec<Lit>) {
-        let w = a.len();
-        let mut r = Self::constant(0, w + 1);
-        let mut bext = b.to_vec();
-        bext.push(FALSE);
-        let mut q = vec![FALSE; w];
-        for i in (0..w).rev() {
-            let mut shifted = vec![a[i]];
-            shifted.extend_from_slice(&r[..w]);
-            let (diff, ge) = self.sub(&shifted, &bext);
-            r = self.mux(ge, &diff, &shifted);
-            q[i] = ge;
-        }
-        (q, r[..w].to_vec())
-    }
-
-    /// Signed truncating quotient and remainder (Rust `/` and `%`). Callers
-    /// exclude a zero divisor and `MIN / -1`.
-    pub(crate) fn sdivmod(&mut self, a: &[Lit], b: &[Lit]) -> (Vec<Lit>, Vec<Lit>) {
-        let n = a.len() - 1;
-        let (sa, sb) = (a[n], b[n]);
-        let na = self.neg(a);
-        let nb = self.neg(b);
-        let ua = self.mux(sa, &na, a);
-        let ub = self.mux(sb, &nb, b);
-        let (q, r) = self.udivmod(&ua, &ub);
-        let sq = self.xor(sa, sb);
-        let nq = self.neg(&q);
-        let nr = self.neg(&r);
-        (self.mux(sq, &nq, &q), self.mux(sa, &nr, &r))
-    }
 }
 
 pub(crate) enum Answer {
@@ -821,8 +787,6 @@ mod tests {
             let prod = c.mul(&a, &b, 8);
             let lt = c.ult(&a, &b);
             let slt = c.slt(&a, &b);
-            let (q, r) = c.udivmod(&a, &b);
-            let (sq, sr) = c.sdivmod(&a, &b);
             let Answer::Sat(m) = solve(c.vars, &c.clauses, 1_000_000) else {
                 panic!("constrained instance must be SAT")
             };
@@ -831,15 +795,6 @@ mod tests {
             assert_eq!(eval_bv(&m, &prod) as u8, x.wrapping_mul(y));
             assert_eq!(eval_bv(&m, &[lt]) == 1, x < y);
             assert_eq!(eval_bv(&m, &[slt]) == 1, (x as i8) < (y as i8));
-            if let (Some(qq), Some(rr)) = (x.checked_div(y), x.checked_rem(y)) {
-                assert_eq!(eval_bv(&m, &q) as u8, qq);
-                assert_eq!(eval_bv(&m, &r) as u8, rr);
-                let (sx, sy) = (x as i8, y as i8);
-                if !(sx == i8::MIN && sy == -1) {
-                    assert_eq!(eval_bv(&m, &sq) as u8 as i8, sx / sy);
-                    assert_eq!(eval_bv(&m, &sr) as u8 as i8, sx % sy);
-                }
-            }
         }
     }
 

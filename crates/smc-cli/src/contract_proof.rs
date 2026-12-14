@@ -154,6 +154,9 @@ pub(crate) fn exec_config(
     c
 }
 
+/// One edge-grid point: argument values and the failing clause (if any).
+type GridPoint = (Vec<Value>, Option<(String, usize)>);
+
 fn profile_line(c: &ExecutionConfig) -> String {
     let q = &c.quotas;
     format!(
@@ -690,7 +693,7 @@ fn symbolic_scope(
         .require_entry(name)
         .map_err(|e| format!("'{name}' is not an admissible entry: {e:?}"))?;
     let mut any_proof = false;
-    let mut grid: Option<Vec<(Vec<Value>, Option<(String, usize)>)>> = None;
+    let mut grid: Option<Vec<GridPoint>> = None;
     for i in report {
         let s = &ctx.sites[i];
         let key = (s.function.clone(), s.pc);
@@ -1357,7 +1360,7 @@ pub(crate) fn hidden_state_reason(ir: &[sm_ir::IrFunction], name: &str) -> Optio
 /// RO-07-3: the first point of the deterministic edge grid (`edge_grid`)
 /// whose VM run fails at `key`. Each point is run once per scope.
 fn grid_hit<'g>(
-    grid: &'g mut Option<Vec<(Vec<Value>, Option<(String, usize)>)>>,
+    grid: &'g mut Option<Vec<GridPoint>>,
     types: &[sm_front::types::Type],
     entry: &sm_verify::VerifiedEntrySemCode<'_, '_>,
     config: ExecutionConfig,

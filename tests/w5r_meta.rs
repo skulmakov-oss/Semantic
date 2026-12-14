@@ -153,10 +153,11 @@ fn record_schemas_are_nominal_record_types() {
     let o = smc(&["run", "schema_type.sm"]);
     assert!(o.status.success(), "{}", text(&o));
     assert!(text(&o).starts_with("x"), "{}", text(&o));
-    for (fixture, want) in [(
-        "schema_missing_field.sm",
-        "record literal 'WireMsg' is missing field 'tag'",
-    )] {
+    {
+        let (fixture, want) = (
+            "schema_missing_field.sm",
+            "record literal 'WireMsg' is missing field 'tag'",
+        );
         let o = smc(&["run", fixture]);
         assert!(!o.status.success(), "{fixture} must fail");
         assert!(text(&o).contains(want), "{fixture}: {}", text(&o));
@@ -185,7 +186,8 @@ fn runtime_reflection_is_admitted_typed_and_ordinary_code() {
         let o = smc(&["run", fixture]);
         assert!(o.status.success(), "{fixture}: {}", text(&o));
     }
-    for (fixture, want) in [("reflect_unadmitted.sm", "unknown function 'Pt_reflect'")] {
+    {
+        let (fixture, want) = ("reflect_unadmitted.sm", "unknown function 'Pt_reflect'");
         let o = smc(&["run", fixture]);
         assert!(!o.status.success(), "{fixture} must fail");
         assert!(text(&o).contains(want), "{fixture}: {}", text(&o));
