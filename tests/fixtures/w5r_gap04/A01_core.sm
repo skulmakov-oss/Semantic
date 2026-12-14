@@ -1,0 +1,151 @@
+record FinAlg {
+    name: text,
+    size: i32,
+    not_tbl: Sequence(i32),
+    and_tbl: Sequence(i32),
+    or_tbl: Sequence(i32),
+    des_tbl: Sequence(bool),
+}
+
+record LawReport {
+    closed: bool,
+    and_comm: bool,
+    or_comm: bool,
+    and_assoc: bool,
+    or_assoc: bool,
+    and_idem: bool,
+    or_idem: bool,
+    distrib: bool,
+    and_id: Option(i32),
+    or_id: Option(i32),
+}
+
+fn make_table_alg(
+    name: text,
+    size: i32,
+    not_tbl: Sequence(i32),
+    and_tbl: Sequence(i32),
+    or_tbl: Sequence(i32),
+    des_tbl: Sequence(bool)
+) -> Option(FinAlg) {
+    if size <= 0 { return Option::None; }
+    if len(not_tbl) != size { return Option::None; }
+    if len(and_tbl) != size * size { return Option::None; }
+    if len(or_tbl) != size * size { return Option::None; }
+    if len(des_tbl) != size { return Option::None; }
+    for v in not_tbl { if v < 0 || v >= size { return Option::None; } }
+    for v in and_tbl { if v < 0 || v >= size { return Option::None; } }
+    for v in or_tbl { if v < 0 || v >= size { return Option::None; } }
+    return Option::Some(FinAlg { name, size, not_tbl, and_tbl, or_tbl, des_tbl });
+}
+
+fn alg_from_closures(
+    name: text,
+    size: i32,
+    f_not: Closure(i32 -> i32),
+    f_and: Closure((i32, i32) -> i32),
+    f_or: Closure((i32, i32) -> i32),
+    f_des: Closure(i32 -> bool)
+) -> Option(FinAlg) {
+    let mut nt: Sequence(i32) = [];
+    let mut at: Sequence(i32) = [];
+    let mut ot: Sequence(i32) = [];
+    let mut dt: Sequence(bool) = [];
+    for x in 0..size {
+        nt = push(nt, f_not(x));
+        dt = push(dt, f_des(x));
+        for y in 0..size {
+            at = push(at, f_and((x, y)));
+            ot = push(ot, f_or((x, y)));
+        }
+    }
+    return make_table_alg(name, size, nt, at, ot, dt);
+}
+
+fn alg_not(a: FinAlg, x: i32) -> Option(i32) {
+    if x < 0 || x >= a.size { return Option::None; }
+    return Option::Some(a.not_tbl[x]);
+}
+
+fn alg_and(a: FinAlg, x: i32, y: i32) -> Option(i32) {
+    if x < 0 || x >= a.size || y < 0 || y >= a.size { return Option::None; }
+    return Option::Some(a.and_tbl[x * a.size + y]);
+}
+
+fn alg_or(a: FinAlg, x: i32, y: i32) -> Option(i32) {
+    if x < 0 || x >= a.size || y < 0 || y >= a.size { return Option::None; }
+    return Option::Some(a.or_tbl[x * a.size + y]);
+}
+
+fn make_product_alg(a: FinAlg, b: FinAlg) -> FinAlg {
+    let sa = a.size;
+    let sb = b.size;
+    let sz = sa * sb;
+    let mut nt: Sequence(i32) = [];
+    let mut at: Sequence(i32) = [];
+    let mut ot: Sequence(i32) = [];
+    let mut dt: Sequence(bool) = [];
+    for x in 0..sz {
+        let xa = x / sb;
+        let xb = x % sb;
+        nt = push(nt, a.not_tbl[xa] * sb + b.not_tbl[xb]);
+        dt = push(dt, a.des_tbl[xa] && b.des_tbl[xb]);
+        for y in 0..sz {
+            let ya = y / sb;
+            let yb = y % sb;
+            at = push(at, a.and_tbl[xa * sa + ya] * sb + b.and_tbl[xb * sb + yb]);
+            ot = push(ot, a.or_tbl[xa * sa + ya] * sb + b.or_tbl[xb * sb + yb]);
+        }
+    }
+    return FinAlg { name: a.name + "x" + b.name, size: sz, not_tbl: nt, and_tbl: at, or_tbl: ot, des_tbl: dt };
+}
+
+fn check_laws(a: FinAlg) -> LawReport {
+    let n = a.size;
+    let mut closed = true;
+    let mut and_comm = true;
+    let mut or_comm = true;
+    let mut and_assoc = true;
+    let mut or_assoc = true;
+    let mut and_idem = true;
+    let mut or_idem = true;
+    let mut distrib = true;
+
+    for x in 0..n {
+        let nx = a.not_tbl[x];
+        if nx < 0 || nx >= n { closed = false; }
+        if a.and_tbl[x * n + x] != x { and_idem = false; }
+        if a.or_tbl[x * n + x] != x { or_idem = false; }
+        for y in 0..n {
+            let xy_a = a.and_tbl[x * n + y];
+            let yx_a = a.and_tbl[y * n + x];
+            let xy_o = a.or_tbl[x * n + y];
+            let yx_o = a.or_tbl[y * n + x];
+            if xy_a < 0 || xy_a >= n || xy_o < 0 || xy_o >= n { closed = false; }
+            if xy_a != yx_a { and_comm = false; }
+            if xy_o != yx_o { or_comm = false; }
+            for z in 0..n {
+                if a.and_tbl[xy_a * n + z] != a.and_tbl[x * n + a.and_tbl[y * n + z]] { and_assoc = false; }
+                if a.or_tbl[xy_o * n + z] != a.or_tbl[x * n + a.or_tbl[y * n + z]] { or_assoc = false; }
+                if a.and_tbl[x * n + a.or_tbl[y * n + z]] != a.or_tbl[xy_a * n + a.and_tbl[x * n + z]] { distrib = false; }
+            }
+        }
+    }
+
+    let mut and_id: Option(i32) = Option::None;
+    let mut or_id: Option(i32) = Option::None;
+    for e in 0..n {
+        let mut is_aid = true;
+        let mut is_oid = true;
+        for x in 0..n {
+            if a.and_tbl[e * n + x] != x || a.and_tbl[x * n + e] != x { is_aid = false; }
+            if a.or_tbl[e * n + x] != x || a.or_tbl[x * n + e] != x { is_oid = false; }
+        }
+        if is_aid { and_id = Option::Some(e); }
+        if is_oid { or_id = Option::Some(e); }
+    }
+
+    return LawReport {
+        closed, and_comm, or_comm, and_assoc, or_assoc, and_idem, or_idem, distrib, and_id, or_id,
+    };
+}

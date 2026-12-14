@@ -91,9 +91,11 @@ pub enum CostModel {
 #[default]
 LegacyV1,
 CalibratedV2,
+CalibratedV3,
 pub const fn name(self) -> &'static str {
 pub fn parse(name: &str) -> Option<Self> {
 pub const fn structural_map_access(self, key_bytes: usize, height: usize) -> usize {
+pub const fn scalar_map_access(self, key_bytes: usize, height: usize) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionConfig {
 pub context: ExecutionContext,

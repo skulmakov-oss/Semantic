@@ -1,0 +1,55 @@
+Import "A05_rules_user.sm"
+
+fn main() {
+    // Cyclic graph A -> B -> C -> A, plus C -> D
+    let seeds: Sequence(GroundFact) = [
+        GroundFact { pred: "edge", a: "A", b: "B" },
+        GroundFact { pred: "edge", a: "B", b: "C" },
+        GroundFact { pred: "edge", a: "C", b: "A" },
+        GroundFact { pred: "edge", a: "C", b: "D" },
+    ];
+
+    // 1. Base rules converge despite cycle A->B->C->A
+    match forward_chain(seeds, base_rules(), 10) {
+        Result::Ok(res) => {
+            assert(res.converged);
+            assert(map_contains(res.facts, GroundFact { pred: "reach", a: "A", b: "D" }));
+            let info = map_get(res.facts, GroundFact { pred: "reach", a: "A", b: "D" }, DerivedInfo { rule_id: "", round: -1 });
+            assert(info.rule_id == "R2_trans");
+            print("A05_BASE:facts=" + to_text(map_len(res.facts)) + ",rounds=" + to_text(res.rounds));
+        }
+        Result::Err(_) => { assert(false); }
+    }
+
+    // 2. Extended rules (new R3_scc added without editing engine)
+    match forward_chain(seeds, extended_rules(), 10) {
+        Result::Ok(res) => {
+            assert(res.converged);
+            assert(map_contains(res.facts, GroundFact { pred: "scc", a: "A", b: "C" }));
+            assert(!map_contains(res.facts, GroundFact { pred: "scc", a: "A", b: "D" }));
+            print("A05_EXT:facts=" + to_text(map_len(res.facts)) + ",rounds=" + to_text(res.rounds));
+        }
+        Result::Err(_) => { assert(false); }
+    }
+
+    // 3. Negative: illegal rule with unbound head variable
+    let illegal = RuleDef {
+        id: "R_BAD",
+        priority: 1,
+        head: AtomPat { pred: "bad", v1: "?x", v2: "?unbound" },
+        body: [AtomPat { pred: "edge", v1: "?x", v2: "?y" }],
+    };
+    match forward_chain(seeds, [illegal], 5) {
+        Result::Err(msg) => { assert(msg == "unbound_head_var:?unbound"); }
+        Result::Ok(_) => { assert(false); }
+    }
+
+    // 4. Negative: round cap exhaustion (max_rounds = 1 cannot finish transitive closure)
+    match forward_chain(seeds, base_rules(), 1) {
+        Result::Ok(res) => { assert(!res.converged && res.rounds == 1); }
+        Result::Err(_) => { assert(false); }
+    }
+
+    print("A05_OK");
+    return;
+}

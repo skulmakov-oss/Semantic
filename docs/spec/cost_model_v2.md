@@ -54,6 +54,56 @@ Finding outside this change: scalar-keyed Map access is already charged less tha
 instruction per unit of host work (188–347 ns/Step) in both models. That pre-existing gap is
 recorded and was not altered here.
 
+## calibrated-v3 (SEP-W5R / GAP-04)
+
+`calibrated-v3` is `calibrated-v2` plus a charge for **scalar-keyed** Map access
+(`map_contains`, `map_get`, `map_set`, `map_remove` on i32/u32/bool/quad/text keys),
+which every earlier model charged as the single Step of the instruction:
+
+| model | scalar Map access (extra Steps) |
+|---|---|
+| legacy-v1, calibrated-v2 | 0 (unchanged) |
+| calibrated-v3 | `(height + 2) * ceil(max(key_bytes, 1) / 64)` |
+
+`key_bytes` uses the record-key encoding (5 for i32/u32, 2 for bool/quad, 5 + length for
+text). Record-keyed charges are exactly v2's. Admission, reporting and quota enforcement are
+those of v2 (`--envelope trusted-compiler`). Under legacy-v1 and v2 no extra charge and no
+extra quota check happen, so their Steps are unchanged (pinned by tests).
+
+Calibration (release build, least-squares slope of execution time over charged Steps across
+three sizes, median of 9 runs; `gap04/calibration_v3_slopes.json` in the S8 evidence):
+
+| workload | legacy-v1 | calibrated-v2 | calibrated-v3 |
+|---|---|---|---|
+| plain instructions (run-to-run band) | 103 | 101 | 176 |
+| i32-keyed maps, 4k–64k entries | 201 | 340 | **88** |
+| 2000-byte equal-prefix text keys, 256–2048 entries | 6 | 11 | 5 |
+
+v1/v2 under-charge scalar maps by 2–3× a plain Step; v3 is at or below the plain-Step cost
+on every measured scalar workload, including adversarial comparison cost and map height.
+Memory: the peak working set grows by about 210 bytes per entry; every insert costs at least
+`height + 3` Steps under v3, so the Step quota also bounds Map memory.
+
+## Qualified profile for the GAP-04 witnesses (SEP-W5R)
+
+`smc compile --opt-level O1` (available-value elimination, below) and, for Map-heavy code,
+`--envelope trusted-compiler --cost-model calibrated-v3`, with the **default** 100 000-Step
+quota:
+
+| witness | O0 legacy-v1 | O1 legacy-v1 | O1 calibrated-v3 |
+|---|---|---|---|
+| A01_main (Q8) | 124 446 (exceeds) | **76 332** | 76 332 |
+| A05_main | 134 169 (exceeds) | 119 873 (exceeds) | **91 158** |
+| A10_ctx_c256 | 113 982 (exceeds) | 112 442 (exceeds) | **25 385** |
+
+The O1 reduction is real work removed, not cheaper accounting: O1 adds an
+available-value elimination pass (`sm-ir/src/passes/loadprop.rs`) that removes a `LoadVar`
+or a pure instruction whose value is already in a register on every path (forward dataflow,
+facts killed by stores and register redefinitions, rewrites confined to single-definition
+temporaries used later in the same block). On all 65 compiling SAPA probes the O1 artifact
+gives identical output, outcome and errors and never more Steps than O0 (2 545 286 → 2 453 106
+Steps in total). O0 artifacts are byte-identical to S7.
+
 ## What this is not
 
 No speedup is claimed from v2. It changes accounting only, and the execution time of the same

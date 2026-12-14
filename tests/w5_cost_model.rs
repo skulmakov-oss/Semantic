@@ -211,3 +211,38 @@ fn cost_model_admission_errors() {
     ])
     .contains("duplicate run option '--cost-model'"));
 }
+
+const V3: [&str; 4] = [
+    "--envelope",
+    "trusted-compiler",
+    "--cost-model",
+    "calibrated-v3",
+];
+
+/// SEP-W5R / GAP-04: calibrated-v3 = calibrated-v2 + a charge for scalar-keyed
+/// Map access (previously one Step). Semantics and record-key charges are
+/// unchanged; quotas stay exact.
+#[test]
+fn calibrated_v3_charges_scalar_maps_and_keeps_everything_else() {
+    let v1 = run(SCALAR, &["--envelope", "trusted-compiler"]);
+    let v2 = run(SCALAR, &V2);
+    let v3 = run(SCALAR, &V3);
+    assert!(v1.ok && v2.ok && v3.ok, "{}", v3.stderr);
+    assert_eq!(steps(&v1), steps(&v2), "v2 never charged scalar maps");
+    assert!(steps(&v3) > steps(&v2), "v3 charges scalar Map access");
+    assert_eq!(v3.metrics["cost_model"], "calibrated-v3");
+    assert_eq!(v1.stdout, v3.stdout);
+    // Record-keyed charges are those of v2.
+    let r2 = run(A10_C256, &V2);
+    let r3 = run(A10_C256, &V3);
+    assert_eq!(steps(&r2), steps(&r3));
+    // Exact quota boundary under v3.
+    let n = steps(&v3).to_string();
+    let less = (steps(&v3) - 1).to_string();
+    let mut at = V3.to_vec();
+    at.extend(["--max-steps", n.as_str()]);
+    assert!(run(SCALAR, &at).ok);
+    let mut below = V3.to_vec();
+    below.extend(["--max-steps", less.as_str()]);
+    assert!(!run(SCALAR, &below).ok);
+}

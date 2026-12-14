@@ -326,6 +326,11 @@ pub enum CostModel {
     /// plus one per started 64-byte key word, calibrated against measured host
     /// work (conservative on typical and adversarial keys).
     CalibratedV2,
+    /// SEP-W5R / GAP-04: `calibrated-v2` plus a charge for scalar-keyed Map
+    /// access, which every earlier model charged as a single instruction:
+    /// `(height + 2) * ceil(max(key_bytes, 1) / 64)` extra Steps per access
+    /// (one per comparison per started 64-byte key word).
+    CalibratedV3,
 }
 
 impl CostModel {
@@ -333,6 +338,7 @@ impl CostModel {
         match self {
             CostModel::LegacyV1 => "legacy-v1",
             CostModel::CalibratedV2 => "calibrated-v2",
+            CostModel::CalibratedV3 => "calibrated-v3",
         }
     }
 
@@ -340,6 +346,7 @@ impl CostModel {
         match name {
             "legacy-v1" => Some(CostModel::LegacyV1),
             "calibrated-v2" => Some(CostModel::CalibratedV2),
+            "calibrated-v3" => Some(CostModel::CalibratedV3),
             _ => None,
         }
     }
@@ -350,7 +357,25 @@ impl CostModel {
         let comparisons = height.saturating_add(2);
         match self {
             CostModel::LegacyV1 => key_bytes.saturating_mul(comparisons),
-            CostModel::CalibratedV2 => comparisons.saturating_mul(2 + key_bytes.div_ceil(64)),
+            CostModel::CalibratedV2 | CostModel::CalibratedV3 => {
+                comparisons.saturating_mul(2 + key_bytes.div_ceil(64))
+            }
+        }
+    }
+
+    /// Extra Steps for one scalar-keyed Map access (contains/get/set/remove)
+    /// beyond the instruction's own Step. Zero before `calibrated-v3`.
+    pub const fn scalar_map_access(self, key_bytes: usize, height: usize) -> usize {
+        match self {
+            CostModel::LegacyV1 | CostModel::CalibratedV2 => 0,
+            CostModel::CalibratedV3 => {
+                let words = if key_bytes == 0 {
+                    1
+                } else {
+                    key_bytes.div_ceil(64)
+                };
+                height.saturating_add(2).saturating_mul(words)
+            }
         }
     }
 }
@@ -358,6 +383,24 @@ impl CostModel {
 #[cfg(test)]
 mod cost_model_tests {
     use super::CostModel;
+
+    #[test]
+    fn scalar_map_charge_exists_only_from_v3() {
+        assert_eq!(CostModel::LegacyV1.scalar_map_access(5, 10), 0);
+        assert_eq!(CostModel::CalibratedV2.scalar_map_access(5, 10), 0);
+        assert_eq!(CostModel::CalibratedV3.scalar_map_access(5, 10), 12);
+        assert_eq!(CostModel::CalibratedV3.scalar_map_access(0, 0), 2);
+        assert_eq!(CostModel::CalibratedV3.scalar_map_access(2005, 14), 16 * 32);
+        assert_eq!(
+            CostModel::CalibratedV3.scalar_map_access(usize::MAX, usize::MAX),
+            usize::MAX
+        );
+        assert_eq!(CostModel::CalibratedV3.structural_map_access(20, 8), 30);
+        assert_eq!(
+            CostModel::parse("calibrated-v3"),
+            Some(CostModel::CalibratedV3)
+        );
+    }
 
     #[test]
     fn structural_map_charges_per_version() {

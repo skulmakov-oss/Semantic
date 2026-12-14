@@ -3871,6 +3871,7 @@ where
                     ));
                 };
                 let key = map_key_from_value(get_reg(vm, frame_idx, key_reg)?)?;
+                charge_scalar_map_access(vm, &key, pairs.height())?;
                 let found = pairs.contains_key(&key);
                 set_reg(vm, frame_idx, dst, Value::Bool(found))?;
                 next_pc = cur - f.instr_start;
@@ -3887,6 +3888,7 @@ where
                     ));
                 };
                 let key = map_key_from_value(get_reg(vm, frame_idx, key_reg)?)?;
+                charge_scalar_map_access(vm, &key, pairs.height())?;
                 let result = match pairs.get(&key) {
                     Some(v) => clone_vm_value(v),
                     None => get_reg(vm, frame_idx, default_reg)?,
@@ -3912,6 +3914,7 @@ where
                             .to_string(),
                     ));
                 }
+                charge_scalar_map_access(vm, &key, map.height())?;
                 let val = get_reg(vm, frame_idx, val_reg)?;
                 // `map` shares its tree with the source register; `insert` copies only
                 // the still-shared nodes on one path, so the source value is unchanged.
@@ -6753,6 +6756,7 @@ fn eval_map_builtin(
         }
         // One search path, as for the structural calls below.
         charge_steps(vm, map.height() + 2)?;
+        charge_scalar_map_access(vm, &key, map.height())?;
         map.remove(&key);
         return Ok(Value::Map(map));
     }
@@ -6809,6 +6813,34 @@ fn eval_map_builtin(
         }
         _ => unreachable!("the versioned Map call table limits the names"),
     }
+}
+
+/// SEP-W5R / GAP-04: encoded size of a Map key, as for record keys.
+fn map_key_bytes(key: &MapKey) -> usize {
+    match key {
+        MapKey::I32(_) | MapKey::U32(_) => 5,
+        MapKey::Bool(_) | MapKey::Quad(_) => 2,
+        MapKey::Text(t) => t.len().saturating_add(5),
+        MapKey::Record(r) => r.size,
+    }
+}
+
+/// The cost-model charge of one scalar-keyed Map access; nothing (not even a
+/// quota check) under models that do not charge it, so their Steps are
+/// unchanged.
+fn charge_scalar_map_access(
+    vm: &mut ExecState<'_>,
+    key: &MapKey,
+    height: usize,
+) -> Result<(), RuntimeError> {
+    let extra = vm
+        .config
+        .cost_model
+        .scalar_map_access(map_key_bytes(key), height);
+    if extra > 0 {
+        charge_steps(vm, extra)?;
+    }
+    Ok(())
 }
 
 fn record_map_key_size(record: &RecordCarrier<Value>) -> Result<usize, RuntimeError> {

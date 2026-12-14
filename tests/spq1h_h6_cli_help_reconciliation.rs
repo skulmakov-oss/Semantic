@@ -36,9 +36,9 @@ fn smc_help_advertises_verified_run_run_smc_and_hub_session_flags() {
         assert!(out.status.success(), "smc {flag} must succeed");
         let stdout = String::from_utf8(out.stdout).expect("utf8 help");
         for expected in [
-            "smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2>] [--metrics json] [-- <application-args...>]",
+            "smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2|calibrated-v3>] [--metrics json] [-- <application-args...>]",
             "smc run-smc <input.smc>",
-            "smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2>] [--metrics json] [-- <application-args...>]",
+            "smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2|calibrated-v3>] [--metrics json] [-- <application-args...>]",
             "smc 7hell <input.sm> [--json]",
             "smc hub session --requests <file> [--out <file>] [--max-requests <n>] [--session-id <id>]",
         ] {

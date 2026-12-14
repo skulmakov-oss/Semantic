@@ -2,6 +2,7 @@ use crate::legacy_lowering::{IrFunction, IrInstr, OwnershipPathEventKind, WriteS
 
 pub mod cleanup;
 pub mod crystalfold;
+pub mod loadprop;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OptReport {
@@ -237,6 +238,7 @@ pub fn run_default_opt_passes(functions: &mut Vec<IrFunction>) -> Result<OptRepo
     report.merge(cleanup.run(&mut module)?);
     let fold = crystalfold::CrystalFoldPass::default();
     report.merge(fold.run(&mut module)?);
+    report.merge(loadprop::LoadPropagationPass.run(&mut module)?);
     *functions = module.functions;
     Ok(report)
 }
