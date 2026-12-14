@@ -371,6 +371,19 @@ pub fn check_source_with_profile(
     }
 }
 
+/// SEP-W5S / RO-09-1: the canonical diagnostic of a RustLike frontend error
+/// raised before parsing (a user-derive expansion failure), anchored at the
+/// error's own offset in `input`. A lexer failure is reported as the lexer's.
+pub fn rustlike_error_report(input: &str, error: FrontendError) -> SemanticError {
+    match lex_tokens_with_authority(input) {
+        Ok(tokens) => rustlike_frontend_error(input, &tokens, error),
+        Err(_) => match check_source_with_profile(input, &ParserProfile::foundation_default()) {
+            Err(e) => e,
+            Ok(_) => rustlike_frontend_error(input, &[], error),
+        },
+    }
+}
+
 fn rustlike_frontend_error(input: &str, tokens: &[Token], error: FrontendError) -> SemanticError {
     let kind = error.kind();
     let mut diag = render_frontend_diag_with_legacy(

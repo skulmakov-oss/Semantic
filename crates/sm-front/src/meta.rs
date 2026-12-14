@@ -1026,6 +1026,8 @@ pub struct UserDeriveOutput {
     pub item: String,
     /// Byte offset of the `derive(...)` attribute in the input.
     pub pos: usize,
+    /// The transformer function the derive is declared with.
+    pub transformer: String,
 }
 
 /// How to expand a program's user derives (see [`plan_user_derives`]).
@@ -1178,6 +1180,7 @@ pub fn plan_user_derives(input: &str) -> Result<Option<UserDerivePlan>, Frontend
             derive: derive.clone(),
             item: decl.name.clone(),
             pos: *pos,
+            transformer: transformer.clone(),
         });
     }
     let roots: Vec<String> = decls.values().map(|(f, _)| f.clone()).collect();

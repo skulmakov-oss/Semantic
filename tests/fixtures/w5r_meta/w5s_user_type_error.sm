@@ -1,0 +1,5 @@
+fn bad() -> i32 {
+    return true;
+}
+
+fn main() { return; }

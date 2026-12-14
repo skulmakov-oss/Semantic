@@ -192,3 +192,60 @@ fn runtime_reflection_is_admitted_typed_and_ordinary_code() {
         assert!(text(&o).contains(want), "{fixture}: {}", text(&o));
     }
 }
+
+// ---- SEP-W5S / RO-09-1: derive diagnostics carry provenance ----
+
+/// Every failure inside or of a user derive names the invocation (its source
+/// line:col), the item, the transformer and, for generated code, the exact
+/// generated line/column; none is reported at position 0.
+#[test]
+fn derive_diagnostics_carry_invocation_stack_and_exact_ranges() {
+    for (file, why, generated) in [
+        (
+            "w5s_derive_type_error.sm",
+            "return type mismatch",
+            Some("generated position unavailable"),
+        ),
+        (
+            "w5s_derive_parse_error.sm",
+            "expected ';'",
+            Some("generated line 1, column 37"),
+        ),
+        (
+            "w5s_derive_nested_macro.sm",
+            "return type mismatch",
+            Some("generated position unavailable"),
+        ),
+        ("w5s_derive_trap.sm", "DivisionByZero", None),
+    ] {
+        let t = compile_error(file);
+        assert!(t.contains(why), "{file}: {t}");
+        assert!(t.contains("expansion: derive("), "{file}: {t}");
+        assert!(t.contains("-> transformer '"), "{file}: {t}");
+        assert!(!t.contains("at 0:"), "{file}: {t}");
+        if let Some(g) = generated {
+            assert!(t.contains(g), "{file}: {t}");
+        }
+        // The canonical (JSON) diagnostic has the invocation's exact range.
+        let o = smc(&["check", file, "--format", "json"]);
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).expect("json");
+        let d = &v["diagnostics"][0];
+        assert!(d["message"].as_str().unwrap().contains(why), "{file}: {d}");
+        let line = d["range"]["start"]["line"].as_u64().expect("a range");
+        let src = std::fs::read_to_string(fixtures().join(file)).unwrap();
+        assert!(
+            src.lines()
+                .nth(line as usize - 1)
+                .unwrap()
+                .starts_with("derive("),
+            "{file}: {d}"
+        );
+    }
+    // Plain user code: a type error the checker cannot locate stays
+    // unlocated (s2043 truthful diagnostics), never position 0.
+    let t = text(&smc(&["check", "w5s_user_type_error.sm"]));
+    assert!(
+        t.contains("return type mismatch") && t.contains("location unavailable"),
+        "{t}"
+    );
+}
