@@ -16856,7 +16856,7 @@ fn substitute_trait_self_type(
 fn validate_top_level_name_collisions(
     program: &Program,
     fn_table: &FnTable,
-    record_table: &RecordTable,
+    _record_table: &RecordTable,
     adt_table: &AdtTable,
     schema_table: &SchemaTable,
 ) -> Result<(), FrontendError> {
@@ -16903,7 +16903,8 @@ fn validate_top_level_name_collisions(
                 ),
             });
         }
-        if record_table.contains_key(&adt.name) {
+        // SEP-W5R: declared records only; the table also holds schema types.
+        if program.records.iter().any(|r| r.name == adt.name) {
             return Err(FrontendError {
                 detail: None,
                 pos: 0,
@@ -16935,7 +16936,7 @@ fn validate_top_level_name_collisions(
                 ),
             });
         }
-        if record_table.contains_key(&schema.name) {
+        if program.records.iter().any(|r| r.name == schema.name) {
             return Err(FrontendError {
                 detail: None,
                 pos: 0,

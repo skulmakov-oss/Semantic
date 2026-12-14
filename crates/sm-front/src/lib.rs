@@ -922,6 +922,25 @@ pub fn build_record_table(program: &Program) -> Result<RecordTable, FrontendErro
         // rejected wherever a type is canonicalized.
         out.insert(record.name, record.clone());
     }
+    // SEP-W5R / GAP-09 R9.7: a record-shaped schema is also the nominal record
+    // type of the same name, with exactly the schema's fields in order. Names
+    // are unique across records and schemas (validate_top_level_name_collisions),
+    // so this never shadows a record. Tagged-union schemas are not types.
+    for schema in &program.schemas {
+        if let SchemaShape::Record(fields) = &schema.shape {
+            out.entry(schema.name).or_insert_with(|| RecordDecl {
+                name: schema.name,
+                type_params: Vec::new(),
+                fields: fields
+                    .iter()
+                    .map(|f| RecordField {
+                        name: f.name,
+                        ty: f.ty.clone(),
+                    })
+                    .collect(),
+            });
+        }
+    }
     Ok(out)
 }
 

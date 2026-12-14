@@ -146,3 +146,22 @@ fn macro_rules_arms_repetitions_hygiene_and_items() {
         assert!(text(&o).contains(want), "{fixture}: {}", text(&o));
     }
 }
+
+/// GAP-09 R9.7: a record-shaped schema is the nominal record type of its name.
+#[test]
+fn record_schemas_are_nominal_record_types() {
+    let o = smc(&["run", "schema_type.sm"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).starts_with("x"), "{}", text(&o));
+    for (fixture, want) in [
+        (
+            "schema_missing_field.sm",
+            "record literal 'WireMsg' is missing field 'tag'",
+        ),
+        ("schema_union_type.sm", "unknown nominal type 'Event'"),
+    ] {
+        let o = smc(&["run", fixture]);
+        assert!(!o.status.success(), "{fixture} must fail");
+        assert!(text(&o).contains(want), "{fixture}: {}", text(&o));
+    }
+}

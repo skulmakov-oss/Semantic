@@ -209,11 +209,12 @@ fn expansion_is_reproducible_and_rust_macros_stay_rejected() {
     let text = String::from_utf8_lossy(&a.stdout);
     assert!(text.contains("// expansion sha256:"), "{text}");
     assert!(text.contains("fn P_show ( v : P ) -> text"), "{text}");
-    // SEP-W5R / GAP-09 R9.3: `macro_rules!` is now admitted (tests/w5r_meta.rs);
-    // a malformed rule is still rejected. Schema-as-type stays out of scope here.
+    // SEP-W5R / GAP-09 R9.3/R9.7: `macro_rules!` and record-shaped schemas as
+    // types are now admitted (tests/w5r_meta.rs); a malformed rule and a
+    // tagged-union schema used as a type are still rejected.
     rejected(
         "macro_rules! m { () }\nfn main() { return; }\n",
         "expected '=> { template }'",
     );
-    rejected("schema WireMsg { id: i32 }\nfn handle(m: WireMsg) -> i32 { return m.id; }\nfn main() { return; }\n", "unknown nominal type 'WireMsg'");
+    rejected("schema WireMsg { A { id: i32 } }\nfn handle(m: WireMsg) -> i32 { return 0; }\nfn main() { return; }\n", "unknown nominal type 'WireMsg'");
 }

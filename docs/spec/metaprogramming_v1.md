@@ -111,6 +111,19 @@ patterns); an expansion may not define `macro_rules!`. Every violation is a
 compile error. `$` is a token only here. Programs without `macro_rules!` are
 unchanged.
 
+## 1e. Schema-as-type (SEP-W5R, R9.7)
+
+A **record-shaped** schema `[role] schema Name [version(n)] { f: T, ... }` is
+also the nominal record type `Name`, with exactly the schema's fields in
+declaration order: `Name { ... }` constructs it (every field required, as for
+any record literal), `v.f` reads a field, and it may appear in any type
+position. The schema's role, version and validation plan are unchanged; the
+type carries no role/version at run time. Admission is by shape and is
+total: names are already unique across records, enums, functions and schemas,
+so the type can never shadow another declaration. A **tagged-union** schema is
+not a type (`unknown nominal type`). Programs that do not use a schema as a
+type compile to identical bytes.
+
 ## 2. Derives
 
 A `derive(...)` form placed directly before a top-level `record` or `enum` generates ordinary
