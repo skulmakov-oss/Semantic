@@ -591,3 +591,39 @@ fn nonlinear_laws_are_decided_without_raising_budgets() {
     let o = verify(&d, "w5s_nonlinear.sm", "grid.proof");
     assert!(!o.status.success(), "edge-grid proof accepted");
 }
+
+// ---- SEP-W5S / RO-07-4: wide integers, fx, f64, closures ----
+
+#[test]
+fn wide_fx_float_and_closure_claims_are_exact_or_honest() {
+    let d = work();
+    let v = findings(&d, "w5s_wide.sm", &[]);
+    let verdict = |scope: &str| {
+        let f: Vec<_> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["scope"] == scope)
+            .collect();
+        assert_eq!(f.len(), 1, "{scope}: {v}");
+        (
+            f[0]["verdict"].as_str().unwrap().to_string(),
+            f[0]["method"].as_str().unwrap().to_string(),
+        )
+    };
+    for s in ["fn w_i64_sum", "fn w_u64_divmod", "fn w_i64_shift"] {
+        assert_eq!(verdict(s), ("proved".into(), "sym-sat".into()), "{s}");
+    }
+    assert_eq!(verdict("fn w_u8_inc").0, "proved");
+    for s in ["fn bad_i16_mul", "fn bad_u16_cast", "fn bad_fx_half"] {
+        assert_eq!(verdict(s).0, "refuted", "{s}");
+    }
+    // NaN + 1.0 != NaN + 1.0: without float reasoning this must stay unknown.
+    assert_eq!(verdict("fn f_nan_breaks_reflexivity").0, "unknown");
+    for s in ["fn f_independent", "fn cl_param"] {
+        assert_eq!(verdict(s), ("proved".into(), "sym-abs".into()), "{s}");
+    }
+    certify(&d, "w5s_wide.sm", "wide.proof", &[]);
+    let o = verify(&d, "w5s_wide.sm", "wide.proof");
+    assert!(o.status.success(), "{}", text(&o));
+}

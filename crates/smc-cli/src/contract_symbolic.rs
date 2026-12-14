@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use sm_front::types::{Program, SymbolId, Type};
 use sm_ir::{AssertOrigin, IrFunction, IrInstr};
 use sm_runtime_core::{AdtCarrier, RecordCarrier};
-use sm_vm::{QuadVal, Value};
+use sm_vm::{QuadVal, Value, WideInt};
 
 use crate::sat::{self, not, Answer, Cnf, Lit, FALSE, TRUE};
 
@@ -124,8 +124,11 @@ impl Oracle for CheckerOracle<'_> {
 #[derive(Debug, Clone)]
 enum Sv {
     B(Lit),
-    /// A 32-bit integer; `signed` selects i32 (else u32) for witnesses.
+    /// An integer of the vector's width (8, 16, 32 or 64); `signed` selects the
+    /// family (32: i32/u32; others: the rev32 wide families, RO-07-4).
     I(Vec<Lit>, bool),
+    /// RO-07-4: a fixed-point `fx` value: the raw i32 (thousandths).
+    X(Vec<Lit>),
     Q([Lit; 2]),
     Tup(Vec<Sv>),
     Rec {
@@ -283,6 +286,13 @@ fn param_alternatives(cnf: &mut Cnf, ty: &Type, p: &Decls) -> Vec<Sv> {
         Type::Bool => vec![Sv::B(cnf.fresh())],
         Type::I32 => vec![Sv::I(cnf.fresh_bv(32), true)],
         Type::U32 => vec![Sv::I(cnf.fresh_bv(32), false)],
+        Type::Int(k) => {
+            let (w, s) = int_width(u64::from(int_kind_code(*k))).expect("kind");
+            vec![Sv::I(cnf.fresh_bv(w), s)]
+        }
+        Type::Fx => vec![Sv::X(cnf.fresh_bv(32))],
+        // sym-abs: floats and closures are arbitrary values (no float reasoning).
+        Type::F64 | Type::Closure(_) if p.abs => vec![Sv::Abs],
         Type::Quad => vec![Sv::Q([cnf.fresh(), cnf.fresh()])],
         Type::Unit => vec![Sv::Unit],
         Type::Sequence(s) if p.abs => vec![Sv::Seq {
@@ -328,9 +338,10 @@ fn param_alternatives(cnf: &mut Cnf, ty: &Type, p: &Decls) -> Vec<Sv> {
 /// that inspects them is undecided rather than unfolded without bound.
 fn field(cnf: &mut Cnf, ty: &Type, p: &Decls, depth: usize) -> Sv {
     match ty {
-        Type::Bool | Type::I32 | Type::U32 | Type::Quad | Type::Unit => {
+        Type::Bool | Type::I32 | Type::U32 | Type::Quad | Type::Unit | Type::Int(_) | Type::Fx => {
             param_alternatives(cnf, ty, p).remove(0)
         }
+        Type::F64 | Type::Closure(_) if p.abs => Sv::Abs,
         Type::Sequence(_) | Type::Map(_) | Type::Text if p.abs => {
             param_alternatives(cnf, ty, p).remove(0)
         }
@@ -342,8 +353,11 @@ fn field(cnf: &mut Cnf, ty: &Type, p: &Decls, depth: usize) -> Sv {
                 name,
                 fields: fields.iter().map(|t| field(cnf, t, p, depth + 1)).collect(),
             },
+            _ if p.abs => Sv::Abs,
             _ => Sv::Opaque(format!("{ty:?}")),
         },
+        // sym-abs: any other type is an arbitrary well-typed value.
+        _ if p.abs => Sv::Abs,
         other => Sv::Opaque(format!("{other:?}")),
     }
 }
@@ -372,13 +386,31 @@ fn witness(model: &[bool], v: &Sv) -> Option<Value> {
             let raw = bits
                 .iter()
                 .enumerate()
-                .fold(0u32, |acc, (i, l)| acc | (u32::from(bit(model, *l)) << i));
-            if *signed {
-                Value::I32(raw as i32)
-            } else {
-                Value::U32(raw)
+                .fold(0u64, |acc, (i, l)| acc | (u64::from(bit(model, *l)) << i));
+            match (bits.len(), *signed) {
+                (32, true) => Value::I32(raw as u32 as i32),
+                (32, false) => Value::U32(raw as u32),
+                (w, s) => {
+                    // Canonical WideInt bits: sign- or zero-extended to 64.
+                    let shift = 64 - w as u32;
+                    let canon = if s {
+                        ((raw << shift) as i64 >> shift) as u64
+                    } else {
+                        raw
+                    };
+                    Value::Int(WideInt {
+                        code: int_code(w, s),
+                        bits: canon,
+                    })
+                }
             }
         }
+        Sv::X(bits) => Value::Fx(
+            bits.iter()
+                .enumerate()
+                .fold(0u32, |acc, (i, l)| acc | (u32::from(bit(model, *l)) << i))
+                as i32,
+        ),
         Sv::Q([a, b]) => Value::Quad(
             [QuadVal::N, QuadVal::F, QuadVal::T, QuadVal::S]
                 [usize::from(bit(model, *a)) + 2 * usize::from(bit(model, *b))],
@@ -461,31 +493,32 @@ impl Engine<'_> {
         if let Some(v) = self.divs.get(&key) {
             return v.clone();
         }
+        let w = a.len();
         let c = &mut self.cnf;
-        let (q, r) = (c.fresh_bv(32), c.fresh_bv(32));
+        let (q, r) = (c.fresh_bv(w), c.fresh_bv(w));
         let ext = |v: &[Lit]| -> Vec<Lit> {
-            let fill = if signed { v[31] } else { FALSE };
+            let fill = if signed { v[w - 1] } else { FALSE };
             v.iter()
                 .copied()
-                .chain(std::iter::repeat(fill).take(32))
+                .chain(std::iter::repeat(fill).take(w))
                 .collect()
         };
         // Same operand order as the MulI32/MulU32 arms, so the low half is
         // the program's own product circuit.
         let prod = if q.as_slice() <= b {
-            c.mul(&ext(&q), &ext(b), 64)
+            c.mul(&ext(&q), &ext(b), 2 * w)
         } else {
-            c.mul(&ext(b), &ext(&q), 64)
+            c.mul(&ext(b), &ext(&q), 2 * w)
         };
         let sum = c.add(&prod, &ext(&r), FALSE).0;
         let exact = c.eq(&sum, &ext(a));
         let bound = if signed {
             let (nr, nb) = (c.neg(&r), c.neg(b));
-            let ar = c.mux(r[31], &nr, &r);
-            let ab = c.mux(b[31], &nb, b);
+            let ar = c.mux(r[w - 1], &nr, &r);
+            let ab = c.mux(b[w - 1], &nb, b);
             let lt = c.ult(&ar, &ab);
-            let rz = c.eq(&r, &Cnf::constant(0, 32));
-            let same = not(c.xor(r[31], a[31]));
+            let rz = c.eq(&r, &Cnf::constant(0, w));
+            let same = not(c.xor(r[w - 1], a[w - 1]));
             let sign = c.or(rz, same);
             c.and(lt, sign)
         } else {
@@ -495,6 +528,213 @@ impl Engine<'_> {
         let v = (q, r, def);
         self.divs.insert(key, v.clone());
         v
+    }
+
+    /// RO-07-4: a `$int_*` call of the rev32 wide families, with the VM's
+    /// semantics (exact arithmetic that traps on overflow, division by zero
+    /// traps, shifts trap unless `0 <= amount < width`, `>>` arithmetic for
+    /// signed families). Returns the alternative results, each with the
+    /// condition under which the VM produces it (the complement traps).
+    fn int_call(&mut self, name: &str, args: &[Sv]) -> Step<Vec<(Sv, Lit)>> {
+        let int = |v: &Sv| match v {
+            Sv::I(b, s) => Ok((b.clone(), *s)),
+            other => Err(format!("unsupported: {name} on {}", kind(other))),
+        };
+        let code_of = |v: &Sv| match v {
+            Sv::I(b, _) => konst(b).ok_or_else(|| format!("unsupported: symbolic width in {name}")),
+            other => Err(format!("unsupported: {name} on {}", kind(other))),
+        };
+        match name {
+            "$int_const" => {
+                let (w, s) = int_width(code_of(&args[0])?).ok_or("unsupported: width code")?;
+                let bits = (code_of(&args[1])? << 32) | code_of(&args[2])?;
+                Ok(vec![(Sv::I(Cnf::constant(bits, w), s), TRUE)])
+            }
+            "$int_cast" | "$int_try_cast" => {
+                let (b, s1) = int(&args[0])?;
+                let (w2, s2) = int_width(code_of(&args[1])?).ok_or("unsupported: width code")?;
+                let wide = ext(&b, s1, 66);
+                let ok = fits(&mut self.cnf, &wide, w2, s2);
+                let v = Sv::I(wide[..w2].to_vec(), s2);
+                if name == "$int_cast" {
+                    return Ok(vec![(v, ok)]);
+                }
+                Ok(vec![
+                    (adt_sv("Option", "Some", 1, vec![v]), ok),
+                    (adt_sv("Option", "None", 0, vec![]), not(ok)),
+                ])
+            }
+            "$int_neg" => {
+                let (b, s) = int(&args[0])?;
+                let w = b.len();
+                let c = &mut self.cnf;
+                Ok(vec![if s {
+                    let min = c.eq(&b, &Cnf::constant(1 << (w - 1), w));
+                    (Sv::I(c.neg(&b), true), not(min))
+                } else {
+                    let zero = c.eq(&b, &Cnf::constant(0, w));
+                    (Sv::I(Cnf::constant(0, w), false), zero)
+                }])
+            }
+            "$int_not" => {
+                let (b, s) = int(&args[0])?;
+                Ok(vec![(Sv::I(b.iter().map(|l| not(*l)).collect(), s), TRUE)])
+            }
+            _ => {
+                let ((a, s), (b, _)) = (int(&args[0])?, int(&args[1])?);
+                let w = a.len();
+                if b.len() != w {
+                    return Err(format!("unsupported: {name} on mixed widths"));
+                }
+                let c = &mut self.cnf;
+                let out = |v: Vec<Lit>, ok: Lit| Ok(vec![(Sv::I(v, s), ok)]);
+                match name {
+                    "$int_add" | "$int_sub" => {
+                        let (x, y) = (ext(&a, s, w + 1), ext(&b, s, w + 1));
+                        let r = if name == "$int_add" {
+                            c.add(&x, &y, FALSE).0
+                        } else {
+                            c.sub(&x, &y).0
+                        };
+                        let ok = fits(c, &r, w, s);
+                        out(r[..w].to_vec(), ok)
+                    }
+                    "$int_mul" => {
+                        let (x, y) = (ext(&a, s, 2 * w), ext(&b, s, 2 * w));
+                        let r = if x <= y {
+                            c.mul(&x, &y, 2 * w)
+                        } else {
+                            c.mul(&y, &x, 2 * w)
+                        };
+                        let ok = fits(c, &r, w, s);
+                        out(r[..w].to_vec(), ok)
+                    }
+                    "$int_div" | "$int_mod" => {
+                        let zero = c.eq(&b, &Cnf::constant(0, w));
+                        let ovf = if s {
+                            let amin = c.eq(&a, &Cnf::constant(1 << (w - 1), w));
+                            let bneg = c.eq(&b, &vec![TRUE; w]);
+                            c.and(amin, bneg)
+                        } else {
+                            FALSE
+                        };
+                        let (q, r, def) = self.divmod(&a, &b, s);
+                        let c = &mut self.cnf;
+                        if name == "$int_div" {
+                            // MIN / -1 is out of range: the VM traps.
+                            let ok = c.and(not(zero), not(ovf));
+                            let ok = c.and(ok, def);
+                            out(q, ok)
+                        } else {
+                            // MIN % -1 is 0 (no pair satisfies def there).
+                            let d = c.or(ovf, def);
+                            let ok = c.and(not(zero), d);
+                            let r = c.mux(ovf, &Cnf::constant(0, w), &r);
+                            out(r, ok)
+                        }
+                    }
+                    "$int_lt" | "$int_le" => {
+                        let lt = |c: &mut Cnf, x: &[Lit], y: &[Lit]| {
+                            if s {
+                                c.slt(x, y)
+                            } else {
+                                c.ult(x, y)
+                            }
+                        };
+                        let r = if name == "$int_lt" {
+                            lt(c, &a, &b)
+                        } else {
+                            not(lt(c, &b, &a))
+                        };
+                        Ok(vec![(Sv::B(r), TRUE)])
+                    }
+                    "$int_and" | "$int_or" | "$int_xor" => {
+                        let r = (0..w)
+                            .map(|i| match name {
+                                "$int_and" => c.and(a[i], b[i]),
+                                "$int_or" => c.or(a[i], b[i]),
+                                _ => c.xor(a[i], b[i]),
+                            })
+                            .collect();
+                        out(r, TRUE)
+                    }
+                    "$int_shl" | "$int_shr" => {
+                        let width = Cnf::constant(w as u64, w);
+                        let ok = if s {
+                            let lt = c.slt(&b, &width);
+                            c.and(not(b[w - 1]), lt)
+                        } else {
+                            c.ult(&b, &width)
+                        };
+                        // Barrel shifter over the amount's low log2(w) bits
+                        // (the rest are zero whenever `ok` holds).
+                        let mut r = a.clone();
+                        let mut k = 0;
+                        while (1usize << k) < w {
+                            let sh = 1usize << k;
+                            let fill = if name == "$int_shr" && s {
+                                r[w - 1]
+                            } else {
+                                FALSE
+                            };
+                            let shifted: Vec<Lit> = (0..w)
+                                .map(|i| {
+                                    if name == "$int_shl" {
+                                        if i >= sh {
+                                            r[i - sh]
+                                        } else {
+                                            FALSE
+                                        }
+                                    } else if i + sh < w {
+                                        r[i + sh]
+                                    } else {
+                                        fill
+                                    }
+                                })
+                                .collect();
+                            r = c.mux(b[k], &shifted, &r);
+                            k += 1;
+                        }
+                        out(r, ok)
+                    }
+                    _ => Err(format!("unsupported-op call {name}")),
+                }
+            }
+        }
+    }
+
+    /// RO-07-4: fixed-point arithmetic on raw i32 thousandths, as the VM:
+    /// exact i64 intermediates, `*` then `/ 1000` and `* 1000` then `/ b`
+    /// truncating toward zero; the result must fit i32 (else the VM traps),
+    /// and `/` by zero traps.
+    fn fx_op(&mut self, op: &IrInstr, a: &[Lit], b: &[Lit]) -> (Vec<Lit>, Lit) {
+        let (x, y) = (ext(a, true, 64), ext(b, true, 64));
+        let thousand = Cnf::constant(1000, 64);
+        let (wide, pre) = match op {
+            IrInstr::AddFx { .. } => (self.cnf.add(&x, &y, FALSE).0, TRUE),
+            IrInstr::SubFx { .. } => (self.cnf.sub(&x, &y).0, TRUE),
+            IrInstr::MulFx { .. } => {
+                let p = if x <= y {
+                    self.cnf.mul(&x, &y, 64)
+                } else {
+                    self.cnf.mul(&y, &x, 64)
+                };
+                let (q, _, def) = self.divmod(&p, &thousand, true);
+                (q, def)
+            }
+            _ => {
+                let p = if x <= thousand {
+                    self.cnf.mul(&x, &thousand, 64)
+                } else {
+                    self.cnf.mul(&thousand, &x, 64)
+                };
+                let zero = self.cnf.eq(b, &Cnf::constant(0, 32));
+                let (q, _, def) = self.divmod(&p, &y, true);
+                (q, self.cnf.and(not(zero), def))
+            }
+        };
+        let fit = fits(&mut self.cnf, &wide, 32, true);
+        (wide[..32].to_vec(), self.cnf.and(pre, fit))
     }
 
     fn quad_eq(&mut self, q: [Lit; 2], k: u8) -> Lit {
@@ -536,7 +776,8 @@ impl Engine<'_> {
         }
         Ok(match (a, b) {
             (Sv::B(x), Sv::B(y)) => not(self.cnf.xor(*x, *y)),
-            (Sv::I(x, _), Sv::I(y, _)) => self.cnf.eq(x, y),
+            (Sv::I(x, _), Sv::I(y, _)) if x.len() == y.len() => self.cnf.eq(x, y),
+            (Sv::X(x), Sv::X(y)) => self.cnf.eq(x, y),
             (Sv::Q(x), Sv::Q(y)) => self.cnf.eq(x, y),
             (Sv::Unit, Sv::Unit) => TRUE,
             (Sv::Tup(x), Sv::Tup(y)) | (Sv::Rec { fields: x, .. }, Sv::Rec { fields: y, .. })
@@ -596,7 +837,8 @@ fn as_b(cnf: &mut Cnf, v: Sv) -> Step<Lit> {
 
 fn as_i(cnf: &mut Cnf, v: Sv) -> Step<Vec<Lit>> {
     match v {
-        Sv::I(b, _) => Ok(b),
+        // Only 32-bit values: wide families go through the `$int_*` calls.
+        Sv::I(b, _) if b.len() == 32 => Ok(b),
         Sv::Abs => Ok(cnf.fresh_bv(32)),
         other => Err(format!(
             "unsupported: expected integer, got {}",
@@ -618,6 +860,7 @@ fn kind(v: &Sv) -> String {
         Sv::Opaque(t) => format!("opaque value of type {t}"),
         Sv::B(_) => "bool".into(),
         Sv::I(..) => "integer".into(),
+        Sv::X(_) => "fx".into(),
         Sv::Q(_) => "quad".into(),
         Sv::Tup(_) => "tuple".into(),
         Sv::Rec { .. } => "record".into(),
@@ -1125,10 +1368,22 @@ fn run_path(
                     }
                 )
             }
-            IrInstr::AdtTag { dst, src, .. } => match get(frame, src)? {
+            IrInstr::AdtTag { dst, src, adt_name } => match get(frame, src)? {
                 Sv::Adt { tag, .. } => set!(dst, Sv::I(Cnf::constant(u64::from(tag), 32), true)),
                 // sym-abs: any tag (impossible ones only weaken the result).
-                Sv::Abs if e.abs => set!(dst, Sv::I(e.cnf.fresh_bv(32), true)),
+                Sv::Abs if e.abs => {
+                    // Any declared variant of `adt_name` (a well-typed value).
+                    let n = match adt_name.as_str() {
+                        "Option" | "Result" => Some(2),
+                        other => e.decls.adts.get(other).map(Vec::len),
+                    };
+                    let t = e.cnf.fresh_bv(32);
+                    if let Some(n) = n {
+                        let lt = e.cnf.ult(&t, &Cnf::constant(n as u64, 32));
+                        path.pc.push(lt);
+                    }
+                    set!(dst, Sv::I(t, true))
+                }
                 other => return Err(format!("unsupported: tag of {}", kind(&other))),
             },
             IrInstr::AdtGet {
@@ -1206,6 +1461,34 @@ fn run_path(
                 name,
                 args: call_args,
             } => {
+                if name.starts_with("$int_") {
+                    // RO-07-4: wide integer families, bit-precise (exact mode too).
+                    let vals = call_args
+                        .iter()
+                        .map(|r| get(frame, *r))
+                        .collect::<Step<Vec<_>>>()?;
+                    let mut alts = e.int_call(&name, &vals)?;
+                    let Some(d) = dst else {
+                        let (_, ok) = alts.remove(0);
+                        path.pc.push(ok);
+                        continue;
+                    };
+                    if alts.len() == 1 {
+                        let (v, ok) = alts.remove(0);
+                        path.pc.push(ok);
+                        set!(d, v);
+                        continue;
+                    }
+                    return Ok(alts
+                        .into_iter()
+                        .map(|(v, ok)| {
+                            let mut p = path.clone();
+                            p.pc.push(ok);
+                            p.frames[fi].regs.insert(d, v);
+                            p
+                        })
+                        .collect());
+                }
                 if e.abs && !e.code.contains_key(name.as_str()) {
                     // A builtin: pure on the modelled state (PRNG, clock and
                     // state are separate instructions); its result is an
@@ -1403,6 +1686,40 @@ fn run_path(
                 }
                 return Ok(fork_with(&path, fi, dst, alts));
             }
+            IrInstr::LoadFx { dst, val } => {
+                set!(dst, Sv::X(Cnf::constant(u64::from(val as u32), 32)))
+            }
+            IrInstr::AddFx { dst, lhs, rhs }
+            | IrInstr::SubFx { dst, lhs, rhs }
+            | IrInstr::MulFx { dst, lhs, rhs }
+            | IrInstr::DivFx { dst, lhs, rhs } => {
+                let (Sv::X(a), Sv::X(b)) = (get(frame, lhs)?, get(frame, rhs)?) else {
+                    return Err("unsupported: fx operands".into());
+                };
+                let (r, ok) = e.fx_op(&instr, &a, &b);
+                path.pc.push(ok);
+                set!(dst, Sv::X(r))
+            }
+            IrInstr::LoadF64 { dst, .. }
+            | IrInstr::AddF64 { dst, .. }
+            | IrInstr::SubF64 { dst, .. }
+            | IrInstr::MulF64 { dst, .. }
+            | IrInstr::DivF64 { dst, .. }
+            | IrInstr::MakeClosure { dst, .. }
+                if e.abs =>
+            {
+                // No float reasoning and no closure identity: arbitrary values.
+                path.abstracted = true;
+                set!(dst, Sv::Abs)
+            }
+            IrInstr::ClosureCall { dst, .. } if e.abs => {
+                // An immutable-capture closure: its result is arbitrary and a
+                // trap only ends the path (its own sites are not this scope's).
+                path.abstracted = true;
+                if let Some(d) = dst {
+                    set!(d, Sv::Abs)
+                }
+            }
             other => return Err(format!("unsupported-op {}", op_name(&other))),
         }
         if path.pc.last() == Some(&FALSE) {
@@ -1470,6 +1787,89 @@ pub(crate) fn edge_grid(types: &[Type]) -> Option<Vec<Vec<Value>>> {
     Some(points)
 }
 
+/// RO-07-4: (width, signed) of a portable integer width code.
+fn int_width(code: u64) -> Option<(usize, bool)> {
+    Some(match code {
+        1 => (8, true),
+        2 => (16, true),
+        3 => (32, true),
+        4 => (64, true),
+        5 => (8, false),
+        6 => (16, false),
+        7 => (32, false),
+        8 => (64, false),
+        _ => return None,
+    })
+}
+
+fn int_code(w: usize, signed: bool) -> u8 {
+    match (w, signed) {
+        (8, true) => 1,
+        (16, true) => 2,
+        (32, true) => 3,
+        (64, true) => 4,
+        (8, false) => 5,
+        (16, false) => 6,
+        (32, false) => 7,
+        _ => 8,
+    }
+}
+
+fn int_kind_code(k: sm_front::types::IntKind) -> u8 {
+    use sm_front::types::IntKind as K;
+    match k {
+        K::I8 => 1,
+        K::I16 => 2,
+        K::I64 => 4,
+        K::U8 => 5,
+        K::U16 => 6,
+        K::U64 => 8,
+    }
+}
+
+fn int_suffix(code: u8) -> &'static str {
+    match code {
+        1 => "i8",
+        2 => "i16",
+        4 => "i64",
+        5 => "u8",
+        6 => "u16",
+        _ => "u64",
+    }
+}
+
+/// The constant a literal vector denotes, if every bit is constant.
+fn konst(bits: &[Lit]) -> Option<u64> {
+    bits.iter()
+        .enumerate()
+        .try_fold(0u64, |acc, (i, l)| match *l {
+            TRUE => Some(acc | (1 << i)),
+            FALSE => Some(acc),
+            _ => None,
+        })
+}
+
+/// Sign- or zero-extension (or truncation) to `w` bits.
+fn ext(bits: &[Lit], signed: bool, w: usize) -> Vec<Lit> {
+    let fill = if signed { bits[bits.len() - 1] } else { FALSE };
+    bits.iter()
+        .copied()
+        .chain(std::iter::repeat(fill))
+        .take(w)
+        .collect()
+}
+
+/// TRUE iff the (wider, exact) value `v` is representable in `w` bits of the
+/// given signedness.
+fn fits(cnf: &mut Cnf, v: &[Lit], w: usize, signed: bool) -> Lit {
+    let mut ok = TRUE;
+    for l in &v[w..] {
+        let bad = if signed { cnf.xor(*l, v[w - 1]) } else { *l };
+        ok = cnf.and(ok, not(bad));
+    }
+    ok
+}
+
 /// sym-abs: one continuation per alternative value of register `dst`.
 fn fork_with(path: &Path, fi: usize, dst: u16, alts: Vec<Sv>) -> Vec<Path> {
     alts.into_iter()
@@ -1488,6 +1888,7 @@ fn generalize(cnf: &mut Cnf, v: &Sv) -> Sv {
     match v {
         Sv::B(_) => Sv::B(cnf.fresh()),
         Sv::I(b, s) => Sv::I(cnf.fresh_bv(b.len() as _), *s),
+        Sv::X(_) => Sv::X(cnf.fresh_bv(32)),
         Sv::Q(_) => Sv::Q([cnf.fresh(), cnf.fresh()]),
         Sv::Tup(xs) => Sv::Tup(xs.iter().map(|x| generalize(cnf, x)).collect()),
         Sv::Rec { name, fields } => Sv::Rec {
@@ -1620,6 +2021,8 @@ pub(crate) fn render(v: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::I32(x) => x.to_string(),
         Value::U32(x) => format!("{x}u32"),
+        Value::Int(w) => format!("{}{}", w.value(), int_suffix(w.code)),
+        Value::Fx(x) => format!("{x}fx"),
         Value::Quad(q) => format!("{q:?}"),
         Value::Unit => "()".to_string(),
         Value::Tuple(items) => format!("({})", list(items)),
@@ -1687,6 +2090,24 @@ fn parse_value(s: &str, ty: &Type, d: &Decls) -> Option<Value> {
         Type::Bool => Value::Bool(s.parse().ok()?),
         Type::I32 => Value::I32(s.parse().ok()?),
         Type::U32 => Value::U32(s.strip_suffix("u32")?.parse().ok()?),
+        Type::Int(k) => {
+            let code = int_kind_code(*k);
+            let v: i128 = s.strip_suffix(int_suffix(code))?.parse().ok()?;
+            let (w, signed) = int_width(u64::from(code))?;
+            let (lo, hi) = if signed {
+                (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1)
+            } else {
+                (0, (1i128 << w) - 1)
+            };
+            if v < lo || v > hi {
+                return None;
+            }
+            Value::Int(WideInt {
+                code,
+                bits: v as u64,
+            })
+        }
+        Type::Fx => Value::Fx(s.strip_suffix("fx")?.parse().ok()?),
         Type::Quad => Value::Quad(match s {
             "N" => QuadVal::N,
             "F" => QuadVal::F,
@@ -2130,5 +2551,268 @@ fn main() { return; }
             false,
         );
         assert!(y.aborted.is_some(), "forged proofs accepted");
+    }
+
+    /// RO-07-4: every wide-integer and fx operation, encoded with constant
+    /// operands, agrees with the VM on an edge grid. Where the VM returns a
+    /// value, the encoding is satisfiable and determines exactly that value
+    /// (checked unique); where the VM traps, the encoding is unsatisfiable.
+    #[test]
+    fn wide_and_fx_encodings_agree_with_the_vm() {
+        let fams: [(&str, u8, usize, bool); 6] = [
+            ("i8", 1, 8, true),
+            ("i16", 2, 16, true),
+            ("i64", 4, 64, true),
+            ("u8", 5, 8, false),
+            ("u16", 6, 16, false),
+            ("u64", 8, 64, false),
+        ];
+        let bin = [
+            ("add", "+", "$int_add"),
+            ("sub", "-", "$int_sub"),
+            ("mul", "*", "$int_mul"),
+            ("div", "/", "$int_div"),
+            ("rem", "%", "$int_mod"),
+            ("band", "&", "$int_and"),
+            ("bor", "|", "$int_or"),
+            ("bxor", "^", "$int_xor"),
+            ("shl", "<<", "$int_shl"),
+            ("shr", ">>", "$int_shr"),
+        ];
+        let mut src = String::new();
+        for (t, ..) in fams {
+            for (n, op, _) in bin {
+                src += &format!("fn {n}_{t}(a: {t}, b: {t}) -> {t} {{ return a {op} b; }}\n");
+            }
+            src += &format!("fn lt_{t}(a: {t}, b: {t}) -> bool {{ return a < b; }}\n");
+            src += &format!("fn le_{t}(a: {t}, b: {t}) -> bool {{ return a <= b; }}\n");
+            src += &format!("fn not_{t}(a: {t}) -> {t} {{ return ~a; }}\n");
+            for (u, ..) in fams {
+                src += &format!("fn as_{t}_{u}(a: {t}) -> {u} {{ return a as {u}; }}\n");
+                src += &format!("fn try_{t}_{u}(a: {t}) -> Option({u}) {{ return a as? {u}; }}\n");
+            }
+            src += &format!("fn as_{t}_i32(a: {t}) -> i32 {{ return a as i32; }}\n");
+        }
+        for (t, _, _, signed) in fams {
+            if signed {
+                src += &format!("fn neg_{t}(a: {t}) -> {t} {{ return -a; }}\n");
+            }
+        }
+        for (n, op) in [("add", "+"), ("sub", "-"), ("mul", "*"), ("div", "/")] {
+            src += &format!("fn fx{n}(a: fx, b: fx) -> fx {{ return a {op} b; }}\n");
+        }
+        src += "fn main() { return; }\n";
+        let (bytes, _) =
+            compile_program_to_semcode_and_ir(&src, CompileProfile::RustLike, OptLevel::O0)
+                .expect("compile");
+        let config = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
+        let token = verify_semcode_token_with_quotas(&bytes, config.quotas).expect("token");
+        let entries = std::cell::RefCell::new(BTreeMap::new());
+        let vm = |f: &str, args: Vec<Value>| {
+            let mut cache = entries.borrow_mut();
+            let entry = cache
+                .entry(f.to_string())
+                .or_insert_with(|| token.require_entry(f).expect("entry"));
+            run_verified_function_semcode_observing_asserts(entry, args, config).0
+        };
+        let program = sm_front::parse_program("fn main() { return; }").expect("parse");
+        let engine = || Engine {
+            code: BTreeMap::new(),
+            cnf: Cnf::new(),
+            tables: BTreeMap::new(),
+            entry: String::new(),
+            limits: SymLimits::default(),
+            queries: 0,
+            abs: false,
+            decls: decls(&program),
+            cur: (String::new(), 0),
+            divs: BTreeMap::new(),
+        };
+        // The value the encoding determines under `ok`, or None if `ok` is
+        // unsatisfiable; panics if more than one value is possible.
+        let solve = |cnf: &Cnf, ok: Lit, bits: &[Lit]| -> Option<u64> {
+            // Constant operands fold every gate: no search is needed.
+            if ok == FALSE {
+                return None;
+            }
+            if let (TRUE, Some(v)) = (ok, konst(bits)) {
+                return Some(v);
+            }
+            let mut cl = cnf.clauses.clone();
+            cl.push(vec![ok]);
+            let m = match sat::solve(cnf.vars, &cl, 5_000_000) {
+                Answer::Sat(m) => m,
+                Answer::Unsat(_) => return None,
+                Answer::Unknown => panic!("solver budget"),
+            };
+            let v = bits
+                .iter()
+                .enumerate()
+                .fold(0u64, |acc, (i, l)| acc | (u64::from(bit(&m, *l)) << i));
+            cl.push(
+                bits.iter()
+                    .enumerate()
+                    .map(|(i, l)| if v >> i & 1 == 1 { not(*l) } else { *l })
+                    .collect(),
+            );
+            assert!(
+                matches!(sat::solve(cnf.vars, &cl, 5_000_000), Answer::Unsat(_)),
+                "encoding admits two values"
+            );
+            Some(v)
+        };
+        let mask = |w: usize| if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let wide = |code: u8, w: usize, v: i128| match code {
+            3 => Value::I32(v as i32),
+            7 => Value::U32(v as u32),
+            _ => Value::Int(WideInt {
+                code,
+                bits: if v < 0 {
+                    v as i64 as u64
+                } else {
+                    v as u64 & mask(w)
+                },
+            }),
+        };
+        // The raw pattern of a VM integer result, or a bool as 0/1.
+        let raw = |v: &Value| match v {
+            Value::Int(x) => x.bits,
+            Value::I32(x) => *x as u32 as u64,
+            Value::U32(x) => u64::from(*x),
+            Value::Bool(b) => u64::from(*b),
+            Value::Fx(x) => *x as u32 as u64,
+            other => panic!("unexpected {other:?}"),
+        };
+        let mut checked = 0;
+        for (t, code, w, s) in fams {
+            let (lo, hi): (i128, i128) = if s {
+                (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1)
+            } else {
+                (0, (1i128 << w) - 1)
+            };
+            let grid: Vec<i128> = [0, 1, -1, 2, 7, w as i128 - 1, w as i128, lo, hi, hi - 1]
+                .into_iter()
+                .filter(|v| (lo..=hi).contains(v))
+                .collect();
+            let sv = |v: i128| Sv::I(Cnf::constant(v as u64 & mask(w), w), s);
+            let check = |f: String, name: &str, args: Vec<i128>, extra: Option<u64>| {
+                let mut e = engine();
+                let mut svs: Vec<Sv> = args.iter().map(|a| sv(*a)).collect();
+                if let Some(c) = extra {
+                    svs.push(Sv::I(Cnf::constant(c, 32), false));
+                }
+                let alts = e.int_call(name, &svs).expect("encodes");
+                let got = vm(&f, args.iter().map(|a| wide(code, w, *a)).collect());
+                // try_cast: the Some alternative carries the value.
+                let (v, ok) = alts.into_iter().next().unwrap();
+                let bits = match &v {
+                    Sv::I(b, _) => b.clone(),
+                    Sv::B(l) => vec![*l],
+                    Sv::Adt { fields, .. } => match &fields[0] {
+                        Sv::I(b, _) => b.clone(),
+                        _ => unreachable!(),
+                    },
+                    _ => unreachable!(),
+                };
+                let enc = solve(&e.cnf, ok, &bits);
+                match got {
+                    Ok(Value::Adt(a)) if a.variant_name == "None" => {
+                        assert_eq!(enc, None, "{f}{args:?}: VM None")
+                    }
+                    Ok(Value::Adt(a)) => {
+                        assert_eq!(
+                            enc,
+                            Some(raw(&a.payload[0]) & mask(bits.len())),
+                            "{f}{args:?}"
+                        )
+                    }
+                    Ok(v) => assert_eq!(enc, Some(raw(&v) & mask(bits.len())), "{f}{args:?}"),
+                    Err(_) => assert_eq!(enc, None, "{f}{args:?}: VM traps"),
+                }
+            };
+            for a in &grid {
+                for b in &grid {
+                    for (n, _, call) in bin {
+                        check(format!("{n}_{t}"), call, vec![*a, *b], None);
+                        checked += 1;
+                    }
+                    check(format!("lt_{t}"), "$int_lt", vec![*a, *b], None);
+                    check(format!("le_{t}"), "$int_le", vec![*a, *b], None);
+                }
+                check(format!("not_{t}"), "$int_not", vec![*a], None);
+                if s {
+                    check(format!("neg_{t}"), "$int_neg", vec![*a], None);
+                }
+                for (u, ucode, ..) in fams {
+                    check(
+                        format!("as_{t}_{u}"),
+                        "$int_cast",
+                        vec![*a],
+                        Some(u64::from(ucode)),
+                    );
+                    check(
+                        format!("try_{t}_{u}"),
+                        "$int_try_cast",
+                        vec![*a],
+                        Some(u64::from(ucode)),
+                    );
+                }
+                check(format!("as_{t}_i32"), "$int_cast", vec![*a], Some(3));
+            }
+        }
+        // fx: raw thousandths.
+        let fxgrid = [0i32, -1, 999, 1000, -2500, 46341, i32::MAX, i32::MIN];
+        for a in fxgrid {
+            for b in fxgrid {
+                for (n, op) in [
+                    (
+                        "add",
+                        IrInstr::AddFx {
+                            dst: 0,
+                            lhs: 0,
+                            rhs: 0,
+                        },
+                    ),
+                    (
+                        "sub",
+                        IrInstr::SubFx {
+                            dst: 0,
+                            lhs: 0,
+                            rhs: 0,
+                        },
+                    ),
+                    (
+                        "mul",
+                        IrInstr::MulFx {
+                            dst: 0,
+                            lhs: 0,
+                            rhs: 0,
+                        },
+                    ),
+                    (
+                        "div",
+                        IrInstr::DivFx {
+                            dst: 0,
+                            lhs: 0,
+                            rhs: 0,
+                        },
+                    ),
+                ] {
+                    let mut e = engine();
+                    let (x, y) = (
+                        Cnf::constant(u64::from(a as u32), 32),
+                        Cnf::constant(u64::from(b as u32), 32),
+                    );
+                    let (r, ok) = e.fx_op(&op, &x, &y);
+                    let enc = solve(&e.cnf, ok, &r);
+                    match vm(&format!("fx{n}"), vec![Value::Fx(a), Value::Fx(b)]) {
+                        Ok(v) => assert_eq!(enc, Some(raw(&v)), "fx{n}({a}, {b})"),
+                        Err(_) => assert_eq!(enc, None, "fx{n}({a}, {b}): VM traps"),
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 5_000, "{checked}");
     }
 }

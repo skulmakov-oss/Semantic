@@ -239,10 +239,49 @@ A05 `forward_chain` (recursive `match_body`) stays unknown (`limit-queries`).
 An earlier draft cut any recursive call and reported it proved; that was unsound
 for callee sites and was removed before commit. A bounded shape-refinement
 (re-generalizing from shapes learnt in the body, ≤3 rounds) was tried and
-removed: A02 exploration exceeded 14 minutes. Closures (`Option(Closure…)`,
-A07 `eval_dsl`) are opaque (RO-07-4). Soundness fixtures:
+removed: A02 exploration exceeded 14 minutes. Closures are arbitrary values (§3d). An abstract
+value's tag is constrained to its declared variants (`AdtTag.adt_name`), so A07
+`eval_dsl` is proved. Fields of unmodelled types are arbitrary values. Soundness fixtures:
 `tests/fixtures/w5r_scp2/w5s_abs_adversarial.sm` (every `bad_*` scope can fail
 and is never proved; `ok_element` is proved).
+
+## 3d. Numeric families and closures (SEP-W5S / RO-07-4)
+
+The engine follows the VM semantics exactly. No numeric semantics change, and
+nothing approximate is promoted to a proof.
+
+* **i8/i16/i64/u8/u16/u64** (`$int_*` calls, rev32): values are bit-vectors
+  of their own width. `+ - *` are computed exactly in a wider vector, and the
+  result must fit the family, else the VM traps (`ArithmeticOverflow`).
+  `/ %` use the relational encoding of §3b at the family's width; by zero
+  they trap, `MIN / -1` traps, and `MIN % -1 = 0`. `& | ^ ~` are bitwise. A
+  shift needs `0 <= amount < width` (else trap) and uses a barrel shifter;
+  `>>` is arithmetic for signed families. `as` and `as?` do a checked
+  conversion (66-bit exact source; `as?` forks `Some`/`None`).
+  `$int_const` needs constant operands.
+* **fx** (raw i32 thousandths): `+ -` exact, `*` then `/1000`, `*1000` then
+  `/b`, both truncating toward zero in 64 bits; the result must fit i32;
+  `/0` traps.
+* **f64**: no float reasoning. Under `sym-abs` every f64 value is arbitrary
+  (NaN included), so only claims independent of float values can be proved,
+  and `x == x` for a float stays unknown. Exact IEEE-754 encoding is missing
+  engineering, not a theoretical limit.
+* **Closures** (parameters or values): under `sym-abs` a closure call returns
+  an arbitrary value, and a trap only ends the path. Sites inside the closure
+  body belong to its own function's scope.
+
+**Differential evidence.** `contract_symbolic::tests::wide_and_fx_encodings_agree_with_the_vm`
+runs every operation of every family (and every cast pair, and fx) on an edge
+grid, comparing each with a real VM execution. Where the VM returns a value,
+the encoding is satisfiable and determines exactly that value (checked
+unique); where the VM traps, it is unsatisfiable.
+
+**Witnesses** render as `5i64`, `200u8`, `1500fx` and parse back exactly.
+Fixture `w5s_wide.sm`.
+
+**Limits.** `a * 2.0 == a + a` over fx is unknown on the fixed solver budget
+(it needs fixed-point simplification, which is missing engineering). The
+edge-grid refutation search (§3b) covers i32/u32/bool only.
 
 ## 4. Certificates and the independent checker
 

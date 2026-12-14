@@ -154,7 +154,14 @@ impl Cnf {
 
     pub(crate) fn constant(v: u64, w: usize) -> Vec<Lit> {
         (0..w)
-            .map(|i| if (v >> i) & 1 == 1 { TRUE } else { FALSE })
+            // Widths above 64 (double-width products) are zero-extended.
+            .map(|i| {
+                if v.checked_shr(i as u32).unwrap_or(0) & 1 == 1 {
+                    TRUE
+                } else {
+                    FALSE
+                }
+            })
             .collect()
     }
 
