@@ -524,3 +524,34 @@ fn sym_abs_never_proves_a_reachable_failure() {
         text(&o)
     );
 }
+
+// ---- SEP-W5S / RO-07-5: eval-enum elision needs hidden-state independence ----
+
+#[test]
+fn eval_enum_authorizes_elision_only_without_hidden_state() {
+    let d = work();
+    // 20 Steps: the program run decides nothing, so only fn-scope proofs can
+    // authorize. Both functions are proved by eval-enum; only the pure one
+    // authorizes (noisy_pick reads the PRNG).
+    let args = ["--max-steps", "20"];
+    let v = findings(&d, "w5s_enum_elision.sm", &args);
+    assert_eq!(of(&v, "fn pure_pick", "proved")[0]["method"], "eval-enum");
+    assert_eq!(of(&v, "fn noisy_pick", "proved")[0]["method"], "eval-enum");
+    let run = |d: &Path, input: &str| {
+        certify(d, input, "e.proof", &args);
+        let o = smc(
+            d,
+            &["contracts-run", input, "e.proof", "--check-equivalence"],
+        );
+        // The quota stops the run (non-zero exit); equivalence is still checked.
+        text(&o)
+    };
+    let t = run(&d, "w5s_enum_elision.sm");
+    assert!(t.contains("1 of 3 sites authorized"), "{t}");
+    assert!(t.contains("equivalence checked: identical result"), "{t}");
+    // The same program without the PRNG read: both proofs now authorize.
+    let src = fs::read_to_string(d.join("w5s_enum_elision.sm")).unwrap();
+    fs::write(d.join("pure.sm"), src.replace("random_next_i32(0, 9)", "7")).unwrap();
+    let t = run(&d, "pure.sm");
+    assert!(t.contains("2 of 3 sites authorized"), "{t}");
+}

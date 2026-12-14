@@ -289,8 +289,15 @@ certificate re-checks):
   enforced at run time; sym-sat admits no host or builtin call, so the site's
   value depends only on F's arguments). The same holds for `sym-abs` sites
   (§3c): every builtin result is arbitrary in the proof.
-- `eval-enum` proofs do **not** authorize (an OWNER may extend this once the
-  enumerated functions are shown free of hidden VM state such as the PRNG).
+- `eval-enum` `proved` sites of fn scope F in F's own body (not `requires`) authorize
+  only if `hidden_state_reason` finds nothing in the code reachable from F (SEP-W5S /
+  RO-07-5): no PRNG (`RngSeed`/`RngNextI32`), clock, gate/state/event/pulse
+  instruction, closure, or builtin outside the pure allowlist `PURE_BUILTINS`
+  (IO, time and random builtins are excluded). The enumeration then covers every
+  admissible argument and the site's value depends on nothing else; otherwise
+  the proof stays a proof but authorizes nothing. Fixture:
+  `w5s_enum_elision.sm` (at 20 Steps, 1 of 3 sites authorized; without the PRNG
+  read, 2 of 3).
 Refuted and unknown sites are never elided.
 
 **Interface.** `smc contracts-run <input> <cert> [--check-equivalence]`; VM API

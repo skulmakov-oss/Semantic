@@ -1223,9 +1223,17 @@ pub(crate) fn check_certificate(
         }
         if verdict == "proved" {
             report.proved += 1;
-            let own_pure_site = matches!(cols[4], "sym-sat" | "sym-abs")
-                && scope.strip_prefix("fn ") == Some(site.function.as_str())
-                && !is_requires(site);
+            let own_site =
+                scope.strip_prefix("fn ") == Some(site.function.as_str()) && !is_requires(site);
+            // RO-07-5: an eval-enum proof covers every admissible argument but
+            // only the hidden state the enumeration started from, so it
+            // authorizes elision only if no reachable code reads such state.
+            let own_pure_site = own_site
+                && match cols[4] {
+                    "sym-sat" | "sym-abs" => true,
+                    "eval-enum" => hidden_state_reason(&ir, &site.function).is_none(),
+                    _ => false,
+                };
             if scope == "program" || own_pure_site {
                 report.authorized.insert(key.clone());
             }
@@ -1234,6 +1242,94 @@ pub(crate) fn check_certificate(
         }
     }
     Ok(report)
+}
+
+/// Builtins whose result depends only on their arguments and that change no
+/// state (RO-07-5). Anything else, IO, time, PRNG and host state included, is
+/// treated as hidden state.
+const PURE_BUILTINS: &[&str] = &[
+    "qtruth_and",
+    "qtruth_or",
+    "qtruth_not",
+    "qtruth_impl",
+    "len",
+    "push",
+    "prepend",
+    "contains",
+    "is_empty",
+    "pop",
+    "map_empty",
+    "map_contains",
+    "map_get",
+    "map_set",
+    "map_len",
+    "map_keys",
+    "map_remove",
+    "to_text",
+    "text_len",
+    "text_byte_at",
+    "text_slice",
+    "text_starts_with",
+    "text_ends_with",
+    "text_find",
+    "text_is_empty",
+    "bytes_empty",
+    "bytes_len",
+    "bytes_push",
+    "bytes_extend",
+    "bytes_get",
+    "bytes_slice",
+    "write_u16_le",
+    "write_u32_le",
+    "write_i32_le",
+    "read_u16_le",
+    "read_u32_le",
+    "read_i32_le",
+    "sin",
+    "cos",
+    "tan",
+    "sqrt",
+    "abs",
+    "pow",
+];
+
+/// RO-07-5: why code reachable from `name` may depend on or change state
+/// outside its arguments (PRNG, clock, host state, events, IO, closures), or
+/// `None` when it provably does not.
+pub(crate) fn hidden_state_reason(ir: &[sm_ir::IrFunction], name: &str) -> Option<String> {
+    use sm_ir::IrInstr as I;
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![name.to_string()];
+    while let Some(f) = todo.pop() {
+        if !seen.insert(f.clone()) {
+            continue;
+        }
+        let Some(func) = ir.iter().find(|g| g.name == f) else {
+            return Some(format!("'{f}' has no IR"));
+        };
+        for i in &func.instrs {
+            let why = match i {
+                I::Call { name: c, .. } if ir.iter().any(|g| &g.name == c) => {
+                    todo.push(c.clone());
+                    continue;
+                }
+                I::Call { name: c, .. } if PURE_BUILTINS.contains(&c.as_str()) => continue,
+                I::Call { name: c, .. } => format!("builtin '{c}'"),
+                I::RngSeed { .. } | I::RngNextI32 { .. } => "PRNG".to_string(),
+                I::ClockRead { .. } => "clock".to_string(),
+                I::GateRead { .. }
+                | I::GateWrite { .. }
+                | I::PulseEmit { .. }
+                | I::StateQuery { .. }
+                | I::StateUpdate { .. }
+                | I::EventPost { .. } => "host state".to_string(),
+                I::MakeClosure { .. } | I::ClosureCall { .. } => "closure".to_string(),
+                _ => continue,
+            };
+            return Some(format!("'{f}' uses {why}"));
+        }
+    }
+    None
 }
 
 struct Enumeration {
