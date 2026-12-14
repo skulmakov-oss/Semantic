@@ -356,7 +356,7 @@ fn reject_leading_unknown_flag(input: &str) -> Result<(), String> {
 /// SEP-W5R / GAP-09: the VM-backed compile-time evaluator for staged consts
 /// and user derives. Installed here, above both layers, so the construction
 /// crates (`sm-ir`) never link the VM.
-fn evaluate_at_compile_time(bytes: &[u8], fn_name: &str) -> Result<sm_ir::ConstValue, String> {
+fn evaluate_at_compile_time(bytes: &[u8], fn_name: &str) -> Result<sm_ir::StagedValue, String> {
     let config = sm_runtime_core::ExecutionConfig::for_context(
         sm_runtime_core::ExecutionContext::VerifiedLocal,
     );
@@ -364,8 +364,8 @@ fn evaluate_at_compile_time(bytes: &[u8], fn_name: &str) -> Result<sm_ir::ConstV
     Ok(const_value(&value))
 }
 
-fn const_value(v: &sm_vm::Value) -> sm_ir::ConstValue {
-    use sm_ir::ConstValue as C;
+fn const_value(v: &sm_vm::Value) -> sm_ir::StagedValue {
+    use sm_ir::StagedValue as C;
     use sm_vm::Value as V;
     let all = |items: &[V]| items.iter().map(const_value).collect();
     match v {

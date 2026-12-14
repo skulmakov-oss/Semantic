@@ -164,6 +164,22 @@ pub fn compile_program_to_semcode_with_options_debug( input: &str, profile: Comp
 pub type FunctionAssertOrigins = (String, Vec<AssertOrigin>);
 pub fn compile_program_to_semcode_with_assert_origins( input: &str, profile: CompileProfile, opt: OptLevel, ) -> Result<(Vec<u8>, Vec<FunctionAssertOrigins>), CompilePipelineError> {
 pub fn compile_program_to_semcode_and_ir( input: &str, profile: CompileProfile, opt: OptLevel, ) -> Result<(Vec<u8>, Vec<IrFunction>), CompilePipelineError> {
+#[derive(Debug, Clone, PartialEq)]
+pub enum StagedValue {
+Bool(bool),
+I32(i32),
+U32(u32),
+F64(f64),
+Fx(i32),
+Quad(QuadVal),
+Text(String),
+Sequence(Vec<StagedValue>),
+Tuple(Vec<StagedValue>),
+Record { type_name: String, slots: Vec<StagedValue> },
+Adt { type_name: String, variant_name: String, tag: u16, payload: Vec<StagedValue> },
+Other(&'static str),
+pub type CompileTimeEvaluator = fn(&[u8], &str) -> Result<StagedValue, String>;
+pub fn register_compile_time_evaluator(evaluator: CompileTimeEvaluator) {
 pub fn expand_user_derives(input: &str) -> Result<Option<String>, FrontendError> {
 pub fn emit_ir_to_semcode(funcs: &[IrFunction], debug_symbols: bool) -> Result<Vec<u8>, IrError> {
 pub fn emit_ir_to_semcode_with_adt_descriptors( funcs: &[IrFunction], adt_descriptors: &AdtDescriptorTable, debug_symbols: bool, ) -> Result<Vec<u8>, IrError> {

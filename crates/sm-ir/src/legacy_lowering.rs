@@ -1946,13 +1946,13 @@ fn compile_semcode_with_ir(
 }
 
 /// The value of each staged const, by const name.
-type StagedValues = BTreeMap<String, ConstValue>;
+type StagedValues = BTreeMap<String, StagedValue>;
 
 /// SEP-W5R / GAP-09: a value computed at compile time, as the registered
 /// [`CompileTimeEvaluator`] returns it. `Other` names a kind that has no
 /// constant form (unit, bytes, map, closure, a wide integer in an aggregate).
 #[derive(Debug, Clone, PartialEq)]
-pub enum ConstValue {
+pub enum StagedValue {
     Bool(bool),
     I32(i32),
     U32(u32),
@@ -1960,24 +1960,24 @@ pub enum ConstValue {
     Fx(i32),
     Quad(QuadVal),
     Text(String),
-    Sequence(Vec<ConstValue>),
-    Tuple(Vec<ConstValue>),
+    Sequence(Vec<StagedValue>),
+    Tuple(Vec<StagedValue>),
     Record {
         type_name: String,
-        slots: Vec<ConstValue>,
+        slots: Vec<StagedValue>,
     },
     Adt {
         type_name: String,
         variant_name: String,
         tag: u16,
-        payload: Vec<ConstValue>,
+        payload: Vec<StagedValue>,
     },
     Other(&'static str),
 }
 
 /// Runs the nullary function `fn_name` of a verified SemCode artifact at
 /// compile time (pure, no host, quota-bounded) and returns its value.
-pub type CompileTimeEvaluator = fn(&[u8], &str) -> Result<ConstValue, String>;
+pub type CompileTimeEvaluator = fn(&[u8], &str) -> Result<StagedValue, String>;
 
 static COMPILE_TIME_EVALUATOR: std::sync::OnceLock<CompileTimeEvaluator> =
     std::sync::OnceLock::new();
@@ -2033,7 +2033,7 @@ pub fn expand_user_derives(input: &str) -> Result<Option<String>, FrontendError>
     out.push_str(sm_front::meta::DERIVE_PRELUDE);
     let mut total = 0usize;
     for o in &plan.outputs {
-        let Some(ConstValue::Text(text)) = values.get(&o.const_name) else {
+        let Some(StagedValue::Text(text)) = values.get(&o.const_name) else {
             return Err(at(o, "the transformer did not produce text".to_string()));
         };
         total += text.len();
@@ -2143,11 +2143,11 @@ fn evaluate_staged_consts(
 
 /// The instructions that rebuild `v` (children first); returns its register.
 fn materialize_value(
-    v: &ConstValue,
+    v: &StagedValue,
     next: &mut u16,
     out: &mut Vec<IrInstr>,
 ) -> Result<u16, String> {
-    use ConstValue as V;
+    use StagedValue as V;
     let dst = *next;
     *next = next
         .checked_add(1)
