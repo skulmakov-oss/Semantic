@@ -4826,8 +4826,12 @@ impl ConsumptionPlan {
         for (name, f) in functions {
             let s = plan_function(f);
             let fm = plan_record_field_consumption(f);
+            let mut s = s;
             let mut cm = plan_call_local_moves(f);
             plan_constructor_local_moves(f, &s, &fm, &mut cm);
+            let d = compute_register_liveness(f);
+            retain_dead_register_moves(f, &d, &mut s);
+            retain_dead_register_moves(f, &d, &mut cm);
             let lm = plan_liveness_local_moves(f, &s, &fm, &cm);
             if !lm.is_empty() {
                 liveness_moves.insert(name.clone(), lm);
@@ -4838,7 +4842,6 @@ impl ConsumptionPlan {
             if !cm.is_empty() {
                 call_local_moves.insert(name.clone(), cm);
             }
-            let d = compute_register_liveness(f);
             if !d.is_empty() {
                 dead_operands.insert(name.clone(), d);
             }
@@ -6357,6 +6360,40 @@ fn plan_function_reference(f: &FunctionBytecode) -> HashMap<usize, ConsumeSite> 
         }
     }
     sites
+}
+
+/// SEP-W5R / GAP-04: the pattern planners assume a register they move out of
+/// (`STORE_VAR` source, `SEQUENCE_PUSH`/`SEQUENCE_POP` sequence operand) is
+/// never read again, which holds for the plain lowering but not for bytecode
+/// that reuses a register (O1 available-value elimination, or any other
+/// producer). Keep such a move only when CFG liveness proves the register dead
+/// after the instruction; otherwise the ordinary copying path runs.
+fn retain_dead_register_moves(
+    f: &FunctionBytecode,
+    dead: &HashMap<usize, Vec<u16>>,
+    sites: &mut HashMap<usize, ConsumeSite>,
+) {
+    if sites.is_empty() {
+        return;
+    }
+    let mut instrs = Vec::new();
+    if scan_function_bytecode(f, Some(&mut instrs)).is_err() {
+        sites.clear();
+        return;
+    }
+    let moved_reg: HashMap<usize, Option<u16>> = instrs
+        .iter()
+        .map(|i| (i.pc, i.u16s.get(1).copied()))
+        .collect();
+    sites.retain(|pc, site| {
+        if *site == ConsumeSite::Local {
+            return true;
+        }
+        match moved_reg.get(pc).copied().flatten() {
+            Some(r) => dead.get(pc).is_some_and(|ops| ops.contains(&r)),
+            None => false,
+        }
+    });
 }
 
 /// Moves a value out of a register, leaving it `Uninitialized` (never

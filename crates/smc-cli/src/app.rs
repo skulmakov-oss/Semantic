@@ -353,7 +353,56 @@ fn reject_leading_unknown_flag(input: &str) -> Result<(), String> {
     }
 }
 
+/// SEP-W5R / GAP-09: the VM-backed compile-time evaluator for staged consts
+/// and user derives. Installed here, above both layers, so the construction
+/// crates (`sm-ir`) never link the VM.
+fn evaluate_at_compile_time(bytes: &[u8], fn_name: &str) -> Result<sm_ir::ConstValue, String> {
+    let config = sm_runtime_core::ExecutionConfig::for_context(
+        sm_runtime_core::ExecutionContext::VerifiedLocal,
+    );
+    let value = sm_vm::evaluate_compile_time_function(bytes, fn_name, config)?;
+    Ok(const_value(&value))
+}
+
+fn const_value(v: &sm_vm::Value) -> sm_ir::ConstValue {
+    use sm_ir::ConstValue as C;
+    use sm_vm::Value as V;
+    let all = |items: &[V]| items.iter().map(const_value).collect();
+    match v {
+        V::Bool(b) => C::Bool(*b),
+        V::I32(x) => C::I32(*x),
+        V::U32(x) => C::U32(*x),
+        V::F64(x) => C::F64(*x),
+        V::Fx(x) => C::Fx(*x),
+        V::Quad(q) => C::Quad(match q {
+            sm_vm::QuadVal::N => sm_front::types::QuadVal::N,
+            sm_vm::QuadVal::F => sm_front::types::QuadVal::F,
+            sm_vm::QuadVal::T => sm_front::types::QuadVal::T,
+            sm_vm::QuadVal::S => sm_front::types::QuadVal::S,
+        }),
+        V::Text(s) => C::Text(s.clone()),
+        V::Sequence(items) => C::Sequence(all(items)),
+        V::Tuple(items) => C::Tuple(all(items)),
+        V::Record(r) => C::Record {
+            type_name: r.type_name.clone(),
+            slots: all(&r.slots),
+        },
+        V::Adt(a) => C::Adt {
+            type_name: a.type_name.clone(),
+            variant_name: a.variant_name.clone(),
+            tag: a.tag,
+            payload: all(&a.payload),
+        },
+        V::Unit => C::Other("unit"),
+        V::Int(_) => C::Other("wide integer inside an aggregate"),
+        V::Bytes(_) => C::Other("bytes"),
+        V::Map(_) => C::Other("map"),
+        V::Closure(_) => C::Other("closure"),
+    }
+}
+
 pub fn main_entry() -> ExitCode {
+    sm_ir::register_compile_time_evaluator(evaluate_at_compile_time);
     match run(env::args().skip(1).collect()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

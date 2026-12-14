@@ -1946,7 +1946,48 @@ fn compile_semcode_with_ir(
 }
 
 /// The value of each staged const, by const name.
-type StagedValues = BTreeMap<String, sm_vm::Value>;
+type StagedValues = BTreeMap<String, ConstValue>;
+
+/// SEP-W5R / GAP-09: a value computed at compile time, as the registered
+/// [`CompileTimeEvaluator`] returns it. `Other` names a kind that has no
+/// constant form (unit, bytes, map, closure, a wide integer in an aggregate).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConstValue {
+    Bool(bool),
+    I32(i32),
+    U32(u32),
+    F64(f64),
+    Fx(i32),
+    Quad(QuadVal),
+    Text(String),
+    Sequence(Vec<ConstValue>),
+    Tuple(Vec<ConstValue>),
+    Record {
+        type_name: String,
+        slots: Vec<ConstValue>,
+    },
+    Adt {
+        type_name: String,
+        variant_name: String,
+        tag: u16,
+        payload: Vec<ConstValue>,
+    },
+    Other(&'static str),
+}
+
+/// Runs the nullary function `fn_name` of a verified SemCode artifact at
+/// compile time (pure, no host, quota-bounded) and returns its value.
+pub type CompileTimeEvaluator = fn(&[u8], &str) -> Result<ConstValue, String>;
+
+static COMPILE_TIME_EVALUATOR: std::sync::OnceLock<CompileTimeEvaluator> =
+    std::sync::OnceLock::new();
+
+/// Installs the compile-time evaluator used for staged consts and user
+/// derives. The construction layers do not depend on the VM: the toolchain
+/// (`smc-cli`) installs the VM-backed evaluator. The first installation wins.
+pub fn register_compile_time_evaluator(evaluator: CompileTimeEvaluator) {
+    let _ = COMPILE_TIME_EVALUATOR.set(evaluator);
+}
 
 /// SEP-W5R / GAP-09 R9.1/R9.2: expands user derives (`derive_macro`). Each
 /// transformer runs at compile time as a staged const of a meta program (pure,
@@ -1992,7 +2033,7 @@ pub fn expand_user_derives(input: &str) -> Result<Option<String>, FrontendError>
     out.push_str(sm_front::meta::DERIVE_PRELUDE);
     let mut total = 0usize;
     for o in &plan.outputs {
-        let Some(sm_vm::Value::Text(text)) = values.get(&o.const_name) else {
+        let Some(ConstValue::Text(text)) = values.get(&o.const_name) else {
             return Err(at(o, "the transformer did not produce text".to_string()));
         };
         total += text.len();
@@ -2070,9 +2111,6 @@ fn evaluate_staged_consts(
     if !ir.functions().iter().any(|f| f.name.starts_with(prefix)) {
         return Ok((bytes, ir, values));
     }
-    let config = sm_runtime_core::ExecutionConfig::for_context(
-        sm_runtime_core::ExecutionContext::VerifiedLocal,
-    );
     let mut funcs = ir.functions().to_vec();
     for f in funcs.iter_mut().filter(|f| f.name.starts_with(prefix)) {
         let name = f.name[prefix.len()..].to_string();
@@ -2083,7 +2121,10 @@ fn evaluate_staged_consts(
                 detail: None,
             })
         };
-        let value = sm_vm::evaluate_compile_time_function(&bytes, &f.name, config).map_err(fail)?;
+        let evaluate = COMPILE_TIME_EVALUATOR.get().ok_or_else(|| {
+            fail("no compile-time evaluator is installed in this build".to_string())
+        })?;
+        let value = evaluate(&bytes, &f.name).map_err(fail)?;
         let mut instrs = Vec::new();
         let mut next = 0u16;
         let r = materialize_value(&value, &mut next, &mut instrs).map_err(fail)?;
@@ -2102,11 +2143,11 @@ fn evaluate_staged_consts(
 
 /// The instructions that rebuild `v` (children first); returns its register.
 fn materialize_value(
-    v: &sm_vm::Value,
+    v: &ConstValue,
     next: &mut u16,
     out: &mut Vec<IrInstr>,
 ) -> Result<u16, String> {
-    use sm_vm::Value as V;
+    use ConstValue as V;
     let dst = *next;
     *next = next
         .checked_add(1)
@@ -2123,15 +2164,7 @@ fn materialize_value(
         V::U32(x) => IrInstr::LoadU32 { dst, val: *x },
         V::F64(x) => IrInstr::LoadF64 { dst, val: *x },
         V::Fx(x) => IrInstr::LoadFx { dst, val: *x },
-        V::Quad(q) => IrInstr::LoadQ {
-            dst,
-            val: match q {
-                sm_vm::QuadVal::N => QuadVal::N,
-                sm_vm::QuadVal::F => QuadVal::F,
-                sm_vm::QuadVal::T => QuadVal::T,
-                sm_vm::QuadVal::S => QuadVal::S,
-            },
-        },
+        V::Quad(q) => IrInstr::LoadQ { dst, val: *q },
         V::Text(s) => IrInstr::LoadText {
             dst,
             val: s.clone(),
@@ -2144,29 +2177,27 @@ fn materialize_value(
             dst,
             items: all(items, next, out)?,
         },
-        V::Record(r) => IrInstr::MakeRecord {
+        V::Record { type_name, slots } => IrInstr::MakeRecord {
             dst,
-            name: r.type_name.clone(),
-            items: all(&r.slots, next, out)?,
+            name: type_name.clone(),
+            items: all(slots, next, out)?,
             write_site: None,
         },
-        V::Adt(a) => IrInstr::MakeAdt {
+        V::Adt {
+            type_name,
+            variant_name,
+            tag,
+            payload,
+        } => IrInstr::MakeAdt {
             dst,
-            adt_name: a.type_name.clone(),
-            variant_name: a.variant_name.clone(),
-            tag: a.tag,
-            items: all(&a.payload, next, out)?,
+            adt_name: type_name.clone(),
+            variant_name: variant_name.clone(),
+            tag: *tag,
+            items: all(payload, next, out)?,
         },
-        V::Unit | V::Int(_) | V::Bytes(_) | V::Map(_) | V::Closure(_) => {
+        V::Other(kind) => {
             return Err(format!(
-                "a value of this kind cannot be materialized as a constant: {}",
-                match v {
-                    V::Unit => "unit",
-                    V::Int(_) => "wide integer inside an aggregate",
-                    V::Bytes(_) => "bytes",
-                    V::Map(_) => "map",
-                    _ => "closure",
-                }
+                "a value of this kind cannot be materialized as a constant: {kind}"
             ))
         }
     };

@@ -9,9 +9,6 @@
 mod api_contract;
 #[cfg(feature = "std")]
 mod app;
-mod contract_proof;
-mod contract_symbolic;
-mod sat;
 #[cfg(feature = "std")]
 mod application_host;
 #[cfg(feature = "std")]
@@ -24,6 +21,8 @@ mod canonical_json;
 pub mod compatibility;
 #[cfg(feature = "std")]
 mod config;
+mod contract_proof;
+mod contract_symbolic;
 #[cfg(feature = "std")]
 pub mod diagnostic_schema;
 #[cfg(feature = "std")]
@@ -41,6 +40,7 @@ pub mod lsp;
 #[cfg(feature = "std")]
 mod package_manifest;
 mod platform_paths;
+mod sat;
 #[cfg(feature = "std")]
 mod schema_versioning;
 #[cfg(feature = "std")]
