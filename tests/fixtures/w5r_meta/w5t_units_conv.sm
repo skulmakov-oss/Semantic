@@ -1,0 +1,44 @@
+units version(2) {
+    km = 1000 m;
+    mm = 1/1000 m;
+    h = 3600 s;
+}
+
+fn main() {
+    assert(units_version() == 2);
+    print(units_table());
+    // f64 both directions; exact for these factors.
+    let d: f64[km] = 2.5;
+    let dm = convert_km_to_m(d);
+    let dm_want: f64[m] = 2500.0;
+    assert(dm == dm_want);
+    assert(convert_m_to_km(dm) == d);
+    let tiny: f64[mm] = 7.0;
+    let tiny_want: f64[m] = 0.007;
+    assert(convert_mm_to_m(tiny) == tiny_want);
+    // Inferred derived unit: speed in m/s from m and s with no annotation naming m/s.
+    let t: f64[h] = 0.5;
+    let run: f64[m] = 1800.0;
+    let v = run / convert_h_to_s(t);
+    let back = v * convert_h_to_s(t);
+    assert(back == run);
+    // i32: up-scale checked, down-scale exact or None.
+    let n: i32[km] = 7;
+    let nm = convert_km_to_m_i32(n);
+    let want: i32[m] = 7000;
+    assert(nm == want);
+    match convert_m_to_km_exact_i32(nm) { Option::Some(k) => { assert(k == n); } Option::None => { assert(false); } }
+    let odd: i32[m] = 7001;
+    match convert_m_to_km_exact_i32(odd) { Option::Some(k) => { assert(false); } Option::None => { print("7001 m is not a whole km"); } }
+    // u32 and fx.
+    let un: u32[km] = 3u32;
+    let um = convert_km_to_m_u32(un);
+    let uw: u32[m] = 3000u32;
+    assert(um == uw);
+    let fk: fx[km] = 1.234fx;
+    let fm = convert_km_to_m_fx(fk);
+    let fw: fx[m] = 1234.0fx;
+    assert(fm == fw);
+    print("units ok");
+    return;
+}

@@ -341,24 +341,18 @@ Current first-wave units-of-measure semantics:
   `Result(T, E)` when those positions contain supported numeric families
 - lowering erases units after semantic validation and reuses the existing
   numeric lowering path
-- `fx` should be read as a stable value-transport and equality family inside the
-  current line; binary arithmetic on `fx` remains outside the current contract
-- unary `+` / unary `-` for `fx` remain limited to literal formation, not
-  general `fx` expression rewriting; on a measured `fx` value this surfaces
-  as the same explicit narrow-slice-gap rejection as measured `fx` binary
-  `+`/`-`
-- binary and unary `+`/`-` are admitted only for measured `f64`; measured
-  `i32`/`u32` binary and unary `+`/`-` are rejected as unsupported operators
-  (see "Operator Meaning" below for the full per-family breakdown and test
-  evidence)
+- measured arithmetic on every carrier follows the dimension algebra below
+  (SEP-W5T / RO-09-6); each operation keeps its plain carrier's own numeric
+  contract (see "Operator Meaning" below)
 
 Current v0 limits:
 
 - unit annotations are compile-time-only source contracts, not VM value tags
-- implicit conversion between unit symbols is not part of the stable contract
-- conversion tables and inference from untyped numeric literals are not part of
-  the surface
-- `%` on unit-carrying values is rejected
+- implicit conversion between unit symbols is not part of the contract;
+  conversions are explicit (a `units` block, below, or a typed factor)
+- units are not inferred for untyped numeric literals: a literal is either a
+  dimensionless factor or takes a unit from a typed position
+- `%` on unit-carrying values is rejected (a remainder has no defined unit)
 
 SEP-W5S / RO-09-6 compound units (minimal dimension algebra, measured `f64`):
 
@@ -371,13 +365,52 @@ SEP-W5S / RO-09-6 compound units (minimal dimension algebra, measured `f64`):
 - measured `f64` `*` and `/` add or subtract exponents. A plain `f64` operand
   (including a literal) is a dimensionless scale factor. A dimensionless
   result is plain `f64`.
-- a result unit must be named somewhere in the program (in any annotation)
-  to be a type. Otherwise the product or quotient is rejected with a
-  diagnostic naming the unit to annotate.
+- (superseded by SEP-W5T below) a result unit no longer needs to be named
+  anywhere in the program; it is inferred.
 - conversions are explicit factors (`d_km * k` with `k: f64[m/km]`); there is
   no implicit conversion. `+`/`-` still require identical units.
-- measured `i32`/`u32`/`fx` `*`/`/` remain rejected (no unit algebra for
-  those families).
+- (superseded by SEP-W5T below) measured `i32`/`u32`/`fx` now share the
+  algebra.
+
+SEP-W5T / RO-09-6 coherent unit algebra (every measured carrier):
+
+- carriers: measured `f64`, `i32`, `u32` and `fx` all support `*` and `/`
+  (exponents add/subtract as above) and same-unit `+`/`-`; unary `-`/`+` is
+  admitted wherever the plain carrier has it (`f64`, `fx`, `i32`; not
+  `u32`). Both operands must share the carrier (no cross-family arithmetic);
+  a plain operand of the same carrier is a dimensionless scale factor, and a
+  dimensionless result is the plain carrier.
+- overflow and rounding are the carrier's own, unchanged by units: `i32`
+  wraps, `u32` traps on overflow/underflow, `fx` (scale 0.001) truncates
+  `*`/`/` toward zero and traps on overflow, `f64` is IEEE binary64.
+  Integer `/` truncates and traps on division by zero.
+- inferred result units: a product or quotient may have a unit no annotation
+  names (`let v = d / t;` is `f64[m/s]`). The parser runs a bounded
+  fixpoint (at most 256 derived units per program) that interns each derived
+  unit the checker requests; past the bound the diagnostic "the derived unit
+  'U' could not be inferred within the unit-inference bound" stands. Programs
+  without unit annotations do not run it.
+- versioned unit definitions: at most one top-level block
+  `units version(V) { u = p b; w = p/q b; }` defines each unit `u` as the
+  exact positive rational `p/q` (integers `1..=1e9`, reduced) times a base
+  unit `b`. It expands to `units_version() -> i32`, `units_table() -> text`
+  (the canonical table, so a program can pin the definitions it was built
+  against) and typed conversion functions, so converting an incompatible
+  unit is a type error:
+  - `convert_u_to_b` / `convert_b_to_u` (`f64`): the factor is rounded once
+    to nearest-even binary64 and applied by one multiplication (at most one
+    further rounding).
+  - only for integer factors (`q == 1`): `convert_u_to_b_i32` /
+    `convert_u_to_b_u32` scale up and refuse overflow (`i32`: an exact
+    back-division check fails the assertion; `u32`: the checked multiply
+    traps), and `convert_b_to_u_exact_i32` / `convert_b_to_u_exact_u32` return
+    `Option`, `None` unless the value is an exact multiple.
+  - only when both factors are exact at 0.001 and fit `fx`:
+    `convert_u_to_b_fx` / `convert_b_to_u_fx` (truncating, trapping `fx`
+    multiplication).
+  A conversion a definition cannot provide exactly is not generated: calling
+  it is an unknown-function error, not a silent approximation.
+- `%` stays rejected; ordering comparisons on measured `u32` stay excluded.
 
 ## Range Literal
 
@@ -1003,16 +1036,14 @@ in `quad_logic_frame_v1.md`). With `N = (t 0, f 0)`, `F = (0, 1)`,
 
 Current first-wave units operator rules:
 
-- binary and unary `+`/`-` preserve a unit annotation only for measured `f64`
-  operands when both operands have the same measured type; measured `fx`
-  binary and unary `+`/`-` report an explicit narrow-slice gap, and measured
-  `i32`/`u32` binary and unary `+`/`-` are rejected as unsupported operators;
-  SSF-07 selected this as the current boundary rather than leaving it
-  undecided, and any future widening to measured `i32`/`u32` arithmetic is a
-  later decision
+- binary `+`/`-` preserve the unit for every measured carrier when both
+  operands have the same measured type; unary `+`/`-` follows the plain
+  carrier (not `u32`). SSF-07 froze measured `i32`/`u32`/`fx` arithmetic as
+  excluded pending "a later decision"; SEP-W5T / RO-09-6 is that decision
 - `==` and `!=` are valid on unit-carrying values of any base type only when
   both sides have the same measured type
-- `*`, `/`, and `%` on unit-carrying values are rejected in the first-wave surface
+- `*` and `/` follow the dimension algebra ("Units Of Measure"); `%` on
+  unit-carrying values is rejected
 - after unit validation, lowering reuses the existing numeric execution opcodes
   rather than widening the runtime operator family
 

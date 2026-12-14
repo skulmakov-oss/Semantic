@@ -133,6 +133,7 @@ pub(crate) fn expand_tokens(tokens: Vec<Token>) -> Result<Vec<Token>, FrontendEr
     let has_meta = tokens.windows(2).any(|w| {
         w[0].kind == K::Ident
             && ((matches!(w[0].text.as_str(), "derive" | "macro")) || w[1].kind == K::Bang)
+            || (w[0].kind == K::Ident && w[0].text == "units")
     });
     if !has_meta {
         return Ok(tokens);
@@ -142,6 +143,7 @@ pub(crate) fn expand_tokens(tokens: Vec<Token>) -> Result<Vec<Token>, FrontendEr
     let mut macros: BTreeMap<String, Macro> = BTreeMap::new();
     let mut derives: Vec<(Token, Vec<String>, Decl)> = Vec::new();
     let mut depth = 0i32;
+    let mut units_seen = false;
     let mut i = 0;
     while i < t.len() {
         let j = nx(&t, i + 1);
@@ -187,6 +189,43 @@ pub(crate) fn expand_tokens(tokens: Vec<Token>) -> Result<Vec<Token>, FrontendEr
             continue;
         }
         let after_fn = out.last().is_some_and(|p: &Token| p.kind == K::KwFn);
+        if depth == 0 && !after_fn && is_ident(&t, i, "units") {
+            let mut b = j;
+            let mut version = 0u32;
+            if is_ident(&t, j, "version") {
+                let lp = nx(&t, j + 1);
+                let rp = close_of(&t, lp)?;
+                version = t
+                    .get(nx(&t, lp + 1))
+                    .and_then(|x| x.text.parse().ok())
+                    .ok_or_else(|| err(t[i].pos, "units version must be a u32".into()))?;
+                b = nx(&t, rp + 1);
+            }
+            if kind_at(&t, b) == Some(K::LBrace) {
+                if units_seen {
+                    return Err(err(
+                        t[i].pos,
+                        "a program has at most one units block".into(),
+                    ));
+                }
+                units_seen = true;
+                let rb = close_of(&t, b)?;
+                let src = gen_units(&t[b + 1..rb], version).map_err(|m| err(t[i].pos, m))?;
+                let mut gen = crate::lexer::lex_tokens(&src).map_err(|e| {
+                    err(
+                        t[i].pos,
+                        format!("units: internal generation error: {}", e.message),
+                    )
+                })?;
+                for g in &mut gen {
+                    g.pos = t[i].pos;
+                    g.mark = t[i].mark;
+                }
+                out.extend(gen);
+                i = nx(&t, rb + 1);
+                continue;
+            }
+        }
         if depth == 0 && !after_fn && is_ident(&t, i, "derive") && kind_at(&t, j) == Some(K::LParen)
         {
             let rp = close_of(&t, j)?;
@@ -847,7 +886,7 @@ fn gen_codec(d: &Decl, codecs: &BTreeSet<String>) -> Result<String, String> {
     };
     let head = |k: usize| format!("\"<{n}@{}#{k}:\"", d.version);
     let mut out = format!("record {n}__At {{ v: {n}, pos: i32 }}\n");
-    let mut enc_body = String::new();
+    let enc_body: String;
     let mut dec_body = String::new();
     if !d.is_enum {
         let kinds = d
@@ -861,7 +900,11 @@ fn gen_codec(d: &Decl, codecs: &BTreeSet<String>) -> Result<String, String> {
             .zip(&kinds)
             .map(|((f, _), k)| enc(k, &format!("v.{f}")))
             .collect();
-        enc_body = format!("return {} + {}\">\";", head(0), parts.iter().map(|p| format!("{p} + ")).collect::<String>());
+        enc_body = format!(
+            "return {} + {}\">\";",
+            head(0),
+            parts.iter().map(|p| format!("{p} + ")).collect::<String>()
+        );
         let (st, end) = dec(&kinds, "h.pos");
         let inits: Vec<String> = d
             .members
@@ -901,7 +944,10 @@ fn gen_codec(d: &Decl, codecs: &BTreeSet<String>) -> Result<String, String> {
             } else {
                 format!(
                     "{n}::{vn}({})",
-                    (0..tys.len()).map(|i| format!("c{i}.v")).collect::<Vec<_>>().join(", ")
+                    (0..tys.len())
+                        .map(|i| format!("c{i}.v"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )
             };
             dec_body.push_str(&format!(
@@ -918,6 +964,148 @@ fn gen_codec(d: &Decl, codecs: &BTreeSet<String>) -> Result<String, String> {
     out.push_str(&format!(
         "fn {n}_decode(s: text) -> Result({n}, text) {{ if text_len(s) > {CODEC_MAX_BYTES}u32 {{ return Result::Err(\"codec: input exceeds {CODEC_MAX_BYTES} bytes\"); }} let r = {n}_decode_at(s, 0, 0)?; if r.pos != (text_len(s) as i32) {{ return Result::Err(\"codec: trailing bytes\" + codec_at(r.pos)); }} return Result::Ok(r.v); }}\n"
     ));
+    Ok(out)
+}
+
+/// Largest numerator or denominator of a unit conversion factor.
+const MAX_UNIT_FACTOR: u64 = 1_000_000_000;
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
+/// An f64 literal that parses back to exactly `v` (`v` lies in
+/// [1e-9, 1e9], so 30 fractional digits keep more than 17 significant ones).
+fn f64_lit(v: f64) -> String {
+    let s = format!("{v:.30}");
+    let s = s.trim_end_matches('0');
+    if s.ends_with('.') {
+        format!("{s}0")
+    } else {
+        s.to_string()
+    }
+}
+
+/// SEP-W5T / RO-09-6: `units version(V) { u = p/q b; .. }` defines unit `u`
+/// as the exact positive rational `p/q` times unit `b` (one definition per
+/// unit, simple unit names, `p, q <= 1e9`). It expands to typed conversion
+/// functions over the dimension algebra, so a conversion between
+/// incompatible units is a type error:
+/// - f64: `convert_u_to_b` / `convert_b_to_u`; the factor is rounded once
+///   (round-to-nearest-even) and applied by one multiplication.
+/// - i32 / u32, only when `q == 1`: `convert_u_to_b_i32` (traps on
+///   overflow: i32 by an exact back-division check, u32 natively) and
+///   `convert_b_to_u_exact_i32` -> `Option`, `None` unless exactly divisible.
+/// - fx, only when both factors are representable at 0.001:
+///   `convert_u_to_b_fx` / `convert_b_to_u_fx` (fx multiplication truncates
+///   toward zero and traps on overflow).
+///
+/// Plus `units_version() -> i32` and the canonical `units_table() -> text`.
+fn gen_units(body: &[Token], version: u32) -> Result<String, String> {
+    let mut defs: Vec<(String, u64, u64, String)> = Vec::new();
+    let body: Vec<Token> = body
+        .iter()
+        .filter(|x| !matches!(x.kind, K::Newline | K::Indent | K::Dedent))
+        .cloned()
+        .collect();
+    for stmt in body.split(|x| x.kind == K::Semi) {
+        if stmt.is_empty() {
+            continue;
+        }
+        let bad = || {
+            format!(
+                "units: expected 'name = p unit;' or 'name = p/q unit;', got '{}'",
+                stmt.iter()
+                    .map(|x| x.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        };
+        let name = stmt
+            .first()
+            .filter(|t| t.kind == K::Ident)
+            .ok_or_else(bad)?;
+        if stmt.get(1).map(|t| t.text.as_str()) != Some("=") {
+            return Err(bad());
+        }
+        let num = |x: Option<&Token>| -> Result<u64, String> {
+            x.filter(|t| t.kind == K::Num)
+                .and_then(|t| t.text.parse::<u64>().ok())
+                .filter(|v| (1..=MAX_UNIT_FACTOR).contains(v))
+                .ok_or_else(|| {
+                    format!(
+                        "units: a factor must be an integer in 1..={MAX_UNIT_FACTOR}; {}",
+                        bad()
+                    )
+                })
+        };
+        let p = num(stmt.get(2))?;
+        let slash = stmt.get(3).is_some_and(|t| t.kind == K::Slash);
+        let (q, base, len) = if slash {
+            (num(stmt.get(4))?, stmt.get(5), 6)
+        } else {
+            (1, stmt.get(3), 4)
+        };
+        let base = base.filter(|t| t.kind == K::Ident).ok_or_else(bad)?;
+        if stmt.len() != len {
+            return Err(bad());
+        }
+        if base.text == name.text {
+            return Err(format!(
+                "units: '{}' is defined in terms of itself",
+                name.text
+            ));
+        }
+        if defs.iter().any(|d| d.0 == name.text) {
+            return Err(format!("units: '{}' is defined twice", name.text));
+        }
+        let g = gcd(p, q);
+        defs.push((name.text.clone(), p / g, q / g, base.text.clone()));
+    }
+    let table: Vec<String> = defs
+        .iter()
+        .map(|(u, p, q, b)| {
+            if *q == 1 {
+                format!("{u} = {p} {b};")
+            } else {
+                format!("{u} = {p}/{q} {b};")
+            }
+        })
+        .collect();
+    let mut out = format!(
+        "fn units_version() -> i32 {{ return {version}; }}\nfn units_table() -> text {{ return \"units version({version}) {{ {} }}\"; }}\n",
+        table.join(" ")
+    );
+    for (u, p, q, b) in &defs {
+        let (up, down) = (*p as f64 / *q as f64, *q as f64 / *p as f64);
+        out.push_str(&format!(
+            "fn convert_{u}_to_{b}(x: f64[{u}]) -> f64[{b}] {{ let k: f64[{b}/{u}] = {}; return x * k; }}\n\
+             fn convert_{b}_to_{u}(x: f64[{b}]) -> f64[{u}] {{ let k: f64[{u}/{b}] = {}; return x * k; }}\n",
+            f64_lit(up),
+            f64_lit(down)
+        ));
+        if *q == 1 {
+            out.push_str(&format!(
+                "fn convert_{u}_to_{b}_i32(x: i32[{u}]) -> i32[{b}] {{ let k: i32[{b}/{u}] = {p}; let y = x * k; let back: i32[{u}] = y / k; assert(back == x); return y; }}\n\
+                 fn convert_{b}_to_{u}_exact_i32(x: i32[{b}]) -> Option(i32[{u}]) {{ let k: i32[{b}/{u}] = {p}; let r: i32[{u}] = x / k; if r * k == x {{ return Option::Some(r); }} return Option::None; }}\n\
+                 fn convert_{u}_to_{b}_u32(x: u32[{u}]) -> u32[{b}] {{ let k: u32[{b}/{u}] = {p}u32; return x * k; }}\n\
+                 fn convert_{b}_to_{u}_exact_u32(x: u32[{b}]) -> Option(u32[{u}]) {{ let k: u32[{b}/{u}] = {p}u32; let r: u32[{u}] = x / k; if r * k == x {{ return Option::Some(r); }} return Option::None; }}\n"
+            ));
+        }
+        let fx_ok = |n: u64, d: u64| {
+            (n * 1000).is_multiple_of(d) && (1..=i32::MAX as u64).contains(&(n * 1000 / d))
+        };
+        if fx_ok(*p, *q) && fx_ok(*q, *p) {
+            out.push_str(&format!(
+                "fn convert_{u}_to_{b}_fx(x: fx[{u}]) -> fx[{b}] {{ let k: fx[{b}/{u}] = {up:.3}fx; return x * k; }}\n\
+                 fn convert_{b}_to_{u}_fx(x: fx[{b}]) -> fx[{u}] {{ let k: fx[{u}/{b}] = {down:.3}fx; return x * k; }}\n"
+            ));
+        }
+    }
     Ok(out)
 }
 
@@ -1414,7 +1602,10 @@ pub fn plan_user_derives(input: &str) -> Result<Option<UserDerivePlan>, Frontend
                     "expected 'derive_macro Name = transformer;'".to_string(),
                 ));
             }
-            if matches!(t[n].text.as_str(), "Show" | "Eq" | "Schema" | "Reflect" | "Codec") {
+            if matches!(
+                t[n].text.as_str(),
+                "Show" | "Eq" | "Schema" | "Reflect" | "Codec"
+            ) {
                 return Err(err(
                     t[i].pos,
                     format!("'{}' is a built-in derive", t[n].text),
@@ -2382,6 +2573,9 @@ mod tests {
             exp("derive(Show) record Q { s: Sequence(i32) }\nfn main() { return; }\n").unwrap_err();
         assert!(e.contains("has no Show"), "{e}");
         let e = exp("derive(Debug) record Q { a: i32 }\nfn main() { return; }\n").unwrap_err();
-        assert!(e.contains("only Show, Eq, Schema and Reflect"), "{e}");
+        assert!(
+            e.contains("only Show, Eq, Schema, Reflect and Codec"),
+            "{e}"
+        );
     }
 }

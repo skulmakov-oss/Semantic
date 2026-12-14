@@ -220,10 +220,38 @@ pub fn parse_rustlike_with_profile(
         try_ret: None,
         try_counter: 0,
         logos_recovery: LogosRecoveryState::default(),
+        saw_units: false,
         #[cfg(test)]
         recovery_token_visits: 0,
     };
-    p.parse_program()
+    let mut program = p.parse_program()?;
+    if p.saw_units {
+        infer_derived_units(&mut program);
+    }
+    Ok(program)
+}
+
+/// Upper bound on derived units interned by [`infer_derived_units`].
+const MAX_INFERRED_UNITS: usize = 256;
+
+/// SEP-W5T / RO-09-6: a product or quotient of measured values has a derived
+/// unit (`f64[m] * f64[s]` is `f64[m*s]`) even when no annotation names it.
+/// Types refer to units by interned symbol, so this fixpoint interns each
+/// derived unit the checker reports as missing, until the program checks or
+/// fails for another reason. Only programs with unit annotations run it. The
+/// bound keeps it total; past it the checker's own diagnostic stands.
+fn infer_derived_units(program: &mut Program) {
+    for _ in 0..MAX_INFERRED_UNITS {
+        match crate::typecheck::type_check_program(program) {
+            Err(e) => match crate::typecheck::missing_unit_name(&e) {
+                Some(name) if !program.arena.symbol_to_id.contains_key(&name) => {
+                    program.arena.intern_symbol(&name);
+                }
+                _ => return,
+            },
+            Ok(()) => return,
+        }
+    }
 }
 
 pub fn parse_logos_with_profile(
@@ -245,6 +273,7 @@ pub fn parse_logos_with_profile(
         try_ret: None,
         try_counter: 0,
         logos_recovery: LogosRecoveryState::default(),
+        saw_units: false,
         #[cfg(test)]
         recovery_token_visits: 0,
     };
@@ -291,6 +320,7 @@ pub fn admit_program_with_profile(
         try_ret: None,
         try_counter: 0,
         logos_recovery: LogosRecoveryState::default(),
+        saw_units: false,
         #[cfg(test)]
         recovery_token_visits: 0,
     };
@@ -320,6 +350,7 @@ pub fn admit_logos_program_with_profile(
         try_ret: None,
         try_counter: 0,
         logos_recovery: LogosRecoveryState::default(),
+        saw_units: false,
         #[cfg(test)]
         recovery_token_visits: 0,
     };
@@ -346,6 +377,8 @@ impl EvidenceBasis {
 }
 
 struct Parser<'a> {
+    /// SEP-W5T / RO-09-6: a unit annotation was parsed (gates unit inference).
+    saw_units: bool,
     tokens: Vec<Token>,
     idx: usize,
     source: String,
@@ -4107,6 +4140,7 @@ impl<'a> Parser<'a> {
             });
         }
         let unit = self.arena.intern_symbol(&crate::types::render_unit(&exps));
+        self.saw_units = true;
         Ok(Type::Measured(Box::new(base), unit))
     }
 
@@ -4879,6 +4913,7 @@ impl<'a> Parser<'a> {
             .intern_symbol(&self.tokens[self.idx].text.clone());
         self.idx += 1;
         self.expect_raw(TokenKind::RBracket, "expected ']'", "E0234")?;
+        self.saw_units = true;
         Ok(Type::Measured(Box::new(base), unit))
     }
 
@@ -8998,6 +9033,7 @@ fn apply<T: Eq, U>(x: T, y: U) -> i32 {
             try_ok: false,
             try_ret: None,
             try_counter: 0,
+            saw_units: false,
             logos_recovery: LogosRecoveryState::default(),
             recovery_token_visits: 0,
         };
@@ -9039,6 +9075,7 @@ fn apply<T: Eq, U>(x: T, y: U) -> i32 {
             try_ok: false,
             try_ret: None,
             try_counter: 0,
+            saw_units: false,
             logos_recovery: LogosRecoveryState::default(),
             recovery_token_visits: 0,
         };
@@ -9334,6 +9371,7 @@ mod grammar_admission_tests {
             try_ok: false,
             try_ret: None,
             try_counter: 0,
+            saw_units: false,
             logos_recovery: LogosRecoveryState::default(),
             recovery_token_visits: 0,
         };

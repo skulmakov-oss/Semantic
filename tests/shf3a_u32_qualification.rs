@@ -188,8 +188,17 @@ fn mixed_families_unary_minus_and_unsuffixed_literals_are_rejected() {
 }
 
 #[test]
-fn measured_u32_arithmetic_stays_rejected() {
-    for expr in ["a + b", "a - b", "a * b", "a / b", "a % b", "a < b"] {
+fn measured_u32_arithmetic_follows_the_unit_algebra() {
+    // SEP-W5T / RO-09-6: measured u32 +, -, *, / follow the dimension algebra
+    // with u32's own checked contract; % and ordering stay excluded.
+    for expr in ["a + b", "a - b", "a * b", "a / b"] {
+        let src = format!(
+            "fn probe(a: u32[ms], b: u32[ms]) -> bool {{\n    let c = {expr};\n    return true;\n}}\nfn main() {{\n    return;\n}}\n"
+        );
+        compile_program_to_semcode_with_options(&src, CompileProfile::RustLike, OptLevel::O0)
+            .unwrap_or_else(|e| panic!("{expr}: {e}"));
+    }
+    for expr in ["a % b", "a < b"] {
         let src = format!(
             "fn probe(a: u32[ms], b: u32[ms]) -> bool {{\n    let c = {expr};\n    return true;\n}}\nfn main() {{\n    return;\n}}\n"
         );

@@ -374,31 +374,27 @@ Current supported forms:
 
 Current rules:
 
-- the bracket payload is a single unit symbol
+- the bracket payload is a unit expression (`m`, `m/s`, `kg*m/s^2`; see
+  `source_semantics.md` "Units Of Measure")
 - measured numeric types may appear in locals, parameters, returns, tuple
   elements, record fields, `Option(T)`, and `Result(T, E)` payload positions
 - assignment, call, return, and pattern-binding transport require exact base
   type and exact unit-symbol equality
 - `==` and `!=` are valid on any measured type (any base) when both operands
   have the same base type and the same unit symbol
-- binary and unary `+`/`-` currently typecheck only for measured `f64` with
-  matching operands; measured `fx` binary and unary `+`/`-` report an
-  explicit narrow-slice gap, and measured `i32`/`u32` binary and unary `+`/`-`
-  are rejected as unsupported operators in the first-wave surface
+- every measured carrier has same-unit `+`/`-` and dimension-algebra `*`/`/`
+  with its plain carrier's overflow policy; unary `+`/`-` follows the plain
+  carrier (not `u32`) (SEP-W5T / RO-09-6)
 - lowering erases the unit annotation after semantic validation and reuses the
   existing numeric execution carrier
 
 Current honest limits:
 
 - units are not part of the VM value representation or public host ABI shape
-- implicit conversions between unit symbols are not part of the contract
-- compound unit algebra such as `m/s`, `N*m`, or exponent notation is not part
-  of the first-wave surface
-- `*`, `/`, and `%` on unit-carrying values are intentionally rejected in the
-  first-wave contract
-- `+`/`-` on unit-carrying `i32`/`u32` values are intentionally rejected; SSF-07
-  selected this as the current boundary rather than leaving it undecided, and
-  any future widening to measured `i32`/`u32` arithmetic is a later decision
+- implicit conversions between unit symbols are not part of the contract;
+  explicit conversions come from a versioned `units` block
+- `%` on unit-carrying values is rejected
+- cross-family measured arithmetic (`i32[m] * f64[s]`) is rejected
 
 ## QVec
 

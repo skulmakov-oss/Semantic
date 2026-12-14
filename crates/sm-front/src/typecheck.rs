@@ -50,10 +50,6 @@ fn fx_coercion_gap_message() -> &'static str {
     "fx coercion from non-literal numeric expressions is not implemented in the canonical Rust-like path yet"
 }
 
-fn fx_measured_arithmetic_gap_message() -> &'static str {
-    "unit-carrying fx arithmetic is not part of the first post-stable fx arithmetic slice yet"
-}
-
 /// Diagnostic for the final fallback of the `+ - * / %` typing arm.
 ///
 /// Every admitted pair (text, `u32`/`u32`, `i32`/`i32`, measured, `fx`/`fx`,
@@ -5431,14 +5427,10 @@ fn infer_expr_type(
                     } else if t == Type::Fx {
                         Ok(Type::Fx)
                     } else if let Some((base, _)) = measured {
-                        if *base == Type::F64 {
+                        // SEP-W5T / RO-09-6: unary +/- wherever the plain
+                        // carrier has it (f64, fx, i32; not u32).
+                        if matches!(*base, Type::F64 | Type::Fx | Type::I32) {
                             Ok(t)
-                        } else if *base == Type::Fx {
-                            Err(FrontendError {
-                                detail: None,
-                                pos: 0,
-                                message: fx_measured_arithmetic_gap_message().to_string(),
-                            })
                         } else {
                             Err(FrontendError {
                                 detail: None,
@@ -5713,19 +5705,18 @@ fn infer_expr_type(
                             message: format!("operator unsupported for {:?}", lt),
                         })?;
                         return match op {
-                            BinaryOp::Add | BinaryOp::Sub if *base == Type::F64 => Ok(lt),
-                            BinaryOp::Add | BinaryOp::Sub if *base == Type::Fx => {
-                                Err(FrontendError {
-                                    detail: None,
-                                    pos: 0,
-                                    message: fx_measured_arithmetic_gap_message().to_string(),
-                                })
+                            // SEP-W5T / RO-09-6: same-unit +/- on every measured
+                            // carrier, with the carrier's own overflow policy.
+                            BinaryOp::Add | BinaryOp::Sub
+                                if matches!(*base, Type::F64 | Type::Fx | Type::I32 | Type::U32) =>
+                            {
+                                Ok(lt)
                             }
                             BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => Err(FrontendError {
                                 detail: None,
                                 pos: 0,
                                 message:
-                                    "*, /, % on unit-carrying values are rejected in the first-wave units surface"
+                                    "% on unit-carrying values is rejected: a remainder has no defined unit"
                                         .to_string(),
                             }),
                             _ => Err(FrontendError {
@@ -7648,7 +7639,7 @@ mod tests {
     }
 
     #[test]
-    fn measured_fx_addition_still_reports_narrow_slice_gap() {
+    fn measured_fx_addition_typechecks() {
         let src = r#"
             fn main() {
                 let x: fx[m] = 1.0fx;
@@ -7658,21 +7649,15 @@ mod tests {
             }
         "#;
 
-        let err = typecheck_source(src)
-            .expect_err("measured fx arithmetic must stay outside the first slice");
-        assert!(err
-            .message
-            .contains("unit-carrying fx arithmetic is not part of the first post-stable fx arithmetic slice yet"));
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured fx addition should typecheck");
     }
 
-    // SSF-07 (issue #1578) closes the "cross-family and measured arithmetic
-    // remain excluded" decision as already made and enforced, not still
-    // pending -- these pin the remaining measured/fx combinations that
-    // `measured_fx_addition_still_reports_narrow_slice_gap` above doesn't
-    // cover. Each is expected to pass immediately against unmodified code;
-    // this is a coverage freeze, not a bugfix.
+    // SSF-07 (issue #1578) froze measured i32/u32/fx arithmetic as excluded;
+    // SEP-W5T / RO-09-6 is the later decision that admits it per carrier.
     #[test]
-    fn measured_fx_subtraction_reports_narrow_slice_gap() {
+    fn measured_fx_subtraction_typechecks() {
         let src = r#"
             fn main() {
                 let x: fx[m] = 2.0fx;
@@ -7682,15 +7667,13 @@ mod tests {
             }
         "#;
 
-        let err = typecheck_source(src)
-            .expect_err("measured fx subtraction must stay outside the first slice");
-        assert!(err
-            .message
-            .contains("unit-carrying fx arithmetic is not part of the first post-stable fx arithmetic slice yet"));
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured fx subtraction should typecheck");
     }
 
     #[test]
-    fn measured_fx_unary_minus_reports_narrow_slice_gap() {
+    fn measured_fx_unary_minus_typechecks() {
         let src = r#"
             fn main() {
                 let x: fx[m] = 1.0fx;
@@ -7699,15 +7682,13 @@ mod tests {
             }
         "#;
 
-        let err = typecheck_source(src)
-            .expect_err("measured fx unary minus must stay outside the first slice");
-        assert!(err
-            .message
-            .contains("unit-carrying fx arithmetic is not part of the first post-stable fx arithmetic slice yet"));
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured fx unary minus should typecheck");
     }
 
     #[test]
-    fn measured_fx_unary_plus_reports_narrow_slice_gap() {
+    fn measured_fx_unary_plus_typechecks() {
         let src = r#"
             fn main() {
                 let x: fx[m] = 1.0fx;
@@ -7716,11 +7697,9 @@ mod tests {
             }
         "#;
 
-        let err = typecheck_source(src)
-            .expect_err("measured fx unary plus must stay outside the first slice");
-        assert!(err
-            .message
-            .contains("unit-carrying fx arithmetic is not part of the first post-stable fx arithmetic slice yet"));
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured fx unary plus should typecheck");
     }
 
     #[test]
@@ -7737,8 +7716,7 @@ mod tests {
         // SEP-W5S / RO-09-6: m * m is m^2 (dimension algebra), never m.
         let err = typecheck_source(src).expect_err("m * m is not f64[m]");
         assert!(
-            err.message
-                .contains("the unit 'm^2' of this product is not named in the program"),
+            err.message.contains("type mismatch in let 'product'") && err.message.contains("m^2"),
             "unexpected error: {}",
             err.message
         );
@@ -7779,7 +7757,7 @@ mod tests {
             "mod on a measured operand must be rejected in the first-wave units surface",
         );
         assert!(
-            err.message.contains("first-wave units surface") || err.message.contains("unsupported"),
+            err.message.contains("a remainder has no defined unit"),
             "unexpected error: {}",
             err.message
         );
@@ -7859,7 +7837,7 @@ mod tests {
     }
 
     #[test]
-    fn measured_i32_unary_minus_rejects() {
+    fn measured_i32_unary_minus_typechecks() {
         let src = r#"
             fn main() {
                 let x: i32[m] = 1;
@@ -7868,13 +7846,9 @@ mod tests {
             }
         "#;
 
-        let err =
-            typecheck_source(src).expect_err("unary minus on a measured i32 must be rejected");
-        assert!(
-            err.message.contains("unsupported"),
-            "expected an operator-unsupported error, got: {}",
-            err.message
-        );
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured i32 unary minus should typecheck");
     }
 
     // The u32 fixtures below must initialize with a `u32`-suffixed literal
@@ -7905,7 +7879,7 @@ mod tests {
     }
 
     #[test]
-    fn measured_i32_unary_plus_rejects() {
+    fn measured_i32_unary_plus_typechecks() {
         let src = r#"
             fn main() {
                 let x: i32[m] = 1;
@@ -7914,12 +7888,9 @@ mod tests {
             }
         "#;
 
-        let err = typecheck_source(src).expect_err("unary plus on a measured i32 must be rejected");
-        assert!(
-            err.message.contains("unsupported"),
-            "expected an operator-unsupported error, got: {}",
-            err.message
-        );
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured i32 unary plus should typecheck");
     }
 
     #[test]
@@ -7941,7 +7912,7 @@ mod tests {
     }
 
     #[test]
-    fn measured_i32_binary_addition_rejects() {
+    fn measured_i32_binary_addition_typechecks() {
         let src = r#"
             fn main() {
                 let x: i32[m] = 1;
@@ -7951,17 +7922,13 @@ mod tests {
             }
         "#;
 
-        let err =
-            typecheck_source(src).expect_err("binary addition on measured i32 must be rejected");
-        assert!(
-            err.message.contains("unsupported"),
-            "expected an operator-unsupported error, got: {}",
-            err.message
-        );
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured i32 binary addition should typecheck");
     }
 
     #[test]
-    fn measured_i32_binary_subtraction_rejects() {
+    fn measured_i32_binary_subtraction_typechecks() {
         let src = r#"
             fn main() {
                 let x: i32[m] = 2;
@@ -7971,17 +7938,13 @@ mod tests {
             }
         "#;
 
-        let err =
-            typecheck_source(src).expect_err("binary subtraction on measured i32 must be rejected");
-        assert!(
-            err.message.contains("unsupported"),
-            "expected an operator-unsupported error, got: {}",
-            err.message
-        );
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured i32 binary subtraction should typecheck");
     }
 
     #[test]
-    fn measured_u32_binary_addition_rejects() {
+    fn measured_u32_binary_addition_typechecks() {
         let src = r#"
             fn main() {
                 let x: u32[m] = 1u32;
@@ -7991,17 +7954,13 @@ mod tests {
             }
         "#;
 
-        let err =
-            typecheck_source(src).expect_err("binary addition on measured u32 must be rejected");
-        assert!(
-            err.message.contains("unsupported"),
-            "expected an operator-unsupported error, got: {}",
-            err.message
-        );
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured u32 binary addition should typecheck");
     }
 
     #[test]
-    fn measured_u32_binary_subtraction_rejects() {
+    fn measured_u32_binary_subtraction_typechecks() {
         let src = r#"
             fn main() {
                 let x: u32[m] = 2u32;
@@ -8011,13 +7970,9 @@ mod tests {
             }
         "#;
 
-        let err =
-            typecheck_source(src).expect_err("binary subtraction on measured u32 must be rejected");
-        assert!(
-            err.message.contains("unsupported"),
-            "expected an operator-unsupported error, got: {}",
-            err.message
-        );
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured u32 binary subtraction should typecheck");
     }
 
     #[test]
@@ -11563,9 +11518,11 @@ mod tests {
         // SEP-W5S / RO-09-6: * and / follow the dimension algebra (m * m is
         // m^2, not m); % stays rejected (measured_arithmetic_rejects_mod).
         let err = typecheck_source(src).expect_err("m * m is not f64[m]");
-        assert!(err
-            .message
-            .contains("the unit 'm^2' of this product is not named in the program"));
+        assert!(
+            err.message.contains("type mismatch in let 'area'") && err.message.contains("m^2"),
+            "{}",
+            err.message
+        );
     }
 
     // ── M9.1 Wave 3: generic call-site substitution ──────────────────────────
@@ -19660,20 +19617,43 @@ fn name_symbol_ids(raw: &str, arena: &AstArena) -> String {
 /// interned by the parser in canonical form, so a result unit the program
 /// never names cannot be a type and is rejected with that reason. `None`
 /// for operand families the algebra does not cover (i32/u32/fx).
+/// `measured_product` reports a derived unit the arena has not interned yet
+/// with this exact message shape; [`missing_unit_name`] recovers the unit so
+/// the parser's inference fixpoint can intern it (SEP-W5T / RO-09-6).
+const MISSING_UNIT_PREFIX: &str = "the derived unit '";
+const MISSING_UNIT_SUFFIX: &str = "' could not be inferred within the unit-inference bound";
+
+/// The canonical unit named by a missing-derived-unit error, if `error` is one.
+pub(crate) fn missing_unit_name(error: &FrontendError) -> Option<String> {
+    error
+        .message
+        .strip_prefix(MISSING_UNIT_PREFIX)?
+        .strip_suffix(MISSING_UNIT_SUFFIX)
+        .map(str::to_string)
+}
+
 pub fn measured_product(
     lt: &Type,
     rt: &Type,
     div: bool,
     arena: &AstArena,
 ) -> Result<Option<Type>, FrontendError> {
+    // SEP-W5T / RO-09-6: every measured numeric carrier (f64, i32, u32,
+    // fx). Both operands must share the carrier; a plain operand of that
+    // carrier is a dimensionless scale factor.
     let side = |t: &Type| match t {
-        Type::F64 => Some(None),
-        Type::Measured(b, u) if **b == Type::F64 => Some(Some(*u)),
+        Type::F64 | Type::I32 | Type::U32 | Type::Fx => Some((t.clone(), None)),
+        Type::Measured(b, u) if matches!(**b, Type::F64 | Type::I32 | Type::U32 | Type::Fx) => {
+            Some(((**b).clone(), Some(*u)))
+        }
         _ => None,
     };
-    let (Some(a), Some(b)) = (side(lt), side(rt)) else {
+    let (Some((base, a)), Some((rbase, b))) = (side(lt), side(rt)) else {
         return Ok(None);
     };
+    if base != rbase || (a.is_none() && b.is_none()) {
+        return Ok(None);
+    }
     let exps = |u: Option<SymbolId>| -> Result<crate::types::UnitExponents, FrontendError> {
         match u {
             None => Ok(BTreeMap::new()),
@@ -19693,18 +19673,15 @@ pub fn measured_product(
     }
     e.retain(|_, k| *k != 0);
     if e.is_empty() {
-        return Ok(Some(Type::F64));
+        return Ok(Some(base));
     }
     let name = crate::types::render_unit(&e);
     match arena.symbol_to_id.get(&name) {
-        Some(id) => Ok(Some(Type::Measured(Box::new(Type::F64), *id))),
+        Some(id) => Ok(Some(Type::Measured(Box::new(base), *id))),
         None => Err(FrontendError {
             detail: None,
             pos: 0,
-            message: format!(
-                "the unit '{name}' of this {} is not named in the program; annotate the result as f64[{name}]",
-                if div { "quotient" } else { "product" }
-            ),
+            message: format!("{MISSING_UNIT_PREFIX}{name}{MISSING_UNIT_SUFFIX}"),
         }),
     }
 }

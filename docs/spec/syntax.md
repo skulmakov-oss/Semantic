@@ -518,8 +518,9 @@ Current first-wave units-of-measure syntax rules:
 - this is a narrow source-level contract only; the execution carrier remains
   the existing numeric family after semantic validation
 - unit annotations on non-numeric type families are rejected in v0
-- compound unit syntax such as `m/s` or exponent-style unit algebra is not part
-  of the stable surface
+- compound unit expressions (`m/s`, `kg*m/s^2`, `s^-1`) are admitted
+  (SEP-W5S/W5T), and a top-level `units version(V) { u = p/q b; }` block
+  declares versioned conversions (see `source_semantics.md`)
 - unannotated numeric literal spelling remains unchanged; units are acquired
   only through typed positions
 

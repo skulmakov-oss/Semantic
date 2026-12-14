@@ -153,3 +153,164 @@ fn codec_nesting_is_bounded() {
     // Asserted inside the program: depth 66 is refused, depth 64 decodes.
     assert!(o.status.success(), "{}", text(&o));
 }
+
+// ── RO-09-6: unit algebra on every measured carrier, inference, conversions ──
+
+#[test]
+fn units_infer_derived_units_and_convert_with_declared_policies() {
+    let o = smc(&fixtures(), &["run", "w5t_units_conv.sm"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "units version(2) { km = 1000 m; mm = 1/1000 m; h = 3600 s; }",
+            "7001 m is not a whole km",
+            "units ok"
+        ]
+    );
+}
+
+#[test]
+fn units_integer_and_fx_algebra_runs_with_each_carrier_contract() {
+    let src = "fn main() {
+    let n: i32[m] = 7;
+    let k: i32[s] = 3;
+    let q: i32[m] = (n * k) / k;
+    assert(q == n);
+    assert(-n + n * 2 == n);
+    let u: u32[m] = 9u32;
+    let w: u32[m] = 4u32;
+    let uu: u32[m] = (u * w) / w;
+    assert(uu == u);
+    let five: u32[m] = 5u32;
+    assert(u - w == five);
+    let f: fx[m] = 1.5fx;
+    let g: fx[s] = 2.0fx;
+    let r: fx[m] = f * g / g;
+    assert(r == f);
+    assert(-f + f + f == f);
+    print(\"ok\");
+    return;
+}
+";
+    let o = run_src("units_alg", src);
+    assert!(o.status.success(), "{}", text(&o));
+}
+
+#[test]
+fn units_overflow_follows_the_carrier_policy() {
+    // i32 conversion: an exact back-division check refuses a wrapped product.
+    let o = run_src(
+        "units_ovf_i32",
+        "units version(1) { km = 1000 m; }\nfn main() { let n: i32[km] = 3000000; let m = convert_km_to_m_i32(n); return; }\n",
+    );
+    assert!(
+        !o.status.success() && text(&o).contains("assertion failed"),
+        "{}",
+        text(&o)
+    );
+    // u32 conversion and measured u32 arithmetic trap natively.
+    let o = run_src(
+        "units_ovf_u32",
+        "units version(1) { km = 1000 m; }\nfn main() { let n: u32[km] = 5000000u32; let m = convert_km_to_m_u32(n); return; }\n",
+    );
+    assert!(text(&o).contains("ArithmeticOverflow"), "{}", text(&o));
+    let o = run_src(
+        "units_ovf_u32b",
+        "fn main() { let a: u32[m] = 1u32; let b: u32[m] = 2u32; let c = a - b; return; }\n",
+    );
+    assert!(text(&o).contains("ArithmeticOverflow"), "{}", text(&o));
+    // fx conversion traps on overflow.
+    let o = run_src(
+        "units_ovf_fx",
+        "units version(1) { km = 1000 m; }\nfn main() { let n: fx[km] = 2147483.0fx; let m = convert_km_to_m_fx(n); return; }\n",
+    );
+    assert!(text(&o).contains("ArithmeticOverflow"), "{}", text(&o));
+}
+
+#[test]
+fn units_reject_incoherent_programs() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "incompat",
+            "units version(1) { km = 1000 m; h = 3600 s; }\nfn main() { let t: f64[h] = 1.0; let x = convert_km_to_m(t); return; }\n",
+            "expected Measured(F64, km)",
+        ),
+        (
+            "mixed",
+            "fn main() { let a: i32[m] = 7; let b: f64[s] = 2.0; let c = a * b; return; }\n",
+            "operator type mismatch",
+        ),
+        (
+            "mod",
+            "fn main() { let a: i32[m] = 7; let b: i32[m] = 2; let c = a % b; return; }\n",
+            "a remainder has no defined unit",
+        ),
+        (
+            "u32neg",
+            "fn main() { let a: u32[m] = 7u32; let c = -a; return; }\n",
+            "unsupported",
+        ),
+        (
+            "addunits",
+            "fn main() { let a: i32[m] = 7; let b: i32[s] = 2; let c = a + b; return; }\n",
+            "mismatch",
+        ),
+        (
+            "wrongresult",
+            "fn main() { let a: fx[m] = 1.0fx; let b: fx[m] = a * a; return; }\n",
+            "m^2",
+        ),
+        (
+            "twice",
+            "units version(1) { km = 1000 m; }\nunits version(2) { mi = 1609 m; }\nfn main() { return; }\n",
+            "at most one units block",
+        ),
+        (
+            "dup",
+            "units version(1) { km = 1000 m; km = 1 m; }\nfn main() { return; }\n",
+            "'km' is defined twice",
+        ),
+        (
+            "self",
+            "units version(1) { m = 2 m; }\nfn main() { return; }\n",
+            "in terms of itself",
+        ),
+        (
+            "zero",
+            "units version(1) { km = 0 m; }\nfn main() { return; }\n",
+            "a factor must be an integer",
+        ),
+        (
+            "huge",
+            "units version(1) { km = 1000000001 m; }\nfn main() { return; }\n",
+            "a factor must be an integer",
+        ),
+        (
+            "malformed",
+            "units version(1) { km = 1000; }\nfn main() { return; }\n",
+            "units: expected",
+        ),
+        (
+            "badversion",
+            "units version(x) { km = 1000 m; }\nfn main() { return; }\n",
+            "units version must be a u32",
+        ),
+        (
+            "nofx",
+            "units version(1) { yd = 9144/10000 m; }\nfn main() { let a: fx[yd] = 1.0fx; let b = convert_yd_to_m_fx(a); return; }\n",
+            "convert_yd_to_m_fx",
+        ),
+        (
+            "noint",
+            "units version(1) { mm = 1/1000 m; }\nfn main() { let a: i32[mm] = 1; let b = convert_mm_to_m_i32(a); return; }\n",
+            "convert_mm_to_m_i32",
+        ),
+    ];
+    for (tag, src, want) in cases {
+        let o = run_src(&format!("units_bad_{tag}"), src);
+        assert!(!o.status.success(), "{tag} must be rejected: {}", text(&o));
+        assert!(text(&o).contains(want), "{tag}: {}", text(&o));
+    }
+}

@@ -481,6 +481,12 @@ fn tagged_union_schemas_are_nominal_checked_exhaustive_and_versioned() {
 fn compound_units_follow_a_minimal_dimension_algebra() {
     let o = smc(&["run", "w5s_units_ok.sm"]);
     assert!(o.status.success(), "{}", text(&o));
+    // SEP-W5T / RO-09-6: the unnamed intermediate unit m*s is inferred.
+    // Measured i32 follows the same algebra (i32[m] / i32[s] is i32[m/s]).
+    for ok in ["w5s_units_unnamed.sm", "w5s_units_i32.sm"] {
+        let u = smc(&["run", ok]);
+        assert!(u.status.success(), "{ok}: {}", text(&u));
+    }
     assert_eq!(
         String::from_utf8_lossy(&o.stdout)
             .lines()
@@ -489,15 +495,7 @@ fn compound_units_follow_a_minimal_dimension_algebra() {
     );
     for (file, want) in [
         ("w5s_units_bad_add.sm", "operator type mismatch"),
-        (
-            "w5s_units_unnamed.sm",
-            "the unit 'm*s' of this product is not named",
-        ),
-        (
-            "w5s_units_mod.sm",
-            "*, /, % on unit-carrying values are rejected",
-        ),
-        ("w5s_units_i32.sm", "operator type mismatch"),
+        ("w5s_units_mod.sm", "a remainder has no defined unit"),
         ("w5s_units_dimless.sm", "unit 'm/m' is dimensionless"),
         ("w5s_units_malformed.sm", "malformed exponent in unit 'm^x'"),
     ] {

@@ -6910,7 +6910,9 @@ fn lower_expr_with_expected(
                         Ok((src, Type::I32))
                     } else if ty == Type::Fx {
                         Ok((src, Type::Fx))
-                    } else if matches!(ty.measured_parts(), Some((base, _)) if *base == Type::F64) {
+                    } else if matches!(ty.measured_parts(), Some((base, _)) if matches!(*base, Type::F64 | Type::I32 | Type::Fx))
+                    {
+                        // SEP-W5T / RO-09-6: unary + wherever the carrier has it.
                         Ok((src, ty))
                     } else {
                         Err(FrontendError {
@@ -6921,21 +6923,18 @@ fn lower_expr_with_expected(
                     }
                 }
                 UnaryOp::Neg => {
-                    let result_ty = if ty == Type::I32 {
-                        Type::I32
-                    } else if ty == Type::Fx {
-                        Type::Fx
-                    } else if ty == Type::F64 {
-                        Type::F64
-                    } else if matches!(ty.measured_parts(), Some((base, _)) if *base == Type::F64) {
-                        ty.clone()
-                    } else {
+                    // SEP-W5T / RO-09-6: decided on the carrier, so a measured
+                    // i32/fx/f64 negates like its plain carrier and keeps its unit.
+                    let base = ty.erase_units();
+                    if !matches!(base, Type::I32 | Type::Fx | Type::F64) {
                         return Err(FrontendError {
                             detail: None,
                             pos: 0,
                             message: format!("operator - unsupported for {:?}", ty),
                         });
-                    };
+                    }
+                    let result_ty = ty.clone();
+                    let ty = base;
                     let zero = alloc(next)?;
                     if ty == Type::I32 {
                         out.push(IrInstr::LoadI32 { dst: zero, val: 0 });
@@ -7069,27 +7068,51 @@ fn lower_expr_with_expected(
                 )?;
                 (lr, lt, rr, rt)
             };
-            // SEP-W5S / RO-09-6: measured f64 `*`/`/` follow the checker's
-            // dimension algebra (units are erased; the result type is exact).
-            if matches!(op, BinaryOp::Mul | BinaryOp::Div)
-                && (lt.measured_parts().is_some() || rt.measured_parts().is_some())
+            // SEP-W5S/W5T / RO-09-6: measured arithmetic follows the checker's
+            // dimension algebra on every carrier. Units are erased, the
+            // carrier's own opcode (and overflow policy) applies, and the result
+            // type is the checker's exact unit.
+            if matches!(
+                op,
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+            ) && (lt.measured_parts().is_some() || rt.measured_parts().is_some())
             {
-                if let Some(ty) = sm_front::measured_product(&lt, &rt, *op == BinaryOp::Div, arena)?
-                {
+                let ty = match op {
+                    BinaryOp::Mul | BinaryOp::Div => {
+                        sm_front::measured_product(&lt, &rt, *op == BinaryOp::Div, arena)?
+                    }
+                    _ if lt == rt => Some(lt.clone()),
+                    _ => None,
+                };
+                if let Some(ty) = ty {
                     let dst = alloc(next)?;
-                    out.push(if *op == BinaryOp::Mul {
-                        IrInstr::MulF64 {
-                            dst,
-                            lhs: lr,
-                            rhs: rr,
+                    let (lhs, rhs) = (lr, rr);
+                    let instr = match (lt.erase_units(), op) {
+                        (Type::F64, BinaryOp::Add) => IrInstr::AddF64 { dst, lhs, rhs },
+                        (Type::F64, BinaryOp::Sub) => IrInstr::SubF64 { dst, lhs, rhs },
+                        (Type::F64, BinaryOp::Mul) => IrInstr::MulF64 { dst, lhs, rhs },
+                        (Type::F64, BinaryOp::Div) => IrInstr::DivF64 { dst, lhs, rhs },
+                        (Type::I32, BinaryOp::Add) => IrInstr::AddI32 { dst, lhs, rhs },
+                        (Type::I32, BinaryOp::Sub) => IrInstr::SubI32 { dst, lhs, rhs },
+                        (Type::I32, BinaryOp::Mul) => IrInstr::MulI32 { dst, lhs, rhs },
+                        (Type::I32, BinaryOp::Div) => IrInstr::DivI32 { dst, lhs, rhs },
+                        (Type::U32, BinaryOp::Add) => IrInstr::AddU32 { dst, lhs, rhs },
+                        (Type::U32, BinaryOp::Sub) => IrInstr::SubU32 { dst, lhs, rhs },
+                        (Type::U32, BinaryOp::Mul) => IrInstr::MulU32 { dst, lhs, rhs },
+                        (Type::U32, BinaryOp::Div) => IrInstr::DivU32 { dst, lhs, rhs },
+                        (Type::Fx, BinaryOp::Add) => IrInstr::AddFx { dst, lhs, rhs },
+                        (Type::Fx, BinaryOp::Sub) => IrInstr::SubFx { dst, lhs, rhs },
+                        (Type::Fx, BinaryOp::Mul) => IrInstr::MulFx { dst, lhs, rhs },
+                        (Type::Fx, BinaryOp::Div) => IrInstr::DivFx { dst, lhs, rhs },
+                        (other, _) => {
+                            return Err(FrontendError {
+                                detail: None,
+                                pos: 0,
+                                message: format!("measured arithmetic unsupported for {other:?}"),
+                            })
                         }
-                    } else {
-                        IrInstr::DivF64 {
-                            dst,
-                            lhs: lr,
-                            rhs: rr,
-                        }
-                    });
+                    };
+                    out.push(instr);
                     return Ok((dst, ty));
                 }
             }
