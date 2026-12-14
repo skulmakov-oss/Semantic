@@ -1,0 +1,31 @@
+macro_rules! sum {
+    () => { 0 };
+    ($x:expr) => { $x };
+    ($x:expr, $($rest:expr),+) => { $x + sum!($($rest),+) };
+}
+macro_rules! add_t {
+    ($x:expr) => { let t = 100; $x + t };
+}
+macro_rules! getter {
+    ($name:ident, $ty:ty, $v:literal) => { fn $name() -> $ty { return $v; } };
+}
+macro_rules! records {
+    ($($n:ident { $($f:ident : $t:ty),* });*) => { $( derive(Show) record $n { $($f: $t),* } )* };
+}
+macro_rules! my_alg { () => { 1 }; }
+
+getter!(answer, i32, 42);
+records!(P2 { x: i32, y: i32 }; Tag { id: i32 });
+
+fn main() {
+    assert(sum!() == 0);
+    assert(sum!(1, 2, 3, 4) == 10);
+    assert(sum!(2 * 3, 1) == 7);
+    let t = 1;
+    assert(add_t!(t) == 101);
+    assert(answer() == 42);
+    assert(my_alg!() == 1);
+    print(P2_show(P2 { x: 1, y: 2 }));
+    print(Tag_show(Tag { id: 7 }));
+    return;
+}

@@ -251,6 +251,10 @@ fn tokenize_line(
                     i += 1;
                 }
             }
+            b'$' => {
+                push_tok(out, TokenKind::Dollar, "$", abs_pos, line_no, col);
+                i += 1;
+            }
             b'?' => {
                 // SEP-EVO-W1-D / HOLD-1: bounded Option/Result propagation.
                 push_tok(out, TokenKind::Question, "?", abs_pos, line_no, col);

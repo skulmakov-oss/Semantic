@@ -1172,6 +1172,8 @@ pub enum TokenKind {
     Percent,
     /// SEP-EVO-W1-D / HOLD-1: `?` in `let v = e?;`.
     Question,
+    /// SEP-W5R / GAP-09: `$` — only meaningful inside `macro_rules!`.
+    Dollar,
     Bang,
     Arrow,
     Implies,

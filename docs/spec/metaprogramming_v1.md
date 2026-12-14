@@ -86,6 +86,31 @@ Determinism: same source → same expansion and artifact. Programs without
 **Limitation (recorded).** Diagnostics inside generated code carry no derive
 provenance (position 0); `smc expand` shows the code.
 
+## 1d. `macro_rules!` (SEP-W5R, R9.3)
+
+`macro_rules! name { (pattern) => { template }; ... }` at the top level. Arms
+are tried in order; the first whose pattern matches the whole invocation wins.
+Fragments: `$x:expr` (token trees up to a top-level `,` `;` `=>`), `$x:ty`
+(also stops at `=` `{` `:`), `$x:ident`, `$x:literal`, `$x:tt`.
+Repetitions `$( ... ) sep? *|+|?` in patterns and templates; a template
+repetition iterates the repeating variables it uses, whose counts must agree.
+
+**Position.** `name!(...)` / `name![...]` / `name!{...}` at the top level is an
+*item macro*: its expansion is spliced as items (an optional `;` is consumed)
+and may carry `derive(...)`. Elsewhere it is an expression `({ template })`;
+an `expr` fragment of several tokens is parenthesized.
+
+**Hygiene.** In expression position, identifiers the template binds with
+`let`, `let mut` or `for` are renamed per expansion (`t#rK`); identifiers from
+the arguments keep the caller's meaning. Item macros are deliberately
+unhygienic: the items they define are visible by name.
+
+**Bounds.** At most ${MAX_MACRO_EXPANSIONS} = 4096 expansions, 2^20 tokens,
+and 100 000 matcher steps per invocation (backtracking over ambiguous
+patterns); an expansion may not define `macro_rules!`. Every violation is a
+compile error. `$` is a token only here. Programs without `macro_rules!` are
+unchanged.
+
 ## 2. Derives
 
 A `derive(...)` form placed directly before a top-level `record` or `enum` generates ordinary

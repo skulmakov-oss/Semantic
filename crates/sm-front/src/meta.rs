@@ -132,7 +132,7 @@ pub(crate) fn expand_tokens(tokens: Vec<Token>) -> Result<Vec<Token>, FrontendEr
     if !has_meta {
         return Ok(tokens);
     }
-    let t = tokens;
+    let t = expand_macro_rules(tokens)?;
     let mut out: Vec<Token> = Vec::with_capacity(t.len());
     let mut macros: BTreeMap<String, Macro> = BTreeMap::new();
     let mut derives: Vec<(Token, Vec<String>, Decl)> = Vec::new();
@@ -1248,6 +1248,543 @@ fn meta_slice(src: &str, roots: &[String]) -> Result<String, FrontendError> {
         }
     }
     out.push_str("fn main() { return; }\n");
+    Ok(out)
+}
+
+// ------------------------------------------------------------ macro_rules!
+
+/// Upper bound on matcher steps per invocation: matching backtracks, and the
+/// budget keeps ambiguous patterns bounded.
+pub const MAX_MATCH_STEPS: usize = 100_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Frag {
+    Expr,
+    Ident,
+    Ty,
+    Tt,
+    Literal,
+}
+
+/// A pattern or template element.
+#[derive(Clone)]
+enum Pat {
+    Tok(Token),
+    Var(String, Frag),
+    /// `$( ... ) sep? op` with op one of `*`, `+`, `?`.
+    Rep(Vec<Pat>, Option<Token>, u8),
+}
+
+#[derive(Clone)]
+enum Bound {
+    One(Frag, Vec<Token>),
+    Many(Vec<Bindings>),
+}
+type Bindings = BTreeMap<String, Bound>;
+type Arm = (Vec<Pat>, Vec<Pat>);
+
+fn frag_of(s: &str) -> Option<Frag> {
+    Some(match s {
+        "expr" => Frag::Expr,
+        "ident" => Frag::Ident,
+        "ty" => Frag::Ty,
+        "tt" => Frag::Tt,
+        "literal" => Frag::Literal,
+        _ => return None,
+    })
+}
+
+fn parse_pat(t: &[Token], pattern: bool) -> Result<Vec<Pat>, String> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    let op_of = |x: &Token| match x.kind {
+        K::Star => Some(b'*'),
+        K::Plus => Some(b'+'),
+        K::Question => Some(b'?'),
+        _ => None,
+    };
+    while i < t.len() {
+        if t[i].kind != K::Dollar {
+            v.push(Pat::Tok(t[i].clone()));
+            i += 1;
+            continue;
+        }
+        match t.get(i + 1).map(|x| x.kind) {
+            Some(K::Ident) => {
+                let name = t[i + 1].text.clone();
+                if pattern {
+                    let frag = t
+                        .get(i + 3)
+                        .filter(|_| t.get(i + 2).is_some_and(|c| c.kind == K::Colon))
+                        .and_then(|x| frag_of(&x.text))
+                        .ok_or_else(|| {
+                            format!("'${name}' needs a fragment: expr, ident, ty, tt or literal")
+                        })?;
+                    v.push(Pat::Var(name, frag));
+                    i += 4;
+                } else {
+                    v.push(Pat::Var(name, Frag::Tt));
+                    i += 2;
+                }
+            }
+            Some(K::LParen) => {
+                let close = close_of(t, i + 1).map_err(|e| e.message)?;
+                let inner = parse_pat(&t[i + 2..close], pattern)?;
+                if inner.is_empty() {
+                    return Err("empty repetition".to_string());
+                }
+                let mut j = close + 1;
+                let mut sep = None;
+                let op = match t.get(j).and_then(op_of) {
+                    Some(op) => op,
+                    None => {
+                        sep = t.get(j).cloned();
+                        j += 1;
+                        t.get(j)
+                            .and_then(op_of)
+                            .ok_or("a repetition needs '*', '+' or '?'")?
+                    }
+                };
+                v.push(Pat::Rep(inner, sep, op));
+                i = j + 1;
+            }
+            _ => return Err("'$' must be followed by a name or '('".to_string()),
+        }
+    }
+    Ok(v)
+}
+
+fn parse_arms(b: &[Token]) -> Result<Vec<Arm>, String> {
+    let mut arms = Vec::new();
+    let mut i = 0;
+    let open = |k: Option<K>| matches!(k, Some(K::LParen | K::LBracket | K::LBrace));
+    while i < b.len() {
+        if !open(kind_at(b, i)) {
+            return Err("expected '(' to start a rule".to_string());
+        }
+        let pc = close_of(b, i).map_err(|e| e.message)?;
+        if kind_at(b, pc + 1) != Some(K::FatArrow) || !open(kind_at(b, pc + 2)) {
+            return Err("expected '=> { template }' after a pattern".to_string());
+        }
+        let tc = close_of(b, pc + 2).map_err(|e| e.message)?;
+        arms.push((
+            parse_pat(&b[i + 1..pc], true)?,
+            parse_pat(&b[pc + 3..tc], false)?,
+        ));
+        i = tc + 1;
+        if kind_at(b, i) == Some(K::Semi) {
+            i += 1;
+        }
+    }
+    if arms.is_empty() {
+        return Err("needs at least one rule".to_string());
+    }
+    Ok(arms)
+}
+
+fn vars_of(ps: &[Pat], out: &mut BTreeSet<String>) {
+    for p in ps {
+        match p {
+            Pat::Var(n, _) => {
+                out.insert(n.clone());
+            }
+            Pat::Rep(inner, _, _) => vars_of(inner, out),
+            Pat::Tok(_) => {}
+        }
+    }
+}
+
+struct Matcher {
+    steps: usize,
+}
+
+impl Matcher {
+    fn tick(&mut self) -> Result<(), String> {
+        self.steps += 1;
+        if self.steps > MAX_MATCH_STEPS {
+            return Err(format!(
+                "matching exceeds {MAX_MATCH_STEPS} steps (ambiguous pattern?)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// End of the token tree starting at `at` (exclusive), if one starts there.
+    fn tree(inp: &[Token], at: usize) -> Option<usize> {
+        match inp.get(at)?.kind {
+            K::LParen | K::LBracket | K::LBrace => close_of(inp, at).ok().map(|c| c + 1),
+            K::RParen | K::RBracket | K::RBrace => None,
+            _ => Some(at + 1),
+        }
+    }
+
+    /// Every way `ps` matches a prefix of `inp[at..]`, preferred first.
+    fn seq(
+        &mut self,
+        ps: &[Pat],
+        inp: &[Token],
+        at: usize,
+    ) -> Result<Vec<(Bindings, usize)>, String> {
+        let Some((p, rest)) = ps.split_first() else {
+            return Ok(vec![(Bindings::new(), at)]);
+        };
+        let mut out = Vec::new();
+        for (b1, p1) in self.one(p, inp, at)? {
+            for (b2, p2) in self.seq(rest, inp, p1)? {
+                self.tick()?;
+                let mut b = b1.clone();
+                b.extend(b2);
+                out.push((b, p2));
+            }
+        }
+        Ok(out)
+    }
+
+    fn one(&mut self, p: &Pat, inp: &[Token], at: usize) -> Result<Vec<(Bindings, usize)>, String> {
+        self.tick()?;
+        let bind = |n: &str, f: Frag, a: usize, e: usize| {
+            let mut b = Bindings::new();
+            b.insert(n.to_string(), Bound::One(f, inp[a..e].to_vec()));
+            (b, e)
+        };
+        Ok(match p {
+            Pat::Tok(t) => match inp.get(at) {
+                Some(x) if x.kind == t.kind && x.text == t.text => vec![(Bindings::new(), at + 1)],
+                _ => vec![],
+            },
+            Pat::Var(n, f) => match f {
+                Frag::Ident => match inp.get(at) {
+                    Some(x) if x.kind == K::Ident => vec![bind(n, *f, at, at + 1)],
+                    _ => vec![],
+                },
+                Frag::Literal => match inp.get(at).map(|x| x.kind) {
+                    Some(
+                        K::Num
+                        | K::String
+                        | K::ByteLit
+                        | K::KwTrue
+                        | K::KwFalse
+                        | K::QuadN
+                        | K::QuadF
+                        | K::QuadT
+                        | K::QuadS,
+                    ) => vec![bind(n, *f, at, at + 1)],
+                    _ => vec![],
+                },
+                Frag::Tt => Self::tree(inp, at)
+                    .map(|e| vec![bind(n, *f, at, e)])
+                    .unwrap_or_default(),
+                Frag::Expr | Frag::Ty => {
+                    let stop = |k: K| {
+                        matches!(k, K::Comma | K::Semi | K::FatArrow)
+                            || (*f == Frag::Ty && matches!(k, K::Assign | K::LBrace | K::Colon))
+                    };
+                    let mut ends = Vec::new();
+                    let mut e = at;
+                    while inp.get(e).is_some_and(|x| !stop(x.kind)) {
+                        let Some(next) = Self::tree(inp, e) else {
+                            break;
+                        };
+                        e = next;
+                        ends.push(e);
+                    }
+                    ends.into_iter().rev().map(|e| bind(n, *f, at, e)).collect()
+                }
+            },
+            Pat::Rep(inner, sep, op) => {
+                let mut names = BTreeSet::new();
+                vars_of(inner, &mut names);
+                let mut done: Vec<(Vec<Bindings>, usize)> = Vec::new();
+                let mut frontier: Vec<(Vec<Bindings>, usize)> = vec![(Vec::new(), at)];
+                while !frontier.is_empty() {
+                    let mut next = Vec::new();
+                    for (iters, pos) in &frontier {
+                        if *op == b'?' && iters.len() == 1 {
+                            continue;
+                        }
+                        let start = match (iters.is_empty(), sep) {
+                            (false, Some(s)) => match inp.get(*pos) {
+                                Some(x) if x.kind == s.kind && x.text == s.text => pos + 1,
+                                _ => continue,
+                            },
+                            _ => *pos,
+                        };
+                        for (b, e) in self.seq(inner, inp, start)? {
+                            if e > start {
+                                let mut it = iters.clone();
+                                it.push(b);
+                                next.push((it, e));
+                            }
+                        }
+                    }
+                    done.append(&mut frontier);
+                    frontier = next;
+                }
+                done.into_iter()
+                    .rev()
+                    .filter(|(it, _)| *op != b'+' || !it.is_empty())
+                    .map(|(it, e)| {
+                        let b = names
+                            .iter()
+                            .map(|n| (n.clone(), Bound::Many(it.clone())))
+                            .collect();
+                        (b, e)
+                    })
+                    .collect()
+            }
+        })
+    }
+}
+
+struct Transcriber<'a> {
+    origin: &'a Token,
+    /// Template-introduced binders renamed for hygiene (empty in item position).
+    hygienic: BTreeSet<String>,
+    k: usize,
+}
+
+impl Transcriber<'_> {
+    fn run(&self, tm: &[Pat], b: &Bindings, out: &mut Vec<Token>) -> Result<(), String> {
+        for p in tm {
+            match p {
+                Pat::Tok(t) => {
+                    let mut t = t.clone();
+                    t.pos = self.origin.pos;
+                    t.mark = self.origin.mark;
+                    if t.kind == K::Ident && self.hygienic.contains(&t.text) {
+                        t.text = format!("{}#r{}", t.text, self.k);
+                    }
+                    out.push(t);
+                }
+                Pat::Var(n, _) => match b.get(n) {
+                    Some(Bound::One(f, toks)) => {
+                        let wrap = *f == Frag::Expr && toks.len() > 1;
+                        if wrap {
+                            out.push(self.tok(K::LParen, "("));
+                        }
+                        out.extend(toks.iter().cloned());
+                        if wrap {
+                            out.push(self.tok(K::RParen, ")"));
+                        }
+                    }
+                    Some(Bound::Many(_)) => {
+                        return Err(format!("'${n}' repeats here; use it inside '$( ... )'"))
+                    }
+                    None => return Err(format!("unbound '${n}' in a template")),
+                },
+                Pat::Rep(inner, sep, _) => {
+                    let mut names = BTreeSet::new();
+                    vars_of(inner, &mut names);
+                    let lens: BTreeSet<usize> = names
+                        .iter()
+                        .filter_map(|n| match b.get(n) {
+                            Some(Bound::Many(v)) => Some(v.len()),
+                            _ => None,
+                        })
+                        .collect();
+                    let n = match lens.len() {
+                        0 => {
+                            return Err(
+                                "a template repetition uses no repeating variable".to_string()
+                            )
+                        }
+                        1 => *lens.first().expect("one length"),
+                        _ => return Err("repetition length mismatch".to_string()),
+                    };
+                    for i in 0..n {
+                        if let (true, Some(s)) = (i > 0, sep) {
+                            out.push(self.tok(s.kind, &s.text));
+                        }
+                        let mut layer = b.clone();
+                        for name in &names {
+                            if let Some(Bound::Many(v)) = b.get(name) {
+                                layer.extend(v[i].clone());
+                            }
+                        }
+                        self.run(inner, &layer, out)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn tok(&self, kind: K, text: &str) -> Token {
+        Token {
+            kind,
+            text: text.to_string(),
+            pos: self.origin.pos,
+            mark: self.origin.mark,
+        }
+    }
+}
+
+/// Identifiers a template binds with `let`, `let mut` or `for`.
+fn template_binders(tm: &[Pat], out: &mut BTreeSet<String>) {
+    let mut prev: Vec<&Token> = Vec::new();
+    for p in tm {
+        match p {
+            Pat::Tok(t) => {
+                if t.kind == K::Ident && t.text != "mut" {
+                    let n = prev.len();
+                    let bound = matches!(prev.last().map(|x| x.kind), Some(K::KwLet | K::KwFor))
+                        || (n >= 2 && prev[n - 1].text == "mut" && prev[n - 2].kind == K::KwLet);
+                    if bound {
+                        out.insert(t.text.clone());
+                    }
+                }
+                prev.push(t);
+            }
+            Pat::Rep(inner, _, _) => template_binders(inner, out),
+            Pat::Var(..) => prev.clear(),
+        }
+    }
+}
+
+fn apply_rules(
+    arms: &[Arm],
+    args: &[Token],
+    item: bool,
+    k: usize,
+    origin: &Token,
+) -> Result<Vec<Token>, String> {
+    let mut m = Matcher { steps: 0 };
+    for (pat, tm) in arms {
+        let Some((b, _)) = m
+            .seq(pat, args, 0)?
+            .into_iter()
+            .find(|(_, e)| *e == args.len())
+        else {
+            continue;
+        };
+        let mut hygienic = BTreeSet::new();
+        if !item {
+            template_binders(tm, &mut hygienic);
+        }
+        let tr = Transcriber {
+            origin,
+            hygienic,
+            k,
+        };
+        let mut body = Vec::new();
+        tr.run(tm, &b, &mut body)?;
+        if body.iter().any(|t| t.text == "macro_rules") {
+            return Err("an expansion may not define macro_rules!".to_string());
+        }
+        if item {
+            return Ok(body);
+        }
+        let mut v = vec![tr.tok(K::LParen, "("), tr.tok(K::LBrace, "{")];
+        v.extend(body);
+        v.push(tr.tok(K::RBrace, "}"));
+        v.push(tr.tok(K::RParen, ")"));
+        return Ok(v);
+    }
+    Err("no rule matches this invocation".to_string())
+}
+
+/// SEP-W5R / GAP-09 R9.3: `macro_rules! name { (pattern) => { template }; ... }`.
+/// Rules are tried in order; fragments `$x:expr|ident|ty|tt|literal`,
+/// repetitions `$( ... ) sep? *|+|?`. An invocation `name!(...)` at the top
+/// level is an item macro (its expansion is spliced as items, an optional `;`
+/// is consumed); elsewhere it is an expression `({ ... })` whose `let`/`for`
+/// binders are renamed (hygiene). Expansion is bounded by
+/// [`MAX_MACRO_EXPANSIONS`], [`MAX_EXPANDED_TOKENS`] and [`MAX_MATCH_STEPS`].
+fn expand_macro_rules(t: Vec<Token>) -> Result<Vec<Token>, FrontendError> {
+    if !t
+        .iter()
+        .any(|x| x.kind == K::Ident && x.text == "macro_rules")
+    {
+        return Ok(t);
+    }
+    let mut rules: BTreeMap<String, Vec<Arm>> = BTreeMap::new();
+    let mut out = Vec::with_capacity(t.len());
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < t.len() {
+        let bang = nx(&t, i + 1);
+        if depth == 0 && is_ident(&t, i, "macro_rules") && kind_at(&t, bang) == Some(K::Bang) {
+            let n = nx(&t, bang + 1);
+            if kind_at(&t, n) != Some(K::Ident) {
+                return Err(err(t[i].pos, "macro_rules!: expected a name".to_string()));
+            }
+            let name = t[n].text.clone();
+            let lb = nx(&t, n + 1);
+            if kind_at(&t, lb) != Some(K::LBrace) {
+                return Err(err(t[i].pos, format!("macro_rules! {name}: expected '{{'")));
+            }
+            let rb = close_of(&t, lb)?;
+            let body: Vec<Token> = t[lb + 1..rb]
+                .iter()
+                .filter(|x| !is_layout(x.kind))
+                .cloned()
+                .collect();
+            let arms = parse_arms(&body)
+                .map_err(|m| err(t[i].pos, format!("macro_rules! {name}: {m}")))?;
+            if rules.insert(name.clone(), arms).is_some() {
+                return Err(err(t[i].pos, format!("macro '{name}' is defined twice")));
+            }
+            i = rb + 1;
+            continue;
+        }
+        match t[i].kind {
+            K::LBrace => depth += 1,
+            K::RBrace => depth -= 1,
+            _ => {}
+        }
+        out.push(t[i].clone());
+        i += 1;
+    }
+    let mut count = 0usize;
+    depth = 0;
+    i = 0;
+    while i < out.len() {
+        let b = nx(&out, i + 1);
+        let lp = nx(&out, b + 1);
+        if out[i].kind == K::Ident
+            && kind_at(&out, b) == Some(K::Bang)
+            && matches!(kind_at(&out, lp), Some(K::LParen | K::LBracket | K::LBrace))
+        {
+            if let Some(arms) = rules.get(&out[i].text) {
+                let origin = out[i].clone();
+                let rp = close_of(&out, lp)?;
+                let args: Vec<Token> = out[lp + 1..rp]
+                    .iter()
+                    .filter(|x| !is_layout(x.kind))
+                    .cloned()
+                    .collect();
+                count += 1;
+                if count > MAX_MACRO_EXPANSIONS {
+                    return Err(err(
+                        origin.pos,
+                        format!("macro expansion limit ({MAX_MACRO_EXPANSIONS}) exceeded (recursive macro?)"),
+                    ));
+                }
+                let item = depth == 0;
+                let exp = apply_rules(arms, &args, item, count, &origin)
+                    .map_err(|m| err(origin.pos, format!("macro '{}': {m}", origin.text)))?;
+                let mut end = rp;
+                let s = nx(&out, rp + 1);
+                if item && kind_at(&out, s) == Some(K::Semi) {
+                    end = s;
+                }
+                out.splice(i..=end, exp);
+                if out.len() > MAX_EXPANDED_TOKENS {
+                    return Err(err(
+                        origin.pos,
+                        format!("expanded program exceeds {MAX_EXPANDED_TOKENS} tokens"),
+                    ));
+                }
+                continue;
+            }
+        }
+        match out[i].kind {
+            K::LBrace => depth += 1,
+            K::RBrace => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
     Ok(out)
 }
 

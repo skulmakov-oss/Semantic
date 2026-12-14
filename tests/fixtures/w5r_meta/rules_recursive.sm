@@ -1,0 +1,2 @@
+macro_rules! forever { () => { forever!() }; }
+fn main() { let a = forever!(); return; }

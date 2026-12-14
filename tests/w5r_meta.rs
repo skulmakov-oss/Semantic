@@ -108,3 +108,41 @@ fn user_derives_run_typed_pure_bounded_transformers() {
         assert!(text(&o).contains(want), "{fixture}: {}", text(&o));
     }
 }
+
+/// GAP-09 R9.3: `macro_rules!` with ordered arms, fragments, repetitions,
+/// recursion, hygiene and item position; every limit is a compile error.
+#[test]
+fn macro_rules_arms_repetitions_hygiene_and_items() {
+    let o = smc(&["run", "rules_ok.sm"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).starts_with("P2 { x: 1, y: 2 }\nTag { id: 7 }"),
+        "{}",
+        text(&o)
+    );
+    // Deterministic artifact.
+    let dir = std::env::temp_dir().join(format!("w5r_rules_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (dir.join("a.smc"), dir.join("b.smc"));
+    for out in [&a, &b] {
+        let o = smc(&["compile", "rules_ok.sm", "-o", out.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", text(&o));
+    }
+    assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+    for (fixture, want) in [
+        ("rules_nomatch.sm", "no rule matches this invocation"),
+        (
+            "rules_recursive.sm",
+            "macro expansion limit (4096) exceeded",
+        ),
+        ("rules_mismatch.sm", "repetition length mismatch"),
+        ("rules_badfrag.sm", "needs a fragment"),
+        ("rules_defines.sm", "may not define macro_rules!"),
+        ("rules_ambiguous.sm", "matching exceeds 100000 steps"),
+    ] {
+        let o = smc(&["run", fixture]);
+        assert!(!o.status.success(), "{fixture} must fail");
+        assert!(text(&o).contains(want), "{fixture}: {}", text(&o));
+    }
+}

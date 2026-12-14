@@ -1,0 +1,2 @@
+macro_rules! zip { ($($a:expr),* ; $($b:expr),*) => { 0 $(+ $a * $b)* }; }
+fn main() { let a = zip!(1, 2 ; 3); return; }
