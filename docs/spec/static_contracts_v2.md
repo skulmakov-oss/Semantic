@@ -151,9 +151,33 @@ the VM — tested differentially on edge grids (`contract_symbolic::tests`) and
 cross-checked by replaying every model; (2) the RUP checker. The CDCL solver is
 not trusted.
 
-**Known limit (negative result).** Non-linear 32-bit identities such as
-`(a / b) * b + a % b == a` exceed the conflict budget: **unknown**. Raising the
-budget is an OWNER decision, not a silent default.
+**Non-linear arithmetic (SEP-W5S / RO-07-3).** Division is encoded
+*relationally*: `/` and `%` on the same operands share one fresh pair `(q, r)`
+whose definition `def` (added to π after the no-trap condition) is
+`a = q·b + r` computed exactly in 64 bits (sign- or zero-extended, no wrap),
+`|r| < |b|` and `r = 0 ∨ sign r = sign a` (unsigned: `r < b`). For a divisor that is
+non-zero and not `MIN / -1`, exactly one pair satisfies `def`: the truncating
+quotient and remainder of the VM. That is the uniqueness of truncated division,
+and the encoder-vs-VM edge-grid tests check it differentially. Multiplication operands are
+ordered canonically (commutativity), and the 64-bit product reuses the
+program's own multiplier rows, so its low half is structurally the circuit of
+`q * b`. Consequently `(a/b)*b + a%b == a` (S8 stage-A `law_safe_div`,
+previously unknown after 67 s) is proved by unit propagation in 0.4 s,
+RUP-checked, **with no budget raised**. Fixture `w5s_nonlinear.sm`: 5 laws
+proved, 2 false laws refuted.
+
+**Edge-grid refutation search.** When the solver budget stops a scope, a
+deterministic grid of edge values is run in the VM for scalar parameters. The
+grid is fixed order and at most 4096 points: i32 {0, ±1, ±2, ±3, ±7, ±16, ±2^16, MAX,
+MIN, MAX−1, MIN+1}; u32 {0, 1, 2, 3, 7, 16, 2^16, 2^31, MAX, MAX−1}; bool. The
+first point failing the site is reported `refuted`, method `edge-grid`. The
+checker replays the witness, and an `edge-grid` line claiming anything but
+`refuted` is rejected. The search never yields a proof.
+
+**Remaining limit.** Identities whose two sides share no structure, such as
+distributivity or `(a*b)/b == a` under a no-overflow guard, still depend on
+the CDCL search within the fixed budget and may be unknown. Raising budgets
+remains an OWNER decision.
 
 ## 3c. Rules (stage B': method `sym-abs`, SEP-W5S / RO-07-1)
 

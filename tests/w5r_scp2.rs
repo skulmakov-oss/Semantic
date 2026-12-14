@@ -555,3 +555,39 @@ fn eval_enum_authorizes_elision_only_without_hidden_state() {
     let t = run(&d, "pure.sm");
     assert!(t.contains("2 of 3 sites authorized"), "{t}");
 }
+
+// ---- SEP-W5S / RO-07-3: non-linear identities ----
+
+#[test]
+fn nonlinear_laws_are_decided_without_raising_budgets() {
+    let d = work();
+    let v = findings(&d, "w5s_nonlinear.sm", &[]);
+    for f in v["findings"].as_array().unwrap() {
+        let scope = f["scope"].as_str().unwrap();
+        if scope.starts_with("fn law_") {
+            assert_eq!(f["verdict"], "proved", "{f}");
+        } else if scope.starts_with("fn bad_") && f["kind"] == "ensures" {
+            assert_eq!(f["verdict"], "refuted", "{f}");
+        }
+    }
+    let cert = certify(&d, "w5s_nonlinear.sm", "nl.proof", &[]);
+    assert!(cert.contains("\tedge-grid\t"), "{cert}");
+    let o = verify(&d, "w5s_nonlinear.sm", "nl.proof");
+    assert!(o.status.success(), "{}", text(&o));
+    // An edge-grid line may only refute: relabelled as a proof it is rejected.
+    fs::copy(d.join("nl.proof.rup"), d.join("grid.proof.rup")).unwrap();
+    let forged = reseal(&cert, |b| {
+        b.lines()
+            .map(|l| {
+                if l.contains("\tedge-grid\t") {
+                    format!("{}\n", l.replacen("\trefuted\t", "\tproved\t", 1))
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect()
+    });
+    fs::write(d.join("grid.proof"), forged).unwrap();
+    let o = verify(&d, "w5s_nonlinear.sm", "grid.proof");
+    assert!(!o.status.success(), "edge-grid proof accepted");
+}

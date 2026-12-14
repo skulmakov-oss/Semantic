@@ -427,6 +427,8 @@ struct Engine<'a> {
     decls: Decls,
     /// The instruction being executed, named in abort reasons.
     cur: (String, usize),
+    /// RO-07-3: relational quotient/remainder per (dividend, divisor, signed).
+    divs: BTreeMap<(Vec<Lit>, Vec<Lit>, bool), (Vec<Lit>, Vec<Lit>, Lit)>,
 }
 
 impl Engine<'_> {
@@ -445,6 +447,56 @@ impl Engine<'_> {
 type Step<T> = Result<T, String>;
 
 impl Engine<'_> {
+    /// RO-07-3: relational division. `q` and `r` are fresh and `def` holds
+    /// iff `a = q*b + r` exactly (64-bit, no wrap), `|r| < |b|` and `r` is
+    /// zero or has the sign of `a` (unsigned: `r < b`). For a divisor that is
+    /// non-zero and not `MIN / -1` (the caller's no-trap condition) exactly one
+    /// pair satisfies it: the VM's truncating quotient and remainder. Sharing
+    /// one pair between `/` and `%`, and building the product with the
+    /// program's own multiplier rows (its low half hashes to the same gates
+    /// as `q * b`), lets identities like `(a/b)*b + a%b == a` follow by unit
+    /// propagation instead of a search through two divider circuits.
+    fn divmod(&mut self, a: &[Lit], b: &[Lit], signed: bool) -> (Vec<Lit>, Vec<Lit>, Lit) {
+        let key = (a.to_vec(), b.to_vec(), signed);
+        if let Some(v) = self.divs.get(&key) {
+            return v.clone();
+        }
+        let c = &mut self.cnf;
+        let (q, r) = (c.fresh_bv(32), c.fresh_bv(32));
+        let ext = |v: &[Lit]| -> Vec<Lit> {
+            let fill = if signed { v[31] } else { FALSE };
+            v.iter()
+                .copied()
+                .chain(std::iter::repeat(fill).take(32))
+                .collect()
+        };
+        // Same operand order as the MulI32/MulU32 arms, so the low half is
+        // the program's own product circuit.
+        let prod = if q.as_slice() <= b {
+            c.mul(&ext(&q), &ext(b), 64)
+        } else {
+            c.mul(&ext(b), &ext(&q), 64)
+        };
+        let sum = c.add(&prod, &ext(&r), FALSE).0;
+        let exact = c.eq(&sum, &ext(a));
+        let bound = if signed {
+            let (nr, nb) = (c.neg(&r), c.neg(b));
+            let ar = c.mux(r[31], &nr, &r);
+            let ab = c.mux(b[31], &nb, b);
+            let lt = c.ult(&ar, &ab);
+            let rz = c.eq(&r, &Cnf::constant(0, 32));
+            let same = not(c.xor(r[31], a[31]));
+            let sign = c.or(rz, same);
+            c.and(lt, sign)
+        } else {
+            c.ult(&r, b)
+        };
+        let def = c.and(exact, bound);
+        let v = (q, r, def);
+        self.divs.insert(key, v.clone());
+        v
+    }
+
     fn quad_eq(&mut self, q: [Lit; 2], k: u8) -> Lit {
         let a = if k & 1 == 1 { q[0] } else { not(q[0]) };
         let b = if k & 2 == 2 { q[1] } else { not(q[1]) };
@@ -657,6 +709,7 @@ pub(crate) fn explore(
         abs,
         decls: decls.clone(),
         cur: (String::new(), 0),
+        divs: BTreeMap::new(),
     };
     if !e.code.contains_key(entry) {
         out.aborted = Some(format!("no IR function '{entry}'"));
@@ -933,7 +986,9 @@ fn run_path(
                 let r = match instr {
                     IrInstr::AddI32 { .. } => e.cnf.add(&a, &b, FALSE).0,
                     IrInstr::SubI32 { .. } => e.cnf.sub(&a, &b).0,
-                    _ => e.cnf.mul(&a, &b, 32),
+                    // Commutativity: one circuit per operand pair (RO-07-3).
+                    _ if a <= b => e.cnf.mul(&a, &b, 32),
+                    _ => e.cnf.mul(&b, &a, 32),
                 };
                 set!(dst, Sv::I(r, true))
             }
@@ -948,7 +1003,8 @@ fn run_path(
                 let ovf = e.cnf.and(amin, bneg);
                 let trap = e.cnf.or(zero, ovf);
                 path.pc.push(not(trap));
-                let (q, r) = e.cnf.sdivmod(&a, &b);
+                let (q, r, def) = e.divmod(&a, &b, true);
+                path.pc.push(def);
                 set!(
                     dst,
                     Sv::I(
@@ -980,7 +1036,11 @@ fn run_path(
                         d
                     }
                     _ => {
-                        let wide = e.cnf.mul(&a, &b, 64);
+                        let wide = if a <= b {
+                            e.cnf.mul(&a, &b, 64)
+                        } else {
+                            e.cnf.mul(&b, &a, 64)
+                        };
                         let mut high = FALSE;
                         for l in &wide[32..] {
                             high = e.cnf.or(high, *l);
@@ -998,7 +1058,8 @@ fn run_path(
                 );
                 let zero = e.cnf.eq(&b, &Cnf::constant(0, 32));
                 path.pc.push(not(zero));
-                let (q, r) = e.cnf.udivmod(&a, &b);
+                let (q, r, def) = e.divmod(&a, &b, false);
+                path.pc.push(def);
                 set!(
                     dst,
                     Sv::I(
@@ -1348,6 +1409,65 @@ fn run_path(
             return Ok(Vec::new());
         }
     }
+}
+
+/// RO-07-3: a deterministic, bounded grid of edge values for scalar
+/// parameters (fixed order, at most 4096 points; reproducible), or `None`
+/// when a parameter is not scalar or the grid would be larger. It only ever
+/// supports refutations: each hit is replayed in the VM.
+pub(crate) fn edge_grid(types: &[Type]) -> Option<Vec<Vec<Value>>> {
+    let axes: Vec<Vec<Value>> = types
+        .iter()
+        .map(|t| match t {
+            Type::Bool => Some(vec![Value::Bool(false), Value::Bool(true)]),
+            Type::I32 => Some(
+                [
+                    0,
+                    1,
+                    -1,
+                    2,
+                    -2,
+                    3,
+                    -3,
+                    7,
+                    -7,
+                    16,
+                    -16,
+                    1 << 16,
+                    -(1 << 16),
+                    i32::MAX,
+                    i32::MIN,
+                    i32::MAX - 1,
+                    i32::MIN + 1,
+                ]
+                .map(Value::I32)
+                .to_vec(),
+            ),
+            Type::U32 => Some(
+                [0, 1, 2, 3, 7, 16, 1 << 16, 1 << 31, u32::MAX, u32::MAX - 1]
+                    .map(Value::U32)
+                    .to_vec(),
+            ),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let mut points = vec![Vec::new()];
+    for axis in axes {
+        points = points
+            .into_iter()
+            .flat_map(|p: Vec<Value>| {
+                axis.iter().map(move |v| {
+                    let mut q = p.clone();
+                    q.push(v.clone());
+                    q
+                })
+            })
+            .collect();
+        if points.len() > 4096 {
+            return None;
+        }
+    }
+    Some(points)
 }
 
 /// sym-abs: one continuation per alternative value of register `dst`.

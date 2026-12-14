@@ -17,7 +17,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::contract_symbolic::{
-    decls, explore, param_types, parse_witness, render_args, CheckerOracle, ProverOracle, SymLimits,
+    decls, edge_grid, explore, param_types, parse_witness, render_args, CheckerOracle,
+    ProverOracle, SymLimits,
 };
 
 use sm_front::contract_static::{finite_param_points, ParamPoint};
@@ -653,7 +654,12 @@ fn symbolic_scope(
     // length/havoc abstraction (method `sym-abs`, docs/spec/static_contracts_v2.md §3c).
     let mut method = "sym-sat";
     let mut exact_reason = None;
-    if x.aborted.is_some() {
+    // Abstraction cannot help a solver budget: only re-explore when the exact
+    // method stopped on what it does not model or on a path/depth limit.
+    if x.aborted
+        .as_ref()
+        .is_some_and(|r| !r.starts_with("limit-solver"))
+    {
         let mut abs_oracle = ProverOracle {
             log: String::new(),
             max_conflicts: limits.max_conflicts,
@@ -684,6 +690,7 @@ fn symbolic_scope(
         .require_entry(name)
         .map_err(|e| format!("'{name}' is not an admissible entry: {e:?}"))?;
     let mut any_proof = false;
+    let mut grid: Option<Vec<(Vec<Value>, Option<(String, usize)>)>> = None;
     for i in report {
         let s = &ctx.sites[i];
         let key = (s.function.clone(), s.pc);
@@ -695,6 +702,7 @@ fn symbolic_scope(
             .filter(|t| t.function == s.function)
             .count();
         let skey = (s.function.clone(), ordinal);
+        let mut fmethod = method;
         let (verdict, witness, detail) = match x.failing.get(&skey) {
             Some(Some(args)) => {
                 let (_, seen) = run_verified_function_semcode_observing_asserts(
@@ -731,6 +739,15 @@ fn symbolic_scope(
                 "counterexample needs a value the engine does not model".to_string(),
             ),
             None => match &x.aborted {
+                Some(reason) if grid_hit(&mut grid, &types, &entry, ctx.config, &key).is_some() => {
+                    let w = render_args(grid_hit(&mut grid, &types, &entry, ctx.config, &key).unwrap());
+                    fmethod = "edge-grid";
+                    (
+                        Verdict::Refuted,
+                        Some(w.clone()),
+                        format!("fails for admissible arguments {w} (deterministic edge-grid search after {reason}; replayed in the VM)"),
+                    )
+                }
                 Some(reason) => (
                     Verdict::Unknown,
                     None,
@@ -767,7 +784,7 @@ fn symbolic_scope(
             scope: scope.clone(),
             site: i,
             verdict,
-            method,
+            method: fmethod,
             witness,
             detail,
         });
@@ -1136,8 +1153,13 @@ pub(crate) fn check_certificate(
                 }
                 _ => false,
             }
-        } else if let (Some(name), "sym-sat" | "sym-abs") = (scope.strip_prefix("fn "), cols[4]) {
+        } else if let (Some(name), "sym-sat" | "sym-abs" | "edge-grid") =
+            (scope.strip_prefix("fn "), cols[4])
+        {
             let abs = cols[4] == "sym-abs";
+            if cols[4] == "edge-grid" && verdict != "refuted" {
+                return reject("edge-grid supports refutations only");
+            }
             let types =
                 param_types(program, name).ok_or("certificate REJECTED: no such function")?;
             let pre: BTreeSet<(String, usize)> = sites
@@ -1330,6 +1352,31 @@ pub(crate) fn hidden_state_reason(ir: &[sm_ir::IrFunction], name: &str) -> Optio
         }
     }
     None
+}
+
+/// RO-07-3: the first point of the deterministic edge grid (`edge_grid`)
+/// whose VM run fails at `key`. Each point is run once per scope.
+fn grid_hit<'g>(
+    grid: &'g mut Option<Vec<(Vec<Value>, Option<(String, usize)>)>>,
+    types: &[sm_front::types::Type],
+    entry: &sm_verify::VerifiedEntrySemCode<'_, '_>,
+    config: ExecutionConfig,
+    key: &(String, usize),
+) -> Option<&'g [Value]> {
+    let runs = grid.get_or_insert_with(|| {
+        edge_grid(types)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| {
+                let (_, seen) =
+                    run_verified_function_semcode_observing_asserts(entry, p.clone(), config);
+                (p, seen.failed)
+            })
+            .collect()
+    });
+    runs.iter()
+        .find(|(_, failed)| failed.as_ref() == Some(key))
+        .map(|(p, _)| p.as_slice())
 }
 
 struct Enumeration {
