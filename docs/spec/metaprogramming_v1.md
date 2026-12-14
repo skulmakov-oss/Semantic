@@ -216,3 +216,28 @@ without `derive`/`macro`/`name!(`/top-level `const` get back the unchanged token
 * `schema` declarations used as value types (A07_neg_schema_as_type) and compound units.
   These are separate type-system features and stay rejected.
 * Consts of `text`, sequences or records, and consts inside contract clauses.
+
+## 1g. Expansion export and derive provenance (SEP-W5S, RO-09-1/RO-09-2)
+
+**Canonical export.** `smc expand <file>` prints the expansion as canonical,
+reparsable source, followed by a `// expansion sha256:` line. `macro_rules!`
+hygiene renames a template-introduced binding `name` of expansion K to
+`name#rK` internally. The export maps it to `name__hK`, or to `name__hK_N`
+with the smallest N >= 1 when the program already uses that identifier.
+Distinct marks get distinct names, and no new name equals any existing
+identifier, so this is an alpha-renaming: every reference keeps its binder.
+Round trip: the export parses, checks and runs with the same observable output
+as the original. Re-expanding the export reproduces it byte for byte (a fixed
+point). `smc expand <file> --debug` is the debug view: it keeps the `#rK`
+marks and is deliberately not reparsable.
+
+**Derive provenance.** User-derive code is generated after the user text and
+validated once. A diagnostic inside a generated segment is reported at the
+`derive(...)` attribute (exact source range), with the generated line/column,
+the generated line, and the expansion stack:
+`derive(X) at L:C -> transformer 'f'(DeriveItem 'Item')`. Transformer
+failures (traps, quotas) carry the same stack. A checker error with no
+location is attributed to the first derive whose generated prefix fails. It is
+reported as "generated position unavailable"; no position is invented
+(truthful-diagnostics policy). Canonical `check --format json` carries the
+invocation range.

@@ -973,9 +973,59 @@ fn bind_literal(
     }
 }
 
-/// The expanded token stream rendered as text (`smc expand`); deterministic.
+/// The expanded token stream rendered as canonical, reparsable source
+/// (`smc expand`); deterministic. Hygienic renames follow
+/// [`canonicalize_hygiene`].
 pub fn render_expanded(input: &str) -> Result<String, FrontendError> {
-    let tokens = expand_tokens(crate::lexer::lex_tokens(input)?)?;
+    render_tokens(input, true)
+}
+
+/// SEP-W5S / RO-09-2: the debug view of the expansion, with hygiene marks
+/// (`name#rK`, K = expansion number) kept visible; not reparsable.
+pub fn render_expanded_debug(input: &str) -> Result<String, FrontendError> {
+    render_tokens(input, false)
+}
+
+/// SEP-W5S / RO-09-2 identity rule: the hygienic name `name#rK` becomes
+/// `name__hK`, or `name__hK_N` with the smallest N >= 1 when the program
+/// already uses that identifier. Distinct marks map to distinct names and no
+/// mapped name equals any other identifier, so every binding keeps its
+/// referents (alpha-renaming).
+fn canonicalize_hygiene(tokens: &mut [Token]) {
+    let mut taken: BTreeSet<String> = tokens
+        .iter()
+        .filter(|t| t.kind == K::Ident && !t.text.contains('#'))
+        .map(|t| t.text.clone())
+        .collect();
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for t in tokens.iter_mut().filter(|t| t.kind == K::Ident) {
+        let Some((base, k)) = t.text.split_once("#r") else {
+            continue;
+        };
+        let name = match map.get(&t.text) {
+            Some(n) => n.clone(),
+            None => {
+                let stem = format!("{base}__h{k}");
+                let mut cand = stem.clone();
+                let mut n = 1;
+                while taken.contains(&cand) {
+                    cand = format!("{stem}_{n}");
+                    n += 1;
+                }
+                taken.insert(cand.clone());
+                map.insert(t.text.clone(), cand.clone());
+                cand
+            }
+        };
+        t.text = name;
+    }
+}
+
+fn render_tokens(input: &str, canonical: bool) -> Result<String, FrontendError> {
+    let mut tokens = expand_tokens(crate::lexer::lex_tokens(input)?)?;
+    if canonical {
+        canonicalize_hygiene(&mut tokens);
+    }
     let mut s = String::new();
     let mut depth = 0usize;
     let mut fresh = true;

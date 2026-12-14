@@ -1062,15 +1062,24 @@ fn cmd_contracts_verify(args: &[String]) -> Result<(), String> {
 /// `smc expand <input.sm>`: the deterministic derive/macro expansion of one
 /// source file, followed by its sha256 (reproducibility witness).
 fn cmd_expand(args: &[String]) -> Result<(), String> {
-    let [input] = args else {
-        return Err("usage: smc expand <input.sm>".to_string());
+    // SEP-W5S / RO-09-2: canonical reparsable source by default; --debug
+    // keeps hygiene marks visible.
+    let (input, debug) = match args {
+        [input] => (input, false),
+        [input, flag] if flag == "--debug" => (input, true),
+        _ => return Err("usage: smc expand <input.sm> [--debug]".to_string()),
     };
     let source =
         std::fs::read_to_string(input).map_err(|e| format!("cannot read '{input}': {e}"))?;
     let source = sm_ir::expand_user_derives(&source)
         .map_err(|e| e.message)?
         .unwrap_or(source);
-    let out = sm_front::meta::render_expanded(&source).map_err(|e| e.message)?;
+    let out = if debug {
+        sm_front::meta::render_expanded_debug(&source)
+    } else {
+        sm_front::meta::render_expanded(&source)
+    }
+    .map_err(|e| e.message)?;
     print!("{out}");
     println!(
         "// expansion {}",
@@ -6645,7 +6654,7 @@ fn usage() -> String {
         "  smc contracts <input.sm|project-root> [--json] [--cert <out.proof>] [--deny refuted]",
         "  smc contracts-verify <input.sm|project-root> <cert.proof>",
         "  smc contracts-run <input.sm|project-root> <cert.proof> [--check-equivalence]",
-        "  smc expand <input.sm>",
+        "  smc expand <input.sm> [--debug]",
         "  smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never] [--quad-families]",
         "  smc watch <input.sm> [--metrics] [--color auto|always|never]",
         "  smc fmt [--check] <path>",

@@ -249,3 +249,57 @@ fn derive_diagnostics_carry_invocation_stack_and_exact_ranges() {
         "{t}"
     );
 }
+
+// ---- SEP-W5S / RO-09-2: canonical reparsable expansion ----
+
+/// `smc expand` emits canonical source: hygiene marks are alpha-renamed to
+/// fresh identifiers (`name__hK[_N]`, never an identifier the program
+/// already uses), the export re-parses and runs with the same observable
+/// output, and re-expanding it is a fixed point. `--debug` keeps the marks.
+#[test]
+fn canonical_expansion_round_trips_and_re_expansion_is_a_fixed_point() {
+    let body = |o: &Output| {
+        assert!(o.status.success(), "{}", text(o));
+        let s = String::from_utf8_lossy(&o.stdout).into_owned();
+        let cut = s.rfind("// expansion sha256:").expect("hash line");
+        s[..cut].to_string()
+    };
+    let dir = std::env::temp_dir().join(format!("w5s_ro92_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for file in [
+        "rules_ok.sm",
+        "derive_ok.sm",
+        "consts_ok.sm",
+        "w5s_hygiene_collision.sm",
+    ] {
+        let canonical = body(&smc(&["expand", file]));
+        assert!(!canonical.contains('#'), "{file}: {canonical}");
+        assert!(!canonical.contains("macro_rules!") && !canonical.contains("derive_macro"));
+        let out = dir.join(file);
+        std::fs::write(&out, &canonical).unwrap();
+        let out = out.to_str().unwrap();
+        let (a, b) = (smc(&["run", file]), smc(&["run", out]));
+        assert!(
+            a.status.success() && b.status.success(),
+            "{file}: {}",
+            text(&b)
+        );
+        assert_eq!(a.stdout, b.stdout, "{file}");
+        assert_eq!(body(&smc(&["expand", out])), canonical, "{file}");
+    }
+    // The debug view is distinct and shows the expansion-numbered marks.
+    let debug = body(&smc(&["expand", "w5s_hygiene_collision.sm", "--debug"]));
+    assert!(debug.contains("t#r1"), "{debug}");
+    let canonical = body(&smc(&["expand", "w5s_hygiene_collision.sm"]));
+    // User names are untouched; renames skip every taken name.
+    for taken in [
+        "let t__h0 = 1",
+        "let t__h1 = 2",
+        "let t__h1_1 = 3",
+        "let t__h2 = 4",
+    ] {
+        assert_eq!(canonical.matches(taken).count(), 1, "{canonical}");
+    }
+    assert!(canonical.contains("let t__h1_2 = 100"), "{canonical}");
+    assert!(canonical.contains("t__h1 + t__h3"), "{canonical}");
+}
