@@ -1,0 +1,2 @@
+fn f(a: f64[m], b: f64[s], c: f64[kg]) -> f64[m*kg] { return (a * b) * c / b; }
+fn main() { return; }

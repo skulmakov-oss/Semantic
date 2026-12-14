@@ -356,10 +356,28 @@ Current v0 limits:
 
 - unit annotations are compile-time-only source contracts, not VM value tags
 - implicit conversion between unit symbols is not part of the stable contract
-- compound unit algebra, conversion tables, and inference from untyped numeric
-  literals are not part of the first-wave surface
-- `*`, `/`, and `%` on unit-carrying values are rejected in the first-wave
-  contract
+- conversion tables and inference from untyped numeric literals are not part of
+  the surface
+- `%` on unit-carrying values is rejected
+
+SEP-W5S / RO-09-6 compound units (minimal dimension algebra, measured `f64`):
+
+- a unit annotation is a unit expression: `f64[m/s]`, `f64[kg*m/s^2]`,
+  `f64[s^-1]`. Factors are joined by `*`/`/` (a `/` divides by the next
+  factor only), `^k` is an integer exponent, and `1` may lead (`f64[1/s]`).
+  It is interned in canonical form (base units sorted, positive exponents
+  first, then `/` factors), so `f64[m*s^-1]` and `f64[m/s]` are the same
+  type. A dimensionless annotation (`f64[m/m]`) is rejected.
+- measured `f64` `*` and `/` add or subtract exponents. A plain `f64` operand
+  (including a literal) is a dimensionless scale factor. A dimensionless
+  result is plain `f64`.
+- a result unit must be named somewhere in the program (in any annotation)
+  to be a type. Otherwise the product or quotient is rejected with a
+  diagnostic naming the unit to annotate.
+- conversions are explicit factors (`d_km * k` with `k: f64[m/km]`); there is
+  no implicit conversion. `+`/`-` still require identical units.
+- measured `i32`/`u32`/`fx` `*`/`/` remain rejected (no unit algebra for
+  those families).
 
 ## Range Literal
 

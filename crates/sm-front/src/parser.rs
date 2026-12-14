@@ -4078,8 +4078,35 @@ impl<'a> Parser<'a> {
                     .to_string(),
             });
         }
-        let unit = self.expect_symbol()?;
+        // SEP-W5S / RO-09-6: a unit expression, interned in canonical form so
+        // that unit equality stays symbol equality.
+        let start = self.pos();
+        let mut text = String::new();
+        while matches!(
+            self.peek().kind,
+            TokenKind::Ident
+                | TokenKind::Num
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::Caret
+                | TokenKind::Minus
+        ) {
+            text.push_str(&self.advance().text);
+        }
         self.expect(TokenKind::RBracket, "expected ']' after unit annotation")?;
+        let exps = crate::types::parse_unit(&text).map_err(|m| FrontendError {
+            detail: None,
+            pos: start,
+            message: m,
+        })?;
+        if exps.is_empty() {
+            return Err(FrontendError {
+                detail: None,
+                pos: start,
+                message: format!("unit '{text}' is dimensionless; use the plain type"),
+            });
+        }
+        let unit = self.arena.intern_symbol(&crate::types::render_unit(&exps));
         Ok(Type::Measured(Box::new(base), unit))
     }
 

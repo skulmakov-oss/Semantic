@@ -5689,6 +5689,13 @@ fn infer_expr_type(
                     if measured_numeric_parts(&lt).is_some()
                         || measured_numeric_parts(&rt).is_some()
                     {
+                        if matches!(op, BinaryOp::Mul | BinaryOp::Div) {
+                            if let Some(t) =
+                                measured_product(&lt, &rt, *op == BinaryOp::Div, arena)?
+                            {
+                                return Ok(t);
+                            }
+                        }
                         if lt != rt {
                             return Err(FrontendError {
                                 detail: None,
@@ -7727,11 +7734,11 @@ mod tests {
             }
         "#;
 
-        let err = typecheck_source(src).expect_err(
-            "mul on a measured operand must be rejected in the first-wave units surface",
-        );
+        // SEP-W5S / RO-09-6: m * m is m^2 (dimension algebra), never m.
+        let err = typecheck_source(src).expect_err("m * m is not f64[m]");
         assert!(
-            err.message.contains("first-wave units surface") || err.message.contains("unsupported"),
+            err.message
+                .contains("the unit 'm^2' of this product is not named in the program"),
             "unexpected error: {}",
             err.message
         );
@@ -7748,11 +7755,10 @@ mod tests {
             }
         "#;
 
-        let err = typecheck_source(src).expect_err(
-            "div on a measured operand must be rejected in the first-wave units surface",
-        );
+        // SEP-W5S / RO-09-6: m / m is dimensionless (plain f64), never m.
+        let err = typecheck_source(src).expect_err("m / m is not f64[m]");
         assert!(
-            err.message.contains("first-wave units surface") || err.message.contains("unsupported"),
+            err.message.contains("type mismatch in let 'quotient'"),
             "unexpected error: {}",
             err.message
         );
@@ -11554,11 +11560,12 @@ mod tests {
             }
         "#;
 
-        let err = typecheck_source(src)
-            .expect_err("mul/div/mod on unit-carrying values must reject in first wave");
-        assert!(err.message.contains(
-            "*, /, % on unit-carrying values are rejected in the first-wave units surface"
-        ));
+        // SEP-W5S / RO-09-6: * and / follow the dimension algebra (m * m is
+        // m^2, not m); % stays rejected (measured_arithmetic_rejects_mod).
+        let err = typecheck_source(src).expect_err("m * m is not f64[m]");
+        assert!(err
+            .message
+            .contains("the unit 'm^2' of this product is not named in the program"));
     }
 
     // ── M9.1 Wave 3: generic call-site substitution ──────────────────────────
@@ -19647,6 +19654,61 @@ fn name_symbol_ids(raw: &str, arena: &AstArena) -> String {
 /// projection can prove a range against the source tokens; `pos` alone stays
 /// a legacy point. An error that already carries detail keeps it, and a
 /// missing anchor leaves the error unlocated.
+/// SEP-W5S / RO-09-6: the dimension algebra of measured `f64` `*` and `/`.
+/// A plain `f64` operand is dimensionless (scaling); exponents add (or
+/// subtract for `/`); a dimensionless result is plain `f64`. Units are
+/// interned by the parser in canonical form, so a result unit the program
+/// never names cannot be a type and is rejected with that reason. `None`
+/// for operand families the algebra does not cover (i32/u32/fx).
+pub fn measured_product(
+    lt: &Type,
+    rt: &Type,
+    div: bool,
+    arena: &AstArena,
+) -> Result<Option<Type>, FrontendError> {
+    let side = |t: &Type| match t {
+        Type::F64 => Some(None),
+        Type::Measured(b, u) if **b == Type::F64 => Some(Some(*u)),
+        _ => None,
+    };
+    let (Some(a), Some(b)) = (side(lt), side(rt)) else {
+        return Ok(None);
+    };
+    let exps = |u: Option<SymbolId>| -> Result<crate::types::UnitExponents, FrontendError> {
+        match u {
+            None => Ok(BTreeMap::new()),
+            Some(s) => crate::types::parse_unit(&resolve_symbol_name(arena, s)?).map_err(|m| {
+                FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: m,
+                }
+            }),
+        }
+    };
+    let mut e = exps(a)?;
+    for (n, k) in exps(b)? {
+        let slot = e.entry(n).or_insert(0);
+        *slot = slot.saturating_add(if div { -k } else { k });
+    }
+    e.retain(|_, k| *k != 0);
+    if e.is_empty() {
+        return Ok(Some(Type::F64));
+    }
+    let name = crate::types::render_unit(&e);
+    match arena.symbol_to_id.get(&name) {
+        Some(id) => Ok(Some(Type::Measured(Box::new(Type::F64), *id))),
+        None => Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!(
+                "the unit '{name}' of this {} is not named in the program; annotate the result as f64[{name}]",
+                if div { "quotient" } else { "product" }
+            ),
+        }),
+    }
+}
+
 fn anchor_type_error(mut error: FrontendError, anchor: Option<usize>) -> FrontendError {
     if let (None, Some(pos)) = (&error.detail, anchor) {
         error.pos = pos;

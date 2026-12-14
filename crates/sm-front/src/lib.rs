@@ -148,8 +148,9 @@ pub use typecheck::{
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[doc(hidden)]
 pub use typecheck::{
-    quad_lattice_operator_sites, substitute_type_variables, type_check_program_generic_facts,
-    type_check_program_with_generic_calls, validate_generic_argument, InferredGenericCall,
+    measured_product, quad_lattice_operator_sites, substitute_type_variables,
+    type_check_program_generic_facts, type_check_program_with_generic_calls,
+    validate_generic_argument, InferredGenericCall,
 };
 
 #[cfg(any(feature = "alloc", feature = "std"))]

@@ -6972,6 +6972,13 @@ fn lower_expr_with_expected(
             }
         }
         Expr::Binary(left, op, right) => {
+            // SEP-W5S / RO-09-6: as in the checker, an operand of `*`/`/` is not
+            // typed by the result's unit (a literal factor is dimensionless).
+            let expected = if matches!(op, BinaryOp::Mul | BinaryOp::Div) {
+                expected.map(|t| t.erase_units())
+            } else {
+                expected
+            };
             // SEP-W4: mirrors the checker - an unsuffixed integer literal
             // operand adopts the other operand's wide integer family. A literal
             // left operand is loaded after its peer (literal loads are pure).
@@ -7062,6 +7069,30 @@ fn lower_expr_with_expected(
                 )?;
                 (lr, lt, rr, rt)
             };
+            // SEP-W5S / RO-09-6: measured f64 `*`/`/` follow the checker's
+            // dimension algebra (units are erased; the result type is exact).
+            if matches!(op, BinaryOp::Mul | BinaryOp::Div)
+                && (lt.measured_parts().is_some() || rt.measured_parts().is_some())
+            {
+                if let Some(ty) = sm_front::measured_product(&lt, &rt, *op == BinaryOp::Div, arena)?
+                {
+                    let dst = alloc(next)?;
+                    out.push(if *op == BinaryOp::Mul {
+                        IrInstr::MulF64 {
+                            dst,
+                            lhs: lr,
+                            rhs: rr,
+                        }
+                    } else {
+                        IrInstr::DivF64 {
+                            dst,
+                            lhs: lr,
+                            rhs: rr,
+                        }
+                    });
+                    return Ok((dst, ty));
+                }
+            }
             if lt != rt {
                 return Err(FrontendError {
                     detail: None,

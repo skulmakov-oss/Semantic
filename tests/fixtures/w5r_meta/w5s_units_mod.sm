@@ -1,0 +1,2 @@
+fn f(a: f64[m], b: f64[m]) -> f64[m] { return a % b; }
+fn main() { return; }

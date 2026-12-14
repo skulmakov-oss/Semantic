@@ -907,6 +907,80 @@ pub struct FrontendErrorItem {
 
 /// The structured errors behind one [`FrontendError`]; more than one when
 /// the parser recovered past several malformed declarations.
+/// SEP-W5S / RO-09-6: a unit of measure as base-unit exponents (canonical:
+/// sorted by name, no zero exponents; empty = dimensionless).
+pub type UnitExponents = BTreeMap<String, i32>;
+
+/// Parses a unit expression: `m`, `m/s`, `kg*m/s^2`, `1/s`, `s^-1`.
+/// Factors are joined by `*` or `/` (a `/` divides by the next factor
+/// only, so `m/s/s` = `m/s^2`); `^k` is an integer exponent.
+pub fn parse_unit(text: &str) -> Result<UnitExponents, String> {
+    let mut out = UnitExponents::new();
+    let (mut rest, mut sign, mut first) = (text, 1i32, true);
+    loop {
+        let end = rest.find(['*', '/']).unwrap_or(rest.len());
+        let factor = &rest[..end];
+        let (name, exp) = match factor.split_once('^') {
+            Some((n, e)) => (
+                n,
+                e.parse::<i32>()
+                    .map_err(|_| format!("malformed exponent in unit '{text}'"))?,
+            ),
+            None => (factor, 1),
+        };
+        if !(first && name == "1" && exp == 1) {
+            let ok = name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+            if !ok {
+                return Err(format!("malformed unit '{text}'"));
+            }
+            let e = out.entry(name.to_string()).or_insert(0);
+            *e = e
+                .checked_add(sign.saturating_mul(exp))
+                .ok_or_else(|| format!("unit exponent overflow in '{text}'"))?;
+        }
+        first = false;
+        if end == rest.len() {
+            break;
+        }
+        sign = if rest.as_bytes()[end] == b'/' { -1 } else { 1 };
+        rest = &rest[end + 1..];
+    }
+    out.retain(|_, e| *e != 0);
+    Ok(out)
+}
+
+/// The canonical text of a unit (`kg*m/s^2`); `parse_unit` inverts it.
+pub fn render_unit(u: &UnitExponents) -> String {
+    let part = |n: &String, e: i32| {
+        if e == 1 {
+            n.clone()
+        } else {
+            format!("{n}^{e}")
+        }
+    };
+    let pos: Vec<String> = u
+        .iter()
+        .filter(|(_, e)| **e > 0)
+        .map(|(n, e)| part(n, *e))
+        .collect();
+    let neg: Vec<String> = u
+        .iter()
+        .filter(|(_, e)| **e < 0)
+        .map(|(n, e)| part(n, -*e))
+        .collect();
+    let num = if pos.is_empty() {
+        "1".to_string()
+    } else {
+        pos.join("*")
+    };
+    if neg.is_empty() {
+        num
+    } else {
+        format!("{num}/{}", neg.join("/"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrontendErrorDetail {
     pub items: Vec<FrontendErrorItem>,

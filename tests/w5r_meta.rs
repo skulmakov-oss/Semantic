@@ -461,3 +461,43 @@ fn tagged_union_schemas_are_nominal_checked_exhaustive_and_versioned() {
         "versions must increase"
     );
 }
+
+// ---- SEP-W5S / RO-09-6: compound units, minimal dimension algebra ----
+
+/// Measured f64 `*`/`/` combine canonical unit exponents (`f64[m/s]`,
+/// `f64[kg*m/s^2]`, `f64[m*s^-1]` = `f64[m/s]`); a plain f64 factor scales;
+/// a dimensionless result is plain f64; conversions are explicit factors
+/// (`f64[km] * f64[m/km]`). Mixed-unit +/-, %, i32 unit algebra, unnamed
+/// result units, dimensionless and malformed annotations are rejected.
+#[test]
+fn compound_units_follow_a_minimal_dimension_algebra() {
+    let o = smc(&["run", "w5s_units_ok.sm"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["30", "3"]
+    );
+    for (file, want) in [
+        ("w5s_units_bad_add.sm", "operator type mismatch"),
+        (
+            "w5s_units_unnamed.sm",
+            "the unit 'm*s' of this product is not named",
+        ),
+        (
+            "w5s_units_mod.sm",
+            "*, /, % on unit-carrying values are rejected",
+        ),
+        ("w5s_units_i32.sm", "operator type mismatch"),
+        ("w5s_units_dimless.sm", "unit 'm/m' is dimensionless"),
+        ("w5s_units_malformed.sm", "malformed exponent in unit 'm^x'"),
+    ] {
+        let t = compile_error(file);
+        assert!(t.contains(want), "{file}: {t}");
+    }
+    // The canonical unit text is order-independent.
+    let src = "fn f(a: f64[s^-1*m]) -> f64[m/s] { return a; }\nfn main() { return; }\n";
+    let o = run_src("unit_canon", src);
+    assert!(o.status.success(), "{}", text(&o));
+}
