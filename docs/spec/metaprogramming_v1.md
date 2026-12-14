@@ -124,6 +124,30 @@ so the type can never shadow another declaration. A **tagged-union** schema is
 not a type (`unknown nominal type`). Programs that do not use a schema as a
 type compile to identical bytes.
 
+## 1f. Runtime reflection (SEP-W5R, R9.6)
+
+**Admission.** A type is reflectable iff it derives `Reflect` (non-generic
+records and enums whose members are primitives, text, or types deriving
+`Show`). Reflecting a non-admitted type is a compile error (no such function);
+there is no implicit reflection of arbitrary values.
+
+**Type.** The carrier is declared once per program that derives `Reflect`:
+
+    record Reflected { type_name: text, kind: text, variant: text,
+                       names: Sequence(text), values: Sequence(text) }
+
+`T_reflect(v: T) -> Reflected` reports, at run time, the variant actually held
+(`""` for a record), member names (field names, or payload positions `0`,
+`1`, ... for a variant) and each member rendered as by `Show`.
+`T_field(v: T, name: text) -> Option(text)` looks a member up by a run-time
+name (`None` if the held value has no such member). Values are read-only:
+reflection cannot construct or mutate.
+
+**Resources.** Reflection is ordinary generated code: it is charged by the
+VM's normal Step/allocation accounting (linear in the value's rendered size),
+needs no host, and is deterministic. A user record named `Reflected` collides
+(`duplicate record`) in programs that derive `Reflect`.
+
 ## 2. Derives
 
 A `derive(...)` form placed directly before a top-level `record` or `enum` generates ordinary
@@ -188,8 +212,7 @@ without `derive`/`macro`/`name!(`/top-level `const` get back the unchanged token
   host code runs at compile time.
 * Pattern-based macros (repetitions, multiple arms) and item-position macros, meaning macros
   that generate declarations.
-* Runtime reflection over arbitrary values. The delivered carriers are compile-time and
-  generated per type.
+* Runtime reflection over *non-admitted* values (by design; see §1f).
 * `schema` declarations used as value types (A07_neg_schema_as_type) and compound units.
   These are separate type-system features and stay rejected.
 * Consts of `text`, sequences or records, and consts inside contract clauses.

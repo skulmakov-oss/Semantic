@@ -1,0 +1,2 @@
+record Pt { x: i32 }
+fn main() { let r = Pt_reflect(Pt { x: 1 }); return; }

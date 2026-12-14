@@ -165,3 +165,30 @@ fn record_schemas_are_nominal_record_types() {
         assert!(text(&o).contains(want), "{fixture}: {}", text(&o));
     }
 }
+
+/// GAP-09 R9.6: runtime reflection over admitted (`derive(Reflect)`) types.
+#[test]
+fn runtime_reflection_is_admitted_typed_and_ordinary_code() {
+    let o = smc(&["run", "reflect_ok.sm"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        text(&o).lines().take(6).collect::<Vec<_>>(),
+        [
+            "Pt/record/: x=1 y=2",
+            "Shape/enum/Dot:",
+            "Shape/enum/Seg: 0=Pt { x: 1, y: 2 } 1=Pt { x: 3, y: 4 }",
+            "Shape/enum/Named: 0=n",
+            "field y = 2",
+            "no field z",
+        ]
+    );
+    for (fixture, want) in [
+        ("reflect_noshow.sm", "type 'Inner' has no Show"),
+        ("reflect_generic.sm", "Reflect needs a non-generic type"),
+        ("reflect_unadmitted.sm", "unknown function 'Pt_reflect'"),
+    ] {
+        let o = smc(&["run", fixture]);
+        assert!(!o.status.success(), "{fixture} must fail");
+        assert!(text(&o).contains(want), "{fixture}: {}", text(&o));
+    }
+}

@@ -188,13 +188,13 @@ pub(crate) fn expand_tokens(tokens: Vec<Token>) -> Result<Vec<Token>, FrontendEr
             let mut traits = Vec::new();
             for p in split_commas(&t, j + 1, rp) {
                 match p.as_slice() {
-                    [tok] if matches!(tok.text.as_str(), "Show" | "Eq" | "Schema") => {
+                    [tok] if matches!(tok.text.as_str(), "Show" | "Eq" | "Schema" | "Reflect") => {
                         traits.push(tok.text.clone())
                     }
                     _ => {
                         return Err(err(
                             t[i].pos,
-                            "derive supports only Show, Eq and Schema".to_string(),
+                            "derive supports only Show, Eq, Schema and Reflect (or a declared derive_macro)".to_string(),
                         ))
                     }
                 }
@@ -229,12 +229,24 @@ pub(crate) fn expand_tokens(tokens: Vec<Token>) -> Result<Vec<Token>, FrontendEr
         .filter(|(_, tr, d)| d.tparams.is_empty() && tr.iter().any(|x| x == "Eq"))
         .map(|(_, _, d)| d.name.clone())
         .collect();
+    if let Some((origin, _, _)) = derives
+        .iter()
+        .find(|(_, tr, _)| tr.iter().any(|x| x == "Reflect"))
+    {
+        let mut gen = crate::lexer::lex_tokens(REFLECTED_DECL)?;
+        for g in &mut gen {
+            g.pos = origin.pos;
+            g.mark = origin.mark;
+        }
+        out.extend(gen);
+    }
     for (origin, traits, decl) in &derives {
         let mut text = String::new();
         for tr in traits {
             let src = match tr.as_str() {
                 "Show" => gen_show(decl, &shows),
                 "Eq" => gen_eq(decl, &eqs),
+                "Reflect" => gen_reflect(decl, &shows),
                 _ => Ok(gen_schema(decl)),
             }
             .map_err(|m| err(origin.pos, format!("derive({tr}) for '{}': {m}", decl.name)))?;
@@ -553,6 +565,76 @@ fn gen_show(d: &Decl, shows: &BTreeSet<String>) -> Result<String, String> {
     }
     Ok(format!(
         "fn {n}_show{g}(v: {s}{dicts}) -> text {{ match v {{ {arms}}} }}"
+    ))
+}
+
+/// SEP-W5R / GAP-09 R9.6: the typed runtime-reflection carrier, declared once
+/// in any program that derives `Reflect`.
+pub const REFLECTED_DECL: &str = "record Reflected { type_name: text, kind: text, variant: text, names: Sequence(text), values: Sequence(text) }\n";
+
+/// `derive(Reflect)`: `T_reflect(v) -> Reflected` describes the value at run
+/// time (enum variant, member names, rendered member values) and
+/// `T_field(v, name) -> Option(text)` looks a member up by a run-time name.
+fn gen_reflect(d: &Decl, shows: &BTreeSet<String>) -> Result<String, String> {
+    if !d.tparams.is_empty() {
+        return Err("Reflect needs a non-generic type".to_string());
+    }
+    let n = &d.name;
+    let lit = |names: &[String], vals: &[String], kind: &str, variant: &str| {
+        let q: Vec<String> = names.iter().map(|x| format!("\"{x}\"")).collect();
+        format!(
+            "Reflected {{ type_name: \"{n}\", kind: \"{kind}\", variant: \"{variant}\", names: [{}], values: [{}] }}",
+            q.join(", "),
+            vals.join(", ")
+        )
+    };
+    let lookup = |names: &[String], vals: &[String]| {
+        let mut s = String::new();
+        for (k, v) in names.iter().zip(vals) {
+            s.push_str(&format!(
+                "if name == \"{k}\" {{ return Option::Some({v}); }} "
+            ));
+        }
+        s.push_str("return Option::None;");
+        s
+    };
+    if !d.is_enum {
+        let names: Vec<String> = d.members.iter().map(|(f, _)| f.clone()).collect();
+        let vals = d
+            .members
+            .iter()
+            .map(|(f, ty)| show_of(d, &ty[0], &format!("v.{f}"), shows))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(format!(
+            "fn {n}_reflect(v: {n}) -> Reflected {{ return {}; }}\nfn {n}_field(v: {n}, name: text) -> Option(text) {{ {} }}",
+            lit(&names, &vals, "record", ""),
+            lookup(&names, &vals)
+        ));
+    }
+    let (mut ra, mut fa) = (String::new(), String::new());
+    for (vn, tys) in &d.members {
+        let names: Vec<String> = (0..tys.len()).map(|i| i.to_string()).collect();
+        let vals = tys
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| show_of(d, ty, &format!("p{i}"), shows))
+            .collect::<Result<Vec<_>, _>>()?;
+        let pat = if tys.is_empty() {
+            String::new()
+        } else {
+            format!("({})", binders("p", tys.len()))
+        };
+        ra.push_str(&format!(
+            "{n}::{vn}{pat} => {{ return {}; }} ",
+            lit(&names, &vals, "enum", vn)
+        ));
+        fa.push_str(&format!(
+            "{n}::{vn}{pat} => {{ {} }} ",
+            lookup(&names, &vals)
+        ));
+    }
+    Ok(format!(
+        "fn {n}_reflect(v: {n}) -> Reflected {{ match v {{ {ra}}} }}\nfn {n}_field(v: {n}, name: text) -> Option(text) {{ match v {{ {fa}}} }}"
     ))
 }
 
@@ -996,7 +1078,7 @@ pub fn plan_user_derives(input: &str) -> Result<Option<UserDerivePlan>, Frontend
                     "expected 'derive_macro Name = transformer;'".to_string(),
                 ));
             }
-            if matches!(t[n].text.as_str(), "Show" | "Eq" | "Schema") {
+            if matches!(t[n].text.as_str(), "Show" | "Eq" | "Schema" | "Reflect") {
                 return Err(err(
                     t[i].pos,
                     format!("'{}' is a built-in derive", t[n].text),
@@ -1848,6 +1930,6 @@ mod tests {
             exp("derive(Show) record Q { s: Sequence(i32) }\nfn main() { return; }\n").unwrap_err();
         assert!(e.contains("has no Show"), "{e}");
         let e = exp("derive(Debug) record Q { a: i32 }\nfn main() { return; }\n").unwrap_err();
-        assert!(e.contains("only Show, Eq and Schema"), "{e}");
+        assert!(e.contains("only Show, Eq, Schema and Reflect"), "{e}");
     }
 }

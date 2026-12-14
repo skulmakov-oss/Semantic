@@ -1,0 +1,3 @@
+record Inner { a: i32 }
+derive(Reflect) record Outer { i: Inner }
+fn main() { return; }
