@@ -30,8 +30,15 @@ pub(crate) fn read_raw_source(path: &Path) -> Result<String, String> {
     let canonical = path
         .canonicalize()
         .map_err(|e| format!("failed to resolve '{}': {}", path.display(), e))?;
-    std::fs::read_to_string(&canonical)
-        .map_err(|e| format!("failed to read '{}': {}", canonical.display(), e))
+    let source = std::fs::read_to_string(&canonical)
+        .map_err(|e| format!("failed to read '{}': {}", canonical.display(), e))?;
+    // SEP-W5R / GAP-09: user derives expand here so every consumer sees the
+    // same text (idempotent: the expansion contains no `derive_macro`).
+    match sm_ir::expand_user_derives(&source) {
+        Ok(Some(expanded)) => Ok(expanded),
+        Ok(None) => Ok(source),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// #1933: raw-root surface authority, frozen once and carried through
@@ -95,6 +102,13 @@ pub(crate) fn prepare_source(path: &Path) -> Result<(String, PreparedSource), Pr
 pub(crate) fn prepare_source_text(
     source: String,
 ) -> Result<(String, PreparedSource), PrepareSourceError> {
+    // SEP-W5R / GAP-09: user derives are expanded before classification; the
+    // expansion preserves every byte offset of the original text.
+    let source = match sm_ir::expand_user_derives(&source) {
+        Ok(Some(expanded)) => expanded,
+        Ok(None) => source,
+        Err(error) => return Err(PrepareSourceError::Lex { source, error }),
+    };
     let parser_profile = ParserProfile::foundation_default();
     let tokens = lex(&source).map_err(|error| PrepareSourceError::Lex {
         source: source.clone(),

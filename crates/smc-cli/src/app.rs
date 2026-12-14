@@ -1001,6 +1001,9 @@ fn cmd_expand(args: &[String]) -> Result<(), String> {
     };
     let source =
         std::fs::read_to_string(input).map_err(|e| format!("cannot read '{input}': {e}"))?;
+    let source = sm_ir::expand_user_derives(&source)
+        .map_err(|e| e.message)?
+        .unwrap_or(source);
     let out = sm_front::meta::render_expanded(&source).map_err(|e| e.message)?;
     print!("{out}");
     println!(

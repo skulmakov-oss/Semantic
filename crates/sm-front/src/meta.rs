@@ -114,6 +114,7 @@ struct Macro {
     body: Vec<Token>,
 }
 
+#[derive(Clone)]
 struct Decl {
     is_enum: bool,
     name: String,
@@ -920,6 +921,334 @@ pub fn render_expanded(input: &str) -> Result<String, FrontendError> {
         }
     }
     Ok(s)
+}
+
+// ---------------------------------------------------------------- user derives
+
+/// SEP-W5R / GAP-09 R9.1/R9.2: the typed syntax carrier a user derive
+/// receives. Injected once into any program that declares a `derive_macro`.
+pub const DERIVE_PRELUDE: &str = "record DeriveField { name: text, ty: text }\n\
+record DeriveVariant { name: text, payload: Sequence(text) }\n\
+record DeriveItem { kind: text, name: text, params: Sequence(text), \
+fields: Sequence(DeriveField), variants: Sequence(DeriveVariant) }\n";
+
+/// Upper bound on the text all user derives of one program may generate.
+pub const MAX_DERIVED_BYTES: usize = 1 << 20;
+
+/// One use of a user derive: its transformer's output is the staged const
+/// `const_name` of the meta program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserDeriveOutput {
+    pub const_name: String,
+    pub derive: String,
+    pub item: String,
+    /// Byte offset of the `derive(...)` attribute in the input.
+    pub pos: usize,
+}
+
+/// How to expand a program's user derives (see [`plan_user_derives`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserDerivePlan {
+    /// The input with `derive_macro` declarations and user derive names
+    /// blanked by spaces: every byte offset of the input is preserved.
+    pub stripped: String,
+    /// Prelude + the items the transformers need (records, enums, macros and
+    /// the functions/consts reachable from the transformers) + one staged
+    /// const per use, `const <name>: text = <transformer>(<DeriveItem>);`.
+    pub meta: String,
+    pub outputs: Vec<UserDeriveOutput>,
+}
+
+/// `derive_macro Name = transformer;` declares a user derive. A use
+/// `derive(Name) record|enum ...` calls `transformer(item: DeriveItem) -> text`
+/// at compile time (pure, bounded: it is a staged const) and appends the text,
+/// which is then parsed and type-checked like user code. Programs without
+/// `derive_macro` yield `None` and are untouched.
+pub fn plan_user_derives(input: &str) -> Result<Option<UserDerivePlan>, FrontendError> {
+    if !input.contains("derive_macro") {
+        return Ok(None);
+    }
+    let t = crate::lexer::lex_tokens(input)?;
+    let end_of = |k: usize| t[k].pos + t[k].text.len();
+    let mut blank: Vec<(usize, usize, String)> = Vec::new();
+    // Pass 1: declarations.
+    let mut decls: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < t.len() {
+        match t[i].kind {
+            K::LBrace => depth += 1,
+            K::RBrace => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && is_ident(&t, i, "derive_macro") {
+            let n = nx(&t, i + 1);
+            let eq = nx(&t, n + 1);
+            let f = nx(&t, eq + 1);
+            let semi = nx(&t, f + 1);
+            let ok = kind_at(&t, n) == Some(K::Ident)
+                && t.get(eq).is_some_and(|x| x.text == "=")
+                && kind_at(&t, f) == Some(K::Ident)
+                && kind_at(&t, semi) == Some(K::Semi);
+            if !ok {
+                return Err(err(
+                    t[i].pos,
+                    "expected 'derive_macro Name = transformer;'".to_string(),
+                ));
+            }
+            if matches!(t[n].text.as_str(), "Show" | "Eq" | "Schema") {
+                return Err(err(
+                    t[i].pos,
+                    format!("'{}' is a built-in derive", t[n].text),
+                ));
+            }
+            if decls
+                .insert(t[n].text.clone(), (t[f].text.clone(), t[i].pos))
+                .is_some()
+            {
+                return Err(err(
+                    t[i].pos,
+                    format!("derive_macro '{}' is declared twice", t[n].text),
+                ));
+            }
+            blank.push((t[i].pos, end_of(semi), String::new()));
+            i = semi + 1;
+            continue;
+        }
+        i += 1;
+    }
+    if decls.is_empty() {
+        return Ok(None);
+    }
+    // Pass 2: uses.
+    let mut uses: Vec<(String, Decl, usize)> = Vec::new();
+    depth = 0;
+    i = 0;
+    while i < t.len() {
+        match t[i].kind {
+            K::LBrace => depth += 1,
+            K::RBrace => depth -= 1,
+            _ => {}
+        }
+        let j = nx(&t, i + 1);
+        let after_fn = i > 0
+            && t[..i]
+                .iter()
+                .rev()
+                .find(|x| !is_layout(x.kind))
+                .is_some_and(|p| p.kind == K::KwFn);
+        if depth == 0 && !after_fn && is_ident(&t, i, "derive") && kind_at(&t, j) == Some(K::LParen)
+        {
+            let rp = close_of(&t, j)?;
+            let names: Vec<String> = split_commas(&t, j + 1, rp)
+                .into_iter()
+                .filter_map(|p| match p.as_slice() {
+                    [tok] => Some(tok.text.clone()),
+                    _ => None,
+                })
+                .collect();
+            let (user, builtin): (Vec<String>, Vec<String>) =
+                names.into_iter().partition(|n| decls.contains_key(n));
+            if !user.is_empty() {
+                let d = nx(&t, rp + 1);
+                let decl = parse_decl(&t, d).ok_or_else(|| {
+                    err(t[i].pos, "derive must precede a record or enum".to_string())
+                })?;
+                for u in user {
+                    uses.push((u, decl.clone(), t[i].pos));
+                }
+                let keep = if builtin.is_empty() {
+                    String::new()
+                } else {
+                    format!("derive({})", builtin.join(", "))
+                };
+                blank.push((t[i].pos, end_of(rp), keep));
+            }
+            i = rp + 1;
+            continue;
+        }
+        i += 1;
+    }
+    let mut stripped = input.to_string();
+    for (a, b, keep) in &blank {
+        let mut fill: String = input[*a..*b]
+            .chars()
+            .map(|c| if c == '\n' { '\n' } else { ' ' })
+            .collect();
+        fill.replace_range(..keep.len(), keep);
+        stripped.replace_range(*a..*b, &fill);
+    }
+    let prefix = (0..)
+        .map(|k| format!("DERIVE_OUT{}_", "_".repeat(k)))
+        .find(|p| !input.contains(p.as_str()))
+        .expect("a fresh prefix");
+    let mut outputs = Vec::new();
+    let mut wrappers = String::new();
+    for (k, (derive, decl, pos)) in uses.iter().enumerate() {
+        let (transformer, _) = &decls[derive];
+        let const_name = format!("{prefix}{k}");
+        wrappers.push_str(&format!(
+            "const {const_name}: text = {transformer}({});\n",
+            item_literal(decl)
+        ));
+        outputs.push(UserDeriveOutput {
+            const_name,
+            derive: derive.clone(),
+            item: decl.name.clone(),
+            pos: *pos,
+        });
+    }
+    let roots: Vec<String> = decls.values().map(|(f, _)| f.clone()).collect();
+    let meta = format!(
+        "{DERIVE_PRELUDE}{}\n{wrappers}",
+        meta_slice(&stripped, &roots)?
+    );
+    Ok(Some(UserDerivePlan {
+        stripped,
+        meta,
+        outputs,
+    }))
+}
+
+fn text_lit(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn seq_lit(items: Vec<String>) -> String {
+    format!("[{}]", items.join(", "))
+}
+
+/// The `DeriveItem` value describing `d`, as source text.
+fn item_literal(d: &Decl) -> String {
+    let (fields, variants) = if d.is_enum {
+        let vs = d
+            .members
+            .iter()
+            .map(|(v, payload)| {
+                format!(
+                    "DeriveVariant {{ name: {}, payload: {} }}",
+                    text_lit(v),
+                    seq_lit(payload.iter().map(|ty| text_lit(&pretty(ty))).collect())
+                )
+            })
+            .collect();
+        (Vec::new(), vs)
+    } else {
+        let fs = d
+            .members
+            .iter()
+            .map(|(f, ty)| {
+                let ty = ty.first().map(|t| pretty(t)).unwrap_or_default();
+                format!(
+                    "DeriveField {{ name: {}, ty: {} }}",
+                    text_lit(f),
+                    text_lit(&ty)
+                )
+            })
+            .collect();
+        (fs, Vec::new())
+    };
+    format!(
+        "DeriveItem {{ kind: {}, name: {}, params: {}, fields: {}, variants: {} }}",
+        text_lit(if d.is_enum { "enum" } else { "record" }),
+        text_lit(&d.name),
+        seq_lit(d.tparams.iter().map(|p| text_lit(p)).collect()),
+        seq_lit(fields),
+        seq_lit(variants)
+    )
+}
+
+/// The top-level items of `src` a meta program needs: every type and macro
+/// declaration, plus the functions and consts reachable from `roots`.
+fn meta_slice(src: &str, roots: &[String]) -> Result<String, FrontendError> {
+    let t = crate::lexer::lex_tokens(src)?;
+    struct Seg {
+        start: usize,
+        end: usize,
+        kind: String,
+        name: String,
+        idents: BTreeSet<String>,
+    }
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut i = nx(&t, 0);
+    while i < t.len() {
+        let start = t[i].pos;
+        // An attribute `derive(...)` belongs to the item after it.
+        let mut k = i;
+        if is_ident(&t, k, "derive") && kind_at(&t, nx(&t, k + 1)) == Some(K::LParen) {
+            k = nx(&t, close_of(&t, nx(&t, k + 1))? + 1);
+        }
+        let kind = t.get(k).map(|x| x.text.clone()).unwrap_or_default();
+        let name = t
+            .get(nx(&t, k + 1))
+            .map(|x| x.text.clone())
+            .unwrap_or_default();
+        let semi_only = matches!(kind.as_str(), "const" | "use" | "import");
+        let (mut d, mut j) = (0i32, k);
+        let mut idents = BTreeSet::new();
+        while j < t.len() {
+            match t[j].kind {
+                K::LBrace | K::LParen | K::LBracket => d += 1,
+                K::RBrace | K::RParen | K::RBracket => d -= 1,
+                K::Ident => {
+                    idents.insert(t[j].text.clone());
+                }
+                _ => {}
+            }
+            if d == 0 && (t[j].kind == K::Semi || (!semi_only && t[j].kind == K::RBrace)) {
+                break;
+            }
+            j += 1;
+        }
+        let end = t.get(j).map(|x| x.pos + x.text.len()).unwrap_or(src.len());
+        segs.push(Seg {
+            start,
+            end,
+            kind,
+            name,
+            idents,
+        });
+        i = nx(&t, j + 1);
+    }
+    let callable = |s: &Seg| s.kind == "fn" || s.kind == "const";
+    let mut reached: BTreeSet<String> = roots.iter().cloned().collect();
+    loop {
+        let before = reached.len();
+        let more: Vec<String> = segs
+            .iter()
+            .filter(|s| callable(s) && reached.contains(&s.name))
+            .flat_map(|s| s.idents.iter().cloned())
+            .collect();
+        reached.extend(more);
+        if reached.len() == before {
+            break;
+        }
+    }
+    for r in roots {
+        if !segs.iter().any(|s| s.kind == "fn" && &s.name == r) {
+            return Err(err(
+                0,
+                format!("derive_macro transformer '{r}' is not a function"),
+            ));
+        }
+    }
+    let mut out = String::new();
+    for s in &segs {
+        let keep = if callable(s) {
+            reached.contains(&s.name) && s.name != "main"
+        } else {
+            matches!(
+                s.kind.as_str(),
+                "record" | "enum" | "macro" | "derive" | "schema"
+            )
+        };
+        if keep {
+            out.push_str(&src[s.start..s.end]);
+            out.push('\n');
+        }
+    }
+    out.push_str("fn main() { return; }\n");
+    Ok(out)
 }
 
 #[cfg(test)]

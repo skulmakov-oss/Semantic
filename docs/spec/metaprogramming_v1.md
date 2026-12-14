@@ -56,6 +56,36 @@ before the body.
 **Unchanged.** Programs without staged consts compile to identical bytes (all
 63 compiling original probes re-checked).
 
+## 1c. User derives (SEP-W5R, R9.1/R9.2)
+
+`derive_macro Name = transformer;` declares a derive whose transformer is an
+ordinary Semantic function `fn transformer(item: DeriveItem) -> text`. The
+carrier is typed:
+
+    record DeriveField { name: text, ty: text }
+    record DeriveVariant { name: text, payload: Sequence(text) }
+    record DeriveItem { kind: text, name: text, params: Sequence(text),
+                        fields: Sequence(DeriveField), variants: Sequence(DeriveVariant) }
+
+**Expansion.** For each `derive(Name, ...)` on a record or enum, the compiler
+builds a meta program (prelude, the type/macro items, the functions and consts
+reachable from the transformers, plus one staged const per use) and evaluates
+each use exactly like a staged const (§1b): no host, no observable effect,
+Step-quota bounded. The generated text is appended after the prelude to the
+input, whose byte offsets are preserved (declarations and user derive names are
+blanked), and is then parsed and type-checked like user code. `smc expand`
+shows it.
+
+**Bounds and hygiene.** At most 1 MiB of generated text per program; generated
+text may not declare `derive_macro` (no nested derives); name collisions with
+user items are compile errors (`duplicate function`), never silent shadowing;
+built-in derive names cannot be redeclared; transformers must be functions.
+Determinism: same source → same expansion and artifact. Programs without
+`derive_macro` are untouched.
+
+**Limitation (recorded).** Diagnostics inside generated code carry no derive
+provenance (position 0); `smc expand` shows the code.
+
 ## 2. Derives
 
 A `derive(...)` form placed directly before a top-level `record` or `enum` generates ordinary

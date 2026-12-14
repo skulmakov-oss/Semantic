@@ -80,3 +80,31 @@ fn consts_in_contract_clauses_and_lexical_shadowing() {
         text(&o)
     );
 }
+
+/// GAP-09 R9.1/R9.2: user derives are Semantic functions over the typed
+/// `DeriveItem` carrier, run at compile time in the bounded VM.
+#[test]
+fn user_derives_run_typed_pure_bounded_transformers() {
+    let o = smc(&["run", "derive_ok.sm"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).starts_with("Pt { x: 3, y: 4 }"), "{}", text(&o));
+    // Generated code is visible, and expansion is deterministic.
+    let a = smc(&["expand", "derive_ok.sm"]);
+    let b = smc(&["expand", "derive_ok.sm"]);
+    assert!(a.status.success(), "{}", text(&a));
+    assert_eq!(text(&a), text(&b));
+    assert!(text(&a).contains("fn Pt_get_x ( v : Pt ) -> i32"));
+    assert!(text(&a).contains("fn Color_count ( ) -> i32 {\n    return 3 ;"));
+    for (fixture, want) in [
+        ("derive_effect.sm", "observable effect (print)"),
+        ("derive_loop.sm", "QuotaExceeded"),
+        ("derive_badcode.sm", "return type mismatch"),
+        ("derive_collision.sm", "duplicate function 'R_get_a'"),
+        ("derive_nofn.sm", "transformer 'nowhere' is not a function"),
+        ("derive_nested.sm", "may not declare derive_macro"),
+    ] {
+        let o = smc(&["run", fixture]);
+        assert!(!o.status.success(), "{fixture} must fail");
+        assert!(text(&o).contains(want), "{fixture}: {}", text(&o));
+    }
+}

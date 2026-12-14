@@ -1,0 +1,8 @@
+derive_macro Spin = spin;
+fn spin(item: DeriveItem) -> text {
+    let mut i: i32 = 0;
+    while i >= 0 { i = i + 1; }
+    return "";
+}
+derive(Spin) record R { a: i32 }
+fn main() { return; }
