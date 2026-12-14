@@ -37,3 +37,26 @@ legacy-v1 accounting and the O0 compile.
 - Timing calibration is host-specific, and run-to-run noise on this host is about ±40% on plain
   loops. The margins (v3 ≤ 88 ns/Step against ≥ 101 plain) are stated against the lowest plain
   measurement.
+
+## M2 design (SEP-W5S G4-6, prepared, not active)
+An optional `semantic.toml` table selects a package's profile:
+
+    [profile]
+    opt = "O1"                    # O0 | O1
+    cost_model = "calibrated-v3"  # legacy-v1 | calibrated-v2 | calibrated-v3
+
+- Identity: the profile id is `<opt>+<cost_model>`. It is recorded in artifact provenance,
+  and since manifest bytes already feed artifact identity, a profile change is a new identity.
+- Precedence: CLI flag > manifest > default (`O0+legacy-v1`).
+- Admission: v2/v3 keep requiring the trusted-compiler envelope until M1. A manifest
+  never widens admission.
+- Rollback: remove the table. Old artifacts are untouched.
+- Strictness: unknown keys or values are manifest errors.
+- Step-delta evidence (319 programs, 4 profiles, no outcome changes):
+  SEP_W5_S9 evidence `gap04/g4_6_step_delta.json`.
+
+## M1 kit (SEP-W5S G4-7)
+A portable second-host calibration kit (cases, harness, reference summary, acceptance
+criterion) is in the SEP_W5_S9 evidence `gap04/m1_kit`. Host-1 result on HEAD: i32-map
+v3 cost is 84–112 ns per charged Step against 101–115 ns for plain loops. That is parity
+within noise, not strict dominance (finding F-G4-5a).
