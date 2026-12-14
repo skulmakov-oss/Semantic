@@ -229,6 +229,11 @@ pub(crate) fn expand_tokens(tokens: Vec<Token>) -> Result<Vec<Token>, FrontendEr
         .filter(|(_, tr, d)| d.tparams.is_empty() && tr.iter().any(|x| x == "Eq"))
         .map(|(_, _, d)| d.name.clone())
         .collect();
+    let reflects: BTreeSet<String> = derives
+        .iter()
+        .filter(|(_, tr, d)| d.tparams.is_empty() && tr.iter().any(|x| x == "Reflect"))
+        .map(|(_, _, d)| d.name.clone())
+        .collect();
     if let Some((origin, _, _)) = derives
         .iter()
         .find(|(_, tr, _)| tr.iter().any(|x| x == "Reflect"))
@@ -246,7 +251,7 @@ pub(crate) fn expand_tokens(tokens: Vec<Token>) -> Result<Vec<Token>, FrontendEr
             let src = match tr.as_str() {
                 "Show" => gen_show(decl, &shows),
                 "Eq" => gen_eq(decl, &eqs),
-                "Reflect" => gen_reflect(decl, &shows),
+                "Reflect" => gen_reflect(decl, &shows, &reflects),
                 _ => Ok(gen_schema(decl)),
             }
             .map_err(|m| err(origin.pos, format!("derive({tr}) for '{}': {m}", decl.name)))?;
@@ -575,21 +580,48 @@ fn gen_show(d: &Decl, shows: &BTreeSet<String>) -> Result<String, String> {
 
 /// SEP-W5R / GAP-09 R9.6: the typed runtime-reflection carrier, declared once
 /// in any program that derives `Reflect`.
-pub const REFLECTED_DECL: &str = "record Reflected { type_name: text, kind: text, variant: text, names: Sequence(text), values: Sequence(text) }\n";
+/// SEP-W5S / RO-09-4: `types` is each member's declared type (static
+/// metadata); `reflected_text` renders a carrier structurally, so a member
+/// whose type derives `Reflect` but not `Show` is still rendered.
+pub const REFLECTED_DECL: &str = "record Reflected { type_name: text, kind: text, variant: text, names: Sequence(text), types: Sequence(text), values: Sequence(text) }\n\
+fn reflected_text(r: Reflected) -> text { let mut s: text = r.type_name; if r.variant != \"\" { s = s + \"::\" + r.variant; } s = s + \" {\"; let mut i: i32 = 0; while i < len(r.names) { if i > 0 { s = s + \",\"; } s = s + \" \" + r.names[i] + \": \" + r.values[i]; i = i + 1; } return s + \" }\"; }\n";
 
 /// `derive(Reflect)`: `T_reflect(v) -> Reflected` describes the value at run
 /// time (enum variant, member names, rendered member values) and
 /// `T_field(v, name) -> Option(text)` looks a member up by a run-time name.
-fn gen_reflect(d: &Decl, shows: &BTreeSet<String>) -> Result<String, String> {
-    if !d.tparams.is_empty() {
-        return Err("Reflect needs a non-generic type".to_string());
-    }
-    let n = &d.name;
-    let lit = |names: &[String], vals: &[String], kind: &str, variant: &str| {
-        let q: Vec<String> = names.iter().map(|x| format!("\"{x}\"")).collect();
+///
+/// SEP-W5S / RO-09-4: a member is rendered by its `Show`, else structurally by
+/// its own `Reflect` (`reflected_text`), else as `<opaque T>`: reflection
+/// reveals only what a type admitted. A generic type takes one
+/// `show_T: Closure(T -> text)` per parameter, as `Show` does.
+fn gen_reflect(
+    d: &Decl,
+    shows: &BTreeSet<String>,
+    reflects: &BTreeSet<String>,
+) -> Result<String, String> {
+    let shows = |ty: &[String], v: &str| -> Result<String, String> {
+        Ok(show_of(d, ty, v, shows).unwrap_or_else(|_| match ty {
+            [t] if reflects.contains(t) => format!("reflected_text({t}_reflect({v}))"),
+            _ => format!("\"<opaque {}>\"", pretty(ty)),
+        }))
+    };
+    let dicts: String = d
+        .tparams
+        .iter()
+        .map(|t| format!(", show_{t}: Closure({t} -> text)"))
+        .collect();
+    let (n, g, s) = (&d.name, generics(d), self_ty(d));
+    let quote = |xs: Vec<String>| {
+        xs.iter()
+            .map(|x| format!("\"{x}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let lit = |names: &[String], tys: Vec<String>, vals: &[String], kind: &str, variant: &str| {
         format!(
-            "Reflected {{ type_name: \"{n}\", kind: \"{kind}\", variant: \"{variant}\", names: [{}], values: [{}] }}",
-            q.join(", "),
+            "Reflected {{ type_name: \"{n}\", kind: \"{kind}\", variant: \"{variant}\", names: [{}], types: [{}], values: [{}] }}",
+            quote(names.to_vec()),
+            quote(tys),
             vals.join(", ")
         )
     };
@@ -608,11 +640,12 @@ fn gen_reflect(d: &Decl, shows: &BTreeSet<String>) -> Result<String, String> {
         let vals = d
             .members
             .iter()
-            .map(|(f, ty)| show_of(d, &ty[0], &format!("v.{f}"), shows))
+            .map(|(f, ty)| shows(&ty[0], &format!("v.{f}")))
             .collect::<Result<Vec<_>, _>>()?;
+        let tys = d.members.iter().map(|(_, ty)| pretty(&ty[0])).collect();
         return Ok(format!(
-            "fn {n}_reflect(v: {n}) -> Reflected {{ return {}; }}\nfn {n}_field(v: {n}, name: text) -> Option(text) {{ {} }}",
-            lit(&names, &vals, "record", ""),
+            "fn {n}_reflect{g}(v: {s}{dicts}) -> Reflected {{ return {}; }}\nfn {n}_field{g}(v: {s}, name: text{dicts}) -> Option(text) {{ {} }}",
+            lit(&names, tys, &vals, "record", ""),
             lookup(&names, &vals)
         ));
     }
@@ -622,8 +655,9 @@ fn gen_reflect(d: &Decl, shows: &BTreeSet<String>) -> Result<String, String> {
         let vals = tys
             .iter()
             .enumerate()
-            .map(|(i, ty)| show_of(d, ty, &format!("p{i}"), shows))
+            .map(|(i, ty)| shows(ty, &format!("p{i}")))
             .collect::<Result<Vec<_>, _>>()?;
+        let ptys = tys.iter().map(|ty| pretty(ty)).collect();
         let pat = if tys.is_empty() {
             String::new()
         } else {
@@ -631,7 +665,7 @@ fn gen_reflect(d: &Decl, shows: &BTreeSet<String>) -> Result<String, String> {
         };
         ra.push_str(&format!(
             "{n}::{vn}{pat} => {{ return {}; }} ",
-            lit(&names, &vals, "enum", vn)
+            lit(&names, ptys, &vals, "enum", vn)
         ));
         fa.push_str(&format!(
             "{n}::{vn}{pat} => {{ {} }} ",
@@ -639,7 +673,7 @@ fn gen_reflect(d: &Decl, shows: &BTreeSet<String>) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "fn {n}_reflect(v: {n}) -> Reflected {{ match v {{ {ra}}} }}\nfn {n}_field(v: {n}, name: text) -> Option(text) {{ match v {{ {fa}}} }}"
+        "fn {n}_reflect{g}(v: {s}{dicts}) -> Reflected {{ match v {{ {ra}}} }}\nfn {n}_field{g}(v: {s}, name: text{dicts}) -> Option(text) {{ match v {{ {fa}}} }}"
     ))
 }
 

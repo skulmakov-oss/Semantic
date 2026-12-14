@@ -1,0 +1,29 @@
+record Secret { key: i32 }
+derive(Reflect) record Inner { a: i32 }
+derive(Reflect) record Outer { i: Inner, s: Secret, xs: Sequence(i32) }
+derive(Reflect) record Box<T> { v: T, n: i32 }
+derive(Reflect) enum Tree { Leaf(i32), Node(Inner, Secret) }
+
+fn types_of(r: Reflected) -> text {
+    let mut s: text = r.type_name + ":";
+    let mut i: i32 = 0;
+    while i < len(r.types) {
+        s = s + " " + r.names[i] + "=" + r.types[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+fn main() {
+    let o = Outer { i: Inner { a: 7 }, s: Secret { key: 1234 }, xs: [1, 2] };
+    print(reflected_text(Outer_reflect(o)));
+    print(types_of(Outer_reflect(o)));
+    let b = Box { v: true, n: 3 };
+    print(reflected_text(Box_reflect(b, (x => if x { "yes" } else { "no" }))));
+    print(reflected_text(Tree_reflect(Tree::Node(Inner { a: 1 }, Secret { key: 99 }))));
+    match Outer_field(o, "s") {
+        Option::Some(v) => { print("s = " + v); }
+        Option::None => { print("no s"); }
+    }
+    return;
+}

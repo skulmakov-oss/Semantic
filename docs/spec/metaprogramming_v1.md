@@ -257,3 +257,20 @@ preorder node list. Each node `(kind, name, arity)` is followed by its
 The encoding is total and deterministic. A type whose tokens do not parse
 completely becomes a single `opaque` leaf carrying its text, never a partial
 tree. The `ty` text is kept for compatibility.
+
+**Structural reflection (RO-09-4).** `Reflected` also carries
+`types: Sequence(text)`, the declared type of each member. Reflection renders
+each member with the first of these that applies:
+1. the member type's `Show`;
+2. the member type's own `Reflect`, through the generated
+   `reflected_text(r: Reflected) -> text` (`T { f: v, .. }` or
+   `T::V { 0: v, .. }`). This makes `Show` unnecessary for structural
+   reflection;
+3. otherwise `<opaque T>`.
+
+A type whose owner admitted neither `Show` nor `Reflect` therefore reveals no
+data through reflection, even as a member of an admitted type. A generic type
+`R<T..>` derives `Reflect` with one `show_T: Closure(T -> text)` per
+parameter (the same dictionary passing as `Show`). Reflecting a type that did
+not derive `Reflect` is still a compile error. `reflected_text` is reserved
+like `Reflected` in programs that derive `Reflect`.

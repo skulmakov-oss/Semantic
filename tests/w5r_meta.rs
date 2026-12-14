@@ -182,11 +182,13 @@ fn runtime_reflection_is_admitted_typed_and_ordinary_code() {
             "no field z",
         ]
     );
-    for (fixture, want) in [
-        ("reflect_noshow.sm", "type 'Inner' has no Show"),
-        ("reflect_generic.sm", "Reflect needs a non-generic type"),
-        ("reflect_unadmitted.sm", "unknown function 'Pt_reflect'"),
-    ] {
+    // SEP-W5S / RO-09-4: a member without Show and a generic type are now
+    // reflected (see structural_reflection_needs_no_show_and_hides_unadmitted_data).
+    for fixture in ["reflect_noshow.sm", "reflect_generic.sm"] {
+        let o = smc(&["run", fixture]);
+        assert!(o.status.success(), "{fixture}: {}", text(&o));
+    }
+    for (fixture, want) in [("reflect_unadmitted.sm", "unknown function 'Pt_reflect'")] {
         let o = smc(&["run", fixture]);
         assert!(!o.status.success(), "{fixture} must fail");
         assert!(text(&o).contains(want), "{fixture}: {}", text(&o));
@@ -349,4 +351,29 @@ fn derives_accept_a_trailing_member_comma() {
     let o = smc(&["run", "w5s_derive_trailing_comma.sm"]);
     assert!(o.status.success(), "{}", text(&o));
     assert!(text(&o).contains("Q { a: 1, b: 2 }"), "{}", text(&o));
+}
+
+// ---- SEP-W5S / RO-09-4: reflection without Show; generics; admission ----
+
+/// Reflection is structural: a member whose type derives `Reflect` (no
+/// `Show`) is rendered through its own carrier, generic types take one
+/// rendering closure per parameter, and `types` carries each member's
+/// declared type. A member whose type admitted neither `Show` nor `Reflect`
+/// is `<opaque T>`: its data never leaves through reflection.
+#[test]
+fn structural_reflection_needs_no_show_and_hides_unadmitted_data() {
+    let o = smc(&["run", "w5s_reflect_structural.sm"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "Outer { i: Inner { a: 7 }, s: <opaque Secret>, xs: <opaque Sequence(i32)> }",
+            "Outer: i=Inner s=Secret xs=Sequence(i32)",
+            "Box { v: yes, n: 3 }",
+            "Tree::Node { 0: Inner { a: 1 }, 1: <opaque Secret> }",
+            "s = <opaque Secret>",
+        ]
+    );
+    assert!(!out.contains("1234") && !out.contains("99"), "{out}");
 }
