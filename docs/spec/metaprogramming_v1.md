@@ -294,3 +294,42 @@ its type does.
   increase).
 - **Limits:** there is no generated decoder (text -> E). Reflection names
   payloads positionally (`0`, `1`, ..), not by schema field name.
+
+## §1h derive(Codec): reversible typed encoding (SEP-W5T / RO-09-5)
+
+`derive(Codec)` on a record, enum or schema (including tagged-union schemas) generates:
+- `T_encode(v: T) -> text`
+- `T_decode(s: text) -> Result(T, text)`
+
+**Canonical encoding**, versioned by the schema's `version(k)` (0 for records and enums):
+
+    value  := "<" Name "@" version "#" variant-index ":" field* ">"
+    i32    := "i" ["-"] digits ";"      (canonical: no leading zero, no -0)
+    bool   := "b0;" | "b1;"
+    text   := "t" byte-length ":" bytes
+    nested := value of a type that derives Codec
+
+**Properties:**
+- Encoding is injective and canonical.
+- `T_decode(T_encode(v)) == Ok(v)` and `T_encode(T_decode(s)?) == s`.
+
+**The decoder rejects, with the reason and byte offset:**
+- truncated input;
+- malformed bytes;
+- a wrong type name;
+- a version mismatch;
+- an unknown variant tag;
+- wrong field types or arity;
+- trailing bytes;
+- out-of-range or non-canonical integers;
+- text lengths past the end or off a character boundary.
+
+**Limits:** inputs over 1 MiB (`CODEC_MAX_BYTES`) and nesting deeper than 64 (`CODEC_MAX_DEPTH`).
+
+**Domain:** field types must be `i32`, `bool`, `text` or a non-generic type deriving `Codec`. Anything else, including generics, floats, collections and types that did not opt in, is a derive-time error that names the member and type. A decoder can construct only types that opted in.
+
+**Version compatibility:** decoding requires the exact version. Cross-version classification stays with `classify_tagged_union_schema_compatibility`. Not provided: decoding older versions through a migration.
+
+**Reflection:**
+- Schema tagged-union payloads reflect by field name; ordinary enum payloads stay positional.
+- `Reflect` renders a member whose type derives `Codec`, but neither `Show` nor `Reflect`, by its canonical encoding.

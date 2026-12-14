@@ -1,0 +1,14 @@
+derive(Codec)
+wire schema Msg version(3) { Num { n: i32 }, Quit {} }
+
+fn main() {
+    // A 2 MiB input is refused by the size check before any parsing.
+    let mut big = "<Msg@3#1:>";
+    let mut k = 0;
+    while k < 18 { big = big + big; k = k + 1; }
+    match Msg_decode(big) {
+        Result::Ok(m) => { assert(false); }
+        Result::Err(e) => { assert(text_find(e, "codec: input exceeds 1048576 bytes") != Option::None); }
+    }
+    return;
+}

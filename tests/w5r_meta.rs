@@ -409,7 +409,7 @@ fn tagged_union_schemas_are_nominal_checked_exhaustive_and_versioned() {
             "Quit tag=2",
             "43",
             "enum Event { Click(i32, i32), Key(i32), Quit }",
-            "Event::Click { 0: 5, 1: 6 }",
+            "Event::Click { x: 5, y: 6 }",
         ]
     );
     let src = std::fs::read_to_string(fixtures().join("w5s_schema_union.sm"))

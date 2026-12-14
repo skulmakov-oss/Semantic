@@ -121,6 +121,11 @@ struct Decl {
     tparams: Vec<String>,
     /// record: (field, [type]); enum: (variant, payload types)
     members: Vec<(String, Vec<Vec<String>>)>,
+    /// Payload field names per variant (schema tagged unions); empty when the
+    /// payload is positional (ordinary enums) and for records.
+    pnames: Vec<Vec<String>>,
+    /// `schema .. version(k)`; 0 for records, enums and unversioned schemas.
+    version: u32,
 }
 
 /// Expands `derive` and `macro` forms. Streams without them are returned unchanged.
@@ -188,13 +193,13 @@ pub(crate) fn expand_tokens(tokens: Vec<Token>) -> Result<Vec<Token>, FrontendEr
             let mut traits = Vec::new();
             for p in split_commas(&t, j + 1, rp) {
                 match p.as_slice() {
-                    [tok] if matches!(tok.text.as_str(), "Show" | "Eq" | "Schema" | "Reflect") => {
+                    [tok] if matches!(tok.text.as_str(), "Show" | "Eq" | "Schema" | "Reflect" | "Codec") => {
                         traits.push(tok.text.clone())
                     }
                     _ => {
                         return Err(err(
                             t[i].pos,
-                            "derive supports only Show, Eq, Schema and Reflect (or a declared derive_macro)".to_string(),
+                            "derive supports only Show, Eq, Schema, Reflect and Codec (or a declared derive_macro)".to_string(),
                         ))
                     }
                 }
@@ -234,6 +239,22 @@ pub(crate) fn expand_tokens(tokens: Vec<Token>) -> Result<Vec<Token>, FrontendEr
         .filter(|(_, tr, d)| d.tparams.is_empty() && tr.iter().any(|x| x == "Reflect"))
         .map(|(_, _, d)| d.name.clone())
         .collect();
+    let codecs: BTreeSet<String> = derives
+        .iter()
+        .filter(|(_, tr, _)| tr.iter().any(|x| x == "Codec"))
+        .map(|(_, _, d)| d.name.clone())
+        .collect();
+    if let Some((origin, _, _)) = derives
+        .iter()
+        .find(|(_, tr, _)| tr.iter().any(|x| x == "Codec"))
+    {
+        let mut gen = crate::lexer::lex_tokens(CODEC_PRELUDE)?;
+        for g in &mut gen {
+            g.pos = origin.pos;
+            g.mark = origin.mark;
+        }
+        out.extend(gen);
+    }
     if let Some((origin, _, _)) = derives
         .iter()
         .find(|(_, tr, _)| tr.iter().any(|x| x == "Reflect"))
@@ -251,7 +272,8 @@ pub(crate) fn expand_tokens(tokens: Vec<Token>) -> Result<Vec<Token>, FrontendEr
             let src = match tr.as_str() {
                 "Show" => gen_show(decl, &shows),
                 "Eq" => gen_eq(decl, &eqs),
-                "Reflect" => gen_reflect(decl, &shows, &reflects),
+                "Reflect" => gen_reflect(decl, &shows, &reflects, &codecs),
+                "Codec" => gen_codec(decl, &codecs),
                 _ => Ok(gen_schema(decl)),
             }
             .map_err(|m| err(origin.pos, format!("derive({tr}) for '{}': {m}", decl.name)))?;
@@ -456,6 +478,8 @@ fn parse_decl(t: &[Token], i: usize) -> Option<Decl> {
         name,
         tparams,
         members,
+        pnames: Vec::new(),
+        version: 0,
     })
 }
 
@@ -466,8 +490,11 @@ fn parse_schema_decl(t: &[Token], i: usize) -> Option<Decl> {
     let mut j = nx(t, i + 1);
     let name = (kind_at(t, j)? == K::Ident).then(|| t[j].text.clone())?;
     j = nx(t, j + 1);
+    let mut version = 0u32;
     if is_ident(t, j, "version") {
-        j = nx(t, close_of(t, nx(t, j + 1)).ok()? + 1);
+        let lp = nx(t, j + 1);
+        version = t.get(nx(t, lp + 1))?.text.parse().ok()?;
+        j = nx(t, close_of(t, lp).ok()? + 1);
     }
     if kind_at(t, j)? != K::LBrace {
         return None;
@@ -485,6 +512,7 @@ fn parse_schema_decl(t: &[Token], i: usize) -> Option<Decl> {
         .first()
         .is_some_and(|it| it.get(1).map(|x| x.kind) == Some(K::LBrace));
     let mut members = Vec::new();
+    let mut pnames = Vec::new();
     for item in items {
         let first = item.first()?.text.clone();
         if is_enum {
@@ -497,6 +525,7 @@ fn parse_schema_decl(t: &[Token], i: usize) -> Option<Decl> {
                 fs.pop();
             }
             let tys = fs.iter().map(|f| field_ty(f)).collect::<Option<Vec<_>>>()?;
+            pnames.push(fs.iter().map(|f| f[0].text.clone()).collect());
             members.push((first, tys));
         } else {
             members.push((first, vec![field_ty(&item)?]));
@@ -507,6 +536,8 @@ fn parse_schema_decl(t: &[Token], i: usize) -> Option<Decl> {
         name,
         tparams: Vec::new(),
         members,
+        pnames: if is_enum { pnames } else { Vec::new() },
+        version,
     })
 }
 
@@ -659,10 +690,14 @@ fn gen_reflect(
     d: &Decl,
     shows: &BTreeSet<String>,
     reflects: &BTreeSet<String>,
+    codecs: &BTreeSet<String>,
 ) -> Result<String, String> {
     let shows = |ty: &[String], v: &str| -> Result<String, String> {
         Ok(show_of(d, ty, v, shows).unwrap_or_else(|_| match ty {
             [t] if reflects.contains(t) => format!("reflected_text({t}_reflect({v}))"),
+            // SEP-W5T: a type that opted into Codec admitted its canonical
+            // encoding, which renders it structurally and reversibly.
+            [t] if codecs.contains(t) => format!("{t}_encode({v})"),
             _ => format!("\"<opaque {}>\"", pretty(ty)),
         }))
     };
@@ -711,8 +746,12 @@ fn gen_reflect(
         ));
     }
     let (mut ra, mut fa) = (String::new(), String::new());
-    for (vn, tys) in &d.members {
-        let names: Vec<String> = (0..tys.len()).map(|i| i.to_string()).collect();
+    for (k, (vn, tys)) in d.members.iter().enumerate() {
+        // Schema union payloads are named; ordinary enum payloads positional.
+        let names: Vec<String> = match d.pnames.get(k) {
+            Some(ns) if ns.len() == tys.len() => ns.clone(),
+            _ => (0..tys.len()).map(|i| i.to_string()).collect(),
+        };
         let vals = tys
             .iter()
             .enumerate()
@@ -736,6 +775,150 @@ fn gen_reflect(
     Ok(format!(
         "fn {n}_reflect{g}(v: {s}{dicts}) -> Reflected {{ match v {{ {ra}}} }}\nfn {n}_field{g}(v: {s}, name: text{dicts}) -> Option(text) {{ match v {{ {fa}}} }}"
     ))
+}
+
+/// Upper bound on the input of a generated `T_decode` (bytes).
+pub const CODEC_MAX_BYTES: u32 = 1_048_576;
+/// Upper bound on nested Codec values inside one input.
+pub const CODEC_MAX_DEPTH: u32 = 64;
+
+/// SEP-W5T / RO-09-5: runtime support for `derive(Codec)`. The canonical,
+/// versioned encoding of a value of type `N` (schema version `V`, variant
+/// index `K`; records use `K = 0`) is `<N@V#K:fields>` with fields in
+/// declaration order: `i32` as `i<decimal>;`, `bool` as `b0;`/`b1;`, `text`
+/// as `t<byte length>:<bytes>`, and a nested Codec type as its own encoding.
+/// Decimals are canonical (no leading zero, no `-0`), so encoding is
+/// injective and decoding is its exact inverse.
+pub const CODEC_PRELUDE: &str = "record CodecI32 { v: i32, pos: i32 }\n\
+record CodecBool { v: bool, pos: i32 }\n\
+record CodecText { v: text, pos: i32 }\n\
+fn codec_at(pos: i32) -> text { return \" at byte \" + to_text(pos); }\n\
+fn codec_byte(s: text, pos: i32) -> i32 { if pos < 0 { return -1; } match text_byte_at(s, pos as u32) { Option::Some(b) => { return b as i32; } Option::None => { return -1; } } }\n\
+fn codec_expect(s: text, pos: i32, b: i32) -> Result(i32, text) { let c = codec_byte(s, pos); if c < 0 { return Result::Err(\"codec: truncated input\" + codec_at(pos)); } if c != b { return Result::Err(\"codec: malformed input\" + codec_at(pos)); } return Result::Ok(pos + 1); }\n\
+fn codec_digits(s: text, pos: i32, neg: bool) -> Result(CodecI32, text) { let first = codec_byte(s, pos); if first < 0 { return Result::Err(\"codec: truncated input\" + codec_at(pos)); } if first < 48 || first > 57 { return Result::Err(\"codec: expected a digit\" + codec_at(pos)); } if first == 48 { let next = codec_byte(s, pos + 1); if next >= 48 && next <= 57 { return Result::Err(\"codec: non-canonical leading zero\" + codec_at(pos)); } } let mut p: i32 = pos; let mut acc: i32 = 0; let mut c: i32 = first; while c >= 48 && c <= 57 { let d = c - 48; if acc < -214748364 || (acc == -214748364 && d > 8) { return Result::Err(\"codec: integer out of range\" + codec_at(pos)); } acc = acc * 10 - d; p = p + 1; c = codec_byte(s, p); } if neg { if acc == 0 { return Result::Err(\"codec: non-canonical -0\" + codec_at(pos)); } return Result::Ok(CodecI32 { v: acc, pos: p }); } if acc == -2147483647 - 1 { return Result::Err(\"codec: integer out of range\" + codec_at(pos)); } return Result::Ok(CodecI32 { v: 0 - acc, pos: p }); }\n\
+fn codec_dec_i32(s: text, pos: i32) -> Result(CodecI32, text) { let p = codec_expect(s, pos, 105)?; let neg = codec_byte(s, p) == 45; let mut q: i32 = p; if neg { q = p + 1; } let d = codec_digits(s, q, neg)?; let e = codec_expect(s, d.pos, 59)?; return Result::Ok(CodecI32 { v: d.v, pos: e }); }\n\
+fn codec_dec_bool(s: text, pos: i32) -> Result(CodecBool, text) { let p = codec_expect(s, pos, 98)?; let c = codec_byte(s, p); if c < 0 { return Result::Err(\"codec: truncated input\" + codec_at(p)); } if c != 48 && c != 49 { return Result::Err(\"codec: malformed bool\" + codec_at(p)); } let e = codec_expect(s, p + 1, 59)?; return Result::Ok(CodecBool { v: c == 49, pos: e }); }\n\
+fn codec_dec_text(s: text, pos: i32) -> Result(CodecText, text) { let p = codec_expect(s, pos, 116)?; let n = codec_digits(s, p, false)?; let q = codec_expect(s, n.pos, 58)?; let avail = (text_len(s) as i32) - q; if n.v > avail { return Result::Err(\"codec: truncated text\" + codec_at(q)); } match text_slice(s, q as u32, (q + n.v) as u32) { Option::Some(t) => { return Result::Ok(CodecText { v: t, pos: q + n.v }); } Option::None => { return Result::Err(\"codec: text length does not end on a character boundary\" + codec_at(q)); } } }\n\
+fn codec_header(s: text, pos: i32, name: text, version: i32) -> Result(CodecI32, text) { let p = codec_expect(s, pos, 60)?; let h = name + \"@\"; let hl = text_len(h) as i32; let avail = (text_len(s) as i32) - p; if hl > avail { return Result::Err(\"codec: truncated input\" + codec_at(p)); } match text_slice(s, p as u32, (p + hl) as u32) { Option::Some(x) => { if x != h { return Result::Err(\"codec: expected a value of type \" + name + codec_at(p)); } } Option::None => { return Result::Err(\"codec: expected a value of type \" + name + codec_at(p)); } } let v = codec_digits(s, p + hl, false)?; if v.v != version { return Result::Err(\"codec: version mismatch for \" + name + \": expected \" + to_text(version) + \", found \" + to_text(v.v) + codec_at(p + hl)); } let q = codec_expect(s, v.pos, 35)?; let k = codec_digits(s, q, false)?; let e = codec_expect(s, k.pos, 58)?; return Result::Ok(CodecI32 { v: k.v, pos: e }); }\n\
+fn codec_enc_i32(x: i32) -> text { return \"i\" + to_text(x) + \";\"; }\n\
+fn codec_enc_bool(b: bool) -> text { if b { return \"b1;\"; } return \"b0;\"; }\n\
+fn codec_enc_text(t: text) -> text { return \"t\" + to_text(text_len(t)) + \":\" + t; }\n";
+
+/// `derive(Codec)`: `T_encode(v) -> text` and `T_decode(s) -> Result(T, text)`
+/// over [`CODEC_PRELUDE`]'s canonical encoding. The supported field domain is
+/// `i32`, `bool`, `text` and non-generic types that themselves derive
+/// `Codec`; anything else is rejected here with the member and its type, so
+/// no value is ever encoded lossily (Show-only) or decoded into a type that
+/// did not opt in.
+fn gen_codec(d: &Decl, codecs: &BTreeSet<String>) -> Result<String, String> {
+    if !d.tparams.is_empty() {
+        return Err("Codec does not support generic types".into());
+    }
+    let n = &d.name;
+    let kind = |ty: &[String], what: &str| -> Result<String, String> {
+        match ty {
+            [t] if matches!(t.as_str(), "i32" | "bool" | "text") => Ok(t.clone()),
+            [t] if codecs.contains(t) => Ok(t.clone()),
+            _ => Err(format!(
+                "{what} has type '{}', outside the codec domain (i32, bool, text, or a type deriving Codec)",
+                pretty(ty)
+            )),
+        }
+    };
+    let enc = |k: &str, v: &str| match k {
+        "i32" | "bool" | "text" => format!("codec_enc_{k}({v})"),
+        t => format!("{t}_encode({v})"),
+    };
+    // Decodes fields `tys` starting at `pos`; binds c0.. and returns the
+    // statements and the expression of the position after the closing '>'.
+    let dec = |kinds: &[String], pos0: &str| -> (String, String) {
+        let mut st = String::new();
+        let mut pos = pos0.to_string();
+        for (i, k) in kinds.iter().enumerate() {
+            let call = match k.as_str() {
+                "i32" | "bool" | "text" => format!("codec_dec_{k}(s, {pos})"),
+                t => format!("{t}_decode_at(s, {pos}, depth + 1)"),
+            };
+            st.push_str(&format!("let c{i} = {call}?; "));
+            pos = format!("c{i}.pos");
+        }
+        st.push_str(&format!("let end = codec_expect(s, {pos}, 62)?; "));
+        (st, "end".into())
+    };
+    let head = |k: usize| format!("\"<{n}@{}#{k}:\"", d.version);
+    let mut out = format!("record {n}__At {{ v: {n}, pos: i32 }}\n");
+    let mut enc_body = String::new();
+    let mut dec_body = String::new();
+    if !d.is_enum {
+        let kinds = d
+            .members
+            .iter()
+            .map(|(f, ty)| kind(&ty[0], &format!("field '{f}'")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let parts: Vec<String> = d
+            .members
+            .iter()
+            .zip(&kinds)
+            .map(|((f, _), k)| enc(k, &format!("v.{f}")))
+            .collect();
+        enc_body = format!("return {} + {}\">\";", head(0), parts.iter().map(|p| format!("{p} + ")).collect::<String>());
+        let (st, end) = dec(&kinds, "h.pos");
+        let inits: Vec<String> = d
+            .members
+            .iter()
+            .enumerate()
+            .map(|(i, (f, _))| format!("{f}: c{i}.v"))
+            .collect();
+        dec_body = format!(
+            "if h.v == 0 {{ {st}return Result::Ok({n}__At {{ v: {n} {{ {} }}, pos: {end} }}); }} ",
+            inits.join(", ")
+        );
+    } else {
+        let mut arms = String::new();
+        for (k, (vn, tys)) in d.members.iter().enumerate() {
+            let kinds = tys
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| kind(ty, &format!("payload {i} of variant '{vn}'")))
+                .collect::<Result<Vec<_>, _>>()?;
+            let pat = if tys.is_empty() {
+                String::new()
+            } else {
+                format!("({})", binders("p", tys.len()))
+            };
+            let parts: String = kinds
+                .iter()
+                .enumerate()
+                .map(|(i, kd)| format!("{} + ", enc(kd, &format!("p{i}"))))
+                .collect();
+            arms.push_str(&format!(
+                "{n}::{vn}{pat} => {{ return {} + {parts}\">\"; }} ",
+                head(k)
+            ));
+            let (st, end) = dec(&kinds, "h.pos");
+            let ctor = if tys.is_empty() {
+                format!("{n}::{vn}")
+            } else {
+                format!(
+                    "{n}::{vn}({})",
+                    (0..tys.len()).map(|i| format!("c{i}.v")).collect::<Vec<_>>().join(", ")
+                )
+            };
+            dec_body.push_str(&format!(
+                "if h.v == {k} {{ {st}return Result::Ok({n}__At {{ v: {ctor}, pos: {end} }}); }} "
+            ));
+        }
+        enc_body = format!("match v {{ {arms}}}");
+    }
+    out.push_str(&format!("fn {n}_encode(v: {n}) -> text {{ {enc_body} }}\n"));
+    out.push_str(&format!(
+        "fn {n}_decode_at(s: text, pos: i32, depth: i32) -> Result({n}__At, text) {{ if depth > {CODEC_MAX_DEPTH} {{ return Result::Err(\"codec: nesting deeper than {CODEC_MAX_DEPTH}\" + codec_at(pos)); }} let h = codec_header(s, pos, \"{n}\", {})?; {dec_body}return Result::Err(\"codec: unknown tag \" + to_text(h.v) + \" for {n}\" + codec_at(pos)); }}\n",
+        d.version
+    ));
+    out.push_str(&format!(
+        "fn {n}_decode(s: text) -> Result({n}, text) {{ if text_len(s) > {CODEC_MAX_BYTES}u32 {{ return Result::Err(\"codec: input exceeds {CODEC_MAX_BYTES} bytes\"); }} let r = {n}_decode_at(s, 0, 0)?; if r.pos != (text_len(s) as i32) {{ return Result::Err(\"codec: trailing bytes\" + codec_at(r.pos)); }} return Result::Ok(r.v); }}\n"
+    ));
+    Ok(out)
 }
 
 fn gen_eq(d: &Decl, eqs: &BTreeSet<String>) -> Result<String, String> {
@@ -1231,7 +1414,7 @@ pub fn plan_user_derives(input: &str) -> Result<Option<UserDerivePlan>, Frontend
                     "expected 'derive_macro Name = transformer;'".to_string(),
                 ));
             }
-            if matches!(t[n].text.as_str(), "Show" | "Eq" | "Schema" | "Reflect") {
+            if matches!(t[n].text.as_str(), "Show" | "Eq" | "Schema" | "Reflect" | "Codec") {
                 return Err(err(
                     t[i].pos,
                     format!("'{}' is a built-in derive", t[n].text),

@@ -134,7 +134,7 @@ record P { x: i32, name: text, ok: bool } | enum Shape { Circle(i32), Rect(i32, 
     rejected(
         "derive(Clone) record Q { a: i32 }\nfn main() { return; }\n",
         // SEP-W5R / GAP-09 R9.6: Reflect joined the built-in derives.
-        "only Show, Eq, Schema and Reflect",
+        "only Show, Eq, Schema, Reflect and Codec",
     );
     rejected(
         "derive(Show) fn f() { return; }\nfn main() { return; }\n",

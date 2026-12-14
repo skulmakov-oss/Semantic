@@ -1,0 +1,52 @@
+derive(Codec, Eq)
+record Point { x: i32, y: i32 }
+
+derive(Codec, Eq, Reflect)
+wire schema Msg version(3) { Move { who: text, to: Point }, Flag { on: bool }, Num { n: i32 }, Quit {} }
+
+fn check(label: text, s: text, want: text) {
+    match Msg_decode(s) {
+        Result::Ok(m) => { print(label + " UNEXPECTED OK " + Msg_encode(m)); assert(false); }
+        Result::Err(e) => {
+            if text_find(e, want) == Option::None { print(label + " WRONG ERROR " + e); assert(false); }
+            print(label + ": " + e);
+        }
+    }
+    return;
+}
+
+fn roundtrip(m: Msg) {
+    let s = Msg_encode(m);
+    match Msg_decode(s) {
+        Result::Ok(back) => { assert(Msg_eq(back, m)); assert(Msg_encode(back) == s); print("ok " + s); }
+        Result::Err(e) => { print("ROUNDTRIP FAIL " + e); assert(false); }
+    }
+    return;
+}
+
+fn main() {
+    roundtrip(Msg::Move("ann", Point { x: 3, y: -4 }));
+    roundtrip(Msg::Move("", Point { x: 2147483647, y: -2147483647 - 1 }));
+    roundtrip(Msg::Move("a>b;c:<d", Point { x: 0, y: 0 }));
+    roundtrip(Msg::Flag(true));
+    roundtrip(Msg::Flag(false));
+    roundtrip(Msg::Num(-7));
+    roundtrip(Msg::Quit);
+    check("truncated", "<Msg@3#2:i-7", "truncated input");
+    check("empty", "", "truncated input");
+    check("unknown tag", "<Msg@3#9:>", "unknown tag 9 for Msg");
+    check("old version", "<Msg@2#3:>", "version mismatch for Msg: expected 3, found 2");
+    check("wrong type", "<Point@0#0:i1;i2;>", "expected a value of type Msg");
+    check("wrong field type", "<Msg@3#2:b1;>", "malformed input");
+    check("wrong arity", "<Msg@3#1:b1;b0;>", "malformed input");
+    check("trailing", "<Msg@3#3:>x", "trailing bytes");
+    check("leading zero", "<Msg@3#2:i07;>", "non-canonical leading zero");
+    check("minus zero", "<Msg@3#2:i-0;>", "non-canonical -0");
+    check("overflow", "<Msg@3#2:i2147483648;>", "integer out of range");
+    check("text too long", "<Msg@3#0:t99:ann<Point@0#0:i1;i2;>>", "truncated text");
+    check("bad nested", "<Msg@3#0:t3:ann<Point@0#0:i1;>>", "malformed input");
+    // Named reflection of a schema union payload.
+    print(reflected_text(Msg_reflect(Msg::Move("bo", Point { x: 1, y: 2 }))));
+    match Msg_field(Msg::Num(5), "n") { Option::Some(v) => { print("field n = " + v); } Option::None => { assert(false); } }
+    return;
+}
