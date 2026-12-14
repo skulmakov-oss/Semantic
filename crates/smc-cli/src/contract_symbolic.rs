@@ -141,6 +141,20 @@ enum Sv {
     /// A value of a type the engine does not model; it may only be moved.
     Opaque(String),
     Unit,
+    /// sym-abs: a sequence of symbolic length whose elements are arbitrary
+    /// values of `item` (unknown item type: arbitrary values).
+    Seq {
+        len: Vec<Lit>,
+        item: Option<Type>,
+        /// Without an item type: the shape of a known element.
+        shape: Option<Box<Sv>>,
+    },
+    /// sym-abs: a map whose values are arbitrary values of `val`.
+    Map {
+        val: Option<Type>,
+    },
+    /// sym-abs: an arbitrary value the abstraction does not track.
+    Abs,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +164,8 @@ struct Frame {
     regs: BTreeMap<u16, Sv>,
     vars: BTreeMap<String, Sv>,
     ret_dst: Option<u16>,
+    /// sym-abs: loop headers of this frame already generalized on this path.
+    headers: std::collections::BTreeSet<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +173,9 @@ struct Path {
     frames: Vec<Frame>,
     pc: Vec<Lit>,
     steps: usize,
+    /// sym-abs: the path went through an over-approximation, so a failing
+    /// model is not a counterexample.
+    abstracted: bool,
 }
 
 /// The outcome of exploring one function scope.
@@ -171,20 +190,33 @@ pub(crate) struct Exploration {
     pub paths: usize,
 }
 
+/// sym-abs: a natural loop of the IR, by header index: the variables and
+/// registers written anywhere in `[header, last back edge]`.
+#[derive(Debug, Default, Clone)]
+struct LoopRegion {
+    vars: std::collections::BTreeSet<String>,
+    regs: std::collections::BTreeSet<u16>,
+}
+
 struct Code<'f> {
     f: &'f IrFunction,
     labels: BTreeMap<&'f str, usize>,
     ordinal: BTreeMap<usize, usize>,
+    loops: BTreeMap<usize, LoopRegion>,
 }
 
 /// User type declarations, by name: ADT variants (name, payload types) and
 /// record field types.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct Decls {
     adts: BTreeMap<String, Vec<(String, Vec<Type>)>>,
     records: BTreeMap<String, Vec<Type>>,
     /// Declared names by symbol, to resolve `Type::Record`/`Type::Adt`.
     names: Vec<(SymbolId, String)>,
+    /// sym-abs: collections and text get abstract values instead of opaque ones.
+    abs: bool,
+    /// Declared return types, by function name (sym-abs recursion rule).
+    rets: BTreeMap<String, Type>,
 }
 
 pub(crate) fn decls(program: &Program) -> Decls {
@@ -219,6 +251,12 @@ pub(crate) fn decls(program: &Program) -> Decls {
             .chain(program.records.iter().map(|r| r.name))
             .map(|s| (s, name(s)))
             .collect(),
+        abs: false,
+        rets: program
+            .functions
+            .iter()
+            .map(|f| (name(f.name), f.ret.clone()))
+            .collect(),
     }
 }
 
@@ -247,6 +285,15 @@ fn param_alternatives(cnf: &mut Cnf, ty: &Type, p: &Decls) -> Vec<Sv> {
         Type::U32 => vec![Sv::I(cnf.fresh_bv(32), false)],
         Type::Quad => vec![Sv::Q([cnf.fresh(), cnf.fresh()])],
         Type::Unit => vec![Sv::Unit],
+        Type::Sequence(s) if p.abs => vec![Sv::Seq {
+            len: cnf.fresh_bv(32),
+            item: Some((*s.item).clone()),
+            shape: None,
+        }],
+        Type::Map(m) if p.abs => vec![Sv::Map {
+            val: Some((*m.val).clone()),
+        }],
+        Type::Text if p.abs => vec![Sv::Abs],
         Type::Option(t) => vec![
             adt_sv("Option", "None", 0, vec![]),
             adt_sv("Option", "Some", 1, vec![field(cnf, t, p, 1)]),
@@ -282,6 +329,9 @@ fn param_alternatives(cnf: &mut Cnf, ty: &Type, p: &Decls) -> Vec<Sv> {
 fn field(cnf: &mut Cnf, ty: &Type, p: &Decls, depth: usize) -> Sv {
     match ty {
         Type::Bool | Type::I32 | Type::U32 | Type::Quad | Type::Unit => {
+            param_alternatives(cnf, ty, p).remove(0)
+        }
+        Type::Sequence(_) | Type::Map(_) | Type::Text if p.abs => {
             param_alternatives(cnf, ty, p).remove(0)
         }
         Type::Tuple(ts) if depth < 4 => {
@@ -361,7 +411,7 @@ fn witness(model: &[bool], v: &Sv) -> Option<Value> {
                 .map(|f| witness(model, f))
                 .collect::<Option<_>>()?,
         }),
-        Sv::Opaque(_) => return None,
+        Sv::Opaque(_) | Sv::Seq { .. } | Sv::Map { .. } | Sv::Abs => return None,
     })
 }
 
@@ -372,6 +422,11 @@ struct Engine<'a> {
     entry: String,
     limits: SymLimits,
     queries: usize,
+    /// sym-abs mode (over-approximating collections, text and loops).
+    abs: bool,
+    decls: Decls,
+    /// The instruction being executed, named in abort reasons.
+    cur: (String, usize),
 }
 
 impl Engine<'_> {
@@ -422,6 +477,11 @@ impl Engine<'_> {
     }
 
     fn equal(&mut self, a: &Sv, b: &Sv) -> Step<Lit> {
+        let abstract_ = |v: &Sv| matches!(v, Sv::Seq { .. } | Sv::Map { .. } | Sv::Abs);
+        if self.abs && (abstract_(a) || abstract_(b)) {
+            // Equality of untracked contents: any answer (over-approximation).
+            return Ok(self.cnf.fresh());
+        }
         Ok(match (a, b) {
             (Sv::B(x), Sv::B(y)) => not(self.cnf.xor(*x, *y)),
             (Sv::I(x, _), Sv::I(y, _)) => self.cnf.eq(x, y),
@@ -473,16 +533,19 @@ fn get(frame: &Frame, r: u16) -> Step<Sv> {
         .ok_or_else(|| format!("unsupported: register r{r} read before write"))
 }
 
-fn as_b(v: Sv) -> Step<Lit> {
+fn as_b(cnf: &mut Cnf, v: Sv) -> Step<Lit> {
     match v {
         Sv::B(l) => Ok(l),
+        // sym-abs: a well-typed arbitrary value used as a bool.
+        Sv::Abs => Ok(cnf.fresh()),
         other => Err(format!("unsupported: expected bool, got {}", kind(&other))),
     }
 }
 
-fn as_i(v: Sv) -> Step<Vec<Lit>> {
+fn as_i(cnf: &mut Cnf, v: Sv) -> Step<Vec<Lit>> {
     match v {
         Sv::I(b, _) => Ok(b),
+        Sv::Abs => Ok(cnf.fresh_bv(32)),
         other => Err(format!(
             "unsupported: expected integer, got {}",
             kind(&other)
@@ -490,9 +553,10 @@ fn as_i(v: Sv) -> Step<Vec<Lit>> {
     }
 }
 
-fn as_q(v: Sv) -> Step<[Lit; 2]> {
+fn as_q(cnf: &mut Cnf, v: Sv) -> Step<[Lit; 2]> {
     match v {
         Sv::Q(q) => Ok(q),
+        Sv::Abs => Ok([cnf.fresh(), cnf.fresh()]),
         other => Err(format!("unsupported: expected quad, got {}", kind(&other))),
     }
 }
@@ -507,6 +571,9 @@ fn kind(v: &Sv) -> String {
         Sv::Rec { .. } => "record".into(),
         Sv::Adt { .. } => "adt".into(),
         Sv::Unit => "unit".into(),
+        Sv::Seq { .. } => "abstract sequence".into(),
+        Sv::Map { .. } => "abstract map".into(),
+        Sv::Abs => "abstract value".into(),
     }
 }
 
@@ -526,8 +593,13 @@ pub(crate) fn explore(
     decls: &Decls,
     oracle: &mut dyn Oracle,
     limits: SymLimits,
+    abs: bool,
 ) -> Exploration {
     let mut out = Exploration::default();
+    let decls = &Decls {
+        abs,
+        ..decls.clone()
+    };
     let mut code = BTreeMap::new();
     for f in ir {
         let mut labels = BTreeMap::new();
@@ -545,7 +617,20 @@ pub(crate) fn explore(
                 _ => {}
             }
         }
-        code.insert(f.name.as_str(), Code { f, labels, ordinal });
+        let loops = if abs {
+            loop_regions(f, &labels)
+        } else {
+            BTreeMap::new()
+        };
+        code.insert(
+            f.name.as_str(),
+            Code {
+                f,
+                labels,
+                ordinal,
+                loops,
+            },
+        );
     }
     let mut tables = BTreeMap::new();
     for op in [
@@ -569,6 +654,9 @@ pub(crate) fn explore(
         entry: entry.to_string(),
         limits,
         queries: 0,
+        abs,
+        decls: decls.clone(),
+        cur: (String::new(), 0),
     };
     if !e.code.contains_key(entry) {
         out.aborted = Some(format!("no IR function '{entry}'"));
@@ -604,12 +692,14 @@ pub(crate) fn explore(
                 regs,
                 vars: BTreeMap::new(),
                 ret_dst: None,
+                headers: Default::default(),
             };
             (
                 Path {
                     frames: vec![frame],
                     pc: Vec::new(),
                     steps: 0,
+                    abstracted: false,
                 },
                 args,
             )
@@ -634,7 +724,11 @@ pub(crate) fn explore(
         match run_path(&mut e, path, &args, oracle, &mut out) {
             Ok(forks) => work.extend(forks.into_iter().rev().map(|p| (p, args.clone()))),
             Err(reason) => {
-                out.aborted = Some(reason);
+                out.aborted = Some(if e.abs {
+                    format!("{reason} [at {}@{}]", e.cur.0, e.cur.1)
+                } else {
+                    reason
+                });
                 return out;
             }
         }
@@ -671,7 +765,52 @@ fn run_path(
                     .ok_or_else(|| format!("unsupported: fell off the end of '{func}'"))?;
             (instr, c.ordinal.get(&ip).copied())
         };
+        if e.abs {
+            let region = e.code[func.as_str()].loops.get(&ip).cloned();
+            if let Some(region) = region {
+                // Inductive loop rule (invariant: type-preserving havoc). A
+                // generalized value stands for every value of its type, so a
+                // later arrival is covered by the generalized state: the path
+                // ends.
+                if !path.frames[fi].headers.insert(ip) {
+                    return Ok(Vec::new());
+                }
+                path.abstracted = true;
+                for r in &region.regs {
+                    path.frames[fi].regs.remove(r);
+                }
+                // One continuation per combination of enum variants of the
+                // generalized variables.
+                let mut forks = vec![path.clone()];
+                for v in &region.vars {
+                    let Some(old) = path.frames[fi].vars.get(v).cloned() else {
+                        continue;
+                    };
+                    let alts = generalize_alts(&mut e.cnf, &e.decls, &old);
+                    forks = forks
+                        .into_iter()
+                        .flat_map(|p| {
+                            alts.iter().map(move |a| {
+                                let mut q = p.clone();
+                                q.frames[fi].vars.insert(v.clone(), a.clone());
+                                q
+                            })
+                        })
+                        .collect();
+                }
+                if forks.len() > 1 {
+                    for p in &mut forks {
+                        p.frames[fi].ip = ip + 1;
+                    }
+                    return Ok(forks);
+                }
+                path = forks.pop().expect("one continuation");
+            }
+        }
         path.frames[fi].ip += 1;
+        if e.abs {
+            e.cur = (func.clone(), ip);
+        }
         let frame = &path.frames[fi];
         macro_rules! set {
             ($dst:expr, $v:expr) => {{
@@ -711,7 +850,10 @@ fn run_path(
                 path.frames[fi].vars.insert(name, v);
             }
             IrInstr::BoolAnd { dst, lhs, rhs } | IrInstr::BoolOr { dst, lhs, rhs } => {
-                let (a, b) = (as_b(get(frame, lhs)?)?, as_b(get(frame, rhs)?)?);
+                let (a, b) = (
+                    as_b(&mut e.cnf, get(frame, lhs)?)?,
+                    as_b(&mut e.cnf, get(frame, rhs)?)?,
+                );
                 let r = if matches!(instr, IrInstr::BoolAnd { .. }) {
                     e.cnf.and(a, b)
                 } else {
@@ -719,7 +861,9 @@ fn run_path(
                 };
                 set!(dst, Sv::B(r))
             }
-            IrInstr::BoolNot { dst, src } => set!(dst, Sv::B(not(as_b(get(frame, src)?)?))),
+            IrInstr::BoolNot { dst, src } => {
+                set!(dst, Sv::B(not(as_b(&mut e.cnf, get(frame, src)?)?)))
+            }
             IrInstr::QAnd { dst, lhs, rhs }
             | IrInstr::QOr { dst, lhs, rhs }
             | IrInstr::QImpl { dst, lhs, rhs }
@@ -734,7 +878,10 @@ fn run_path(
                     IrInstr::QTruthOr { .. } => "truth_or",
                     _ => "truth_implies",
                 };
-                let (a, b) = (as_q(get(frame, lhs)?)?, as_q(get(frame, rhs)?)?);
+                let (a, b) = (
+                    as_q(&mut e.cnf, get(frame, lhs)?)?,
+                    as_q(&mut e.cnf, get(frame, rhs)?)?,
+                );
                 let r = e.quad_op(op, a, b)?;
                 set!(dst, Sv::Q(r))
             }
@@ -744,7 +891,7 @@ fn run_path(
                 } else {
                     "truth_not"
                 };
-                let a = as_q(get(frame, src)?)?;
+                let a = as_q(&mut e.cnf, get(frame, src)?)?;
                 let r = e.quad_op(op, a, a)?;
                 set!(dst, Sv::Q(r))
             }
@@ -764,7 +911,10 @@ fn run_path(
             | IrInstr::CmpI32Le { dst, lhs, rhs }
             | IrInstr::CmpU32Lt { dst, lhs, rhs }
             | IrInstr::CmpU32Le { dst, lhs, rhs } => {
-                let (a, b) = (as_i(get(frame, lhs)?)?, as_i(get(frame, rhs)?)?);
+                let (a, b) = (
+                    as_i(&mut e.cnf, get(frame, lhs)?)?,
+                    as_i(&mut e.cnf, get(frame, rhs)?)?,
+                );
                 let r = match instr {
                     IrInstr::CmpI32Lt { .. } => e.cnf.slt(&a, &b),
                     IrInstr::CmpI32Le { .. } => not(e.cnf.slt(&b, &a)),
@@ -776,7 +926,10 @@ fn run_path(
             IrInstr::AddI32 { dst, lhs, rhs }
             | IrInstr::SubI32 { dst, lhs, rhs }
             | IrInstr::MulI32 { dst, lhs, rhs } => {
-                let (a, b) = (as_i(get(frame, lhs)?)?, as_i(get(frame, rhs)?)?);
+                let (a, b) = (
+                    as_i(&mut e.cnf, get(frame, lhs)?)?,
+                    as_i(&mut e.cnf, get(frame, rhs)?)?,
+                );
                 let r = match instr {
                     IrInstr::AddI32 { .. } => e.cnf.add(&a, &b, FALSE).0,
                     IrInstr::SubI32 { .. } => e.cnf.sub(&a, &b).0,
@@ -785,7 +938,10 @@ fn run_path(
                 set!(dst, Sv::I(r, true))
             }
             IrInstr::DivI32 { dst, lhs, rhs } | IrInstr::ModI32 { dst, lhs, rhs } => {
-                let (a, b) = (as_i(get(frame, lhs)?)?, as_i(get(frame, rhs)?)?);
+                let (a, b) = (
+                    as_i(&mut e.cnf, get(frame, lhs)?)?,
+                    as_i(&mut e.cnf, get(frame, rhs)?)?,
+                );
                 let zero = e.cnf.eq(&b, &Cnf::constant(0, 32));
                 let amin = e.cnf.eq(&a, &Cnf::constant(I32_MIN, 32));
                 let bneg = e.cnf.eq(&b, &Cnf::constant(MINUS_ONE, 32));
@@ -808,7 +964,10 @@ fn run_path(
             IrInstr::AddU32 { dst, lhs, rhs }
             | IrInstr::SubU32 { dst, lhs, rhs }
             | IrInstr::MulU32 { dst, lhs, rhs } => {
-                let (a, b) = (as_i(get(frame, lhs)?)?, as_i(get(frame, rhs)?)?);
+                let (a, b) = (
+                    as_i(&mut e.cnf, get(frame, lhs)?)?,
+                    as_i(&mut e.cnf, get(frame, rhs)?)?,
+                );
                 let r = match instr {
                     IrInstr::AddU32 { .. } => {
                         let (s, carry) = e.cnf.add(&a, &b, FALSE);
@@ -833,7 +992,10 @@ fn run_path(
                 set!(dst, Sv::I(r, false))
             }
             IrInstr::DivU32 { dst, lhs, rhs } | IrInstr::ModU32 { dst, lhs, rhs } => {
-                let (a, b) = (as_i(get(frame, lhs)?)?, as_i(get(frame, rhs)?)?);
+                let (a, b) = (
+                    as_i(&mut e.cnf, get(frame, lhs)?)?,
+                    as_i(&mut e.cnf, get(frame, rhs)?)?,
+                );
                 let zero = e.cnf.eq(&b, &Cnf::constant(0, 32));
                 path.pc.push(not(zero));
                 let (q, r) = e.cnf.udivmod(&a, &b);
@@ -861,6 +1023,7 @@ fn run_path(
                         .ok_or("unsupported: tuple index")?;
                     set!(dst, v)
                 }
+                Sv::Abs if e.abs => set!(dst, Sv::Abs),
                 other => return Err(format!("unsupported: tuple access on {}", kind(&other))),
             },
             IrInstr::MakeRecord {
@@ -879,6 +1042,8 @@ fn run_path(
                         .ok_or("unsupported: record index")?;
                     set!(dst, v)
                 }
+                // sym-abs: a field of an arbitrary (well-typed) value is arbitrary.
+                Sv::Abs if e.abs => set!(dst, Sv::Abs),
                 other => return Err(format!("unsupported: field access on {}", kind(&other))),
             },
             IrInstr::MakeAdt {
@@ -901,6 +1066,8 @@ fn run_path(
             }
             IrInstr::AdtTag { dst, src, .. } => match get(frame, src)? {
                 Sv::Adt { tag, .. } => set!(dst, Sv::I(Cnf::constant(u64::from(tag), 32), true)),
+                // sym-abs: any tag (impossible ones only weaken the result).
+                Sv::Abs if e.abs => set!(dst, Sv::I(e.cnf.fresh_bv(32), true)),
                 other => return Err(format!("unsupported: tag of {}", kind(&other))),
             },
             IrInstr::AdtGet {
@@ -913,6 +1080,7 @@ fn run_path(
                         .ok_or("unsupported: payload index")?;
                     set!(dst, v)
                 }
+                Sv::Abs if e.abs => set!(dst, Sv::Abs),
                 other => return Err(format!("unsupported: payload of {}", kind(&other))),
             },
             IrInstr::Jmp { label } => {
@@ -921,7 +1089,7 @@ fn run_path(
                     target.ok_or_else(|| format!("unsupported: unknown label {label}"))?;
             }
             IrInstr::JmpIf { cond, label } => {
-                let c = as_b(get(frame, cond)?)?;
+                let c = as_b(&mut e.cnf, get(frame, cond)?)?;
                 let target = e.code[func.as_str()]
                     .labels
                     .get(label.as_str())
@@ -947,7 +1115,7 @@ fn run_path(
                 }
             }
             IrInstr::Assert { cond, origin } => {
-                let c = as_b(get(frame, cond)?)?;
+                let c = as_b(&mut e.cnf, get(frame, cond)?)?;
                 let root = depth == 1 && func == e.entry;
                 if root && matches!(origin, AssertOrigin::Requires(_)) {
                     path.pc.push(c);
@@ -958,8 +1126,11 @@ fn run_path(
                         let mut assume = path.pc.clone();
                         assume.push(not(c));
                         if let Some(model) = e.ask(oracle, &assume)? {
-                            let w: Option<Vec<Value>> =
-                                args.iter().map(|a| witness(&model, a)).collect();
+                            let w: Option<Vec<Value>> = if path.abstracted {
+                                None
+                            } else {
+                                args.iter().map(|a| witness(&model, a)).collect()
+                            };
                             out.failing.entry(site).or_insert(w);
                         }
                     }
@@ -974,8 +1145,56 @@ fn run_path(
                 name,
                 args: call_args,
             } => {
+                if e.abs && !e.code.contains_key(name.as_str()) {
+                    // A builtin: pure on the modelled state (PRNG, clock and
+                    // state are separate instructions); its result is an
+                    // arbitrary value of its declared return type, and a trap
+                    // would only end the path.
+                    path.abstracted = true;
+                    let Some(d) = dst else {
+                        continue;
+                    };
+                    let alts = match sm_front::builtin_sig(&name) {
+                        Some(sig) if sig.type_params.is_empty() => {
+                            param_alternatives(&mut e.cnf, &sig.ret, &e.decls)
+                        }
+                        _ => vec![Sv::Abs],
+                    };
+                    return Ok(fork_with(&path, fi, d, alts));
+                }
                 if !e.code.contains_key(name.as_str()) {
                     return Err(format!("unsupported-op call {name}"));
+                }
+                if e.abs && name == e.entry && path.frames.iter().any(|f| f.func == name) && {
+                    // Only for the scope's own function and only without
+                    // `requires`: a deeper frame then has no assumption the
+                    // root frame lacks, so its sites are covered by the root's
+                    // exploration over all arguments. Otherwise the call is
+                    // inlined (and the depth limit gives unknown).
+                    let root = &e.code[e.entry.as_str()].f;
+                    !root.instrs.iter().any(|i| {
+                        matches!(
+                            i,
+                            IrInstr::Assert {
+                                origin: AssertOrigin::Requires(_),
+                                ..
+                            }
+                        )
+                    })
+                } {
+                    // Recursion rule (induction on call depth): the recursive
+                    // frame's own obligations are those of this scope, explored
+                    // for all arguments; its result is an arbitrary value of the
+                    // declared return type.
+                    path.abstracted = true;
+                    let Some(d) = dst else {
+                        continue;
+                    };
+                    let alts = match e.decls.rets.get(&name).cloned() {
+                        Some(t) => param_alternatives(&mut e.cnf, &t, &e.decls),
+                        None => vec![Sv::Abs],
+                    };
+                    return Ok(fork_with(&path, fi, d, alts));
                 }
                 if depth >= e.limits.max_depth {
                     return Err(format!(
@@ -994,6 +1213,7 @@ fn run_path(
                     regs,
                     vars: BTreeMap::new(),
                     ret_dst: dst,
+                    headers: Default::default(),
                 });
             }
             IrInstr::Ret { src } => {
@@ -1011,12 +1231,257 @@ fn run_path(
                     }
                 }
             }
+            IrInstr::SequenceLen { dst, src } if e.abs => {
+                path.abstracted = true;
+                let v = match get(frame, src)? {
+                    Sv::Seq { len, .. } => len,
+                    _ => e.cnf.fresh_bv(32),
+                };
+                set!(dst, Sv::I(v, true))
+            }
+            IrInstr::SequenceIsEmpty { dst, src } if e.abs => {
+                path.abstracted = true;
+                let b = match get(frame, src)? {
+                    Sv::Seq { len, .. } => e.cnf.eq(&len, &Cnf::constant(0, 32)),
+                    _ => e.cnf.fresh(),
+                };
+                set!(dst, Sv::B(b))
+            }
+            IrInstr::SequenceGet { dst, src, index } if e.abs => {
+                path.abstracted = true;
+                let (s, i) = (get(frame, src)?, get(frame, index)?);
+                let (item, shape) = match s {
+                    Sv::Seq { len, item, shape } => {
+                        // The VM traps unless 0 <= index < len.
+                        if let Sv::I(ib, _) = &i {
+                            let neg = e.cnf.slt(ib, &Cnf::constant(0, 32));
+                            let lt = e.cnf.slt(ib, &len);
+                            let ok = e.cnf.and(not(neg), lt);
+                            path.pc.push(ok);
+                        }
+                        (item, shape)
+                    }
+                    _ => (None, None),
+                };
+                let alts = match (item, shape) {
+                    (Some(t), _) => param_alternatives(&mut e.cnf, &t, &e.decls),
+                    (None, Some(s)) => vec![generalize(&mut e.cnf, &s)],
+                    (None, None) => vec![Sv::Abs],
+                };
+                return Ok(fork_with(&path, fi, dst, alts));
+            }
+            IrInstr::SequencePush { dst, seq, val }
+            | IrInstr::SequencePrepend { dst, seq, val }
+                if e.abs =>
+            {
+                path.abstracted = true;
+                let pushed = get(frame, val)?;
+                let v = match get(frame, seq)? {
+                    Sv::Seq { len, item, shape } => Sv::Seq {
+                        len: e.cnf.add(&len, &Cnf::constant(1, 32), FALSE).0,
+                        shape: if item.is_none() && shape.is_none() {
+                            Some(Box::new(generalize(&mut e.cnf, &pushed)))
+                        } else {
+                            shape
+                        },
+                        item,
+                    },
+                    _ => Sv::Abs,
+                };
+                set!(dst, v)
+            }
+            IrInstr::MakeSequence { dst, items } if e.abs => {
+                let shape = match items.first() {
+                    Some(r) => Some(Box::new(generalize(&mut e.cnf, &get(frame, *r)?))),
+                    None => None,
+                };
+                set!(
+                    dst,
+                    Sv::Seq {
+                        len: Cnf::constant(items.len() as u64, 32),
+                        item: None,
+                        shape,
+                    }
+                )
+            }
+            IrInstr::SequenceContains { dst, .. } | IrInstr::MapContains { dst, .. } if e.abs => {
+                path.abstracted = true;
+                set!(dst, Sv::B(e.cnf.fresh()))
+            }
+            IrInstr::SequencePop { dst, .. }
+            | IrInstr::LoadText { dst, .. }
+            | IrInstr::ConcatText { dst, .. }
+                if e.abs =>
+            {
+                path.abstracted = true;
+                set!(dst, Sv::Abs)
+            }
+            IrInstr::MapEmpty { dst } if e.abs => set!(dst, Sv::Map { val: None }),
+            IrInstr::MapSet { dst, map, .. } if e.abs => {
+                path.abstracted = true;
+                let v = match get(frame, map)? {
+                    Sv::Map { val } => Sv::Map { val },
+                    _ => Sv::Map { val: None },
+                };
+                set!(dst, v)
+            }
+            IrInstr::MapGet {
+                dst,
+                map,
+                default_val,
+                ..
+            } if e.abs => {
+                path.abstracted = true;
+                // Either the default or some stored value of the value type.
+                let mut alts = vec![get(frame, default_val)?];
+                match get(frame, map)? {
+                    Sv::Map { val: Some(t) } => {
+                        alts.extend(param_alternatives(&mut e.cnf, &t, &e.decls))
+                    }
+                    _ => alts.push(Sv::Abs),
+                }
+                return Ok(fork_with(&path, fi, dst, alts));
+            }
             other => return Err(format!("unsupported-op {}", op_name(&other))),
         }
         if path.pc.last() == Some(&FALSE) {
             return Ok(Vec::new());
         }
     }
+}
+
+/// sym-abs: one continuation per alternative value of register `dst`.
+fn fork_with(path: &Path, fi: usize, dst: u16, alts: Vec<Sv>) -> Vec<Path> {
+    alts.into_iter()
+        .map(|v| {
+            let mut p = path.clone();
+            p.frames[fi].regs.insert(dst, v);
+            p
+        })
+        .collect()
+}
+
+/// sym-abs: an arbitrary value of the same shape. Enum values become `Abs`
+/// (their variant may change across iterations), so inspecting one after a
+/// loop is undecided rather than assumed.
+fn generalize(cnf: &mut Cnf, v: &Sv) -> Sv {
+    match v {
+        Sv::B(_) => Sv::B(cnf.fresh()),
+        Sv::I(b, s) => Sv::I(cnf.fresh_bv(b.len() as _), *s),
+        Sv::Q(_) => Sv::Q([cnf.fresh(), cnf.fresh()]),
+        Sv::Tup(xs) => Sv::Tup(xs.iter().map(|x| generalize(cnf, x)).collect()),
+        Sv::Rec { name, fields } => Sv::Rec {
+            name: name.clone(),
+            fields: fields.iter().map(|x| generalize(cnf, x)).collect(),
+        },
+        Sv::Seq { item, shape, .. } => Sv::Seq {
+            len: cnf.fresh_bv(32),
+            item: item.clone(),
+            shape: shape.clone(),
+        },
+        Sv::Adt { .. } => Sv::Abs,
+        Sv::Map { .. } | Sv::Abs | Sv::Opaque(_) | Sv::Unit => v.clone(),
+    }
+}
+
+/// sym-abs: the generalizations of `v` at a loop header: an enum value may
+/// take any declared variant (payloads arbitrary values of their types); any
+/// other value keeps its shape (`generalize`).
+fn generalize_alts(cnf: &mut Cnf, d: &Decls, v: &Sv) -> Vec<Sv> {
+    let Sv::Adt {
+        name,
+        variant,
+        fields,
+        ..
+    } = v
+    else {
+        return vec![generalize(cnf, v)];
+    };
+    let shape = |cnf: &mut Cnf| fields.first().map_or(Sv::Abs, |f| generalize(cnf, f));
+    match name.as_str() {
+        "Option" => vec![
+            adt_sv("Option", "None", 0, vec![]),
+            adt_sv(
+                "Option",
+                "Some",
+                1,
+                vec![if variant == "Some" {
+                    shape(cnf)
+                } else {
+                    Sv::Abs
+                }],
+            ),
+        ],
+        "Result" => vec![
+            adt_sv(
+                "Result",
+                "Ok",
+                0,
+                vec![if variant == "Ok" { shape(cnf) } else { Sv::Abs }],
+            ),
+            adt_sv(
+                "Result",
+                "Err",
+                1,
+                vec![if variant == "Err" {
+                    shape(cnf)
+                } else {
+                    Sv::Abs
+                }],
+            ),
+        ],
+        _ => match d.adts.get(name) {
+            Some(variants) => variants
+                .iter()
+                .enumerate()
+                .map(|(tag, (vn, payload))| {
+                    let fs = payload.iter().map(|t| field(cnf, t, d, 1)).collect();
+                    adt_sv(name, vn, tag as u16, fs)
+                })
+                .collect(),
+            None => vec![Sv::Abs],
+        },
+    }
+}
+
+/// The register an instruction defines, if any (every defining IR
+/// instruction names it `dst`, printed first).
+fn def_reg(i: &IrInstr) -> Option<u16> {
+    let s = format!("{i:?}");
+    let rest = s.split_once("dst: ")?.1;
+    let rest = rest.strip_prefix("Some(").unwrap_or(rest);
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// sym-abs: the natural loops of `f`: a label targeted by a jump at or after
+/// it is a header; its region ends at the last such jump.
+fn loop_regions(f: &IrFunction, labels: &BTreeMap<&str, usize>) -> BTreeMap<usize, LoopRegion> {
+    let mut ends: BTreeMap<usize, usize> = BTreeMap::new();
+    for (j, instr) in f.instrs.iter().enumerate() {
+        if let IrInstr::Jmp { label } | IrInstr::JmpIf { label, .. } = instr {
+            if let Some(&h) = labels.get(label.as_str()) {
+                if h <= j {
+                    let end = ends.entry(h).or_insert(j);
+                    *end = (*end).max(j);
+                }
+            }
+        }
+    }
+    ends.into_iter()
+        .map(|(h, end)| {
+            let mut r = LoopRegion::default();
+            for instr in &f.instrs[h..=end] {
+                if let IrInstr::StoreVar { name, .. } = instr {
+                    r.vars.insert(name.clone());
+                }
+                r.regs.extend(def_reg(instr));
+            }
+            (h, r)
+        })
+        .collect()
 }
 
 /// The parameter types of `name` in `program`.
@@ -1411,6 +1876,7 @@ fn main() { return; }
                 &decls(&program),
                 &mut prover,
                 SymLimits::default(),
+                false,
             );
             assert!(x.aborted.is_none(), "{name}: {:?}", x.aborted);
             let mut checker = CheckerOracle {
@@ -1423,6 +1889,7 @@ fn main() { return; }
                 &decls(&program),
                 &mut checker,
                 SymLimits::default(),
+                false,
             );
             assert!(y.aborted.is_none(), "{name}: checker {:?}", y.aborted);
             assert!(
@@ -1521,6 +1988,7 @@ fn main() { return; }
             &decls(&program),
             &mut prover,
             SymLimits::default(),
+            false,
         );
         // Claim every query UNSAT with an empty proof: the checker must refuse.
         let forged: String = prover
@@ -1539,6 +2007,7 @@ fn main() { return; }
             &decls(&program),
             &mut checker,
             SymLimits::default(),
+            false,
         );
         assert!(y.aborted.is_some(), "forged proofs accepted");
     }

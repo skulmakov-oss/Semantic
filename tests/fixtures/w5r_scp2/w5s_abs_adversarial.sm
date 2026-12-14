@@ -1,0 +1,66 @@
+// SEP-W5S / RO-07-1: sym-abs soundness fixtures. Each `bad_*` function can
+// reach its failing assert for some input; a sound abstraction must never
+// report it proved. Each `ok_*` function is safe for every input.
+
+fn bad_after_loop(xs: Sequence(i32)) -> i32 {
+    let mut seen = false;
+    for x in xs { seen = true; }
+    if seen { assert(false); }
+    return 0;
+}
+
+fn bad_second_iteration(xs: Sequence(i32)) -> i32 {
+    let mut i = 0;
+    for x in xs {
+        i = i + 1;
+        if i == 2 { assert(false); }
+    }
+    return i;
+}
+
+fn bad_element(xs: Sequence(i32)) -> i32 {
+    for x in xs {
+        if x == 7 { assert(false); }
+    }
+    return 0;
+}
+
+fn bad_text(s: text) -> i32 {
+    if text_len(s) > 5u32 { assert(false); }
+    return 0;
+}
+
+fn bad_recursion(xs: Sequence(i32), d: i32) -> i32 {
+    if d == 3 { assert(false); }
+    if d < 3 { return bad_recursion(xs, d + 1); }
+    return 0;
+}
+
+fn bad_requires_recursion(d: i32, xs: Sequence(i32)) -> i32
+    requires(d >= 0)
+{
+    assert(d >= 0);
+    if d == 0 { return 0; }
+    return bad_requires_recursion(d - 2, xs);
+}
+
+fn inner_countdown(d: i32, xs: Sequence(i32)) -> i32 {
+    if d == 0 { assert(false); }
+    if d > 0 { return inner_countdown(d - 1, xs); }
+    return 0;
+}
+
+fn ok_element(xs: Sequence(i32)) -> i32 {
+    let mut n = 0;
+    for x in xs {
+        if x > 5 { assert(x >= 6); }
+        n = n + 1;
+    }
+    return n;
+}
+
+fn main() {
+    let e: Sequence(i32) = [];
+    let r = bad_after_loop(e) + bad_second_iteration(e) + bad_element(e) + bad_text("ab") + bad_recursion(e, 4) + bad_requires_recursion(4, e) + inner_countdown(-1, e) + ok_element([1, 9]);
+    assert(r == 2);
+}

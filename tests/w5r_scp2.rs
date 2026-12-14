@@ -421,3 +421,106 @@ fn contracts_run_elides_only_under_a_valid_certificate() {
         text(&o)
     );
 }
+
+// ---- SEP-W5S / RO-07-2: cost model in the certified profile ----
+
+#[test]
+fn original_a01_is_decided_at_o1_within_the_default_quota() {
+    let d = work();
+    let args = ["--opt-level", "O1", "--max-steps", "100000"];
+    let v = findings(&d, "A01_main.sm", &args);
+    assert_eq!(v["summary"]["proved"], 18, "{v}");
+    assert_eq!(v["summary"]["refuted"], 1, "{v}");
+    assert!(of(&v, "program", "unknown").is_empty(), "{v}");
+    assert!(of(&v, "program", "refuted").is_empty(), "{v}");
+    let cert = certify(&d, "A01_main.sm", "o1.proof", &args);
+    assert!(cert.contains(" max_steps=100000 "), "{cert}");
+    assert!(cert.contains(" cost_model=legacy-v1"), "{cert}");
+    let o = verify(&d, "A01_main.sm", "o1.proof");
+    assert!(o.status.success(), "{}", text(&o));
+    let o = smc(
+        &d,
+        &[
+            "contracts-run",
+            "A01_main.sm",
+            "o1.proof",
+            "--check-equivalence",
+        ],
+    );
+    let t = text(&o);
+    assert!(o.status.success(), "{t}");
+    assert!(t.contains("17 of 17 sites authorized"), "{t}");
+    assert!(t.contains("equivalence checked: identical result"), "{t}");
+}
+
+#[test]
+fn cost_model_is_bound_into_the_certificate() {
+    let d = work();
+    let args = ["--opt-level", "O1", "--cost-model", "calibrated-v3"];
+    let cert = certify(&d, "A01_main.sm", "v3.proof", &args);
+    assert!(cert.contains(" cost_model=calibrated-v3"), "{cert}");
+    let o = verify(&d, "A01_main.sm", "v3.proof");
+    assert!(o.status.success(), "{}", text(&o));
+    // Re-labelling the cost model is caught: the claims are re-checked under it.
+    fs::copy(d.join("v3.proof.rup"), d.join("relabel.proof.rup")).unwrap();
+    fs::write(
+        d.join("relabel.proof"),
+        reseal(&cert, |b| {
+            b.replace("cost_model=calibrated-v3", "cost_model=bogus")
+        }),
+    )
+    .unwrap();
+    let o = verify(&d, "A01_main.sm", "relabel.proof");
+    assert!(!o.status.success(), "relabelled cost model accepted");
+    // Unknown models and scp-1 are refused, never defaulted.
+    let o = smc(
+        &d,
+        &[
+            "contracts",
+            "A01_main.sm",
+            "--calculus",
+            "scp-2",
+            "--cost-model",
+            "bogus",
+        ],
+    );
+    assert!(!o.status.success() && text(&o).contains("unknown cost model 'bogus'"));
+    let o = smc(
+        &d,
+        &["contracts", "A01_main.sm", "--cost-model", "legacy-v1"],
+    );
+    assert!(!o.status.success() && text(&o).contains("require --calculus scp-2"));
+}
+
+// ---- SEP-W5S / RO-07-1: sym-abs (length/havoc abstraction) ----
+
+#[test]
+fn sym_abs_never_proves_a_reachable_failure() {
+    let d = work();
+    let v = findings(&d, "w5s_abs_adversarial.sm", &[]);
+    for f in v["findings"].as_array().unwrap() {
+        let scope = f["scope"].as_str().unwrap();
+        if scope.starts_with("fn bad_") {
+            assert_ne!(f["verdict"], "proved", "unsound: {f}");
+        }
+    }
+    let ok = of(&v, "fn ok_element", "proved");
+    assert_eq!(ok.len(), 1, "{v}");
+    assert_eq!(ok[0]["method"], "sym-abs");
+    let cert = certify(&d, "w5s_abs_adversarial.sm", "abs.proof", &[]);
+    let o = verify(&d, "w5s_abs_adversarial.sm", "abs.proof");
+    assert!(o.status.success(), "{}", text(&o));
+    // An abstract proof relabelled as an exact one does not re-check.
+    fs::copy(d.join("abs.proof.rup"), d.join("exact.proof.rup")).unwrap();
+    fs::write(
+        d.join("exact.proof"),
+        reseal(&cert, |b| b.replace("\tsym-abs\t", "\tsym-sat\t")),
+    )
+    .unwrap();
+    let o = verify(&d, "w5s_abs_adversarial.sm", "exact.proof");
+    assert!(
+        !o.status.success(),
+        "relabelled method accepted: {}",
+        text(&o)
+    );
+}

@@ -138,12 +138,18 @@ pub(crate) struct Analysis {
 }
 
 /// The verified-local profile of `smc run-smc`, optionally with an explicit
-/// Step quota (the proof is about executions under exactly this profile).
-pub(crate) fn exec_config(max_steps: Option<usize>) -> ExecutionConfig {
+/// Step quota and a versioned cost model (the proof is about executions under
+/// exactly this profile; SEP-W5S: the cost model is part of the certified
+/// profile line, so a v3 claim never transfers to legacy-v1 runs or back).
+pub(crate) fn exec_config(
+    max_steps: Option<usize>,
+    cost_model: sm_runtime_core::CostModel,
+) -> ExecutionConfig {
     let mut c = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal);
     if let Some(n) = max_steps {
         c.quotas.max_steps = n;
     }
+    c.cost_model = cost_model;
     c
 }
 
@@ -633,14 +639,39 @@ fn symbolic_scope(
         log: String::new(),
         max_conflicts: limits.max_conflicts,
     };
-    let x = explore(
+    let mut x = explore(
         ctx.ir,
         name,
         &types,
         &decls(ctx.program),
         &mut oracle,
         limits,
+        false,
     );
+    // SEP-W5S / RO-07-1: when the exact method gives up (unbounded
+    // collections, text, loops), the scope is re-explored under the sound
+    // length/havoc abstraction (method `sym-abs`, docs/spec/static_contracts_v2.md §3c).
+    let mut method = "sym-sat";
+    let mut exact_reason = None;
+    if x.aborted.is_some() {
+        let mut abs_oracle = ProverOracle {
+            log: String::new(),
+            max_conflicts: limits.max_conflicts,
+        };
+        let y = explore(
+            ctx.ir,
+            name,
+            &types,
+            &decls(ctx.program),
+            &mut abs_oracle,
+            limits,
+            true,
+        );
+        exact_reason = x.aborted.take();
+        x = y;
+        oracle = abs_oracle;
+        method = "sym-abs";
+    }
     let mut report: BTreeSet<usize> = own.iter().copied().collect();
     for (f, k) in x.reached.keys().chain(x.failing.keys()) {
         if let Some(i) = site_index(ctx.sites, f, *k) {
@@ -688,6 +719,12 @@ fn symbolic_scope(
                     )
                 }
             }
+            Some(None) if method == "sym-abs" => (
+                Verdict::Unknown,
+                None,
+                "abstraction: the over-approximation admits a failing state; no concrete counterexample"
+                    .to_string(),
+            ),
             Some(None) => (
                 Verdict::Unknown,
                 None,
@@ -697,11 +734,21 @@ fn symbolic_scope(
                 Some(reason) => (
                     Verdict::Unknown,
                     None,
-                    format!("{reason} (no finite domain: {why})"),
+                    match &exact_reason {
+                        Some(exact) => format!(
+                            "{reason} (sym-abs); exact: {exact} (no finite domain: {why})"
+                        ),
+                        None => format!("{reason} (no finite domain: {why})"),
+                    },
                 ),
                 None => {
                     any_proof = true;
                     match x.reached.get(&skey) {
+                        Some(n) if method == "sym-abs" => (
+                            Verdict::Proved,
+                            None,
+                            format!("holds on all {n} abstract paths (length/havoc abstraction, inductive loop rule, RUP-checked)"),
+                        ),
                         Some(n) => (
                             Verdict::Proved,
                             None,
@@ -720,7 +767,7 @@ fn symbolic_scope(
             scope: scope.clone(),
             site: i,
             verdict,
-            method: "sym-sat",
+            method,
             witness,
             detail,
         });
@@ -989,15 +1036,22 @@ pub(crate) fn check_certificate(
     if artifact_line != expected {
         return reject("the source no longer compiles to the certified artifact");
     }
-    // The only profile parameter a certificate may choose is the Step quota;
-    // everything else must be the verified-local profile.
+    // The only profile parameters a certificate may choose are the Step quota
+    // and the versioned cost model; everything else must be the verified-local
+    // profile.
     let profile = lines.next().unwrap_or("");
-    let steps = profile
-        .split(' ')
-        .find_map(|p| p.strip_prefix("max_steps="))
-        .and_then(|v| v.parse::<usize>().ok());
-    let config = exec_config(steps);
-    if steps.is_none() || profile != profile_line(&config) {
+    let field = |k: &str| {
+        profile
+            .split(' ')
+            .find_map(|p| p.strip_prefix(k).map(str::to_string))
+    };
+    let steps = field("max_steps=").and_then(|v| v.parse::<usize>().ok());
+    let model = field("cost_model=").and_then(|v| sm_runtime_core::CostModel::parse(&v));
+    let (Some(steps), Some(model)) = (steps, model) else {
+        return reject("unsupported execution profile");
+    };
+    let config = exec_config(Some(steps), model);
+    if profile != profile_line(&config) {
         return reject("unsupported execution profile");
     }
     let limits_line = lines.next().unwrap_or("");
@@ -1082,7 +1136,8 @@ pub(crate) fn check_certificate(
                 }
                 _ => false,
             }
-        } else if let (Some(name), "sym-sat") = (scope.strip_prefix("fn "), cols[4]) {
+        } else if let (Some(name), "sym-sat" | "sym-abs") = (scope.strip_prefix("fn "), cols[4]) {
+            let abs = cols[4] == "sym-abs";
             let types =
                 param_types(program, name).ok_or("certificate REJECTED: no such function")?;
             let pre: BTreeSet<(String, usize)> = sites
@@ -1101,7 +1156,8 @@ pub(crate) fn check_certificate(
                         && !seen.failed.as_ref().is_some_and(|s| pre.contains(s))
                 }
                 "proved" => {
-                    if !explored.contains_key(name) {
+                    let xkey = format!("{name}/{}", cols[4]);
+                    if !explored.contains_key(&xkey) {
                         let Some(section) = stream_section(&proofs, scope) else {
                             return reject(format!("no proofs for scope '{scope}'"));
                         };
@@ -1115,15 +1171,17 @@ pub(crate) fn check_certificate(
                             &decls(program),
                             &mut oracle,
                             SymLimits::default(),
+                            abs,
                         );
                         if let Some(reason) = &x.aborted {
                             return reject(format!(
-                                "sym-sat proofs of '{scope}' do not check: {reason}"
+                                "{} proofs of '{scope}' do not check: {reason}",
+                                cols[4]
                             ));
                         }
-                        explored.insert(name.to_string(), x);
+                        explored.insert(xkey.clone(), x);
                     }
-                    let x = &explored[name];
+                    let x = &explored[&xkey];
                     let ordinal = sites[..index]
                         .iter()
                         .filter(|t| t.function == site.function)
@@ -1165,7 +1223,7 @@ pub(crate) fn check_certificate(
         }
         if verdict == "proved" {
             report.proved += 1;
-            let own_pure_site = cols[4] == "sym-sat"
+            let own_pure_site = matches!(cols[4], "sym-sat" | "sym-abs")
                 && scope.strip_prefix("fn ") == Some(site.function.as_str())
                 && !is_requires(site);
             if scope == "program" || own_pure_site {
@@ -1288,7 +1346,7 @@ fn main() {
             &program,
             OptLevel::O0,
             Limits::default(),
-            exec_config(None),
+            exec_config(None, sm_runtime_core::CostModel::LegacyV1),
         )
         .expect("analyze");
         let body = certificate_body(&a);

@@ -155,6 +155,71 @@ not trusted.
 `(a / b) * b + a % b == a` exceed the conflict budget: **unknown**. Raising the
 budget is an OWNER decision, not a silent default.
 
+## 3c. Rules (stage B': method `sym-abs`, SEP-W5S / RO-07-1)
+
+Used only when exact `sym-sat` exploration of a function scope gives up
+(`unsupported*` / `limit-*`); every claim `sym-sat` decides keeps its exact
+proof. `sym-abs` re-explores the same scope over an **over-approximation** of
+the VM state; a site is proved only if it holds on every abstract path, so it
+holds on every concrete execution. Partial correctness: a site is an
+obligation only when reached, so non-terminating executions need no
+termination argument (a run that never reaches a site cannot fail it).
+
+**Abstract values.** `Sequence(T)` → a symbolic 32-bit length `n` (and its
+item type, or the shape of a known element). `Map(K,V)` → its value type.
+`text` and values of unknown type → `Abs` (any well-typed value; read as a
+bool/int/quad it is a fresh unconstrained literal/vector, its fields, payloads
+and tag are arbitrary).
+
+**Rules.**
+* (seq-len/empty) `len(s)` = `n`; `is_empty(s)` ⇔ `n = 0`.
+* (seq-get) `s[i]` adds `0 ≤ i < n` to π (the VM traps otherwise and a trap
+  ends the path) and yields a fresh value of the item type, split into one path
+  per variant for enum items.
+* (seq-push/prepend) length `n + 1`. (seq-pop/contains, map-contains) fresh.
+* (map-get) either the default operand or a fresh value of the value type.
+* (builtin) a call of a non-IR builtin yields a fresh value of its declared
+  return type (`sm_front::builtin_sig`; generic → `Abs`). Builtins read no
+  state modelled here; a trap only ends the path.
+* (loop) natural loops are found syntactically: a label targeted by a jump at or
+  after it is a header; its region ends at the last such jump. At the first
+  arrival on a path, every variable stored in the region is replaced by an
+  arbitrary value of the same type (enum variables: one path per variant) and
+  the region's registers are cleared: this **havoc invariant** holds at every
+  iteration because it constrains nothing beyond the type. A later arrival at
+  the same header is subsumed by the generalized state and the path ends.
+* (recursion) a call of the scope's own function from a deeper frame yields an
+  arbitrary value of its declared return type, *only if that function has no
+  `requires`*: the deeper frame then has no assumption the root lacks, and
+  its sites are the root's sites, explored for all arguments. Otherwise the
+  call is inlined (depth limit → unknown). Regression fixture:
+  `bad_requires_recursion`.
+
+**Verdicts.** UNSAT on every abstract path, RUP-checked → **proved** (detail
+"abstract paths … inductive loop rule"). A SAT failing query on an abstracted
+path → **unknown** ("the over-approximation admits a failing state"): no
+counterexample is claimed, because the abstract state may be infeasible.
+Abstraction never yields `refuted`. Limits and unsupported instructions →
+unknown, as in §3b; their reason names the IR position `[at f@ip]`.
+
+**Checker.** A `sym-abs` line is re-explored by the checker in abstract mode
+with the log-only oracle (§4); a proof relabelled `sym-sat` (or vice versa)
+does not re-check. Elision (§7) treats `sym-abs` like `sym-sat`: builtin
+results are arbitrary in the proof, so the site holds whatever they return.
+
+**Limits (honest).** The havoc invariant forgets loop-carried facts (counters,
+"seen" flags, element shapes learnt in the loop): such sites stay unknown
+(A02 `make_dim_edge`, A06 `eval_formula`). A scope claims every site it
+reaches, callees included, so recursion inside a helper is inlined, never cut:
+A05 `forward_chain` (recursive `match_body`) stays unknown (`limit-queries`).
+An earlier draft cut any recursive call and reported it proved; that was unsound
+for callee sites and was removed before commit. A bounded shape-refinement
+(re-generalizing from shapes learnt in the body, ≤3 rounds) was tried and
+removed: A02 exploration exceeded 14 minutes. Closures (`Option(Closure…)`,
+A07 `eval_dsl`) are opaque (RO-07-4). Soundness fixtures:
+`tests/fixtures/w5r_scp2/w5s_abs_adversarial.sm` (every `bad_*` scope can fail
+and is never proved; `ok_element` is proved).
+
 ## 4. Certificates and the independent checker
 
 Stage B adds two lines after `limits`: `sym paths=… queries=…` (must equal the
@@ -222,7 +287,8 @@ certificate re-checks):
 - `sym-sat` `proved` sites of fn scope F that lie in F's own body and are not
   F's `requires` (F's `requires` stays checked, so the proof's assumption is
   enforced at run time; sym-sat admits no host or builtin call, so the site's
-  value depends only on F's arguments).
+  value depends only on F's arguments). The same holds for `sym-abs` sites
+  (§3c): every builtin result is arbitrary in the proof.
 - `eval-enum` proofs do **not** authorize (an OWNER may extend this once the
   enumerated functions are shown free of hidden VM state such as the PRNG).
 Refuted and unknown sites are never elided.

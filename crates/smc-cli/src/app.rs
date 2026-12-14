@@ -781,6 +781,7 @@ fn cmd_contracts(args: &[String]) -> Result<(), String> {
     let input = args.first().ok_or_else(|| usage.to_string())?;
     let (mut json, mut cert, mut deny) = (false, None, false);
     let (mut calculus, mut opt, mut max_steps) = ("scp-1".to_string(), None, None);
+    let mut cost_model = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -808,6 +809,17 @@ fn cmd_contracts(args: &[String]) -> Result<(), String> {
                         .ok_or_else(|| format!("invalid --max-steps '{v}'"))?,
                 );
             }
+            "--cost-model" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| usage.to_string())?;
+                if cost_model.is_some() {
+                    return Err("duplicate option '--cost-model'".to_string());
+                }
+                cost_model = Some(
+                    sm_runtime_core::CostModel::parse(v)
+                        .ok_or_else(|| format!("unknown cost model '{v}'"))?,
+                );
+            }
             "--cert" => {
                 i += 1;
                 cert = Some(args.get(i).ok_or_else(|| usage.to_string())?.clone());
@@ -824,7 +836,10 @@ fn cmd_contracts(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     if calculus == crate::contract_proof::CALCULUS {
-        let config = crate::contract_proof::exec_config(max_steps);
+        let config = crate::contract_proof::exec_config(
+            max_steps,
+            cost_model.unwrap_or(sm_runtime_core::CostModel::LegacyV1),
+        );
         return cmd_contracts_scp2(
             input,
             json,
@@ -834,8 +849,10 @@ fn cmd_contracts(args: &[String]) -> Result<(), String> {
             config,
         );
     }
-    if opt.is_some() || max_steps.is_some() {
-        return Err("--opt-level and --max-steps require --calculus scp-2".to_string());
+    if opt.is_some() || max_steps.is_some() || cost_model.is_some() {
+        return Err(
+            "--opt-level, --max-steps and --cost-model require --calculus scp-2".to_string(),
+        );
     }
     let (source, program) = contracts_program(input)?;
     let limits = ProverLimits::default();
