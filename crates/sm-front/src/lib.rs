@@ -969,6 +969,25 @@ pub fn build_adt_table(program: &Program) -> Result<AdtTable, FrontendError> {
         // SEP-W4: generic enum templates are admitted as for records.
         out.insert(adt.name, adt.clone());
     }
+    // SEP-W5S / RO-09-5: a tagged-union schema is also the nominal enum type of
+    // the same name: one variant per schema variant, in order, whose payload
+    // is the variant's fields in declaration order. Names are unique across
+    // enums and schemas (validate_top_level_name_collisions).
+    for schema in &program.schemas {
+        if let SchemaShape::TaggedUnion(variants) = &schema.shape {
+            out.entry(schema.name).or_insert_with(|| AdtDecl {
+                name: schema.name,
+                type_params: Vec::new(),
+                variants: variants
+                    .iter()
+                    .map(|v| AdtVariant {
+                        name: v.name,
+                        payload: v.fields.iter().map(|f| f.ty.clone()).collect(),
+                    })
+                    .collect(),
+            });
+        }
+    }
     Ok(out)
 }
 

@@ -211,11 +211,13 @@ fn expansion_is_reproducible_and_rust_macros_stay_rejected() {
     assert!(text.contains("// expansion sha256:"), "{text}");
     assert!(text.contains("fn P_show ( v : P ) -> text"), "{text}");
     // SEP-W5R / GAP-09 R9.3/R9.7: `macro_rules!` and record-shaped schemas as
-    // types are now admitted (tests/w5r_meta.rs); a malformed rule and a
-    // tagged-union schema used as a type are still rejected.
+    // types are now admitted (tests/w5r_meta.rs); a malformed rule is still
+    // rejected.
     rejected(
         "macro_rules! m { () }\nfn main() { return; }\n",
         "expected '=> { template }'",
     );
-    rejected("schema WireMsg { A { id: i32 } }\nfn handle(m: WireMsg) -> i32 { return 0; }\nfn main() { return; }\n", "unknown nominal type 'WireMsg'");
+    // SEP-W5S / RO-09-5: a tagged-union schema is now a nominal enum type;
+    // a variant it does not declare is still rejected.
+    rejected("schema WireMsg { A { id: i32 } }\nfn handle(m: WireMsg) -> i32 { return 0; }\nfn main() { let m = WireMsg::B(1); return; }\n", "enum 'WireMsg' has no variant named 'B'");
 }

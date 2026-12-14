@@ -16871,7 +16871,8 @@ fn validate_top_level_name_collisions(
                 ),
             });
         }
-        if adt_table.contains_key(&record.name) {
+        // SEP-W5S: declared enums only; the table also holds schema types.
+        if program.adts.iter().any(|a| a.name == record.name) {
             return Err(FrontendError {
                 detail: None,
                 pos: 0,
@@ -16946,7 +16947,7 @@ fn validate_top_level_name_collisions(
                 ),
             });
         }
-        if adt_table.contains_key(&schema.name) {
+        if program.adts.iter().any(|a| a.name == schema.name) {
             return Err(FrontendError {
                 detail: None,
                 pos: 0,

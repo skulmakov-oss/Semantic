@@ -384,6 +384,16 @@ fn instantiate(m: &Macro, args: Vec<Vec<Token>>, k: usize, origin: &Token) -> Ve
 }
 
 fn parse_decl(t: &[Token], i: usize) -> Option<Decl> {
+    // SEP-W5S / RO-09-5: `[role] schema` declarations derive like the type
+    // they are (record-shaped: a record; tagged union: an enum).
+    let i = if kind_at(t, i)? == K::Ident && kind_at(t, nx(t, i + 1)) == Some(K::KwSchema) {
+        nx(t, i + 1)
+    } else {
+        i
+    };
+    if kind_at(t, i)? == K::KwSchema {
+        return parse_schema_decl(t, i);
+    }
     let is_enum = match kind_at(t, i)? {
         K::KwEnum => true,
         K::KwRecord => false,
@@ -445,6 +455,57 @@ fn parse_decl(t: &[Token], i: usize) -> Option<Decl> {
         is_enum,
         name,
         tparams,
+        members,
+    })
+}
+
+/// A schema declaration `schema N [version(k)] { .. }` as a [`Decl`]: the
+/// members of a tagged union are its variants, each with its field types in
+/// declaration order (the payload of the schema's enum type).
+fn parse_schema_decl(t: &[Token], i: usize) -> Option<Decl> {
+    let mut j = nx(t, i + 1);
+    let name = (kind_at(t, j)? == K::Ident).then(|| t[j].text.clone())?;
+    j = nx(t, j + 1);
+    if is_ident(t, j, "version") {
+        j = nx(t, close_of(t, nx(t, j + 1)).ok()? + 1);
+    }
+    if kind_at(t, j)? != K::LBrace {
+        return None;
+    }
+    let end = close_of(t, j).ok()?;
+    let mut items = split_commas(t, j + 1, end);
+    if items.last().is_some_and(Vec::is_empty) {
+        items.pop();
+    }
+    let field_ty = |f: &[Token]| -> Option<Vec<String>> {
+        (f.len() >= 3 && f[1].kind == K::Colon)
+            .then(|| f[2..].iter().map(|x| x.text.clone()).collect())
+    };
+    let is_enum = items
+        .first()
+        .is_some_and(|it| it.get(1).map(|x| x.kind) == Some(K::LBrace));
+    let mut members = Vec::new();
+    for item in items {
+        let first = item.first()?.text.clone();
+        if is_enum {
+            if item.get(1)?.kind != K::LBrace || item.last()?.kind != K::RBrace {
+                return None;
+            }
+            let inner = &item[2..item.len() - 1];
+            let mut fs = split_commas(inner, 0, inner.len());
+            if fs.last().is_some_and(Vec::is_empty) {
+                fs.pop();
+            }
+            let tys = fs.iter().map(|f| field_ty(f)).collect::<Option<Vec<_>>>()?;
+            members.push((first, tys));
+        } else {
+            members.push((first, vec![field_ty(&item)?]));
+        }
+    }
+    Some(Decl {
+        is_enum,
+        name,
+        tparams: Vec::new(),
         members,
     })
 }

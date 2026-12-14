@@ -274,3 +274,23 @@ data through reflection, even as a member of an admitted type. A generic type
 parameter (the same dictionary passing as `Show`). Reflecting a type that did
 not derive `Reflect` is still a compile error. `reflected_text` is reserved
 like `Reflected` in programs that derive `Reflect`.
+
+**Tagged-union schemas as types (RO-09-5).** A tagged-union schema
+`[role] schema E [version(k)] { V { f: T, .. }, .. }` is also the nominal enum
+type `E`. It has one variant per schema variant, in order, and each variant's
+payload is its fields in declaration order (`E::V(t1, ..)`; `V {}` is a unit
+variant). Matches are exhaustiveness-checked, constructor payloads are
+type-checked (arity and types), and identity is nominal: a structurally equal
+enum is a different type.
+
+`derive(Show, Eq, Schema, Reflect)` may precede a schema, which then derives as
+its type does.
+- **Encoding:** `E_show` is the canonical text encoding (`V(v1, ..)`). The
+  schema's own declaration names the fields.
+- **Tags:** `E_tag` gives the stable variant index.
+- **Compatibility:** versions are classified by
+  `smc_cli::classify_tagged_union_schema_compatibility`
+  (Equivalent/Additive/Breaking, with per-variant changes; versions must
+  increase).
+- **Limits:** there is no generated decoder (text -> E). Reflection names
+  payloads positionally (`0`, `1`, ..), not by schema field name.

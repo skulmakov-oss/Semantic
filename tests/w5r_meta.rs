@@ -153,13 +153,10 @@ fn record_schemas_are_nominal_record_types() {
     let o = smc(&["run", "schema_type.sm"]);
     assert!(o.status.success(), "{}", text(&o));
     assert!(text(&o).starts_with("x"), "{}", text(&o));
-    for (fixture, want) in [
-        (
-            "schema_missing_field.sm",
-            "record literal 'WireMsg' is missing field 'tag'",
-        ),
-        ("schema_union_type.sm", "unknown nominal type 'Event'"),
-    ] {
+    for (fixture, want) in [(
+        "schema_missing_field.sm",
+        "record literal 'WireMsg' is missing field 'tag'",
+    )] {
         let o = smc(&["run", fixture]);
         assert!(!o.status.success(), "{fixture} must fail");
         assert!(text(&o).contains(want), "{fixture}: {}", text(&o));
@@ -376,4 +373,91 @@ fn structural_reflection_needs_no_show_and_hides_unadmitted_data() {
         ]
     );
     assert!(!out.contains("1234") && !out.contains("99"), "{out}");
+}
+
+// ---- SEP-W5S / RO-09-5: tagged-union schemas are types ----
+
+fn run_src(tag: &str, src: &str) -> Output {
+    let p = std::env::temp_dir().join(format!("w5s_{tag}_{}.sm", std::process::id()));
+    std::fs::write(&p, src).unwrap();
+    smc(&["run", p.to_str().unwrap()])
+}
+
+/// A tagged-union schema is the nominal enum of the same name: one variant
+/// per schema variant, payload = its fields in declaration order. Matches are
+/// exhaustiveness-checked, payloads type-checked, identity is nominal, the
+/// derives (Show = canonical encoding, Eq, Schema, Reflect) apply, and
+/// versions are classified by the schema compatibility API.
+#[test]
+fn tagged_union_schemas_are_nominal_checked_exhaustive_and_versioned() {
+    let o = smc(&["run", "schema_union_type.sm"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let o = smc(&["run", "w5s_schema_union.sm"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "Click(1, 2) tag=0",
+            "Key(4) tag=1",
+            "Quit tag=2",
+            "43",
+            "enum Event { Click(i32, i32), Key(i32), Quit }",
+            "Event::Click { 0: 5, 1: 6 }",
+        ]
+    );
+    let src = std::fs::read_to_string(fixtures().join("w5s_schema_union.sm")).unwrap();
+    for (tag, bad, want) in [
+        (
+            "nonexh",
+            src.replace("        Event::Quit => { return 0; }\n", ""),
+            "non-exhaustive match for enum 'Event'; missing variants: Quit",
+        ),
+        (
+            "payload",
+            src.replace("Event::Key(4), Event::Quit]", "Event::Key(true), Event::Quit]"),
+            "payload item 0: I32 vs Bool",
+        ),
+        (
+            "arity",
+            src.replace("[Event::Click(1, 2)", "[Event::Click(1)"),
+            "expects 2 payload items, got 1",
+        ),
+        (
+            "nominal",
+            src.replace(
+                "fn main() {",
+                "enum Other { Click(i32, i32), Key(i32), Quit }\nfn main() {\n    let o: Event = Other::Key(1);",
+            ),
+            "Adt(Event) vs Adt(Other)",
+        ),
+    ] {
+        assert_ne!(bad, src, "{tag}");
+        let o = run_src(tag, &bad);
+        assert!(!o.status.success() && text(&o).contains(want), "{tag}: {}", text(&o));
+    }
+    // Versioned compatibility of the same schema.
+    let v1 = "wire schema Event version(1) { Click { x: i32 }, Quit {} }\nfn main() { return; }\n";
+    let added = v1
+        .replace("version(1)", "version(2)")
+        .replace("Quit {} }", "Quit {}, Key { code: i32 } }");
+    let changed = v1
+        .replace("version(1)", "version(2)")
+        .replace("Click { x: i32 }", "Click { x: bool }");
+    use smc_cli::{
+        classify_tagged_union_schema_compatibility as classify, SchemaCompatibilityKind as K,
+    };
+    assert_eq!(
+        classify(v1, &added, "Event").unwrap().compatibility,
+        K::Additive
+    );
+    assert_eq!(
+        classify(v1, &changed, "Event").unwrap().compatibility,
+        K::Breaking
+    );
+    assert!(
+        classify(&added, v1, "Event").is_err(),
+        "versions must increase"
+    );
 }
