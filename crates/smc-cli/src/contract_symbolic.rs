@@ -31,6 +31,11 @@ pub(crate) struct SymLimits {
     pub max_vars: u32,
     /// Total solver queries per scope; with `max_conflicts` it bounds the work.
     pub max_queries: usize,
+    /// SEP-W5T / RO-07-1 (method `sym-sum`): a call to a pure helper (no
+    /// hidden state, no `requires`) returns an arbitrary value of its declared
+    /// return type instead of being inlined. Sound by type safety: every
+    /// execution of the helper returns such a value or ends the path.
+    pub summaries: bool,
 }
 
 impl Default for SymLimits {
@@ -42,6 +47,7 @@ impl Default for SymLimits {
             max_conflicts: 100_000,
             max_vars: 4_000_000,
             max_queries: 2_000,
+            summaries: false,
         }
     }
 }
@@ -200,6 +206,11 @@ pub(crate) struct Exploration {
     /// SEP-W5T / RO-07-4b: for a failing site, the causes that hold in its
     /// model (empty: the failure is in exact arithmetic).
     pub causes: BTreeMap<(String, usize), Vec<&'static str>>,
+    /// SEP-W5T / RO-07-1: for a failing site whose model is not a concrete
+    /// counterexample (an abstract path), a candidate synthesized from it:
+    /// scalars and lengths from the model, default elements and text. It is
+    /// only a candidate: a refutation needs the VM to fail at the site.
+    pub candidates: BTreeMap<(String, usize), Vec<Value>>,
     pub aborted: Option<String>,
     pub paths: usize,
 }
@@ -488,6 +499,10 @@ struct Engine<'a> {
     cur: (String, usize),
     /// RO-07-3: relational quotient/remainder per (dividend, divisor, signed).
     divs: BTreeMap<DivKey, DivDef>,
+    /// The scope's parameter types (counterexample synthesis).
+    params: Vec<Type>,
+    /// `sym-sum`: the helpers that may be summarized.
+    pure: std::collections::BTreeSet<String>,
 }
 
 impl Engine<'_> {
@@ -1043,6 +1058,31 @@ pub(crate) fn explore(
         decls: decls.clone(),
         cur: (String::new(), 0),
         divs: BTreeMap::new(),
+        params: params.to_vec(),
+        pure: if limits.summaries {
+            ir.iter()
+                .map(|f| f.name.as_str())
+                .filter(|n| *n != entry)
+                .filter(|n| crate::contract_proof::hidden_state_reason(ir, n).is_none())
+                .filter(|n| {
+                    !ir.iter().any(|f| {
+                        f.name == *n
+                            && f.instrs.iter().any(|i| {
+                                matches!(
+                                    i,
+                                    IrInstr::Assert {
+                                        origin: AssertOrigin::Requires(_),
+                                        ..
+                                    }
+                                )
+                            })
+                    })
+                })
+                .map(str::to_string)
+                .collect()
+        } else {
+            Default::default()
+        },
     };
     if !e.code.contains_key(entry) {
         out.aborted = Some(format!("no IR function '{entry}'"));
@@ -1556,6 +1596,16 @@ fn run_path(
                             } else {
                                 args.iter().map(|a| witness(&model, a)).collect()
                             };
+                            if w.is_none() {
+                                let cand: Option<Vec<Value>> = args
+                                    .iter()
+                                    .zip(&e.params)
+                                    .map(|(a, t)| concretize(&model, a, t, &e.decls, 0))
+                                    .collect();
+                                if let Some(c) = cand {
+                                    out.candidates.entry(site.clone()).or_insert(c);
+                                }
+                            }
                             let mut why: Vec<&'static str> = path
                                 .causes
                                 .iter()
@@ -1657,6 +1707,19 @@ fn run_path(
                     // frame's own obligations are those of this scope, explored
                     // for all arguments; its result is an arbitrary value of the
                     // declared return type.
+                    path.abstracted = true;
+                    let Some(d) = dst else {
+                        continue;
+                    };
+                    let alts = match e.decls.rets.get(&name).cloned() {
+                        Some(t) => param_alternatives(&mut e.cnf, &t, &e.decls),
+                        None => vec![Sv::Abs],
+                    };
+                    return Ok(fork_with(&path, fi, d, alts));
+                }
+                if e.pure.contains(name.as_str()) {
+                    // sym-sum: a pure helper's result is an arbitrary value of
+                    // its declared return type; its own sites are its scope's.
                     path.abstracted = true;
                     let Some(d) = dst else {
                         continue;
@@ -2183,6 +2246,9 @@ pub(crate) fn render(v: &Value) -> String {
         Value::Unit => "()".to_string(),
         Value::Tuple(items) => format!("({})", list(items)),
         Value::Record(r) => format!("{} {{{}}}", r.type_name, list(&r.slots)),
+        // SEP-W5T: synthesized candidates carry text and sequences.
+        Value::Text(t) => format!("{t:?}"),
+        Value::Sequence(xs) => format!("[{}]", list(xs)),
         Value::Adt(a) if a.payload.is_empty() => a.variant_name.clone(),
         Value::Adt(a) => format!("{}({})", a.variant_name, list(&a.payload)),
         other => format!("{other:?}"),
@@ -2217,8 +2283,8 @@ fn split_top(s: &str) -> Vec<&str> {
     let (mut depth, mut start, mut out) = (0i32, 0usize, Vec::new());
     for (i, c) in s.char_indices() {
         match c {
-            '(' | '{' => depth += 1,
-            ')' | '}' => depth -= 1,
+            '(' | '{' | '[' => depth += 1,
+            ')' | '}' | ']' => depth -= 1,
             ',' if depth == 0 => {
                 out.push(&s[start..i]);
                 start = i + 1;
@@ -2265,6 +2331,23 @@ fn parse_value(s: &str, ty: &Type, d: &Decls) -> Option<Value> {
         }
         Type::Fx => Value::Fx(s.strip_suffix("fx")?.parse().ok()?),
         Type::F64 => Value::F64(s.parse().ok()?),
+        // Text without quotes or escapes (what a candidate renders).
+        Type::Text => {
+            let t = s.strip_prefix('"')?.strip_suffix('"')?;
+            if t.contains(['"', '\\']) {
+                return None;
+            }
+            Value::Text(t.to_string())
+        }
+        Type::Sequence(q) => {
+            let inner = s.strip_prefix('[')?.strip_suffix(']')?;
+            Value::Sequence(std::sync::Arc::new(
+                split_top(inner)
+                    .iter()
+                    .map(|p| parse_value(p.trim(), &q.item, d))
+                    .collect::<Option<_>>()?,
+            ))
+        }
         Type::Quad => Value::Quad(match s {
             "N" => QuadVal::N,
             "F" => QuadVal::F,
@@ -2312,6 +2395,125 @@ fn parse_value(s: &str, ty: &Type, d: &Decls) -> Option<Value> {
                 };
                 adt(&name, head, tag as u16, payload)
             }
+        },
+        _ => return None,
+    })
+}
+
+/// SEP-W5T / RO-07-1: a concrete candidate for `v` of type `ty` from a
+/// model: scalars and sequence lengths from the model (at most 64 elements),
+/// anything the abstraction does not track filled with `default_value`.
+/// `None`: no candidate (a map, a closure, an over-long sequence).
+fn concretize(model: &[bool], v: &Sv, ty: &Type, d: &Decls, depth: usize) -> Option<Value> {
+    if depth > 8 {
+        return None;
+    }
+    let payload_types = |variant: &str, tag: u16| -> Option<Vec<Type>> {
+        Some(match ty {
+            Type::Option(t) => vec![(**t).clone()],
+            Type::Result(t, e) if variant == "Ok" => vec![(**t).clone()],
+            Type::Result(_, e) => vec![(**e).clone()],
+            _ => match named(d, ty)? {
+                (_, Named::Adt(vs)) => vs.get(usize::from(tag))?.1.clone(),
+                _ => return None,
+            },
+        })
+    };
+    match (v, ty) {
+        (Sv::Abs | Sv::Opaque(_), t) => default_value(t, d, depth),
+        (Sv::Seq { len, .. }, Type::Sequence(s)) => {
+            let n = len
+                .iter()
+                .enumerate()
+                .fold(0u64, |acc, (i, l)| acc | (u64::from(bit(model, *l)) << i));
+            if n > 64 {
+                return None;
+            }
+            let item = default_value(&s.item, d, depth + 1)?;
+            Some(Value::Sequence(std::sync::Arc::new(vec![item; n as usize])))
+        }
+        (Sv::Tup(xs), Type::Tuple(ts)) if xs.len() == ts.len() => Some(Value::Tuple(
+            xs.iter()
+                .zip(ts)
+                .map(|(x, t)| concretize(model, x, t, d, depth + 1))
+                .collect::<Option<_>>()?,
+        )),
+        (Sv::Rec { name, fields }, _) => {
+            let (_, Named::Record(ts)) = named(d, ty)? else {
+                return None;
+            };
+            Some(Value::Record(RecordCarrier {
+                type_name: name.clone(),
+                slots: fields
+                    .iter()
+                    .zip(ts)
+                    .map(|(x, t)| concretize(model, x, t, d, depth + 1))
+                    .collect::<Option<_>>()?,
+            }))
+        }
+        (
+            Sv::Adt {
+                name,
+                variant,
+                tag,
+                fields,
+            },
+            _,
+        ) => {
+            let ts = payload_types(variant, *tag)?;
+            Some(adt(
+                name,
+                variant,
+                *tag,
+                fields
+                    .iter()
+                    .zip(&ts)
+                    .map(|(x, t)| concretize(model, x, t, d, depth + 1))
+                    .collect::<Option<_>>()?,
+            ))
+        }
+        (Sv::Map { .. }, _) => None,
+        (other, _) => witness(model, other),
+    }
+}
+
+/// The simplest value of `ty` (zero, false, N, empty text and sequence,
+/// None, the first variant that has one), or `None` (maps, closures, depth).
+fn default_value(ty: &Type, d: &Decls, depth: usize) -> Option<Value> {
+    if depth > 8 {
+        return None;
+    }
+    let many = |ts: &[Type]| {
+        ts.iter()
+            .map(|t| default_value(t, d, depth + 1))
+            .collect::<Option<Vec<_>>>()
+    };
+    Some(match ty {
+        Type::Bool => Value::Bool(false),
+        Type::I32 => Value::I32(0),
+        Type::U32 => Value::U32(0),
+        Type::Int(k) => Value::Int(WideInt {
+            code: int_kind_code(*k),
+            bits: 0,
+        }),
+        Type::Fx => Value::Fx(0),
+        Type::F64 => Value::F64(0.0),
+        Type::Quad => Value::Quad(QuadVal::N),
+        Type::Unit => Value::Unit,
+        Type::Text => Value::Text(String::new()),
+        Type::Sequence(_) => Value::Sequence(std::sync::Arc::new(Vec::new())),
+        Type::Option(_) => adt("Option", "None", 0, vec![]),
+        Type::Result(t, _) => adt("Result", "Ok", 0, many(&[(**t).clone()])?),
+        Type::Tuple(ts) => Value::Tuple(many(ts)?),
+        Type::Record(_) | Type::Adt(_) => match named(d, ty)? {
+            (name, Named::Record(ts)) => Value::Record(RecordCarrier {
+                type_name: name,
+                slots: many(ts)?,
+            }),
+            (name, Named::Adt(vs)) => vs
+                .iter()
+                .enumerate()
+                .find_map(|(tag, (v, ts))| Some(adt(&name, v, tag as u16, many(ts)?)))?,
         },
         _ => return None,
     })
@@ -2784,6 +2986,8 @@ fn main() { return; }
             decls: decls(&program),
             cur: (String::new(), 0),
             divs: BTreeMap::new(),
+            params: Vec::new(),
+            pure: Default::default(),
         };
         // The value the encoding determines under `ok`, or None if `ok` is
         // unsatisfiable; panics if more than one value is possible.

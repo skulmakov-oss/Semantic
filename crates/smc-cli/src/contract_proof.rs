@@ -680,6 +680,37 @@ fn symbolic_scope(
         x = y;
         oracle = abs_oracle;
         method = "sym-abs";
+        // SEP-W5T / RO-07-1: when the abstraction itself runs out of queries,
+        // paths, steps or depth by inlining helpers, pure helpers are
+        // summarized by their declared return type (method `sym-sum`).
+        if x.aborted.as_ref().is_some_and(|r| {
+            ["limit-queries", "limit-paths", "limit-depth", "limit-steps"]
+                .iter()
+                .any(|l| r.starts_with(l))
+        }) {
+            let sum_limits = SymLimits {
+                summaries: true,
+                ..limits
+            };
+            let mut sum_oracle = ProverOracle {
+                log: String::new(),
+                max_conflicts: limits.max_conflicts,
+            };
+            let z = explore(
+                ctx.ir,
+                name,
+                &types,
+                &decls(ctx.program),
+                &mut sum_oracle,
+                sum_limits,
+                true,
+            );
+            if z.aborted.is_none() {
+                x = z;
+                oracle = sum_oracle;
+                method = "sym-sum";
+            }
+        }
     }
     let mut report: BTreeSet<usize> = own.iter().copied().collect();
     for (f, k) in x.reached.keys().chain(x.failing.keys()) {
@@ -731,7 +762,31 @@ fn symbolic_scope(
                     )
                 }
             }
-            Some(None) if method == "sym-abs" => (
+            Some(None) if x.candidates.contains_key(&skey) => {
+                // RO-07-1: a candidate synthesized from the abstract model is
+                // a counterexample only if the VM fails at this very site.
+                let args = &x.candidates[&skey];
+                let (_, seen) = run_verified_function_semcode_observing_asserts(
+                    &entry,
+                    args.clone(),
+                    ctx.config,
+                );
+                let w = render_args(args);
+                if seen.failed.as_ref() == Some(&key) {
+                    (
+                        Verdict::Refuted,
+                        Some(w.clone()),
+                        format!("fails for admissible arguments {w} (abstract model concretized by bounded synthesis: lengths and scalars from the model, default elements; replayed in the VM)"),
+                    )
+                } else {
+                    (
+                        Verdict::Unknown,
+                        None,
+                        format!("abstraction: the over-approximation admits a failing state; the synthesized candidate {w} does not fail here in the VM"),
+                    )
+                }
+            }
+            Some(None) if method == "sym-abs" || method == "sym-sum" => (
                 Verdict::Unknown,
                 None,
                 "abstraction: the over-approximation admits a failing state; no concrete counterexample"
@@ -765,7 +820,7 @@ fn symbolic_scope(
                 None => {
                     any_proof = true;
                     match x.reached.get(&skey) {
-                        Some(n) if method == "sym-abs" => (
+                        Some(n) if method == "sym-abs" || method == "sym-sum" => (
                             Verdict::Proved,
                             None,
                             format!("holds on all {n} abstract paths (length/havoc abstraction, inductive loop rule, RUP-checked)"),
@@ -1157,10 +1212,14 @@ pub(crate) fn check_certificate(
                 }
                 _ => false,
             }
-        } else if let (Some(name), "sym-sat" | "sym-abs" | "edge-grid") =
+        } else if let (Some(name), "sym-sat" | "sym-abs" | "sym-sum" | "edge-grid") =
             (scope.strip_prefix("fn "), cols[4])
         {
-            let abs = cols[4] == "sym-abs";
+            let abs = cols[4] == "sym-abs" || cols[4] == "sym-sum";
+            let limits = SymLimits {
+                summaries: cols[4] == "sym-sum",
+                ..SymLimits::default()
+            };
             if cols[4] == "edge-grid" && verdict != "refuted" {
                 return reject("edge-grid supports refutations only");
             }
@@ -1190,15 +1249,8 @@ pub(crate) fn check_certificate(
                         let mut oracle = CheckerOracle {
                             lines: section.lines(),
                         };
-                        let x = explore(
-                            &ir,
-                            name,
-                            &types,
-                            &decls(program),
-                            &mut oracle,
-                            SymLimits::default(),
-                            abs,
-                        );
+                        let x =
+                            explore(&ir, name, &types, &decls(program), &mut oracle, limits, abs);
                         if let Some(reason) = &x.aborted {
                             return reject(format!(
                                 "{} proofs of '{scope}' do not check: {reason}",
@@ -1256,7 +1308,7 @@ pub(crate) fn check_certificate(
             // authorizes elision only if no reachable code reads such state.
             let own_pure_site = own_site
                 && match cols[4] {
-                    "sym-sat" | "sym-abs" => true,
+                    "sym-sat" | "sym-abs" | "sym-sum" => true,
                     "eval-enum" => hidden_state_reason(&ir, &site.function).is_none(),
                     _ => false,
                 };

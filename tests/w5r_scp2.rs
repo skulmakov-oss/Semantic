@@ -716,3 +716,66 @@ fn binary64_claims_are_bit_precise_and_counterexamples_say_why() {
     let o = verify(&d, "w5t_ieee.sm", "forged.proof");
     assert!(!o.status.success(), "forged f64 witness accepted");
 }
+
+// ---- SEP-W5T / RO-07-1: helper summaries and counterexample synthesis ----
+
+#[test]
+fn summaries_and_synthesized_counterexamples_stay_sound() {
+    let d = work();
+    let v = findings(&d, "w5t_ro07_1.sm", &[]);
+    let get = |scope: &str, kind: &str| {
+        let f: Vec<_> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["scope"] == scope && f["kind"] == kind)
+            .collect();
+        assert_eq!(f.len(), 1, "{scope} {kind}: {v}");
+        (
+            f[0]["verdict"].as_str().unwrap().to_string(),
+            f[0]["method"].as_str().unwrap().to_string(),
+            f[0]["witness"].as_str().unwrap_or("").to_string(),
+            f[0]["detail"].as_str().unwrap().to_string(),
+        )
+    };
+    // A pure recursive helper is summarized by its return type: an
+    // exhaustive match on its result is proved...
+    let (verdict, method, _, _) = get("fn classify", "match-fallthrough");
+    assert_eq!((verdict.as_str(), method.as_str()), ("proved", "sym-sum"));
+    // ...but a law about its value is not: the summary admits a failure, and
+    // the candidate synthesized from it fails in the VM.
+    let (verdict, method, w, detail) = get("fn bad_positive_count", "ensures");
+    assert_eq!(
+        (verdict.as_str(), method.as_str(), w.as_str()),
+        ("refuted", "sym-sum", "([])")
+    );
+    assert!(detail.contains("bounded synthesis") && detail.contains("replayed in the VM"));
+    // A stateful helper (PRNG) is never summarized.
+    let (verdict, method, _, detail) = get("fn noisy_caller", "ensures");
+    assert_eq!(verdict, "unknown", "{detail}");
+    assert_ne!(method, "sym-sum");
+    // A collection counterexample is constructed and VM-validated.
+    let (verdict, _, w, _) = get("fn vertices", "assert");
+    assert_eq!((verdict.as_str(), w.as_str()), ("refuted", "(Poly([]))"));
+    // A spurious abstract failure whose candidate does not fail stays unknown.
+    let (verdict, _, _, detail) = get("fn spurious", "assert");
+    assert_eq!(verdict, "unknown", "{detail}");
+    assert!(detail.contains("does not fail here in the VM"), "{detail}");
+    // The certificate re-checks the summaries (re-explored under sym-sum) and
+    // replays the synthesized witnesses; a forged witness is rejected.
+    let cert = certify(&d, "w5t_ro07_1.sm", "r1.proof", &[]);
+    let o = verify(&d, "w5t_ro07_1.sm", "r1.proof");
+    assert!(o.status.success(), "{}", text(&o));
+    let forged = reseal(&cert, |b| b.replacen("Poly([])", "Poly([1])", 1));
+    assert_ne!(forged, cert);
+    fs::write(d.join("forged.proof"), forged).unwrap();
+    let o = verify(&d, "w5t_ro07_1.sm", "forged.proof");
+    assert!(!o.status.success(), "forged collection witness accepted");
+    // Relabelling a sym-sum proof as sym-abs makes the checker re-explore
+    // without summaries, which does not reproduce the proof.
+    let relabeled = reseal(&cert, |b| b.replace("\tsym-sum\t", "\tsym-abs\t"));
+    assert_ne!(relabeled, cert);
+    fs::write(d.join("relabeled.proof"), relabeled).unwrap();
+    let o = verify(&d, "w5t_ro07_1.sm", "relabeled.proof");
+    assert!(!o.status.success(), "sym-sum proof accepted as sym-abs");
+}

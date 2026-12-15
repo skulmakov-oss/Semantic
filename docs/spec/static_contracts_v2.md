@@ -245,6 +245,42 @@ value's tag is constrained to its declared variants (`AdtTag.adt_name`), so A07
 `tests/fixtures/w5r_scp2/w5s_abs_adversarial.sm` (every `bad_*` scope can fail
 and is never proved; `ok_element` is proved).
 
+## 3c'. Helper summaries and counterexample synthesis (SEP-W5T / RO-07-1)
+
+**Method `sym-sum`.** When `sym-abs` itself stops on a query, path, step
+or depth limit (typically by inlining a recursive helper), the scope is
+re-explored once with every *pure* helper summarized: a call returns an
+arbitrary value of the helper's declared return type, forking over its
+variants. A helper is pure when no code reachable from it reads or changes
+hidden state (the RO-07-5 `hidden_state_reason`: PRNG, clock, host state,
+events, IO, closures) and it has no `requires` (so no caller obligation is
+dropped). This is sound by type safety: every execution of the helper either
+returns such a value or ends the path, and the helper's own sites belong to
+its own scope. A summary forgets the helper's `ensures`, so it proves only
+claims that hold for every value of the return type (an exhaustive `match`
+on the result, say), never a law about the value. The checker re-explores a
+`sym-sum` claim with summaries on; relabelling it `sym-abs` makes the
+re-exploration abort, and the certificate is rejected.
+
+**Counterexample synthesis.** An abstract failing model is not a
+counterexample. From it the engine synthesizes one candidate per site:
+scalars and sequence lengths from the model (at most 64 elements), elements,
+text and untracked values filled with the type's simplest value (zero,
+false, `N`, `""`, `[]`, `None`, the first constructible variant); a map
+or closure gives no candidate. The candidate is replayed in the VM: only if
+the run fails at that very site is the claim `refuted` (detail `abstract
+model concretized by bounded synthesis ... replayed in the VM`); otherwise
+it stays `unknown` and says the candidate does not fail. The checker replays
+refuted witnesses as it does for every method, so a forged witness is
+rejected. Witnesses render text as `"..."` and sequences as `[a, b]`.
+
+**Original witnesses** (SEP-W5T): A02 `make_dim_edge` refuted by `("", 0,
+0)` (an empty binding list makes `make_hyperedge` fail); A06
+`eval_formula` refuted by `Not([])` and `And([])`; A05 `forward_chain`
+proved by `sym-sum`. Adversarial fixture `w5t_ro07_1.sm`: a false law
+through a summary is refuted, a PRNG helper is never summarized, a spurious
+abstract failure stays unknown.
+
 ## 3d. Numeric families and closures (SEP-W5S / RO-07-4)
 
 The engine follows the VM semantics exactly. No numeric semantics change, and
