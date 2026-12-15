@@ -24,6 +24,7 @@ mod config;
 mod contract_proof;
 mod contract_symbolic;
 mod fp;
+mod ring;
 mod tv;
 #[cfg(feature = "std")]
 pub mod diagnostic_schema;

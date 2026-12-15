@@ -127,6 +127,15 @@ impl Oracle for CheckerOracle<'_> {
     }
 }
 
+/// The ring operation of a 32-bit add/sub/mul instruction.
+fn ring_op(instr: &IrInstr) -> crate::ring::Op {
+    match instr {
+        IrInstr::AddI32 { .. } | IrInstr::AddU32 { .. } => crate::ring::Op::Add,
+        IrInstr::SubI32 { .. } | IrInstr::SubU32 { .. } => crate::ring::Op::Sub,
+        _ => crate::ring::Op::Mul,
+    }
+}
+
 /// Literals naming why a failure through an operation happened.
 type Causes = Vec<(Lit, &'static str)>;
 
@@ -506,6 +515,8 @@ struct Engine<'a> {
     params: Vec<Type>,
     /// `sym-sum`: the helpers that may be summarized.
     pure: std::collections::BTreeSet<String>,
+    /// RO-07-4: canonical polynomials of 32-bit words (ring normalization).
+    ring: crate::ring::Ring,
 }
 
 impl Engine<'_> {
@@ -816,12 +827,7 @@ impl Engine<'_> {
     /// so outside the abstraction they are an explicit limit, not a guess.
     /// A builtin with an exact encoding: its value and the literals that name
     /// why a failure through it happened (NaN operand, rounding).
-    fn real_call(
-        &mut self,
-        name: &str,
-        args: &[u16],
-        frame: &Frame,
-    ) -> Step<Option<(Sv, Causes)>> {
+    fn real_call(&mut self, name: &str, args: &[u16], frame: &Frame) -> Step<Option<(Sv, Causes)>> {
         // A program function of that name wins over the builtin (as in the VM).
         if self.code.contains_key(name) {
             return Ok(None);
@@ -901,6 +907,8 @@ impl Engine<'_> {
         }
         Ok(match (a, b) {
             (Sv::B(x), Sv::B(y)) => not(self.cnf.xor(*x, *y)),
+            // RO-07-4: equal polynomials over Z/2^32 are equal words.
+            (Sv::I(x, _), Sv::I(y, _)) if self.ring.same(x, y) => TRUE,
             (Sv::I(x, _), Sv::I(y, _)) if x.len() == y.len() => self.cnf.eq(x, y),
             (Sv::X(x), Sv::X(y)) => self.cnf.eq(x, y),
             (Sv::F(x), Sv::F(y)) => crate::fp::eq(&mut self.cnf, x, y),
@@ -1105,6 +1113,7 @@ pub(crate) fn explore(
         } else {
             Default::default()
         },
+        ring: Default::default(),
     };
     if !e.code.contains_key(entry) {
         out.aborted = Some(format!("no IR function '{entry}'"));
@@ -1392,6 +1401,7 @@ fn run_path(
                     _ if a <= b => e.cnf.mul(&a, &b, 32),
                     _ => e.cnf.mul(&b, &a, 32),
                 };
+                e.ring.record(&r, ring_op(&instr), &a, &b);
                 // RO-07-4b: the VM wraps; note when the exact result differs.
                 let (x, y) = (ext(&a, true, 64), ext(&b, true, 64));
                 let exact = match instr {
@@ -1463,6 +1473,8 @@ fn run_path(
                         wide[..32].to_vec()
                     }
                 };
+                // The low word; an overflow trapped (the path ended) above.
+                e.ring.record(&r, ring_op(&instr), &a, &b);
                 set!(dst, Sv::I(r, false))
             }
             IrInstr::DivU32 { dst, lhs, rhs } | IrInstr::ModU32 { dst, lhs, rhs } => {
@@ -3012,6 +3024,7 @@ fn main() { return; }
             divs: BTreeMap::new(),
             params: Vec::new(),
             pure: Default::default(),
+            ring: Default::default(),
         };
         // The value the encoding determines under `ok`, or None if `ok` is
         // unsatisfiable; panics if more than one value is possible.

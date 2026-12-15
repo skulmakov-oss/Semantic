@@ -702,13 +702,11 @@ fn binary64_claims_are_bit_precise_and_counterexamples_say_why() {
     // Host libm has no proof semantics: never proved, never refuted by guess.
     let (verdict, _, detail) = get("fn host_sin");
     assert_eq!(verdict, "unknown", "{detail}");
-    // Budget exhaustion is Unknown and says so; it is not a counterexample.
+    // RO-07-4: ring normalization over Z/2^32 decides wrapping distributivity
+    // (it was Unknown on the conflict budget before).
     let (verdict, _, detail) = get("fn distrib");
-    assert_eq!(verdict, "unknown", "{detail}");
-    assert!(
-        detail.contains("limit-solver: conflict budget exhausted"),
-        "{detail}"
-    );
+    assert_eq!(verdict, "proved", "{detail}");
+    assert!(detail.contains("RUP-checked"), "{detail}");
     certify(&d, "w5t_ieee.sm", "ieee.proof", &[]);
     let o = verify(&d, "w5t_ieee.sm", "ieee.proof");
     assert!(o.status.success(), "{}", text(&o));
