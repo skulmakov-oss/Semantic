@@ -469,6 +469,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "contracts" => cmd_contracts(&args[1..]),
         "contracts-verify" => cmd_contracts_verify(&args[1..]),
         "contracts-run" => cmd_contracts_run(&args[1..]),
+        "opt-validate" => cmd_opt_validate(&args[1..]),
         "expand" => cmd_expand(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "package" => cmd_package(&args[1..]),
@@ -985,6 +986,55 @@ fn cmd_contracts_run(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("run stopped: {e:?}"))
 }
 
+/// SEP-W5T / G4-3: checked translation validation of the O1 pipeline for one
+/// program (`crate::tv`): every function's O1 IR must simulate its O0 IR.
+fn cmd_opt_validate(args: &[String]) -> Result<(), String> {
+    let [input] = args else {
+        return Err("usage: smc opt-validate <input.sm|project-root>".to_string());
+    };
+    let (source, _) = contracts_program(input)?;
+    let profile = cli_profile();
+    let ir = |opt| {
+        compile_program_to_ir_with_options_and_profile(
+            &source,
+            CompileProfile::RustLike,
+            opt,
+            &profile,
+        )
+        .map_err(|e| format!("{e:?}"))
+    };
+    let (o0, o1) = (ir(OptLevel::O0)?, ir(OptLevel::O1)?);
+    let (mut ok, mut total, mut evals) = (0, 0, 0);
+    let mut rejected = Vec::new();
+    for (name, r) in crate::tv::validate(&o0, &o1) {
+        match (name.as_str(), r) {
+            ("<vm-evaluations>", Ok(r)) => evals = r.events,
+            (_, Ok(r)) => {
+                total += 1;
+                ok += 1;
+                println!(
+                    "fn {name}: validated ({} blocks, {} events, {} -> {} instructions)",
+                    r.blocks, r.events, r.steps_o0, r.steps_o1
+                );
+            }
+            (_, Err(e)) => {
+                total += 1;
+                println!("fn {name}: REJECTED: {e}");
+                rejected.push(name);
+            }
+        }
+    }
+    println!("validated {ok} of {total} functions ({evals} constant folds re-evaluated in the VM)");
+    if rejected.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "O1 translation not validated for: {}",
+            rejected.join(", ")
+        ))
+    }
+}
+
 fn cmd_contracts_verify(args: &[String]) -> Result<(), String> {
     use sm_front::contract_static::{analyze_contracts, ProverLimits};
     let [input, cert_path] = args else {
@@ -1173,7 +1223,16 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let manifest_profile = crate::package_manifest::manifest_profile_for_input(Path::new(input));
     let (opt, _, package_profile) =
         resolve_package_profile(opt_flag, None, manifest_profile.as_ref());
-    compile_and_publish(input, out, profile, opt, package_profile, debug_symbols, metrics).map_err(|error| {
+    compile_and_publish(
+        input,
+        out,
+        profile,
+        opt,
+        package_profile,
+        debug_symbols,
+        metrics,
+    )
+    .map_err(|error| {
         if output.is_file() {
             format!(
                 "{error}\nno artifact was written by this build; existing output '{}' was retained",
@@ -1208,7 +1267,11 @@ fn resolve_package_profile(
         (None, Some(cost)) => (cost, "manifest"),
         (None, None) => (sm_runtime_core::CostModel::default(), "default"),
     };
-    let opt_name = if matches!(opt, OptLevel::O1) { "O1" } else { "O0" };
+    let opt_name = if matches!(opt, OptLevel::O1) {
+        "O1"
+    } else {
+        "O0"
+    };
     let identity = manifest.map(|_| crate::artifact_identity::ProvenanceProfileIdentity {
         id: format!("{opt_name}+{}", cost.name()),
         opt: opt_name.to_string(),
