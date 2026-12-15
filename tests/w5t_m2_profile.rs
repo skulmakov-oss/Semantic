@@ -142,7 +142,12 @@ fn m2_2_manifest_o1_equals_the_cli_flag_and_is_recorded() {
     // smc run of the project also executes the O1 code: same output, fewer Steps.
     let a = run_pkg(&base, &[]);
     let b = run_pkg(&dir, &[]);
-    assert!(a.status.success() && b.status.success(), "{}{}", text(&a), text(&b));
+    assert!(
+        a.status.success() && b.status.success(),
+        "{}{}",
+        text(&a),
+        text(&b)
+    );
     assert_eq!(a.stdout, b.stdout);
     let (sa, sb) = (
         metrics(&a)["counters"]["steps"].as_u64().unwrap(),
@@ -169,7 +174,9 @@ fn m2_3_a_calibrated_profile_still_needs_the_trusted_envelope() {
     assert_eq!(prov["profile"]["id"], "O0+calibrated-v3");
     let o = run_artifact(&dir, "v3", &bytes, &[]);
     assert!(
-        text(&o).contains("selected by the artifact's recorded profile requires --envelope trusted-compiler"),
+        text(&o).contains(
+            "selected by the artifact's recorded profile requires --envelope trusted-compiler"
+        ),
         "{}",
         text(&o)
     );
@@ -180,7 +187,10 @@ fn m2_3_a_calibrated_profile_still_needs_the_trusted_envelope() {
 
 #[test]
 fn m2_4_cli_beats_manifest_beats_default() {
-    let dir = package("m24", "[profile]\nopt = \"O1\"\ncost_model = \"calibrated-v3\"\n");
+    let dir = package(
+        "m24",
+        "[profile]\nopt = \"O1\"\ncost_model = \"calibrated-v3\"\n",
+    );
     let base = package("m24b", "");
     let (o0, _) = compile(&base, "o0", &[]);
     // CLI opt over manifest opt.
@@ -201,13 +211,28 @@ fn m2_4_cli_beats_manifest_beats_default() {
 #[test]
 fn m2_5_invalid_profiles_are_manifest_errors() {
     for (table, want) in [
-        ("fast = \"yes\"", "unsupported semantic.toml profile field 'fast'"),
-        ("envelope = \"trusted-compiler\"", "unsupported semantic.toml profile field 'envelope'"),
-        ("max_steps = \"999999\"", "unsupported semantic.toml profile field 'max_steps'"),
+        (
+            "fast = \"yes\"",
+            "unsupported semantic.toml profile field 'fast'",
+        ),
+        (
+            "envelope = \"trusted-compiler\"",
+            "unsupported semantic.toml profile field 'envelope'",
+        ),
+        (
+            "max_steps = \"999999\"",
+            "unsupported semantic.toml profile field 'max_steps'",
+        ),
         ("opt = \"O3\"", "unknown profile.opt 'O3'"),
-        ("cost_model = \"calibrated-v9\"", "unknown profile.cost_model 'calibrated-v9'"),
+        (
+            "cost_model = \"calibrated-v9\"",
+            "unknown profile.cost_model 'calibrated-v9'",
+        ),
         ("opt = O1", "profile.opt must be a double-quoted string"),
-        ("opt = \"O1\"\nopt = \"O0\"", "duplicate profile field 'opt'"),
+        (
+            "opt = \"O1\"\nopt = \"O0\"",
+            "duplicate profile field 'opt'",
+        ),
     ] {
         let dir = package("m25", &format!("[profile]\n{table}\n"));
         let out = dir.join("x.smc");
@@ -216,7 +241,11 @@ fn m2_5_invalid_profiles_are_manifest_errors() {
         assert!(text(&o).contains(want), "{table}: {}", text(&o));
         assert!(!out.exists(), "{table}: no artifact");
         let o = run_pkg(&dir, &["--envelope", "trusted-compiler"]);
-        assert!(!o.status.success() && text(&o).contains(want), "{table}: {}", text(&o));
+        assert!(
+            !o.status.success() && text(&o).contains(want),
+            "{table}: {}",
+            text(&o)
+        );
     }
 }
 
@@ -224,7 +253,10 @@ fn m2_5_invalid_profiles_are_manifest_errors() {
 fn m2_6_removing_the_table_rolls_back_exactly() {
     let dir = package("m26", "");
     let (before, prov_before) = compile(&dir, "a", &[]);
-    set_profile(&dir, "[profile]\nopt = \"O1\"\ncost_model = \"calibrated-v3\"\n");
+    set_profile(
+        &dir,
+        "[profile]\nopt = \"O1\"\ncost_model = \"calibrated-v3\"\n",
+    );
     let (during, _) = compile(&dir, "b", &[]);
     assert_ne!(during, before);
     set_profile(&dir, "");
@@ -244,7 +276,12 @@ fn m2_7_profiles_cannot_grant_trust_or_rebind_artifacts() {
         &dir,
         "v3",
         &v3,
-        &["--envelope", "trusted-compiler", "--cost-model", "legacy-v1"],
+        &[
+            "--envelope",
+            "trusted-compiler",
+            "--cost-model",
+            "legacy-v1",
+        ],
     );
     assert!(!o.status.success());
     assert!(
@@ -270,7 +307,11 @@ fn m2_7_profiles_cannot_grant_trust_or_rebind_artifacts() {
     std::fs::copy(&prov_v3, &prov_x).unwrap();
     let o = run_artifact(&plain, "x", &other, &["--envelope", "trusted-compiler"]);
     assert!(!o.status.success());
-    assert!(text(&o).contains("artifact/profile mismatch"), "{}", text(&o));
+    assert!(
+        text(&o).contains("artifact/profile mismatch"),
+        "{}",
+        text(&o)
+    );
     // Existing packages are untouched: a sibling package without a table still
     // compiles to the O0 bytes and runs legacy-v1 without any envelope.
     let o = run_pkg(&plain, &[]);
