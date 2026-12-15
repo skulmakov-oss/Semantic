@@ -1,0 +1,66 @@
+// SEP-W5T / RO-07-1b/c: checked candidate loop invariants (sym-inv) and the
+// bounded counterexample search (non-default values, maps).
+
+// The loop-carried fact n == index: proved with a checked invariant.
+fn counted(xs: Sequence(i32)) -> i32 {
+    let mut n = 0;
+    for x in xs {
+        n = n + 1;
+    }
+    assert(n == len(xs));
+    return n;
+}
+
+// Nested loops: the inner counter reaches the outer one.
+fn nested(xs: Sequence(i32)) -> i32 {
+    let mut i = 0;
+    for x in xs {
+        let mut j = 0;
+        while j < i {
+            j = j + 1;
+        }
+        assert(j == i);
+        i = i + 1;
+    }
+    return i;
+}
+
+// True at entry, not preserved: never proved (the candidate is dropped and
+// the exploration restarts without it).
+fn entry_only(xs: Sequence(i32)) -> i32 {
+    let mut x = 0;
+    for y in xs {
+        x = 5;
+    }
+    assert(x == 0);
+    return x;
+}
+
+// A true relation outside the candidate class: stays unknown.
+fn doubled(xs: Sequence(i32)) -> i32 {
+    let mut i = 0;
+    let mut d = 0;
+    for x in xs {
+        i = i + 1;
+        d = d + 2;
+    }
+    assert(d == 2 * i);
+    return d;
+}
+
+// Needs a non-default element.
+fn nonneg(xs: Sequence(i32)) -> i32 {
+    for x in xs {
+        assert(x >= 0);
+    }
+    return 0;
+}
+
+// Needs a map with an entry.
+fn lookup(m: Map(i32, i32)) -> i32 {
+    let v = map_get(m, 0, 5);
+    assert(v == 5);
+    return v;
+}
+
+fn main() { return; }

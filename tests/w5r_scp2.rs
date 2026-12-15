@@ -775,10 +775,15 @@ fn summaries_and_synthesized_counterexamples_stay_sound() {
     // A collection counterexample is constructed and VM-validated.
     let (verdict, _, w, _) = get("fn vertices", "assert");
     assert_eq!((verdict.as_str(), w.as_str()), ("refuted", "(Poly([]))"));
-    // A spurious abstract failure whose candidate does not fail stays unknown.
-    let (verdict, _, _, detail) = get("fn spurious", "assert");
-    assert_eq!(verdict, "unknown", "{detail}");
-    assert!(detail.contains("does not fail here in the VM"), "{detail}");
+    // RO-07-1b: the loop-carried fact the havoc lost (n == index) is now a
+    // checked candidate invariant, so the former spurious failure is proved.
+    let (verdict, method, _, detail) = get("fn spurious", "assert");
+    assert_eq!(
+        (verdict.as_str(), method.as_str()),
+        ("proved", "sym-inv"),
+        "{detail}"
+    );
+    assert!(detail.contains("checked candidate invariants"), "{detail}");
     // The certificate re-checks the summaries (re-explored under sym-sum) and
     // replays the synthesized witnesses; a forged witness is rejected.
     let cert = certify(&d, "w5t_ro07_1.sm", "r1.proof", &[]);
@@ -796,4 +801,75 @@ fn summaries_and_synthesized_counterexamples_stay_sound() {
     fs::write(d.join("relabeled.proof"), relabeled).unwrap();
     let o = verify(&d, "w5t_ro07_1.sm", "relabeled.proof");
     assert!(!o.status.success(), "sym-sum proof accepted as sym-abs");
+}
+
+// ---- SEP-W5T / RO-07-1b/c: checked loop invariants, bounded search ----
+
+#[test]
+fn checked_loop_invariants_and_bounded_search_stay_sound() {
+    let d = work();
+    let v = findings(&d, "w5t_ro07_1b.sm", &[]);
+    let get = |scope: &str| {
+        let f: Vec<_> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["scope"] == scope && f["kind"] == "assert")
+            .collect();
+        assert_eq!(f.len(), 1, "{scope}: {v}");
+        (
+            f[0]["verdict"].as_str().unwrap().to_string(),
+            f[0]["method"].as_str().unwrap().to_string(),
+            f[0]["witness"].as_str().unwrap_or("").to_string(),
+            f[0]["detail"].as_str().unwrap().to_string(),
+        )
+    };
+    // Loop-carried facts proved with checked, inductive candidates.
+    for scope in ["fn counted", "fn nested"] {
+        let (verdict, method, _, detail) = get(scope);
+        assert_eq!(
+            (verdict.as_str(), method.as_str()),
+            ("proved", "sym-inv"),
+            "{scope}: {detail}"
+        );
+    }
+    // A fact true at entry but not preserved is never assumed: refuted by a
+    // VM-replayed candidate.
+    let (verdict, _, w, _) = get("fn entry_only");
+    assert_eq!((verdict.as_str(), w.as_str()), ("refuted", "([0])"));
+    // A true relation outside the candidate class stays unknown, and says why.
+    let (verdict, _, _, detail) = get("fn doubled");
+    assert_eq!(verdict, "unknown", "{detail}");
+    assert!(
+        detail.contains("bounded candidates") && detail.contains("sym-inv:"),
+        "{detail}"
+    );
+    // Non-default elements and a map with an entry, found by the bounded
+    // search and replayed in the VM.
+    let (verdict, _, w, detail) = get("fn nonneg");
+    assert_eq!(
+        (verdict.as_str(), w.as_str()),
+        ("refuted", "([-1])"),
+        "{detail}"
+    );
+    assert!(detail.contains("bounded candidate search"), "{detail}");
+    let (verdict, _, w, _) = get("fn lookup");
+    assert_eq!((verdict.as_str(), w.as_str()), ("refuted", "({0: 0})"));
+    // The certificate re-checks every invariant query (re-explored under
+    // sym-inv) and replays the witnesses.
+    let cert = certify(&d, "w5t_ro07_1b.sm", "r1b.proof", &[]);
+    let o = verify(&d, "w5t_ro07_1b.sm", "r1b.proof");
+    assert!(o.status.success(), "{}", text(&o));
+    // A sym-inv proof relabelled sym-abs is re-explored without invariants
+    // and does not re-check; a forged map witness does not fail in the VM.
+    let relabeled = reseal(&cert, |b| b.replace("\tsym-inv\t", "\tsym-abs\t"));
+    assert_ne!(relabeled, cert);
+    fs::write(d.join("relabeled.proof"), relabeled).unwrap();
+    let o = verify(&d, "w5t_ro07_1b.sm", "relabeled.proof");
+    assert!(!o.status.success(), "sym-inv proof accepted as sym-abs");
+    let forged = reseal(&cert, |b| b.replacen("{0: 0}", "{0: 5}", 1));
+    assert_ne!(forged, cert);
+    fs::write(d.join("forged.proof"), forged).unwrap();
+    let o = verify(&d, "w5t_ro07_1b.sm", "forged.proof");
+    assert!(!o.status.success(), "forged map witness accepted");
 }

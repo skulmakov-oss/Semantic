@@ -17,8 +17,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::contract_symbolic::{
-    decls, edge_grid, explore, param_types, parse_witness, render_args, CheckerOracle,
-    ProverOracle, SymLimits,
+    candidate_variants, decls, default_args, edge_grid, explore, param_types, parse_witness,
+    render_args, CheckerOracle, ProverOracle, SymLimits,
 };
 
 use sm_front::contract_static::{finite_param_points, ParamPoint};
@@ -712,12 +712,104 @@ fn symbolic_scope(
             }
         }
     }
+    let (mut found, mut any_proof) = judge(
+        ctx,
+        name,
+        own,
+        pre,
+        why,
+        &types,
+        &x,
+        method,
+        exact_reason.as_deref(),
+    )?;
+    // SEP-W5T / RO-07-1b: an abstract failure may be an artefact of the havoc
+    // losing a loop-carried fact. Re-explore with checked candidate
+    // invariants (`sym-inv`) and keep that exploration only if it decides more
+    // sites and changes no decided verdict.
+    if (method == "sym-abs" || method == "sym-sum")
+        && x.aborted.is_none()
+        && found.iter().any(|f| f.verdict == Verdict::Unknown)
+    {
+        let inv_limits = SymLimits {
+            invariants: true,
+            summaries: method == "sym-sum",
+            ..limits
+        };
+        let mut inv_oracle = ProverOracle {
+            log: String::new(),
+            max_conflicts: limits.max_conflicts,
+        };
+        let y = explore(
+            ctx.ir,
+            name,
+            &types,
+            &decls(ctx.program),
+            &mut inv_oracle,
+            inv_limits,
+            true,
+        );
+        if y.aborted.is_none() {
+            let m = if method == "sym-sum" {
+                "sym-sum-inv"
+            } else {
+                "sym-inv"
+            };
+            let (g, g_proof) = judge(ctx, name, own, pre, why, &types, &y, m, None)?;
+            let decided =
+                |v: &[Finding]| v.iter().filter(|f| f.verdict != Verdict::Unknown).count();
+            let keeps = found.len() == g.len()
+                && found.iter().zip(&g).all(|(a, b)| {
+                    a.site == b.site && (a.verdict == Verdict::Unknown || a.verdict == b.verdict)
+                });
+            if keeps && decided(&g) > decided(&found) {
+                found = g;
+                any_proof = g_proof;
+                oracle = inv_oracle;
+            } else {
+                note_inv(&mut found, "decides no further site");
+            }
+        } else {
+            let why = y.aborted.unwrap_or_default();
+            note_inv(&mut found, &why);
+        }
+    }
+    out.extend(found);
+    if any_proof {
+        sym_proofs.insert(scope, oracle.log);
+    }
+    Ok(())
+}
+
+/// RO-07-1b: why `sym-inv` did not replace an unknown verdict.
+fn note_inv(found: &mut [Finding], why: &str) {
+    for f in found.iter_mut().filter(|f| f.verdict == Verdict::Unknown) {
+        f.detail.push_str(&format!("; sym-inv: {why}"));
+    }
+}
+
+/// The verdicts of one exploration `x` of scope `name` by `method`, and
+/// whether any is a proof (its oracle log is then the scope's proof stream).
+#[allow(clippy::too_many_arguments)]
+fn judge(
+    ctx: &ScopeCtx<'_>,
+    name: &str,
+    own: &[usize],
+    pre: &BTreeSet<(String, usize)>,
+    why: &str,
+    types: &[sm_front::types::Type],
+    x: &crate::contract_symbolic::Exploration,
+    method: &'static str,
+    exact_reason: Option<&str>,
+) -> Result<(Vec<Finding>, bool), String> {
+    let scope = format!("fn {name}");
     let mut report: BTreeSet<usize> = own.iter().copied().collect();
     for (f, k) in x.reached.keys().chain(x.failing.keys()) {
         if let Some(i) = site_index(ctx.sites, f, *k) {
             report.insert(i);
         }
     }
+    let mut out = Vec::new();
     let token = verify_semcode_token_with_quotas(ctx.artifact, ctx.config.quotas)
         .map_err(|e| format!("artifact not admitted: {e:?}"))?;
     let entry = token
@@ -737,6 +829,12 @@ fn symbolic_scope(
             .count();
         let skey = (s.function.clone(), ordinal);
         let mut fmethod = method;
+        let from_model = x.candidates.contains_key(&skey);
+        let synth = x
+            .candidates
+            .get(&skey)
+            .cloned()
+            .or_else(|| default_args(types, &decls(ctx.program)));
         let (verdict, witness, detail) = match x.failing.get(&skey) {
             Some(Some(args)) => {
                 let (_, seen) = run_verified_function_semcode_observing_asserts(
@@ -762,31 +860,48 @@ fn symbolic_scope(
                     )
                 }
             }
-            Some(None) if x.candidates.contains_key(&skey) => {
+            Some(None) if synth.is_some() => {
                 // RO-07-1: a candidate synthesized from the abstract model is
                 // a counterexample only if the VM fails at this very site.
-                let args = &x.candidates[&skey];
-                let (_, seen) = run_verified_function_semcode_observing_asserts(
-                    &entry,
-                    args.clone(),
-                    ctx.config,
-                );
-                let w = render_args(args);
-                if seen.failed.as_ref() == Some(&key) {
-                    (
-                        Verdict::Refuted,
-                        Some(w.clone()),
-                        format!("fails for admissible arguments {w} (abstract model concretized by bounded synthesis: lengths and scalars from the model, default elements; replayed in the VM)"),
-                    )
-                } else {
-                    (
+                // RO-07-1c: then a bounded search over non-default values
+                // (from the defaults when the model gives no candidate).
+                let base = synth.as_ref().expect("candidate");
+                let mut tries = vec![base.clone()];
+                tries.extend(candidate_variants(base, types, &decls(ctx.program)));
+                let n = tries.len();
+                let hit = tries.into_iter().enumerate().find(|(_, args)| {
+                    let (_, seen) = run_verified_function_semcode_observing_asserts(
+                        &entry,
+                        args.clone(),
+                        ctx.config,
+                    );
+                    seen.failed.as_ref() == Some(&key)
+                });
+                match hit {
+                    Some((0, args)) if from_model => {
+                        let w = render_args(&args);
+                        (
+                            Verdict::Refuted,
+                            Some(w.clone()),
+                            format!("fails for admissible arguments {w} (abstract model concretized by bounded synthesis: lengths and scalars from the model, default elements; replayed in the VM)"),
+                        )
+                    }
+                    Some((i, args)) => {
+                        let w = render_args(&args);
+                        (
+                            Verdict::Refuted,
+                            Some(w.clone()),
+                            format!("fails for admissible arguments {w} (bounded candidate search, candidate {} of {n}; replayed in the VM)", i + 1),
+                        )
+                    }
+                    None => (
                         Verdict::Unknown,
                         None,
-                        format!("abstraction: the over-approximation admits a failing state; the synthesized candidate {w} does not fail here in the VM"),
-                    )
+                        format!("abstraction: the over-approximation admits a failing state; none of {n} bounded candidates (from {}) fails here in the VM", render_args(base)),
+                    ),
                 }
             }
-            Some(None) if method == "sym-abs" || method == "sym-sum" => (
+            Some(None) if method != "sym-sat" => (
                 Verdict::Unknown,
                 None,
                 "abstraction: the over-approximation admits a failing state; no concrete counterexample"
@@ -798,8 +913,8 @@ fn symbolic_scope(
                 "counterexample needs a value the engine does not model".to_string(),
             ),
             None => match &x.aborted {
-                Some(reason) if grid_hit(&mut grid, &types, &entry, ctx.config, &key).is_some() => {
-                    let w = render_args(grid_hit(&mut grid, &types, &entry, ctx.config, &key).unwrap());
+                Some(reason) if grid_hit(&mut grid, types, &entry, ctx.config, &key).is_some() => {
+                    let w = render_args(grid_hit(&mut grid, types, &entry, ctx.config, &key).unwrap());
                     fmethod = "edge-grid";
                     (
                         Verdict::Refuted,
@@ -810,7 +925,7 @@ fn symbolic_scope(
                 Some(reason) => (
                     Verdict::Unknown,
                     None,
-                    match &exact_reason {
+                    match exact_reason {
                         Some(exact) => format!(
                             "{reason} (sym-abs); exact: {exact} (no finite domain: {why})"
                         ),
@@ -820,10 +935,10 @@ fn symbolic_scope(
                 None => {
                     any_proof = true;
                     match x.reached.get(&skey) {
-                        Some(n) if method == "sym-abs" || method == "sym-sum" => (
+                        Some(n) if method != "sym-sat" => (
                             Verdict::Proved,
                             None,
-                            format!("holds on all {n} abstract paths (length/havoc abstraction, inductive loop rule, RUP-checked)"),
+                            format!("holds on all {n} abstract paths (length/havoc abstraction, inductive loop rule{}, RUP-checked)", if method.ends_with("-inv") { " with checked candidate invariants" } else { "" }),
                         ),
                         Some(n) => (
                             Verdict::Proved,
@@ -848,10 +963,7 @@ fn symbolic_scope(
             detail,
         });
     }
-    if any_proof {
-        sym_proofs.insert(scope, oracle.log);
-    }
-    Ok(())
+    Ok((out, any_proof))
 }
 
 /// The side file of a certificate: every `sym-sat` oracle log, by scope.
@@ -1212,12 +1324,15 @@ pub(crate) fn check_certificate(
                 }
                 _ => false,
             }
-        } else if let (Some(name), "sym-sat" | "sym-abs" | "sym-sum" | "edge-grid") =
-            (scope.strip_prefix("fn "), cols[4])
+        } else if let (
+            Some(name),
+            "sym-sat" | "sym-abs" | "sym-sum" | "sym-inv" | "sym-sum-inv" | "edge-grid",
+        ) = (scope.strip_prefix("fn "), cols[4])
         {
-            let abs = cols[4] == "sym-abs" || cols[4] == "sym-sum";
+            let abs = matches!(cols[4], "sym-abs" | "sym-sum" | "sym-inv" | "sym-sum-inv");
             let limits = SymLimits {
-                summaries: cols[4] == "sym-sum",
+                summaries: matches!(cols[4], "sym-sum" | "sym-sum-inv"),
+                invariants: matches!(cols[4], "sym-inv" | "sym-sum-inv"),
                 ..SymLimits::default()
             };
             if cols[4] == "edge-grid" && verdict != "refuted" {
@@ -1308,7 +1423,7 @@ pub(crate) fn check_certificate(
             // authorizes elision only if no reachable code reads such state.
             let own_pure_site = own_site
                 && match cols[4] {
-                    "sym-sat" | "sym-abs" | "sym-sum" => true,
+                    "sym-sat" | "sym-abs" | "sym-sum" | "sym-inv" | "sym-sum-inv" => true,
                     "eval-enum" => hidden_state_reason(&ir, &site.function).is_none(),
                     _ => false,
                 };

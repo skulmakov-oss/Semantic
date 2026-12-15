@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use sm_front::types::{Program, SymbolId, Type};
 use sm_ir::{AssertOrigin, IrFunction, IrInstr};
 use sm_runtime_core::{AdtCarrier, RecordCarrier};
-use sm_vm::{QuadVal, Value, WideInt};
+use sm_vm::{MapKey, QuadVal, SemMap, Value, WideInt};
 
 use crate::sat::{self, not, Answer, Cnf, Lit, FALSE, TRUE};
 
@@ -36,6 +36,14 @@ pub(crate) struct SymLimits {
     /// return type instead of being inlined. Sound by type safety: every
     /// execution of the helper returns such a value or ends the path.
     pub summaries: bool,
+    /// SEP-W5T / RO-07-1b (methods `sym-inv`, `sym-sum-inv`): at a loop
+    /// header the havoc keeps candidate invariants `a <= b` over 32-bit
+    /// integer variables, sequence lengths and constants. A candidate is kept
+    /// only while it holds at every arrival at the header (entry and back
+    /// edges), each check an oracle query; a candidate that fails after it was
+    /// assumed restarts the exploration without it (Houdini), so the final
+    /// exploration assumes only checked, inductive facts.
+    pub invariants: bool,
 }
 
 impl Default for SymLimits {
@@ -48,6 +56,7 @@ impl Default for SymLimits {
             max_vars: 4_000_000,
             max_queries: 2_000,
             summaries: false,
+            invariants: false,
         }
     }
 }
@@ -57,6 +66,13 @@ impl Default for SymLimits {
 /// SAT (the checker returns an empty model).
 pub(crate) trait Oracle {
     fn query(&mut self, cnf: &Cnf, assume: &[Lit]) -> Result<Option<Vec<bool>>, String>;
+    /// RO-07-1b: like `query`, but a solver that gives up answers "possibly
+    /// SAT" (recorded as `sat`, so a checker replays the same answer). Only
+    /// for queries where "possibly SAT" is the safe answer (dropping a
+    /// candidate invariant).
+    fn query_lenient(&mut self, cnf: &Cnf, assume: &[Lit]) -> Result<Option<Vec<bool>>, String> {
+        self.query(cnf, assume)
+    }
 }
 
 fn with_units(cnf: &Cnf, assume: &[Lit]) -> Vec<Vec<Lit>> {
@@ -70,7 +86,24 @@ pub(crate) struct ProverOracle {
     pub max_conflicts: u64,
 }
 
+/// RO-07-1b: the conflict budget of one candidate-invariant check.
+const CANDIDATE_CONFLICTS: u64 = 20_000;
+
 impl Oracle for ProverOracle {
+    fn query_lenient(&mut self, cnf: &Cnf, assume: &[Lit]) -> Result<Option<Vec<bool>>, String> {
+        let budget = self.max_conflicts;
+        self.max_conflicts = budget.min(CANDIDATE_CONFLICTS);
+        let r = self.query(cnf, assume);
+        self.max_conflicts = budget;
+        match r {
+            Err(_) => {
+                self.log.push_str("sat\n");
+                Ok(Some(Vec::new()))
+            }
+            ok => ok,
+        }
+    }
+
     fn query(&mut self, cnf: &Cnf, assume: &[Lit]) -> Result<Option<Vec<bool>>, String> {
         if assume.contains(&FALSE) {
             self.log.push_str("unsat 1\n\n");
@@ -517,9 +550,25 @@ struct Engine<'a> {
     pure: std::collections::BTreeSet<String>,
     /// RO-07-4: canonical polynomials of 32-bit words (ring normalization).
     ring: crate::ring::Ring,
+    /// RO-07-1b: the candidate invariants of each loop header, by
+    /// `(function, header)`; kept across restarts.
+    inv: BTreeMap<(String, usize), Vec<Cand>>,
+    /// RO-07-1b: the headers whose candidates this exploration has assumed.
+    assumed: std::collections::BTreeSet<(String, usize)>,
 }
 
 impl Engine<'_> {
+    fn ask_lenient(&mut self, oracle: &mut dyn Oracle, assume: &[Lit]) -> Step<Option<Vec<bool>>> {
+        self.queries += 1;
+        if self.queries > self.limits.max_queries {
+            return Err(format!(
+                "limit-queries: more than {} solver queries",
+                self.limits.max_queries
+            ));
+        }
+        oracle.query_lenient(&self.cnf, assume)
+    }
+
     fn ask(&mut self, oracle: &mut dyn Oracle, assume: &[Lit]) -> Step<Option<Vec<bool>>> {
         self.queries += 1;
         if self.queries > self.limits.max_queries {
@@ -1025,6 +1074,28 @@ pub(crate) fn explore(
     limits: SymLimits,
     abs: bool,
 ) -> Exploration {
+    // RO-07-1b: each restart has strictly fewer candidates, so this ends.
+    let mut inv = BTreeMap::new();
+    loop {
+        let (out, restart) = explore_round(ir, entry, params, decls, oracle, limits, abs, &mut inv);
+        if !restart {
+            return out;
+        }
+    }
+}
+
+/// One exploration; `true`: an assumed candidate invariant failed (restart).
+#[allow(clippy::too_many_arguments)]
+fn explore_round(
+    ir: &[IrFunction],
+    entry: &str,
+    params: &[Type],
+    decls: &Decls,
+    oracle: &mut dyn Oracle,
+    limits: SymLimits,
+    abs: bool,
+    inv: &mut BTreeMap<(String, usize), Vec<Cand>>,
+) -> (Exploration, bool) {
     let mut out = Exploration::default();
     let decls = &Decls {
         abs,
@@ -1114,10 +1185,12 @@ pub(crate) fn explore(
             Default::default()
         },
         ring: Default::default(),
+        inv: std::mem::take(inv),
+        assumed: Default::default(),
     };
     if !e.code.contains_key(entry) {
         out.aborted = Some(format!("no IR function '{entry}'"));
-        return out;
+        return (out, false);
     }
     // One initial path per combination of ADT variants of the parameters.
     let mut starts: Vec<Vec<Sv>> = vec![Vec::new()];
@@ -1170,28 +1243,32 @@ pub(crate) fn explore(
                 "limit-paths: more than {} paths",
                 e.limits.max_paths
             ));
-            return out;
+            return (out, false);
         }
         if e.cnf.vars > e.limits.max_vars {
             out.aborted = Some(format!(
                 "limit-encoding: more than {} variables",
                 e.limits.max_vars
             ));
-            return out;
+            return (out, false);
         }
         match run_path(&mut e, path, &args, oracle, &mut out) {
             Ok(forks) => work.extend(forks.into_iter().rev().map(|p| (p, args.clone()))),
+            Err(reason) if reason == HOUDINI => {
+                *inv = std::mem::take(&mut e.inv);
+                return (out, true);
+            }
             Err(reason) => {
                 out.aborted = Some(if e.abs {
                     format!("{reason} [at {}@{}]", e.cur.0, e.cur.1)
                 } else {
                     reason
                 });
-                return out;
+                return (out, false);
             }
         }
     }
-    out
+    (out, false)
 }
 
 /// Runs one path until it ends (`Ok(vec![])`) or forks.
@@ -1226,6 +1303,16 @@ fn run_path(
         if e.abs {
             let region = e.code[func.as_str()].loops.get(&ip).cloned();
             if let Some(region) = region {
+                // RO-07-1b: every arrival (entry or back edge) must satisfy
+                // the header's candidate invariants.
+                let key = (func.clone(), ip);
+                if e.limits.invariants {
+                    if !e.inv.contains_key(&key) {
+                        let c = loop_candidates(&path.frames[fi], &region);
+                        e.inv.insert(key.clone(), c);
+                    }
+                    check_invariants(e, oracle, &path, fi, &key)?;
+                }
                 // Inductive loop rule (invariant: type-preserving havoc). A
                 // generalized value stands for every value of its type, so a
                 // later arrival is covered by the generalized state: the path
@@ -1255,6 +1342,18 @@ fn run_path(
                             })
                         })
                         .collect();
+                }
+                if e.limits.invariants {
+                    // ...and the generalized state assumes them.
+                    e.assumed.insert(key.clone());
+                    let cands = e.inv[&key].clone();
+                    for p in &mut forks {
+                        for c in &cands {
+                            if let Some(l) = cand_lit(&mut e.cnf, &p.frames[fi], c) {
+                                p.pc.push(l);
+                            }
+                        }
+                    }
                 }
                 if forks.len() > 1 {
                     for p in &mut forks {
@@ -2218,6 +2317,148 @@ fn generalize_alts(cnf: &mut Cnf, d: &Decls, v: &Sv) -> Vec<Sv> {
     }
 }
 
+/// RO-07-1b: an integer term of a loop frame.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Term {
+    /// A 32-bit integer variable.
+    Var(String),
+    /// The length of a sequence variable (signed 32-bit).
+    Len(String),
+    /// Raw bits, of the other side's width and family.
+    Const(u64),
+}
+
+/// RO-07-1b: a candidate loop invariant `lo <= hi`.
+type Cand = (Term, Term);
+
+/// The restart signal of a failed assumed candidate (never an abort reason).
+const HOUDINI: &str = "sym-inv: restart";
+
+/// Per header at most this many candidates (the first in term order).
+const MAX_CANDIDATES: usize = 96;
+
+fn term(frame: &Frame, t: &Term) -> Option<(Vec<Lit>, bool)> {
+    match (
+        t,
+        frame.vars.get(match t {
+            Term::Var(n) | Term::Len(n) => n.as_str(),
+            Term::Const(_) => return None,
+        })?,
+    ) {
+        (Term::Var(_), Sv::I(b, s)) if b.len() == 32 => Some((b.clone(), *s)),
+        (Term::Len(_), Sv::Seq { len, .. }) => Some((len.clone(), true)),
+        _ => None,
+    }
+}
+
+/// The literal of `c` in `frame`; `None` when a term is not there (the
+/// candidate then fails).
+fn cand_lit(cnf: &mut Cnf, frame: &Frame, (lo, hi): &Cand) -> Option<Lit> {
+    let (a, b, signed) = match (term(frame, lo), term(frame, hi)) {
+        (Some((a, s)), Some((b, t))) if s == t => (a, b, s),
+        (Some((a, s)), None) => match hi {
+            Term::Const(k) => (a, Cnf::constant(*k, 32), s),
+            _ => return None,
+        },
+        (None, Some((b, s))) => match lo {
+            Term::Const(k) => (Cnf::constant(*k, 32), b, s),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let gt = if signed {
+        cnf.slt(&b, &a)
+    } else {
+        cnf.ult(&b, &a)
+    };
+    Some(not(gt))
+}
+
+/// The candidates of a header, from the frame at its first arrival: every
+/// order between a term the loop writes and another term of its family, and
+/// between such a term and 0 or its constant entry value.
+fn loop_candidates(frame: &Frame, region: &LoopRegion) -> Vec<Cand> {
+    let mut terms = Vec::new();
+    for (n, v) in &frame.vars {
+        let written = region.vars.contains(n);
+        match v {
+            Sv::I(b, s) if b.len() == 32 => {
+                terms.push((Term::Var(n.clone()), *s, written, konst(b)))
+            }
+            Sv::Seq { .. } => terms.push((Term::Len(n.clone()), true, written, None)),
+            _ => {}
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for (a, s, written, k) in &terms {
+        if !written {
+            continue;
+        }
+        for c in [Some(0), *k].into_iter().flatten() {
+            out.insert((a.clone(), Term::Const(c)));
+            out.insert((Term::Const(c), a.clone()));
+        }
+        for (b, t, _, _) in &terms {
+            if b != a && s == t {
+                out.insert((a.clone(), b.clone()));
+                out.insert((b.clone(), a.clone()));
+            }
+        }
+    }
+    out.into_iter().take(MAX_CANDIDATES).collect()
+}
+
+/// Checks the candidates of `key` in this arrival's state, one query each
+/// (a solver that gives up counts as a failure). Failing candidates are
+/// dropped; if they were already assumed, the exploration restarts.
+fn check_invariants(
+    e: &mut Engine<'_>,
+    oracle: &mut dyn Oracle,
+    path: &Path,
+    fi: usize,
+    key: &(String, usize),
+) -> Step<()> {
+    let cands = e.inv[key].clone();
+    let mut keep = vec![true; cands.len()];
+    let mut live = Vec::new();
+    for (k, c) in cands.iter().enumerate() {
+        match cand_lit(&mut e.cnf, &path.frames[fi], c) {
+            None => keep[k] = false,
+            Some(l) if l != TRUE => live.push((k, l)),
+            Some(_) => {}
+        }
+    }
+    // Every sequence of the VM has a length in [0, 2^31): a fact of each
+    // concrete state, assumed only by these checks.
+    let mut base = path.pc.clone();
+    for v in path.frames[fi].vars.values() {
+        if let Sv::Seq { len, .. } = v {
+            let neg = e.cnf.slt(len, &Cnf::constant(0, 32));
+            base.push(not(neg));
+        }
+    }
+    for (k, l) in &live {
+        let mut assume = base.clone();
+        assume.push(not(*l));
+        if e.ask_lenient(oracle, &assume)?.is_some() {
+            keep[*k] = false;
+        }
+    }
+    if keep.iter().all(|k| *k) {
+        return Ok(());
+    }
+    let kept = cands
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(c, k)| k.then_some(c))
+        .collect();
+    e.inv.insert(key.clone(), kept);
+    if e.assumed.contains(key) {
+        return Err(HOUDINI.to_string());
+    }
+    Ok(())
+}
+
 /// The register an instruction defines, if any (every defining IR
 /// instruction names it `dst`, printed first).
 fn def_reg(i: &IrInstr) -> Option<u16> {
@@ -2285,6 +2526,14 @@ pub(crate) fn render(v: &Value) -> String {
         // SEP-W5T: synthesized candidates carry text and sequences.
         Value::Text(t) => format!("{t:?}"),
         Value::Sequence(xs) => format!("[{}]", list(xs)),
+        // RO-07-1c: synthesized maps, `{key: value, ...}` in key order.
+        Value::Map(m) => format!(
+            "{{{}}}",
+            m.iter()
+                .map(|(k, v)| format!("{}: {}", render(&map_key_value(k)), render(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Value::Adt(a) if a.payload.is_empty() => a.variant_name.clone(),
         Value::Adt(a) => format!("{}({})", a.variant_name, list(&a.payload)),
         other => format!("{other:?}"),
@@ -2383,6 +2632,19 @@ fn parse_value(s: &str, ty: &Type, d: &Decls) -> Option<Value> {
                     .map(|p| parse_value(p.trim(), &q.item, d))
                     .collect::<Option<_>>()?,
             ))
+        }
+        Type::Map(m) => {
+            let inner = s.strip_prefix('{')?.strip_suffix('}')?;
+            let mut map = SemMap::new();
+            for p in split_top(inner) {
+                let (k, v) = p.split_once(": ")?;
+                let key = value_map_key(parse_value(k.trim(), &m.key, d)?)?;
+                if map.contains_key(&key) {
+                    return None;
+                }
+                map.insert(key, parse_value(v.trim(), &m.val, d)?);
+            }
+            Value::Map(map)
         }
         Type::Quad => Value::Quad(match s {
             "N" => QuadVal::N,
@@ -2508,7 +2770,7 @@ fn concretize(model: &[bool], v: &Sv, ty: &Type, d: &Decls, depth: usize) -> Opt
                     .collect::<Option<_>>()?,
             ))
         }
-        (Sv::Map { .. }, _) => None,
+        (Sv::Map { .. }, t) => default_value(t, d, depth),
         (other, _) => witness(model, other),
     }
 }
@@ -2538,6 +2800,8 @@ fn default_value(ty: &Type, d: &Decls, depth: usize) -> Option<Value> {
         Type::Unit => Value::Unit,
         Type::Text => Value::Text(String::new()),
         Type::Sequence(_) => Value::Sequence(std::sync::Arc::new(Vec::new())),
+        // SEP-W5T / RO-07-1c: the empty map (a candidate needs no key).
+        Type::Map(_) => Value::Map(SemMap::new()),
         Type::Option(_) => adt("Option", "None", 0, vec![]),
         Type::Result(t, _) => adt("Result", "Ok", 0, many(&[(**t).clone()])?),
         Type::Tuple(ts) => Value::Tuple(many(ts)?),
@@ -2553,6 +2817,120 @@ fn default_value(ty: &Type, d: &Decls, depth: usize) -> Option<Value> {
         },
         _ => return None,
     })
+}
+
+/// RO-07-1c: the map keys a synthesized map uses (scalars and text).
+fn value_map_key(v: Value) -> Option<MapKey> {
+    Some(match v {
+        Value::I32(x) => MapKey::I32(x),
+        Value::U32(x) => MapKey::U32(x),
+        Value::Bool(b) => MapKey::Bool(b),
+        Value::Text(t) => MapKey::Text(t),
+        _ => return None,
+    })
+}
+
+fn map_key_value(k: &MapKey) -> Value {
+    match k {
+        MapKey::I32(x) => Value::I32(*x),
+        MapKey::U32(x) => Value::U32(*x),
+        MapKey::Bool(b) => Value::Bool(*b),
+        MapKey::Text(t) => Value::Text(t.clone()),
+        other => Value::Text(format!("{other:?}")),
+    }
+}
+
+/// SEP-W5T / RO-07-1c: a few non-default values of `ty` for the bounded
+/// counterexample search: boundary and small integers, short text, short
+/// sequences of default or sample elements, `Some` of those, and maps with
+/// one entry. Each is only a candidate: a refutation needs the VM to fail at
+/// the site.
+fn sample_values(ty: &Type, d: &Decls, depth: usize) -> Vec<Value> {
+    if depth > 2 {
+        return Vec::new();
+    }
+    let firsts = |t: &Type| -> Vec<Value> {
+        default_value(t, d, depth + 1)
+            .into_iter()
+            .chain(sample_values(t, d, depth + 1).into_iter().take(2))
+            .collect()
+    };
+    match ty {
+        Type::Bool => vec![Value::Bool(true)],
+        Type::I32 => [1, -1, 2, 7, 10, 64, 1000, i32::MAX, i32::MIN]
+            .map(Value::I32)
+            .to_vec(),
+        Type::U32 => [1u32, 2, 10, 64, u32::MAX].map(Value::U32).to_vec(),
+        Type::Text => vec![Value::Text("a".into()), Value::Text("ab".into())],
+        Type::Sequence(s) => {
+            let mut out = Vec::new();
+            for n in [1usize, 2, 8] {
+                for item in firsts(&s.item) {
+                    out.push(Value::Sequence(std::sync::Arc::new(vec![item; n])));
+                }
+            }
+            out
+        }
+        Type::Option(t) => firsts(t)
+            .into_iter()
+            .map(|v| adt("Option", "Some", 1, vec![v]))
+            .collect(),
+        Type::Map(m) => {
+            let mut out = Vec::new();
+            for k in firsts(&m.key) {
+                let Some(key) = value_map_key(k) else {
+                    continue;
+                };
+                for v in firsts(&m.val) {
+                    let mut map = SemMap::new();
+                    map.insert(key.clone(), v);
+                    out.push(Value::Map(map));
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// RO-07-1c: the default value of every parameter (the search base when
+/// the model gives no candidate).
+pub(crate) fn default_args(types: &[Type], d: &Decls) -> Option<Vec<Value>> {
+    types.iter().map(|t| default_value(t, d, 0)).collect()
+}
+
+/// At most this many extra candidates per site.
+const MAX_VARIANTS: usize = 48;
+
+/// SEP-W5T / RO-07-1c: candidates beyond the one synthesized from the model:
+/// each parameter in turn takes each of its sample values (the others keep
+/// `base`), then all parameters take their j-th sample together.
+pub(crate) fn candidate_variants(base: &[Value], types: &[Type], d: &Decls) -> Vec<Vec<Value>> {
+    let samples: Vec<Vec<Value>> = types.iter().map(|t| sample_values(t, d, 0)).collect();
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    let mut seen = std::collections::BTreeSet::from([render_args(base)]);
+    let mut push = |c: Vec<Value>, out: &mut Vec<Vec<Value>>| {
+        if seen.insert(render_args(&c)) {
+            out.push(c);
+        }
+    };
+    for (i, vs) in samples.iter().enumerate() {
+        for v in vs {
+            let mut c = base.to_vec();
+            c[i] = v.clone();
+            push(c, &mut out);
+        }
+    }
+    for j in 0..4 {
+        let c = base
+            .iter()
+            .zip(&samples)
+            .map(|(b, vs)| vs.get(j).cloned().unwrap_or_else(|| b.clone()))
+            .collect();
+        push(c, &mut out);
+    }
+    out.truncate(MAX_VARIANTS);
+    out
 }
 
 fn adt(name: &str, variant: &str, tag: u16, payload: Vec<Value>) -> Value {
@@ -2907,6 +3285,34 @@ fn main() { return; }
     }
 
     #[test]
+    fn bounded_search_candidates_round_trip_through_text() {
+        // RO-07-1c: every candidate of the bounded search (non-default
+        // elements, maps with an entry) must survive the certificate text.
+        let src = "fn probe(a: Sequence(i32), m: Map(i32, text), o: Option(Sequence(i32)), t: text, u: u32) -> i32 { return 0; }\nfn main() { return; }\n";
+        let program = sm_front::parse_program(src).expect("parse");
+        let d = Decls {
+            abs: true,
+            ..decls(&program)
+        };
+        let ty = param_types(&program, "probe").expect("types");
+        let base = default_args(&ty, &d).expect("defaults");
+        let all = candidate_variants(&base, &ty, &d);
+        assert!(all.len() > 8 && all.len() <= MAX_VARIANTS, "{}", all.len());
+        assert!(all
+            .iter()
+            .any(|c| matches!(&c[1], Value::Map(m) if m.len() == 1)));
+        for args in std::iter::once(base).chain(all) {
+            let text = render_args(&args);
+            assert_eq!(parse_witness(&text, &ty, &d), Some(args), "{text}");
+        }
+        // A map key may not repeat.
+        assert_eq!(
+            parse_witness("([], {0: \"\", 0: \"a\"}, None, \"\", 0u32)", &ty, &d),
+            None
+        );
+    }
+
+    #[test]
     fn a_tampered_proof_log_is_rejected() {
         let program = sm_front::parse_program(SRC).expect("parse");
         let (_, ir) =
@@ -3025,6 +3431,8 @@ fn main() { return; }
             params: Vec::new(),
             pure: Default::default(),
             ring: Default::default(),
+            inv: Default::default(),
+            assumed: Default::default(),
         };
         // The value the encoding determines under `ok`, or None if `ok` is
         // unsatisfiable; panics if more than one value is possible.

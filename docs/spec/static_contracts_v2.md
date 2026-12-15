@@ -281,6 +281,40 @@ proved by `sym-sum`. Adversarial fixture `w5t_ro07_1.sm`: a false law
 through a summary is refuted, a PRNG helper is never summarized, a spurious
 abstract failure stays unknown.
 
+**Methods `sym-inv`, `sym-sum-inv` (SEP-W5T RO-07-1b).** When `sym-abs` or
+`sym-sum` ends with an abstract failure, the scope is re-explored with
+checked candidate loop invariants. At a loop header the candidates are every
+order `a <= b` between a 32-bit integer variable or sequence length the loop
+writes and another term of the same family, 0, or the term's constant entry
+value (at most 96 per header, in term order). Every arrival at the header
+(entry and back edges) checks each candidate with its own oracle query under
+the path condition and the VM fact that sequence lengths are non-negative;
+a satisfiable query, or a solver that exceeds 20 000 conflicts (recorded as
+`sat`), drops the candidate. The generalized state assumes the remaining
+candidates. If a candidate the exploration already assumed fails, the whole
+exploration restarts without it (Houdini); each restart has fewer
+candidates, so this ends, and the final exploration assumes only facts
+checked at every arrival — an inductive invariant. The re-exploration is
+kept only if it decides more sites and changes no decided verdict. The
+checker re-explores with the same flags and replays every query: RUP proofs
+for kept candidates and assertions, `sat` records for drops (dropping is
+always sound). Relabelling a `sym-inv` claim `sym-abs` does not re-check.
+Old certificates are unaffected: `sym-abs`/`sym-sum` explorations are
+unchanged. Limits: only orders between single terms (no `d == 2 * i`);
+bit-blasted transitivity chains can exceed the solver budget (the finding then
+says `sym-inv: limit-solver`).
+
+**Bounded counterexample search (RO-07-1c).** For an abstract failure the
+candidate synthesized from the model (or, if there is none, the default
+arguments) is followed by at most 48 deterministic variants: each parameter
+in turn takes small, boundary and short collection values (non-default
+elements, `Some`, one-entry maps), then all parameters together. A variant
+refutes the site only if the VM fails at that very site; the witness is
+rendered in the certificate (maps as `{key: value}`) and replayed by the
+checker. Closure parameters still get no candidate (no admitted closure
+value can be built outside the program), and helper `ensures` are not reused
+by summaries (`sym-sum` keeps return-type summaries).
+
 ## 3d. Numeric families and closures (SEP-W5S / RO-07-4)
 
 The engine follows the VM semantics exactly. No numeric semantics change, and
