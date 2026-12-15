@@ -5648,6 +5648,14 @@ fn infer_expr_type_unanchored(
                         || (lt == Type::F64 && rt == Type::F64)
                         || (lt == Type::Fx && rt == Type::Fx)
                         || (lt == rt && matches!(lt, Type::Int(_)))
+                        // SEP-W5T / RO-09-6: same carrier and same unit order
+                        // exactly as the carrier does (u32 unsigned, f64 IEEE
+                        // with NaN unordered, fx/i32 signed); a positive unit
+                        // factor preserves order. Mixed units stay rejected.
+                        || (lt == rt
+                            && measured_numeric_parts(&lt).is_some_and(|(b, _)| {
+                                matches!(b, Type::I32 | Type::U32 | Type::F64 | Type::Fx)
+                            }))
                     {
                         Ok(Type::Bool)
                     } else if lt == rt {

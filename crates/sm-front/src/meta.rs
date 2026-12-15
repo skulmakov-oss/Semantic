@@ -210,7 +210,7 @@ pub(crate) fn expand_tokens(tokens: Vec<Token>) -> Result<Vec<Token>, FrontendEr
                 }
                 units_seen = true;
                 let rb = close_of(&t, b)?;
-                let src = gen_units(&t[b + 1..rb], version).map_err(|m| err(t[i].pos, m))?;
+                let src = gen_units(&t[b + 1..rb], version, &t).map_err(|m| err(t[i].pos, m))?;
                 let mut gen = crate::lexer::lex_tokens(&src).map_err(|e| {
                     err(
                         t[i].pos,
@@ -305,6 +305,18 @@ pub(crate) fn expand_tokens(tokens: Vec<Token>) -> Result<Vec<Token>, FrontendEr
         }
         out.extend(gen);
     }
+    let codec_decls: Vec<&Decl> = derives
+        .iter()
+        .filter(|(_, tr, _)| tr.iter().any(|x| x == "Codec"))
+        .map(|(_, _, d)| d)
+        .collect();
+    let mut cg = CodecGen {
+        codecs: &codecs,
+        decls: &codec_decls,
+        program: &t,
+        done: BTreeSet::new(),
+        extra: String::new(),
+    };
     for (origin, traits, decl) in &derives {
         let mut text = String::new();
         for tr in traits {
@@ -312,7 +324,7 @@ pub(crate) fn expand_tokens(tokens: Vec<Token>) -> Result<Vec<Token>, FrontendEr
                 "Show" => gen_show(decl, &shows),
                 "Eq" => gen_eq(decl, &eqs),
                 "Reflect" => gen_reflect(decl, &shows, &reflects, &codecs),
-                "Codec" => gen_codec(decl, &codecs),
+                "Codec" => gen_codec(decl, &mut cg),
                 _ => Ok(gen_schema(decl)),
             }
             .map_err(|m| err(origin.pos, format!("derive({tr}) for '{}': {m}", decl.name)))?;
@@ -915,62 +927,227 @@ fn codec_enc_i32(x: i32) -> text { return \"i\" + to_text(x) + \";\"; }\n\
 fn codec_enc_bool(b: bool) -> text { if b { return \"b1;\"; } return \"b0;\"; }\n\
 fn codec_enc_text(t: text) -> text { return \"t\" + to_text(text_len(t)) + \":\" + t; }\n";
 
-/// `derive(Codec)`: `T_encode(v) -> text` and `T_decode(s) -> Result(T, text)`
-/// over [`CODEC_PRELUDE`]'s canonical encoding. The supported field domain is
-/// `i32`, `bool`, `text` and non-generic types that themselves derive
-/// `Codec`; anything else is rejected here with the member and its type, so
-/// no value is ever encoded lossily (Show-only) or decoded into a type that
-/// did not opt in.
-fn gen_codec(d: &Decl, codecs: &BTreeSet<String>) -> Result<String, String> {
-    if !d.tparams.is_empty() {
-        return Err("Codec does not support generic types".into());
+/// SEP-W5T / RO-09-5: f64 support for Codec, added to a program only when a
+/// Codec type has an f64 field (programs without one keep their artifacts).
+/// The encoding is exact and canonical: `fnan;` (the language cannot observe
+/// a NaN payload), `f+inf;`/`f-inf;`, `f+0;`/`f-0;` (signed zero kept), else
+/// `f<sign><13 hex fraction digits>p<exponent>;` of the normalized binary64
+/// significand (subnormals normalized). It is computed with exact f64
+/// operations only (scaling by powers of two, integer-valued comparisons
+/// below 2^53); decoding rebuilds the value and re-encodes it, so only the one
+/// canonical spelling of each value is accepted.
+pub const CODEC_PRELUDE_F64: &str = "record CodecF64 { v: f64, pos: i32 }\n\
+fn codec_hex(d: i32) -> text { if d < 10 { return to_text(d); } if d == 10 { return \"a\"; } if d == 11 { return \"b\"; } if d == 12 { return \"c\"; } if d == 13 { return \"d\"; } if d == 14 { return \"e\"; } return \"f\"; }\n\
+fn codec_hexval(c: i32) -> i32 { if c >= 48 && c <= 57 { return c - 48; } if c >= 97 && c <= 102 { return c - 87; } return -1; }\n\
+fn codec_small_f64(d: i32) -> f64 { let mut r: f64 = 0.0; let mut i: i32 = 0; while i < d { r = r + 1.0; i = i + 1; } return r; }\n\
+fn codec_enc_f64(x: f64) -> text { let zero: f64 = 0.0; if x != x { return \"fnan;\"; } if x == zero { if 1.0 / x < zero { return \"f-0;\"; } return \"f+0;\"; } let mut sign: text = \"+\"; let mut m: f64 = x; if x < zero { sign = \"-\"; m = zero - x; } if m - m != zero { return \"f\" + sign + \"inf;\"; } let mut e: i32 = 0; while m >= 4294967296.0 { m = m / 4294967296.0; e = e + 32; } while m >= 2.0 { m = m / 2.0; e = e + 1; } while m < 0.00000000023283064365386962890625 { m = m * 4294967296.0; e = e - 32; } while m < 1.0 { m = m * 2.0; e = e - 1; } let mut f: f64 = (m - 1.0) * 4503599627370496.0; let mut place: f64 = 281474976710656.0; let mut out: text = \"f\" + sign; let mut i: i32 = 0; while i < 13 { let mut d: i32 = 0; while f >= place { f = f - place; d = d + 1; } out = out + codec_hex(d); place = place / 16.0; i = i + 1; } return out + \"p\" + to_text(e) + \";\"; }\n\
+fn codec_f64_body(b: text) -> Result(f64, text) { let zero: f64 = 0.0; if b == \"nan\" { return Result::Ok(zero / zero); } if b == \"+inf\" { return Result::Ok(1.0 / zero); } if b == \"-inf\" { return Result::Ok((zero - 1.0) / zero); } if b == \"+0\" { return Result::Ok(zero); } if b == \"-0\" { return Result::Ok(zero * (zero - 1.0)); } let s0 = codec_byte(b, 0); if s0 != 43 && s0 != 45 { return Result::Err(\"codec: malformed f64 sign\"); } let mut frac: f64 = 0.0; let mut i: i32 = 1; while i < 14 { let d = codec_hexval(codec_byte(b, i)); if d < 0 { return Result::Err(\"codec: malformed f64 digit\"); } frac = frac * 16.0 + codec_small_f64(d); i = i + 1; } if codec_byte(b, 14) != 112 { return Result::Err(\"codec: malformed f64 exponent\"); } let neg = codec_byte(b, 15) == 45; let mut q: i32 = 15; if neg { q = 16; } let e = codec_digits(b, q, neg)?; if e.pos != (text_len(b) as i32) { return Result::Err(\"codec: malformed f64 exponent\"); } if e.v < -1074 || e.v > 1023 { return Result::Err(\"codec: f64 exponent out of range\"); } let mut v: f64 = 1.0 + frac / 4503599627370496.0; let mut k: i32 = e.v; while k > 0 { v = v * 2.0; k = k - 1; } while k < 0 { v = v / 2.0; k = k + 1; } if s0 == 45 { v = zero - v; } return Result::Ok(v); }\n\
+fn codec_dec_f64(s: text, pos: i32) -> Result(CodecF64, text) { let p = codec_expect(s, pos, 102)?; let mut q: i32 = p; let mut c = codec_byte(s, q); while c >= 0 && c != 59 && q - p < 24 { q = q + 1; c = codec_byte(s, q); } if c < 0 { return Result::Err(\"codec: truncated input\" + codec_at(q)); } if c != 59 { return Result::Err(\"codec: malformed f64\" + codec_at(p)); } match text_slice(s, p as u32, q as u32) { Option::Some(b) => { let v = codec_f64_body(b)?; if codec_enc_f64(v) != \"f\" + b + \";\" { return Result::Err(\"codec: non-canonical f64\" + codec_at(p)); } return Result::Ok(CodecF64 { v: v, pos: q + 1 }); } Option::None => { return Result::Err(\"codec: malformed f64\" + codec_at(p)); } } }\n";
+
+/// Codec generation state shared by every `derive(Codec)` of one program:
+/// helpers and generic instantiations are generated once each.
+struct CodecGen<'a> {
+    codecs: &'a BTreeSet<String>,
+    decls: &'a [&'a Decl],
+    program: &'a [Token],
+    done: BTreeSet<String>,
+    extra: String,
+}
+
+impl CodecGen<'_> {
+    fn generic(&self, name: &str) -> Option<&Decl> {
+        self.decls
+            .iter()
+            .copied()
+            .find(|d| d.name == name && !d.tparams.is_empty())
     }
-    let n = &d.name;
-    let kind = |ty: &[String], what: &str| -> Result<String, String> {
+
+    /// The codec kind of a field type: a primitive (`i32`, `bool`, `text`,
+    /// `f64`), a Codec type (its function prefix), `seq:<helper>` for a
+    /// `Sequence(..)`, or the prefix of a generic instantiation.
+    fn kind(&mut self, ty: &[String], what: &str) -> Result<String, String> {
+        let out_of_domain = || {
+            format!(
+                "{what} has type '{}', outside the codec domain (i32, bool, text, f64, Sequence of these, a type deriving Codec, or an instantiation of a generic type deriving Codec)",
+                pretty(ty)
+            )
+        };
         match ty {
             [t] if matches!(t.as_str(), "i32" | "bool" | "text") => Ok(t.clone()),
-            [t] if codecs.contains(t) => Ok(t.clone()),
-            _ => Err(format!(
-                "{what} has type '{}', outside the codec domain (i32, bool, text, or a type deriving Codec)",
-                pretty(ty)
-            )),
+            [t] if t == "f64" => {
+                if self.done.insert("prelude f64".into()) {
+                    self.extra.push_str(CODEC_PRELUDE_F64);
+                }
+                Ok(t.clone())
+            }
+            [t] if self.codecs.contains(t) && self.generic(t).is_none() => Ok(t.clone()),
+            [s, l, inner @ .., r] if s == "Sequence" && l == "(" && r == ")" => {
+                let k = self.kind(inner, what)?;
+                let m = format!("Seq__{}", k.trim_start_matches("seq:"));
+                if self.done.insert(m.clone()) {
+                    let et = pretty(inner);
+                    let enc = codec_enc(&k, "x");
+                    let dec = codec_dec(&k, "at");
+                    self.extra.push_str(&format!(
+                        "record CodecSeq_{m} {{ v: Sequence({et}), pos: i32 }}\n\
+                         fn codec_seqenc_{m}(xs: Sequence({et})) -> text {{ let mut acc: text = \"s\" + to_text(len(xs)) + \":\"; for x in xs {{ acc = acc + {enc}; }} return acc; }}\n\
+                         fn codec_seqdec_{m}(s: text, pos: i32, depth: i32) -> Result(CodecSeq_{m}, text) {{ if depth > {CODEC_MAX_DEPTH} {{ return Result::Err(\"codec: nesting deeper than {CODEC_MAX_DEPTH}\" + codec_at(pos)); }} let p = codec_expect(s, pos, 115)?; let n = codec_digits(s, p, false)?; let q = codec_expect(s, n.pos, 58)?; if n.v > (text_len(s) as i32) - q {{ return Result::Err(\"codec: sequence length exceeds the input\" + codec_at(p)); }} let mut xs: Sequence({et}) = []; let mut at: i32 = q; let mut i: i32 = 0; while i < n.v {{ let e = {dec}?; at = e.pos; xs = push(xs, e.v); i = i + 1; }} return Result::Ok(CodecSeq_{m} {{ v: xs, pos: at }}); }}\n"
+                    ));
+                }
+                Ok(format!("seq:{m}"))
+            }
+            [g, l, args @ .., r] if l == "<" && r == ">" && self.generic(g).is_some() => {
+                let mut parts: Vec<Vec<String>> = vec![Vec::new()];
+                let mut depth = 0i32;
+                for a in args {
+                    match a.as_str() {
+                        "<" | "(" => depth += 1,
+                        ">" | ")" => depth -= 1,
+                        "," if depth == 0 => {
+                            parts.push(Vec::new());
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    parts.last_mut().expect("non-empty").push(a.clone());
+                }
+                let d = self.generic(g).expect("checked").clone();
+                if parts.len() != d.tparams.len() || parts.iter().any(Vec::is_empty) {
+                    return Err(out_of_domain());
+                }
+                let mut kinds = Vec::new();
+                for p in &parts {
+                    kinds.push(self.kind(p, what)?);
+                }
+                let m = format!(
+                    "{g}__{}",
+                    kinds
+                        .iter()
+                        .map(|k| k.trim_start_matches("seq:"))
+                        .collect::<Vec<_>>()
+                        .join("__")
+                );
+                if self.done.insert(m.clone()) {
+                    let subst: Vec<(String, Vec<String>)> =
+                        d.tparams.iter().cloned().zip(parts).collect();
+                    let src = gen_codec_body(&d, &m, &pretty(ty), &subst, self)?;
+                    self.extra.push_str(&src);
+                }
+                Ok(m)
+            }
+            _ => Err(out_of_domain()),
         }
+    }
+}
+
+fn codec_enc(k: &str, v: &str) -> String {
+    match k {
+        "i32" | "bool" | "text" | "f64" => format!("codec_enc_{k}({v})"),
+        _ => match k.strip_prefix("seq:") {
+            Some(m) => format!("codec_seqenc_{m}({v})"),
+            None => format!("{k}_encode({v})"),
+        },
+    }
+}
+
+fn codec_dec(k: &str, pos: &str) -> String {
+    match k {
+        "i32" | "bool" | "text" | "f64" => format!("codec_dec_{k}(s, {pos})"),
+        _ => match k.strip_prefix("seq:") {
+            Some(m) => format!("codec_seqdec_{m}(s, {pos}, depth + 1)"),
+            None => format!("{k}_decode_at(s, {pos}, depth + 1)"),
+        },
+    }
+}
+
+/// `derive(Codec)`: `T_encode(v) -> text` and `T_decode(s) -> Result(T, text)`
+/// over [`CODEC_PRELUDE`]'s canonical encoding. The field domain is `i32`,
+/// `bool`, `text`, `f64` ([`CODEC_PRELUDE_F64`]), `Sequence(..)` of domain
+/// types (`s<count>:<elements>`, the count bounded by the remaining input),
+/// types that derive `Codec`, and instantiations `G<A, ..>` of a generic type
+/// deriving `Codec`. A generic type has no functions of its own: each
+/// instantiation used by a field, or named by the program as
+/// `G__A_encode` / `G__A_decode`, gets `G__A_*` functions with header name
+/// `G<A>` (its nominal identity on the wire). Anything else is rejected here
+/// with the member and its type, so no value is ever encoded lossily or
+/// decoded into a type that did not opt in.
+fn gen_codec(d: &Decl, cg: &mut CodecGen) -> Result<String, String> {
+    if !d.tparams.is_empty() {
+        // Instantiations the program names directly.
+        let prefix = format!("{}__", d.name);
+        let named: BTreeSet<String> = cg
+            .program
+            .iter()
+            .filter(|x| x.kind == K::Ident && x.text.starts_with(&prefix))
+            .filter_map(|x| {
+                let t = x.text.strip_prefix(&prefix)?;
+                t.strip_suffix("_encode")
+                    .or_else(|| t.strip_suffix("_decode"))
+                    .map(str::to_string)
+            })
+            .collect();
+        for args in named {
+            let mut ty = vec![d.name.clone(), "<".to_string()];
+            for (i, a) in args.split("__").enumerate() {
+                if i > 0 {
+                    ty.push(",".into());
+                }
+                ty.push(a.to_string());
+            }
+            ty.push(">".into());
+            cg.kind(&ty, &format!("'{}{args}_encode'", prefix))?;
+        }
+        return Ok(std::mem::take(&mut cg.extra));
+    }
+    let mut out = gen_codec_body(d, &d.name, &d.name, &[], cg)?;
+    out.push_str(&std::mem::take(&mut cg.extra));
+    Ok(out)
+}
+
+/// One Codec type's functions: `p` is the function prefix and `ty` the type
+/// (and wire header name); `subst` instantiates a generic declaration.
+fn gen_codec_body(
+    d: &Decl,
+    p: &str,
+    ty: &str,
+    subst: &[(String, Vec<String>)],
+    cg: &mut CodecGen,
+) -> Result<String, String> {
+    let n = &d.name;
+    let inst = |t: &[String]| -> Vec<String> {
+        t.iter()
+            .flat_map(|x| match subst.iter().find(|(v, _)| v == x) {
+                Some((_, r)) => r.clone(),
+                None => vec![x.clone()],
+            })
+            .collect()
     };
-    let enc = |k: &str, v: &str| match k {
-        "i32" | "bool" | "text" => format!("codec_enc_{k}({v})"),
-        t => format!("{t}_encode({v})"),
-    };
-    // Decodes fields `tys` starting at `pos`; binds c0.. and returns the
-    // statements and the expression of the position after the closing '>'.
+    // Decodes fields of kinds `kinds` starting at `pos`; binds c0.. and
+    // returns the statements and the expression of the position after '>'.
     let dec = |kinds: &[String], pos0: &str| -> (String, String) {
         let mut st = String::new();
         let mut pos = pos0.to_string();
         for (i, k) in kinds.iter().enumerate() {
-            let call = match k.as_str() {
-                "i32" | "bool" | "text" => format!("codec_dec_{k}(s, {pos})"),
-                t => format!("{t}_decode_at(s, {pos}, depth + 1)"),
-            };
-            st.push_str(&format!("let c{i} = {call}?; "));
+            st.push_str(&format!("let c{i} = {}?; ", codec_dec(k, &pos)));
             pos = format!("c{i}.pos");
         }
         st.push_str(&format!("let end = codec_expect(s, {pos}, 62)?; "));
         (st, "end".into())
     };
-    let head = |k: usize| format!("\"<{n}@{}#{k}:\"", d.version);
-    let mut out = format!("record {n}__At {{ v: {n}, pos: i32 }}\n");
+    let head = |k: usize| format!("\"<{ty}@{}#{k}:\"", d.version);
+    let mut out = format!("record {p}__At {{ v: {ty}, pos: i32 }}\n");
     let enc_body: String;
     let mut dec_body = String::new();
     if !d.is_enum {
-        let kinds = d
-            .members
-            .iter()
-            .map(|(f, ty)| kind(&ty[0], &format!("field '{f}'")))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut kinds = Vec::new();
+        for (f, t) in &d.members {
+            kinds.push(cg.kind(&inst(&t[0]), &format!("field '{f}'"))?);
+        }
         let parts: Vec<String> = d
             .members
             .iter()
             .zip(&kinds)
-            .map(|((f, _), k)| enc(k, &format!("v.{f}")))
+            .map(|((f, _), k)| codec_enc(k, &format!("v.{f}")))
             .collect();
         enc_body = format!(
             "return {} + {}\">\";",
@@ -985,17 +1162,16 @@ fn gen_codec(d: &Decl, codecs: &BTreeSet<String>) -> Result<String, String> {
             .map(|(i, (f, _))| format!("{f}: c{i}.v"))
             .collect();
         dec_body = format!(
-            "if h.v == 0 {{ {st}return Result::Ok({n}__At {{ v: {n} {{ {} }}, pos: {end} }}); }} ",
+            "if h.v == 0 {{ {st}return Result::Ok({p}__At {{ v: {n} {{ {} }}, pos: {end} }}); }} ",
             inits.join(", ")
         );
     } else {
         let mut arms = String::new();
         for (k, (vn, tys)) in d.members.iter().enumerate() {
-            let kinds = tys
-                .iter()
-                .enumerate()
-                .map(|(i, ty)| kind(ty, &format!("payload {i} of variant '{vn}'")))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut kinds = Vec::new();
+            for (i, t) in tys.iter().enumerate() {
+                kinds.push(cg.kind(&inst(t), &format!("payload {i} of variant '{vn}'"))?);
+            }
             let pat = if tys.is_empty() {
                 String::new()
             } else {
@@ -1004,7 +1180,7 @@ fn gen_codec(d: &Decl, codecs: &BTreeSet<String>) -> Result<String, String> {
             let parts: String = kinds
                 .iter()
                 .enumerate()
-                .map(|(i, kd)| format!("{} + ", enc(kd, &format!("p{i}"))))
+                .map(|(i, kd)| format!("{} + ", codec_enc(kd, &format!("p{i}"))))
                 .collect();
             arms.push_str(&format!(
                 "{n}::{vn}{pat} => {{ return {} + {parts}\">\"; }} ",
@@ -1023,18 +1199,20 @@ fn gen_codec(d: &Decl, codecs: &BTreeSet<String>) -> Result<String, String> {
                 )
             };
             dec_body.push_str(&format!(
-                "if h.v == {k} {{ {st}return Result::Ok({n}__At {{ v: {ctor}, pos: {end} }}); }} "
+                "if h.v == {k} {{ {st}return Result::Ok({p}__At {{ v: {ctor}, pos: {end} }}); }} "
             ));
         }
         enc_body = format!("match v {{ {arms}}}");
     }
-    out.push_str(&format!("fn {n}_encode(v: {n}) -> text {{ {enc_body} }}\n"));
     out.push_str(&format!(
-        "fn {n}_decode_at(s: text, pos: i32, depth: i32) -> Result({n}__At, text) {{ if depth > {CODEC_MAX_DEPTH} {{ return Result::Err(\"codec: nesting deeper than {CODEC_MAX_DEPTH}\" + codec_at(pos)); }} let h = codec_header(s, pos, \"{n}\", {})?; {dec_body}return Result::Err(\"codec: unknown tag \" + to_text(h.v) + \" for {n}\" + codec_at(pos)); }}\n",
+        "fn {p}_encode(v: {ty}) -> text {{ {enc_body} }}\n"
+    ));
+    out.push_str(&format!(
+        "fn {p}_decode_at(s: text, pos: i32, depth: i32) -> Result({p}__At, text) {{ if depth > {CODEC_MAX_DEPTH} {{ return Result::Err(\"codec: nesting deeper than {CODEC_MAX_DEPTH}\" + codec_at(pos)); }} let h = codec_header(s, pos, \"{ty}\", {})?; {dec_body}return Result::Err(\"codec: unknown tag \" + to_text(h.v) + \" for {ty}\" + codec_at(pos)); }}\n",
         d.version
     ));
     out.push_str(&format!(
-        "fn {n}_decode(s: text) -> Result({n}, text) {{ if text_len(s) > {CODEC_MAX_BYTES}u32 {{ return Result::Err(\"codec: input exceeds {CODEC_MAX_BYTES} bytes\"); }} let r = {n}_decode_at(s, 0, 0)?; if r.pos != (text_len(s) as i32) {{ return Result::Err(\"codec: trailing bytes\" + codec_at(r.pos)); }} return Result::Ok(r.v); }}\n"
+        "fn {p}_decode(s: text) -> Result({ty}, text) {{ if text_len(s) > {CODEC_MAX_BYTES}u32 {{ return Result::Err(\"codec: input exceeds {CODEC_MAX_BYTES} bytes\"); }} let r = {p}_decode_at(s, 0, 0)?; if r.pos != (text_len(s) as i32) {{ return Result::Err(\"codec: trailing bytes\" + codec_at(r.pos)); }} return Result::Ok(r.v); }}\n"
     ));
     Ok(out)
 }
@@ -1077,7 +1255,7 @@ fn f64_lit(v: f64) -> String {
 ///   toward zero and traps on overflow).
 ///
 /// Plus `units_version() -> i32` and the canonical `units_table() -> text`.
-fn gen_units(body: &[Token], version: u32) -> Result<String, String> {
+fn gen_units(body: &[Token], version: u32, program: &[Token]) -> Result<String, String> {
     let mut defs: Vec<(String, u64, u64, String)> = Vec::new();
     let body: Vec<Token> = body
         .iter()
@@ -1153,32 +1331,171 @@ fn gen_units(body: &[Token], version: u32) -> Result<String, String> {
         table.join(" ")
     );
     for (u, p, q, b) in &defs {
-        let (up, down) = (*p as f64 / *q as f64, *q as f64 / *p as f64);
-        out.push_str(&format!(
-            "fn convert_{u}_to_{b}(x: f64[{u}]) -> f64[{b}] {{ let k: f64[{b}/{u}] = {}; return x * k; }}\n\
-             fn convert_{b}_to_{u}(x: f64[{b}]) -> f64[{u}] {{ let k: f64[{u}/{b}] = {}; return x * k; }}\n",
-            f64_lit(up),
-            f64_lit(down)
-        ));
-        if *q == 1 {
-            out.push_str(&format!(
-                "fn convert_{u}_to_{b}_i32(x: i32[{u}]) -> i32[{b}] {{ let k: i32[{b}/{u}] = {p}; let y = x * k; let back: i32[{u}] = y / k; assert(back == x); return y; }}\n\
-                 fn convert_{b}_to_{u}_exact_i32(x: i32[{b}]) -> Option(i32[{u}]) {{ let k: i32[{b}/{u}] = {p}; let r: i32[{u}] = x / k; if r * k == x {{ return Option::Some(r); }} return Option::None; }}\n\
-                 fn convert_{u}_to_{b}_u32(x: u32[{u}]) -> u32[{b}] {{ let k: u32[{b}/{u}] = {p}u32; return x * k; }}\n\
-                 fn convert_{b}_to_{u}_exact_u32(x: u32[{b}]) -> Option(u32[{u}]) {{ let k: u32[{b}/{u}] = {p}u32; let r: u32[{u}] = x / k; if r * k == x {{ return Option::Some(r); }} return Option::None; }}\n"
-            ));
+        emit_pair(&mut out, u, b, *p, *q, false);
+    }
+    // RO-09-6: transitive conversions, generated only for pairs the program
+    // names (programs without chains keep byte-identical expansions) and
+    // never over a function the program defines itself.
+    let parent = |x: &str| {
+        defs.iter()
+            .find(|d| d.0 == x)
+            .map(|d| (d.3.as_str(), d.1, d.2))
+    };
+    let chain = |x: &str| {
+        let mut c = vec![(x.to_string(), 1u128, 1u128)];
+        let (mut n, mut d, mut at) = (1u128, 1u128, x.to_string());
+        while let Some((b, p, q)) = parent(&at) {
+            if c.iter().any(|e| e.0 == b) {
+                let path: Vec<&str> = c.iter().map(|e| e.0.as_str()).collect();
+                return Err(format!("units: cycle {} -> {b}", path.join(" -> ")));
+            }
+            let mul = |a: u128, k: u64| a.checked_mul(u128::from(k));
+            match (mul(n, p), mul(d, q)) {
+                // 0/0 marks an overflow earlier on the chain; it stays so.
+                (Some(nn), Some(dd)) if n != 0 => {
+                    let g = gcd128(nn, dd);
+                    (n, d) = (nn / g, dd / g);
+                }
+                _ => (n, d) = (0, 0),
+            }
+            at = b.to_string();
+            c.push((at.clone(), n, d));
         }
-        let fx_ok = |n: u64, d: u64| {
-            (n * 1000).is_multiple_of(d) && (1..=i32::MAX as u64).contains(&(n * 1000 / d))
-        };
-        if fx_ok(*p, *q) && fx_ok(*q, *p) {
-            out.push_str(&format!(
-                "fn convert_{u}_to_{b}_fx(x: fx[{u}]) -> fx[{b}] {{ let k: fx[{b}/{u}] = {up:.3}fx; return x * k; }}\n\
-                 fn convert_{b}_to_{u}_fx(x: fx[{b}]) -> fx[{u}] {{ let k: fx[{u}/{b}] = {down:.3}fx; return x * k; }}\n"
-            ));
+        Ok(c)
+    };
+    let mut chains = Vec::new();
+    for d in &defs {
+        chains.push(chain(&d.0)?);
+    }
+    let used: BTreeSet<&str> = program
+        .iter()
+        .filter(|x| x.kind == K::Ident && x.text.starts_with("convert_"))
+        .map(|x| x.text.as_str())
+        .collect();
+    let own: BTreeSet<&str> = program
+        .windows(2)
+        .filter(|w| w[0].kind == K::KwFn && w[1].kind == K::Ident)
+        .map(|w| w[1].text.as_str())
+        .collect();
+    let mut units: Vec<&str> = defs.iter().map(|d| d.0.as_str()).collect();
+    for d in &defs {
+        if !units.contains(&d.3.as_str()) {
+            units.push(&d.3);
+        }
+    }
+    let direct = |a: &str, b: &str| {
+        defs.iter()
+            .any(|d| (d.0 == a && d.3 == b) || (d.0 == b && d.3 == a))
+    };
+    let chain_of = |x: &str| -> Vec<(String, u128, u128)> {
+        chains
+            .iter()
+            .find(|c| c[0].0 == x)
+            .cloned()
+            .unwrap_or_else(|| vec![(x.to_string(), 1, 1)])
+    };
+    for (i, &u) in units.iter().enumerate() {
+        for v in units[i + 1..].iter().copied() {
+            if direct(u, v) {
+                continue;
+            }
+            let mut names = Vec::new();
+            for (a, b) in [(u, v), (v, u)] {
+                for s in ["", "_i32", "_u32", "_exact_i32", "_exact_u32", "_fx"] {
+                    names.push(format!("convert_{a}_to_{b}{s}"));
+                }
+            }
+            if !names.iter().any(|n| used.contains(n.as_str())) {
+                continue;
+            }
+            if names.iter().any(|n| own.contains(n.as_str())) {
+                continue;
+            }
+            let (cu, cv) = (chain_of(u), chain_of(v));
+            let Some((ju, meet)) = cu
+                .iter()
+                .enumerate()
+                .find_map(|(j, e)| cv.iter().find(|f| f.0 == e.0).map(|f| (j, f)))
+            else {
+                return Err(format!(
+                    "units: no conversion between '{u}' and '{v}': they have different base units (different dimensions)"
+                ));
+            };
+            let (nu, du) = (cu[ju].1, cu[ju].2);
+            let (nv, dv) = (meet.1, meet.2);
+            // x[u] * (nu/du) = x[w] = x[v] * (nv/dv)  =>  x[v] = x[u] * (nu*dv)/(du*nv).
+            let (n, d) = match (nu.checked_mul(dv), du.checked_mul(nv)) {
+                (Some(n), Some(d)) if nu != 0 && nv != 0 => {
+                    let g = gcd128(n, d);
+                    (n / g, d / g)
+                }
+                _ => (0, 0),
+            };
+            if n == 0 || n > MAX_EXACT || d > MAX_EXACT {
+                return Err(format!(
+                    "units: the conversion '{u}' -> '{v}' needs a factor beyond 2^53 / 2^53 (exactness policy: factors stay exact before the one rounding)"
+                ));
+            }
+            let r = n as f64 / d as f64;
+            if !(1e-9..=1e9).contains(&r) {
+                return Err(format!(
+                    "units: the conversion '{u}' -> '{v}' has factor {n}/{d}, outside [1e-9, 1e9]"
+                ));
+            }
+            emit_pair(&mut out, u, v, n as u64, d as u64, true);
         }
     }
     Ok(out)
+}
+
+/// Exactness bound for composed factors: integers up to 2^53 are exact f64,
+/// so the f64 factor `n / d` is rounded once.
+const MAX_EXACT: u128 = 1 << 53;
+
+fn gcd128(a: u128, b: u128) -> u128 {
+    if b == 0 {
+        a
+    } else {
+        gcd128(b, a % b)
+    }
+}
+
+/// Conversions between `u` and `b` where `x[u] * p/q = x[b]`. With
+/// `swap`, an integer factor in the other direction (`p == 1`) also gets
+/// i32/u32 conversions (direct definitions keep their original expansion).
+fn emit_pair(out: &mut String, u: &str, b: &str, p: u64, q: u64, swap: bool) {
+    let (up, down) = (p as f64 / q as f64, q as f64 / p as f64);
+    out.push_str(&format!(
+        "fn convert_{u}_to_{b}(x: f64[{u}]) -> f64[{b}] {{ let k: f64[{b}/{u}] = {}; return x * k; }}\n\
+         fn convert_{b}_to_{u}(x: f64[{b}]) -> f64[{u}] {{ let k: f64[{u}/{b}] = {}; return x * k; }}\n",
+        f64_lit(up),
+        f64_lit(down)
+    ));
+    let int = if q == 1 && p <= i32::MAX as u64 {
+        Some((u, b, p))
+    } else if swap && p == 1 && q <= i32::MAX as u64 {
+        Some((b, u, q))
+    } else {
+        None
+    };
+    if let Some((u, b, p)) = int {
+        out.push_str(&format!(
+            "fn convert_{u}_to_{b}_i32(x: i32[{u}]) -> i32[{b}] {{ let k: i32[{b}/{u}] = {p}; let y = x * k; let back: i32[{u}] = y / k; assert(back == x); return y; }}\n\
+             fn convert_{b}_to_{u}_exact_i32(x: i32[{b}]) -> Option(i32[{u}]) {{ let k: i32[{b}/{u}] = {p}; let r: i32[{u}] = x / k; if r * k == x {{ return Option::Some(r); }} return Option::None; }}\n\
+             fn convert_{u}_to_{b}_u32(x: u32[{u}]) -> u32[{b}] {{ let k: u32[{b}/{u}] = {p}u32; return x * k; }}\n\
+             fn convert_{b}_to_{u}_exact_u32(x: u32[{b}]) -> Option(u32[{u}]) {{ let k: u32[{b}/{u}] = {p}u32; let r: u32[{u}] = x / k; if r * k == x {{ return Option::Some(r); }} return Option::None; }}\n"
+        ));
+    }
+    let fx_ok = |n: u64, d: u64| {
+        n.checked_mul(1000)
+            .is_some_and(|m| m.is_multiple_of(d) && (1..=i32::MAX as u64).contains(&(m / d)))
+    };
+    if fx_ok(p, q) && fx_ok(q, p) {
+        out.push_str(&format!(
+            "fn convert_{u}_to_{b}_fx(x: fx[{u}]) -> fx[{b}] {{ let k: fx[{b}/{u}] = {up:.3}fx; return x * k; }}\n\
+             fn convert_{b}_to_{u}_fx(x: fx[{b}]) -> fx[{u}] {{ let k: fx[{u}/{b}] = {down:.3}fx; return x * k; }}\n"
+        ));
+    }
 }
 
 fn gen_eq(d: &Decl, eqs: &BTreeSet<String>) -> Result<String, String> {

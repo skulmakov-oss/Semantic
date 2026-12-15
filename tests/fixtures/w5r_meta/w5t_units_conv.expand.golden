@@ -1,0 +1,149 @@
+fn units_version ( ) -> i32 {
+    return 2 ;
+}
+fn units_table ( ) -> text {
+    return "units version(2) { km = 1000 m; mm = 1/1000 m; h = 3600 s; }" ;
+}
+fn convert_km_to_m ( x : f64 [ km ] ) -> f64 [ m ] {
+    let k : f64 [ m / km ] = 1000.0 ;
+    return x * k ;
+}
+fn convert_m_to_km ( x : f64 [ m ] ) -> f64 [ km ] {
+    let k : f64 [ km / m ] = 0.001000000000000000020816681712 ;
+    return x * k ;
+}
+fn convert_km_to_m_i32 ( x : i32 [ km ] ) -> i32 [ m ] {
+    let k : i32 [ m / km ] = 1000 ;
+    let y = x * k ;
+    let back : i32 [ km ] = y / k ;
+    assert ( back == x ) ;
+    return y ;
+}
+fn convert_m_to_km_exact_i32 ( x : i32 [ m ] ) -> Option ( i32 [ km ] ) {
+    let k : i32 [ m / km ] = 1000 ;
+    let r : i32 [ km ] = x / k ;
+    if r * k == x {
+        return Option :: Some ( r ) ;
+    }
+    return Option :: None ;
+}
+fn convert_km_to_m_u32 ( x : u32 [ km ] ) -> u32 [ m ] {
+    let k : u32 [ m / km ] = 1000u32 ;
+    return x * k ;
+}
+fn convert_m_to_km_exact_u32 ( x : u32 [ m ] ) -> Option ( u32 [ km ] ) {
+    let k : u32 [ m / km ] = 1000u32 ;
+    let r : u32 [ km ] = x / k ;
+    if r * k == x {
+        return Option :: Some ( r ) ;
+    }
+    return Option :: None ;
+}
+fn convert_km_to_m_fx ( x : fx [ km ] ) -> fx [ m ] {
+    let k : fx [ m / km ] = 1000.000fx ;
+    return x * k ;
+}
+fn convert_m_to_km_fx ( x : fx [ m ] ) -> fx [ km ] {
+    let k : fx [ km / m ] = 0.001fx ;
+    return x * k ;
+}
+fn convert_mm_to_m ( x : f64 [ mm ] ) -> f64 [ m ] {
+    let k : f64 [ m / mm ] = 0.001000000000000000020816681712 ;
+    return x * k ;
+}
+fn convert_m_to_mm ( x : f64 [ m ] ) -> f64 [ mm ] {
+    let k : f64 [ mm / m ] = 1000.0 ;
+    return x * k ;
+}
+fn convert_mm_to_m_fx ( x : fx [ mm ] ) -> fx [ m ] {
+    let k : fx [ m / mm ] = 0.001fx ;
+    return x * k ;
+}
+fn convert_m_to_mm_fx ( x : fx [ m ] ) -> fx [ mm ] {
+    let k : fx [ mm / m ] = 1000.000fx ;
+    return x * k ;
+}
+fn convert_h_to_s ( x : f64 [ h ] ) -> f64 [ s ] {
+    let k : f64 [ s / h ] = 3600.0 ;
+    return x * k ;
+}
+fn convert_s_to_h ( x : f64 [ s ] ) -> f64 [ h ] {
+    let k : f64 [ h / s ] = 0.000277777777777777777536843962 ;
+    return x * k ;
+}
+fn convert_h_to_s_i32 ( x : i32 [ h ] ) -> i32 [ s ] {
+    let k : i32 [ s / h ] = 3600 ;
+    let y = x * k ;
+    let back : i32 [ h ] = y / k ;
+    assert ( back == x ) ;
+    return y ;
+}
+fn convert_s_to_h_exact_i32 ( x : i32 [ s ] ) -> Option ( i32 [ h ] ) {
+    let k : i32 [ s / h ] = 3600 ;
+    let r : i32 [ h ] = x / k ;
+    if r * k == x {
+        return Option :: Some ( r ) ;
+    }
+    return Option :: None ;
+}
+fn convert_h_to_s_u32 ( x : u32 [ h ] ) -> u32 [ s ] {
+    let k : u32 [ s / h ] = 3600u32 ;
+    return x * k ;
+}
+fn convert_s_to_h_exact_u32 ( x : u32 [ s ] ) -> Option ( u32 [ h ] ) {
+    let k : u32 [ s / h ] = 3600u32 ;
+    let r : u32 [ h ] = x / k ;
+    if r * k == x {
+        return Option :: Some ( r ) ;
+    }
+    return Option :: None ;
+}
+fn main ( ) {
+    assert ( units_version ( ) == 2 ) ;
+    print ( units_table ( ) ) ;
+    let d : f64 [ km ] = 2.5 ;
+    let dm = convert_km_to_m ( d ) ;
+    let dm_want : f64 [ m ] = 2500.0 ;
+    assert ( dm == dm_want ) ;
+    assert ( convert_m_to_km ( dm ) == d ) ;
+    let tiny : f64 [ mm ] = 7.0 ;
+    let tiny_want : f64 [ m ] = 0.007 ;
+    assert ( convert_mm_to_m ( tiny ) == tiny_want ) ;
+    let t : f64 [ h ] = 0.5 ;
+    let run : f64 [ m ] = 1800.0 ;
+    let v = run / convert_h_to_s ( t ) ;
+    let back = v * convert_h_to_s ( t ) ;
+    assert ( back == run ) ;
+    let n : i32 [ km ] = 7 ;
+    let nm = convert_km_to_m_i32 ( n ) ;
+    let want : i32 [ m ] = 7000 ;
+    assert ( nm == want ) ;
+    match convert_m_to_km_exact_i32 ( nm ) {
+        Option :: Some ( k ) => {
+            assert ( k == n ) ;
+        }
+        Option :: None => {
+            assert ( false ) ;
+        }
+    }
+    let odd : i32 [ m ] = 7001 ;
+    match convert_m_to_km_exact_i32 ( odd ) {
+        Option :: Some ( k ) => {
+            assert ( false ) ;
+        }
+        Option :: None => {
+            print ( "7001 m is not a whole km" ) ;
+        }
+    }
+    let un : u32 [ km ] = 3u32 ;
+    let um = convert_km_to_m_u32 ( un ) ;
+    let uw : u32 [ m ] = 3000u32 ;
+    assert ( um == uw ) ;
+    let fk : fx [ km ] = 1.234fx ;
+    let fm = convert_km_to_m_fx ( fk ) ;
+    let fw : fx [ m ] = 1234.0fx ;
+    assert ( fm == fw ) ;
+    print ( "units ok" ) ;
+    return ;
+}
+// expansion sha256:cf8149a7801b37b1333d1443d8034299d8a7082c011217a025bc15a4e982a70f

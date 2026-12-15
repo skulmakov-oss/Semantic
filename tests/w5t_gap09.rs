@@ -104,29 +104,70 @@ fn schema_payloads_reflect_by_name_and_codec_types_render_structurally() {
 fn codec_refuses_types_outside_its_domain() {
     for (tag, src, want) in [
         (
-            "generic",
-            "derive(Codec)\nrecord Box<T> { v: T }\nfn main() { return; }\n",
-            "derive(Codec) for 'Box': Codec does not support generic types",
-        ),
-        (
-            "float",
-            "derive(Codec)\nrecord P { x: f64 }\nfn main() { return; }\n",
-            "field 'x' has type 'f64', outside the codec domain",
-        ),
-        (
             "not_opted_in",
             "record Secret { k: i32 }\nderive(Codec)\nrecord P { s: Secret }\nfn main() { return; }\n",
             "field 's' has type 'Secret', outside the codec domain",
         ),
         (
-            "seq",
-            "derive(Codec)\nenum E { A(Sequence(i32)) }\nfn main() { return; }\n",
-            "payload 0 of variant 'A' has type 'Sequence(i32)', outside the codec domain",
+            "seq_of_secret",
+            "record Secret { k: i32 }\nderive(Codec)\nenum E { A(Sequence(Secret)) }\nfn main() { return; }\n",
+            "payload 0 of variant 'A' has type 'Secret', outside the codec domain",
+        ),
+        (
+            "map",
+            "derive(Codec)\nrecord P { m: Map(i32, i32) }\nfn main() { return; }\n",
+            "field 'm' has type 'Map(i32, i32)', outside the codec domain",
+        ),
+        (
+            "generic_arg_not_opted_in",
+            "record Secret { k: i32 }\nderive(Codec)\nrecord Box<T> { v: T }\nderive(Codec)\nrecord P { b: Box<Secret> }\nfn main() { return; }\n",
+            "field 'b' has type 'Secret', outside the codec domain",
+        ),
+        (
+            "generic_arity",
+            "derive(Codec)\nrecord Box<T> { v: T }\nderive(Codec)\nrecord P { b: Box<i32, i32> }\nfn main() { return; }\n",
+            "field 'b' has type 'Box<i32, i32>', outside the codec domain",
+        ),
+        (
+            "closure",
+            "derive(Codec)\nrecord P { f: Closure((i32) -> i32) }\nfn main() { return; }\n",
+            "outside the codec domain",
         ),
     ] {
         let o = run_src(tag, src);
         assert!(!o.status.success(), "{tag}: {}", text(&o));
         assert!(text(&o).contains(want), "{tag}: {}", text(&o));
+    }
+}
+
+/// RO-09-5: f64 (exact, canonical, signed zero and NaN), Sequence, nested
+/// data and generic instantiations round-trip; non-canonical and malformed
+/// input is rejected with a reason (asserted inside the program).
+#[test]
+fn codec_f64_sequence_and_generic_instantiations_round_trip() {
+    let o = run_heavy(&fixtures(), "w5t_codec_typed.sm");
+    assert!(o.status.success(), "{}", text(&o));
+}
+
+/// Expansion identity: programs inside the original Codec domain, and units
+/// programs without transitive conversions, expand byte-for-byte as at
+/// 4f36fc5 (goldens produced by that build's `smc expand`).
+#[test]
+fn codec_and_units_expansion_is_unchanged_for_the_original_domain() {
+    for (src, golden) in [
+        ("w5t_codec_ident.sm", "w5t_codec_ident.expand.golden"),
+        ("w5t_units_conv.sm", "w5t_units_conv.expand.golden"),
+    ] {
+        let o = smc(&fixtures(), &["expand", src]);
+        assert!(o.status.success(), "{}", text(&o));
+        let want = std::fs::read_to_string(fixtures().join(golden)).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout)
+                .replace("\r\n", "\n")
+                .trim_end(),
+            want.replace("\r\n", "\n").trim_end(),
+            "{src}"
+        );
     }
 }
 
@@ -310,6 +351,87 @@ fn units_reject_incoherent_programs() {
     ];
     for (tag, src, want) in cases {
         let o = run_src(&format!("units_bad_{tag}"), src);
+        assert!(!o.status.success(), "{tag} must be rejected: {}", text(&o));
+        assert!(text(&o).contains(want), "{tag}: {}", text(&o));
+    }
+}
+
+/// RO-09-6: conversions compose transitively and exactly along definition
+/// chains (one rounding for f64, exact integer factors for i32/u32); only
+/// pairs the program names are generated, and a program's own function of
+/// the same name wins.
+#[test]
+fn units_transitive_chains_compose_exactly() {
+    let src = "units version(3) { hm = 100 m; km = 10 hm; cm = 1/100 m; }
+fn main() {
+    let a: i32[km] = 3;
+    let b = convert_km_to_m_i32(a);
+    let three_k: i32[m] = 3000;
+    assert(b == three_k);
+    let c = convert_km_to_cm_i32(a);
+    let cc: i32[cm] = 300000;
+    assert(c == cc);
+    let f: f64[km] = 1.5;
+    let g = convert_km_to_cm(f);
+    let gg: f64[cm] = 150000.0;
+    assert(g == gg);
+    // One rounding: the f64 factor is the correctly rounded 1/100000, so
+    // 1 cm converts to exactly the literal 0.00001 km.
+    let one: f64[cm] = 1.0;
+    let k = convert_cm_to_km(one);
+    let kk: f64[km] = 0.00001;
+    assert(k == kk);
+    print(units_table());
+    return;
+}
+";
+    let o = run_src("units_chain", src);
+    assert!(o.status.success(), "{}", text(&o));
+    // The canonical table lists only the declared definitions.
+    assert!(
+        text(&o).contains("units version(3) { hm = 100 m; km = 10 hm; cm = 1/100 m; }"),
+        "{}",
+        text(&o)
+    );
+    let own = "units version(1) { km = 1000 m; cm = 1/100 m; }
+fn convert_km_to_cm(x: f64[km]) -> f64[cm] { let k: f64[cm/km] = 7.0; return x * k; }
+fn main() { let a: f64[km] = 1.0; let b = convert_km_to_cm(a); let w: f64[cm] = 7.0; assert(b == w); return; }
+";
+    let o = run_src("units_chain_own", own);
+    assert!(o.status.success(), "{}", text(&o));
+}
+
+#[test]
+fn units_chains_reject_cycles_dimensions_and_inexact_factors() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "cycle",
+            "units version(1) { a = 2 b; b = 3 c; c = 5 a; }\nfn main() { return; }\n",
+            "units: cycle",
+        ),
+        (
+            "dimension",
+            "units version(1) { km = 1000 m; h = 3600 s; }\nfn main() { let x: f64[km] = 1.0; let y = convert_km_to_h(x); return; }\n",
+            "different base units",
+        ),
+        (
+            "inexact",
+            "units version(1) { a = 1000000000 b; b = 1000000000 c; c = 1000000000 d; }\nfn main() { let x: f64[a] = 1.0; let y = convert_a_to_d(x); return; }\n",
+            "beyond 2^53",
+        ),
+        (
+            "range",
+            "units version(1) { a = 1000000 b; b = 10000 c; }\nfn main() { let x: f64[a] = 1.0; let y = convert_a_to_c(x); return; }\n",
+            "outside [1e-9, 1e9]",
+        ),
+        (
+            "unnamed",
+            "units version(1) { hm = 100 m; km = 10 hm; }\nfn main() { let x: i32[m] = 1; let y = convert_m_to_km_i32(x); return; }\n",
+            "convert_m_to_km_i32",
+        ),
+    ];
+    for (tag, src, want) in cases {
+        let o = run_src(&format!("units_chain_bad_{tag}"), src);
         assert!(!o.status.success(), "{tag} must be rejected: {}", text(&o));
         assert!(text(&o).contains(want), "{tag}: {}", text(&o));
     }

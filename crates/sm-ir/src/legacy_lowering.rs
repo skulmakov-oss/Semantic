@@ -7267,8 +7267,10 @@ fn lower_expr_with_expected(
                     });
                     return Ok((dst, lt));
                 }
+                // Measured operands (same unit, checked by the typechecker)
+                // order by their carrier: compare on the unit-erased type.
                 BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-                    if matches!(lt, Type::F64 | Type::Fx) =>
+                    if matches!(erased_lt, Type::F64 | Type::Fx) =>
                 {
                     let (name, lhs, rhs) = match op {
                         BinaryOp::Lt => ("$real_lt", lr, rr),
@@ -7284,7 +7286,7 @@ fn lower_expr_with_expected(
                     return Ok((dst, Type::Bool));
                 }
                 BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-                    if lt == Type::U32 && rt == Type::U32 =>
+                    if erased_lt == Type::U32 && rt.erase_units() == Type::U32 =>
                 {
                     // SHF-3A2: unsigned ordering; `>`/`>=` swap operands onto
                     // Lt/Le exactly like the i32 lowering below.
@@ -7314,7 +7316,7 @@ fn lower_expr_with_expected(
                     return Ok((dst, Type::Bool));
                 }
                 BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                    if lt != Type::I32 || rt != Type::I32 {
+                    if erased_lt != Type::I32 || rt.erase_units() != Type::I32 {
                         return Err(FrontendError {
                             detail: None,
                             pos: 0,
