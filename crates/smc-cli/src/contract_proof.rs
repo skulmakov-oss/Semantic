@@ -719,7 +719,8 @@ fn symbolic_scope(
                         Verdict::Refuted,
                         Some(w.clone()),
                         format!(
-                            "fails for admissible arguments {w} (solver model replayed in the VM)"
+                            "fails for admissible arguments {w} (solver model replayed in the VM; {})",
+                            cause_text(x.causes.get(&skey))
                         ),
                     )
                 } else {
@@ -1447,6 +1448,23 @@ fn enumerate(
         true
     });
     Ok(e)
+}
+
+/// SEP-W5T / RO-07-4b: what made a solver counterexample fail, from the
+/// cause literals that hold in its model: wrap-around, fx truncation, f64
+/// rounding or an exceptional float; otherwise the failure is in exact
+/// arithmetic. (A budget exhaustion is never a counterexample: it is Unknown.)
+fn cause_text(causes: Option<&Vec<&'static str>>) -> String {
+    match causes {
+        Some(c) if !c.is_empty() => {
+            let mut c = c.clone();
+            c.sort_unstable();
+            c.dedup();
+            format!("cause: {}", c.join(", "))
+        }
+        _ => "cause: exact arithmetic (no wrap, rounding or exceptional value on the failing path)"
+            .to_string(),
+    }
 }
 
 #[cfg(test)]

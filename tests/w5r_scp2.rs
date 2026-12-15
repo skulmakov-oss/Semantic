@@ -618,12 +618,101 @@ fn wide_fx_float_and_closure_claims_are_exact_or_honest() {
     for s in ["fn bad_i16_mul", "fn bad_u16_cast", "fn bad_fx_half"] {
         assert_eq!(verdict(s).0, "refuted", "{s}");
     }
-    // NaN + 1.0 != NaN + 1.0: without float reasoning this must stay unknown.
-    assert_eq!(verdict("fn f_nan_breaks_reflexivity").0, "unknown");
-    for s in ["fn f_independent", "fn cl_param"] {
-        assert_eq!(verdict(s), ("proved".into(), "sym-abs".into()), "{s}");
-    }
+    // SEP-W5T / RO-07-4: binary64 is bit-precise: NaN + 1.0 is a NaN, which is not
+    // equal to itself, so the claim is refuted by a NaN the VM replays.
+    assert_eq!(
+        verdict("fn f_nan_breaks_reflexivity"),
+        ("refuted".into(), "sym-sat".into())
+    );
+    assert_eq!(
+        verdict("fn f_independent"),
+        ("proved".into(), "sym-sat".into())
+    );
+    assert_eq!(verdict("fn cl_param"), ("proved".into(), "sym-abs".into()));
+    let detail = |scope: &str| {
+        v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["scope"] == scope && f["method"] != "eval-closed")
+            .map(|f| f["detail"].as_str().unwrap().to_string())
+            .unwrap()
+    };
+    assert!(detail("fn f_nan_breaks_reflexivity").contains("cause: f64 NaN"));
+    assert!(detail("fn bad_fx_half").contains("cause: fx rounding"));
     certify(&d, "w5s_wide.sm", "wide.proof", &[]);
     let o = verify(&d, "w5s_wide.sm", "wide.proof");
     assert!(o.status.success(), "{}", text(&o));
+}
+
+// ---- SEP-W5T / RO-07-4: IEEE 754 binary64 and counterexample causes ----
+
+#[test]
+fn binary64_claims_are_bit_precise_and_counterexamples_say_why() {
+    let d = work();
+    let v = findings(&d, "w5t_ieee.sm", &[]);
+    let get = |scope: &str| {
+        let f: Vec<_> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["scope"] == scope)
+            .collect();
+        assert_eq!(f.len(), 1, "{scope}: {v}");
+        (
+            f[0]["verdict"].as_str().unwrap().to_string(),
+            f[0]["witness"].as_str().unwrap_or("").to_string(),
+            f[0]["detail"].as_str().unwrap().to_string(),
+        )
+    };
+    for s in [
+        "fn zero_sum_is_positive",
+        "fn double_two_ways",
+        "fn trichotomy",
+        "fn grows",
+    ] {
+        let (verdict, _, detail) = get(s);
+        assert_eq!(verdict, "proved", "{s}: {detail}");
+        assert!(detail.contains("bit-precise, RUP-checked"), "{s}: {detail}");
+    }
+    // Each refutation is replayed in the VM and names its cause.
+    for (s, witness, cause) in [
+        ("fn bad_zero_product_sign", Some("(-0.0)"), "f64 infinity"),
+        (
+            "fn bad_trichotomy",
+            None,
+            "f64 NaN operand (unordered comparison)",
+        ),
+        ("fn bad_positive_half", Some("(5e-324)"), "f64 rounding"),
+        ("fn bad_round_trip", None, "f64 rounding"),
+        ("fn bad_wrap", Some("(2147483647)"), "i32 wrap-around"),
+    ] {
+        let (verdict, w, detail) = get(s);
+        assert_eq!(verdict, "refuted", "{s}: {detail}");
+        assert!(detail.contains("replayed in the VM"), "{s}: {detail}");
+        assert!(detail.contains(&format!("cause: {cause}")), "{s}: {detail}");
+        if let Some(witness) = witness {
+            assert_eq!(w, witness, "{s}");
+        }
+    }
+    // Host libm has no proof semantics: never proved, never refuted by guess.
+    let (verdict, _, detail) = get("fn host_sin");
+    assert_eq!(verdict, "unknown", "{detail}");
+    // Budget exhaustion is Unknown and says so; it is not a counterexample.
+    let (verdict, _, detail) = get("fn distrib");
+    assert_eq!(verdict, "unknown", "{detail}");
+    assert!(
+        detail.contains("limit-solver: conflict budget exhausted"),
+        "{detail}"
+    );
+    certify(&d, "w5t_ieee.sm", "ieee.proof", &[]);
+    let o = verify(&d, "w5t_ieee.sm", "ieee.proof");
+    assert!(o.status.success(), "{}", text(&o));
+    // A forged witness (a non-failing value) is rejected by the checker.
+    let cert = fs::read_to_string(d.join("ieee.proof")).unwrap();
+    let forged = reseal(&cert, |b| b.replacen("5e-324", "1.0", 1));
+    assert_ne!(forged, cert);
+    fs::write(d.join("forged.proof"), forged).unwrap();
+    let o = verify(&d, "w5t_ieee.sm", "forged.proof");
+    assert!(!o.status.success(), "forged f64 witness accepted");
 }

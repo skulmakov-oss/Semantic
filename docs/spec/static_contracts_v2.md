@@ -261,27 +261,55 @@ nothing approximate is promoted to a proof.
   `$int_const` needs constant operands.
 * **fx** (raw i32 thousandths): `+ -` exact, `*` then `/1000`, `*1000` then
   `/b`, both truncating toward zero in 64 bits; the result must fit i32;
-  `/0` traps.
-* **f64**: no float reasoning. Under `sym-abs` every f64 value is arbitrary
-  (NaN included), so only claims independent of float values can be proved,
-  and `x == x` for a float stays unknown. Exact IEEE-754 encoding is missing
-  engineering, not a theoretical limit.
+  `/0` traps. A constant operand that makes the scaling exact (`a * k` with
+  `k` a multiple of `1.0`, `a / k` with `k` dividing `1.0`) is encoded as
+  the exact integer product `a * (k/1000)` or `a * (1000/k)`: the same value
+  with no divider circuit (SEP-W5T), which decides `a * 2.0 == a + a`.
+* **f64** (SEP-W5T / RO-07-4): bit-precise IEEE 754 binary64 in every mode
+  (`crates/smc-cli/src/fp.rs`). `+ - * /` round to nearest, ties to even,
+  with subnormals, infinities and signed zero exact and no traps (the VM
+  never traps on floats); `==` and `$real_lt`/`$real_le` are IEEE
+  (false on NaN; `-0 == +0`); `abs` clears the sign bit. A NaN result is
+  the canonical quiet NaN: the VM exposes no NaN payload or NaN sign (no bit
+  casts; `to_text` prints every NaN as `NaN`), so no payload is frozen.
+  The language has no runtime int/f64 casts (an f64 literal in fx position is
+  converted at compile time), so there is no cast to encode. Unary minus
+  lowers to `0.0 - x`, so `-(0.0)` is `+0.0`, and the encoding follows it.
+  `sin cos tan pow` are the host's libm results and `sqrt` is not encoded:
+  outside `sym-abs` they are an explicit `unsupported` limit, and under
+  `sym-abs` an arbitrary f64 (so a claim about them is never proved by
+  guesswork).
+* **Counterexample causes** (RO-07-4b): a solver counterexample names what
+  made it fail, from literals that hold in its model: `i32 wrap-around`,
+  `fx rounding (truncation toward zero)`, `f64 rounding`, `f64 NaN`,
+  `f64 infinity`, `f64 NaN operand (unordered comparison)`, or `exact
+  arithmetic`. A solver budget exhaustion is never a counterexample: it is
+  `unknown` with `limit-solver: conflict budget exhausted`.
 * **Closures** (parameters or values): under `sym-abs` a closure call returns
   an arbitrary value, and a trap only ends the path. Sites inside the closure
   body belong to its own function's scope.
 
-**Differential evidence.** `contract_symbolic::tests::wide_and_fx_encodings_agree_with_the_vm`
+**Differential evidence.** `fp::tests::binary64_encoding_agrees_with_native_f64`
+checks `+ - * / == < <= abs` bit-for-bit against Rust `f64` (the VM's
+arithmetic) on an edge grid (±0, subnormals, MIN_POSITIVE, MAX, 2^53 ± 1,
+±inf, NaN) and 600 deterministic random bit patterns, and checks the inexact
+flag with error-free transformations (TwoSum, fma residuals).
+`contract_symbolic::tests::wide_and_fx_encodings_agree_with_the_vm`
 runs every operation of every family (and every cast pair, and fx) on an edge
 grid, comparing each with a real VM execution. Where the VM returns a value,
 the encoding is satisfiable and determines exactly that value (checked
 unique); where the VM traps, it is unsatisfiable.
 
-**Witnesses** render as `5i64`, `200u8`, `1500fx` and parse back exactly.
-Fixture `w5s_wide.sm`.
+**Witnesses** render as `5i64`, `200u8`, `1500fx`, `-0.0`, `5e-324`,
+`NaN`, `inf` (shortest round-trip text) and parse back exactly. Fixtures
+`w5s_wide.sm`, `w5t_ieee.sm`.
 
-**Limits.** `a * 2.0 == a + a` over fx is unknown on the fixed solver budget
-(it needs fixed-point simplification, which is missing engineering). The
-edge-grid refutation search (§3b) covers i32/u32/bool only.
+**Limits.** Distributivity of 32-bit multiplication (`a * (b + c) == a * b
++ a * c`) is `unknown` on the fixed solver budget: multiplier equivalence
+needs word-level ring normalization, which is not implemented (engineering,
+not theory). `<<` discarding high bits is not reported as a wrap cause.
+`sqrt` (correctly rounded by IEEE) is not encoded. The edge-grid refutation
+search (§3b) covers i32/u32/bool only.
 
 ## 4. Certificates and the independent checker
 

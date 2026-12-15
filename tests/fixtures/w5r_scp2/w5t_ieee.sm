@@ -1,0 +1,94 @@
+// SEP-W5T / RO-07-4: bit-precise IEEE 754 binary64 and cause classification.
+
+// -0 + +0 is +0 (ties to even): 1/result is +inf.
+fn zero_sum_is_positive(a: f64) -> f64
+    requires(a == 0.0)
+    ensures(1.0 / result > 0.0)
+{
+    return a + 0.0;
+}
+
+// -0 * 1 keeps the sign: 1/result is -inf for a = -0.0.
+fn bad_zero_product_sign(a: f64) -> f64
+    requires(a == 0.0)
+    ensures(1.0 / result > 0.0)
+{
+    return a * 1.0;
+}
+
+// x + x and x * 2 round the same exact value.
+fn double_two_ways(a: f64) -> f64
+    ensures(result == a * 2.0 || a != a)
+{
+    return a + a;
+}
+
+// Without NaN the order is total.
+fn trichotomy(a: f64, b: f64) -> bool
+    requires(a == a && b == b)
+    ensures(result)
+{
+    return a < b || a == b || b < a;
+}
+
+// NaN is unordered.
+fn bad_trichotomy(a: f64, b: f64) -> bool
+    ensures(result)
+{
+    return a < b || a == b || b < a;
+}
+
+// The smallest subnormal halves to zero (underflow).
+fn bad_positive_half(a: f64) -> f64
+    requires(a > 0.0)
+    ensures(result > 0.0)
+{
+    return a / 2.0;
+}
+
+// Adding then removing 1.0 loses low bits of a small finite a.
+fn bad_round_trip(a: f64) -> f64
+    requires(a - a == 0.0)
+    ensures(result == a)
+{
+    return (a + 1.0) - 1.0;
+}
+
+// Overflow saturates at +inf, which still exceeds a.
+fn grows(a: f64) -> f64
+    requires(a > 1.0 && a - a == 0.0)
+    ensures(result > a)
+{
+    return a * 10.0;
+}
+
+// Host libm: sin(NaN) is NaN, but sin has no proof semantics.
+fn host_sin(a: f64) -> f64
+    ensures(result <= 1.0)
+{
+    return sin(a);
+}
+
+// i32 + wraps in the VM.
+fn bad_wrap(a: i32) -> i32
+    requires(a > 0)
+    ensures(result > 0)
+{
+    return a + 1;
+}
+
+// Wrapping multiplication distributes (modulo 2^32).
+fn distrib(a: i32, b: i32, c: i32) -> i32
+    ensures(result == a * b + a * c)
+{
+    return a * (b + c);
+}
+
+// fx: scaling by a multiple of 1.0 is exact, so a * 2.0 == a + a.
+fn fx_double(a: fx) -> fx
+    ensures(result == a + a)
+{
+    return a * 2.0fx;
+}
+
+fn main() { return; }

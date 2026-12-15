@@ -23,6 +23,7 @@ pub mod compatibility;
 mod config;
 mod contract_proof;
 mod contract_symbolic;
+mod fp;
 #[cfg(feature = "std")]
 pub mod diagnostic_schema;
 #[cfg(feature = "std")]

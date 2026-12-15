@@ -121,6 +121,9 @@ impl Oracle for CheckerOracle<'_> {
     }
 }
 
+/// RO-07-4b: the cause of a failure that went through a NaN comparison.
+const UNORDERED: &str = "f64 NaN operand (unordered comparison)";
+
 #[derive(Debug, Clone)]
 enum Sv {
     B(Lit),
@@ -129,6 +132,8 @@ enum Sv {
     I(Vec<Lit>, bool),
     /// RO-07-4: a fixed-point `fx` value: the raw i32 (thousandths).
     X(Vec<Lit>),
+    /// SEP-W5T / RO-07-4: an IEEE 754 binary64 value: its 64 raw bits.
+    F(Vec<Lit>),
     Q([Lit; 2]),
     Tup(Vec<Sv>),
     Rec {
@@ -179,6 +184,9 @@ struct Path {
     /// sym-abs: the path went through an over-approximation, so a failing
     /// model is not a counterexample.
     abstracted: bool,
+    /// SEP-W5T / RO-07-4b: literals that hold when an operation on this path
+    /// wrapped, rounded or produced an exceptional float, with the cause.
+    causes: Vec<(Lit, &'static str)>,
 }
 
 /// The outcome of exploring one function scope.
@@ -189,6 +197,9 @@ pub(crate) struct Exploration {
     /// Sites whose negated condition was satisfiable on some path, with the
     /// arguments of the first model when they are constructible.
     pub failing: BTreeMap<(String, usize), Option<Vec<Value>>>,
+    /// SEP-W5T / RO-07-4b: for a failing site, the causes that hold in its
+    /// model (empty: the failure is in exact arithmetic).
+    pub causes: BTreeMap<(String, usize), Vec<&'static str>>,
     pub aborted: Option<String>,
     pub paths: usize,
 }
@@ -291,8 +302,10 @@ fn param_alternatives(cnf: &mut Cnf, ty: &Type, p: &Decls) -> Vec<Sv> {
             vec![Sv::I(cnf.fresh_bv(w), s)]
         }
         Type::Fx => vec![Sv::X(cnf.fresh_bv(32))],
-        // sym-abs: floats and closures are arbitrary values (no float reasoning).
-        Type::F64 | Type::Closure(_) if p.abs => vec![Sv::Abs],
+        // SEP-W5T / RO-07-4: every binary64 bit pattern (exact mode too).
+        Type::F64 => vec![Sv::F(cnf.fresh_bv(64))],
+        // sym-abs: closures are arbitrary values (no closure identity).
+        Type::Closure(_) if p.abs => vec![Sv::Abs],
         Type::Quad => vec![Sv::Q([cnf.fresh(), cnf.fresh()])],
         Type::Unit => vec![Sv::Unit],
         Type::Sequence(s) if p.abs => vec![Sv::Seq {
@@ -338,10 +351,15 @@ fn param_alternatives(cnf: &mut Cnf, ty: &Type, p: &Decls) -> Vec<Sv> {
 /// that inspects them is undecided rather than unfolded without bound.
 fn field(cnf: &mut Cnf, ty: &Type, p: &Decls, depth: usize) -> Sv {
     match ty {
-        Type::Bool | Type::I32 | Type::U32 | Type::Quad | Type::Unit | Type::Int(_) | Type::Fx => {
-            param_alternatives(cnf, ty, p).remove(0)
-        }
-        Type::F64 | Type::Closure(_) if p.abs => Sv::Abs,
+        Type::Bool
+        | Type::I32
+        | Type::U32
+        | Type::Quad
+        | Type::Unit
+        | Type::Int(_)
+        | Type::Fx
+        | Type::F64 => param_alternatives(cnf, ty, p).remove(0),
+        Type::Closure(_) if p.abs => Sv::Abs,
         Type::Sequence(_) | Type::Map(_) | Type::Text if p.abs => {
             param_alternatives(cnf, ty, p).remove(0)
         }
@@ -411,6 +429,11 @@ fn witness(model: &[bool], v: &Sv) -> Option<Value> {
                 .fold(0u32, |acc, (i, l)| acc | (u32::from(bit(model, *l)) << i))
                 as i32,
         ),
+        Sv::F(bits) => Value::F64(f64::from_bits(
+            bits.iter()
+                .enumerate()
+                .fold(0u64, |acc, (i, l)| acc | (u64::from(bit(model, *l)) << i)),
+        )),
         Sv::Q([a, b]) => Value::Quad(
             [QuadVal::N, QuadVal::F, QuadVal::T, QuadVal::S]
                 [usize::from(bit(model, *a)) + 2 * usize::from(bit(model, *b))],
@@ -710,21 +733,47 @@ impl Engine<'_> {
     /// RO-07-4: fixed-point arithmetic on raw i32 thousandths, as the VM:
     /// exact i64 intermediates, `*` then `/ 1000` and `* 1000` then `/ b`
     /// truncating toward zero; the result must fit i32 (else the VM traps),
-    /// and `/` by zero traps.
-    fn fx_op(&mut self, op: &IrInstr, a: &[Lit], b: &[Lit]) -> (Vec<Lit>, Lit) {
+    /// and `/` by zero traps. Returns the result, the no-trap condition and
+    /// the condition that the truncation discarded a remainder (RO-07-4b).
+    ///
+    /// SEP-W5T: a constant operand that makes the scaling exact (`a * k` with
+    /// `k` a multiple of 1000, `a / k` with `k` dividing 1000) is the exact
+    /// integer product `a * (k / 1000)` or `a * (1000 / k)`: the same value,
+    /// with no divider circuit for the solver to see through.
+    fn fx_op(&mut self, op: &IrInstr, a: &[Lit], b: &[Lit]) -> (Vec<Lit>, Lit, Lit) {
         let (x, y) = (ext(a, true, 64), ext(b, true, 64));
         let thousand = Cnf::constant(1000, 64);
-        let (wide, pre) = match op {
-            IrInstr::AddFx { .. } => (self.cnf.add(&x, &y, FALSE).0, TRUE),
-            IrInstr::SubFx { .. } => (self.cnf.sub(&x, &y).0, TRUE),
-            IrInstr::MulFx { .. } => {
+        let scale = |k: Option<u64>, div: bool| {
+            let k = k? as u32 as i32 as i64;
+            match div {
+                false if k % 1000 == 0 => Some(k / 1000),
+                true if k != 0 && 1000 % k == 0 => Some(1000 / k),
+                _ => None,
+            }
+        };
+        let exact = match op {
+            IrInstr::MulFx { .. } => scale(konst(b), false)
+                .map(|m| (&x, m))
+                .or_else(|| scale(konst(a), false).map(|m| (&y, m))),
+            IrInstr::DivFx { .. } => scale(konst(b), true).map(|m| (&x, m)),
+            _ => None,
+        };
+        let (wide, pre, inexact) = match (op, exact) {
+            (_, Some((v, m))) => {
+                let m = Cnf::constant(m as u64, 64);
+                (self.cnf.mul(v, &m, 64), TRUE, FALSE)
+            }
+            (IrInstr::AddFx { .. }, _) => (self.cnf.add(&x, &y, FALSE).0, TRUE, FALSE),
+            (IrInstr::SubFx { .. }, _) => (self.cnf.sub(&x, &y).0, TRUE, FALSE),
+            (IrInstr::MulFx { .. }, _) => {
                 let p = if x <= y {
                     self.cnf.mul(&x, &y, 64)
                 } else {
                     self.cnf.mul(&y, &x, 64)
                 };
-                let (q, _, def) = self.divmod(&p, &thousand, true);
-                (q, def)
+                let (q, r, def) = self.divmod(&p, &thousand, true);
+                let rem = r.iter().fold(FALSE, |acc, l| self.cnf.or(acc, *l));
+                (q, def, rem)
             }
             _ => {
                 let p = if x <= thousand {
@@ -733,12 +782,47 @@ impl Engine<'_> {
                     self.cnf.mul(&thousand, &x, 64)
                 };
                 let zero = self.cnf.eq(b, &Cnf::constant(0, 32));
-                let (q, _, def) = self.divmod(&p, &y, true);
-                (q, self.cnf.and(not(zero), def))
+                let (q, r, def) = self.divmod(&p, &y, true);
+                let rem = r.iter().fold(FALSE, |acc, l| self.cnf.or(acc, *l));
+                (q, self.cnf.and(not(zero), def), rem)
             }
         };
         let fit = fits(&mut self.cnf, &wide, 32, true);
-        (wide[..32].to_vec(), self.cnf.and(pre, fit))
+        let ok = self.cnf.and(pre, fit);
+        (wide[..32].to_vec(), ok, inexact)
+    }
+
+    /// SEP-W5T / RO-07-4: the order builtins on f64 (IEEE: false on NaN) and
+    /// fx (raw i32 order), and f64 `abs` (clears the sign bit). `None`: not
+    /// one of these. Host libm functions have no bit-exact portable result,
+    /// so outside the abstraction they are an explicit limit, not a guess.
+    /// The second component holds when an f64 comparison saw a NaN operand.
+    fn real_call(&mut self, name: &str, args: &[u16], frame: &Frame) -> Step<Option<(Sv, Lit)>> {
+        match name {
+            "$real_lt" | "$real_le" => {
+                let le = name == "$real_le";
+                Ok(Some(match (get(frame, args[0])?, get(frame, args[1])?) {
+                    (Sv::F(a), Sv::F(b)) => {
+                        let nan = crate::fp::unordered(&mut self.cnf, &a, &b);
+                        (Sv::B(crate::fp::lt(&mut self.cnf, &a, &b, le)), nan)
+                    }
+                    (Sv::X(a), Sv::X(b)) if le => (Sv::B(not(self.cnf.slt(&b, &a))), FALSE),
+                    (Sv::X(a), Sv::X(b)) => (Sv::B(self.cnf.slt(&a, &b)), FALSE),
+                    _ if self.abs => (Sv::B(self.cnf.fresh()), FALSE),
+                    (a, b) => {
+                        return Err(format!("unsupported: {name} on {} and {}", kind(&a), kind(&b)))
+                    }
+                }))
+            }
+            "abs" => match get(frame, args[0])? {
+                Sv::F(a) => Ok(Some((Sv::F(crate::fp::abs(&a)), FALSE))),
+                _ => Ok(None),
+            },
+            "sin" | "cos" | "tan" | "pow" | "sqrt" if !self.abs => Err(format!(
+                "unsupported: f64 '{name}' is the host's libm result, not a bit-exact portable operation; it has no proof semantics (sym-abs treats it as an arbitrary f64)"
+            )),
+            _ => Ok(None),
+        }
     }
 
     fn quad_eq(&mut self, q: [Lit; 2], k: u8) -> Lit {
@@ -782,6 +866,7 @@ impl Engine<'_> {
             (Sv::B(x), Sv::B(y)) => not(self.cnf.xor(*x, *y)),
             (Sv::I(x, _), Sv::I(y, _)) if x.len() == y.len() => self.cnf.eq(x, y),
             (Sv::X(x), Sv::X(y)) => self.cnf.eq(x, y),
+            (Sv::F(x), Sv::F(y)) => crate::fp::eq(&mut self.cnf, x, y),
             (Sv::Q(x), Sv::Q(y)) => self.cnf.eq(x, y),
             (Sv::Unit, Sv::Unit) => TRUE,
             (Sv::Tup(x), Sv::Tup(y)) | (Sv::Rec { fields: x, .. }, Sv::Rec { fields: y, .. })
@@ -865,6 +950,7 @@ fn kind(v: &Sv) -> String {
         Sv::B(_) => "bool".into(),
         Sv::I(..) => "integer".into(),
         Sv::X(_) => "fx".into(),
+        Sv::F(_) => "f64".into(),
         Sv::Q(_) => "quad".into(),
         Sv::Tup(_) => "tuple".into(),
         Sv::Rec { .. } => "record".into(),
@@ -1000,6 +1086,7 @@ pub(crate) fn explore(
                     pc: Vec::new(),
                     steps: 0,
                     abstracted: false,
+                    causes: Vec::new(),
                 },
                 args,
             )
@@ -1197,6 +1284,12 @@ fn run_path(
             }
             IrInstr::CmpEq { dst, lhs, rhs } | IrInstr::CmpNe { dst, lhs, rhs } => {
                 let (a, b) = (get(frame, lhs)?, get(frame, rhs)?);
+                if let (Sv::F(x), Sv::F(y)) = (&a, &b) {
+                    let nan = crate::fp::unordered(&mut e.cnf, x, y);
+                    if nan != FALSE {
+                        path.causes.push((nan, UNORDERED));
+                    }
+                }
                 let eq = e.equal(&a, &b)?;
                 set!(
                     dst,
@@ -1237,6 +1330,18 @@ fn run_path(
                     _ if a <= b => e.cnf.mul(&a, &b, 32),
                     _ => e.cnf.mul(&b, &a, 32),
                 };
+                // RO-07-4b: the VM wraps; note when the exact result differs.
+                let (x, y) = (ext(&a, true, 64), ext(&b, true, 64));
+                let exact = match instr {
+                    IrInstr::AddI32 { .. } => e.cnf.add(&x, &y, FALSE).0,
+                    IrInstr::SubI32 { .. } => e.cnf.sub(&x, &y).0,
+                    _ if x <= y => e.cnf.mul(&x, &y, 64),
+                    _ => e.cnf.mul(&y, &x, 64),
+                };
+                let fit = fits(&mut e.cnf, &exact, 32, true);
+                if fit != TRUE {
+                    path.causes.push((not(fit), "i32 wrap-around"));
+                }
                 set!(dst, Sv::I(r, true))
             }
             IrInstr::DivI32 { dst, lhs, rhs } | IrInstr::ModI32 { dst, lhs, rhs } => {
@@ -1451,6 +1556,14 @@ fn run_path(
                             } else {
                                 args.iter().map(|a| witness(&model, a)).collect()
                             };
+                            let mut why: Vec<&'static str> = path
+                                .causes
+                                .iter()
+                                .filter(|(l, _)| bit(&model, *l))
+                                .map(|(_, w)| *w)
+                                .collect();
+                            why.dedup();
+                            out.causes.entry(site.clone()).or_insert(why);
                             out.failing.entry(site).or_insert(w);
                         }
                     }
@@ -1465,6 +1578,16 @@ fn run_path(
                 name,
                 args: call_args,
             } => {
+                if let Some((r, nan)) = e.real_call(&name, &call_args, frame)? {
+                    // SEP-W5T / RO-07-4: f64/fx order and f64 abs, exact.
+                    if nan != FALSE {
+                        path.causes.push((nan, UNORDERED));
+                    }
+                    if let Some(d) = dst {
+                        set!(d, r);
+                    }
+                    continue;
+                }
                 if name.starts_with("$int_") {
                     // RO-07-4: wide integer families, bit-precise (exact mode too).
                     let vals = call_args
@@ -1700,19 +1823,45 @@ fn run_path(
                 let (Sv::X(a), Sv::X(b)) = (get(frame, lhs)?, get(frame, rhs)?) else {
                     return Err("unsupported: fx operands".into());
                 };
-                let (r, ok) = e.fx_op(&instr, &a, &b);
+                let (r, ok, inexact) = e.fx_op(&instr, &a, &b);
                 path.pc.push(ok);
+                if inexact != FALSE {
+                    path.causes
+                        .push((inexact, "fx rounding (truncation toward zero)"));
+                }
                 set!(dst, Sv::X(r))
             }
-            IrInstr::LoadF64 { dst, .. }
-            | IrInstr::AddF64 { dst, .. }
-            | IrInstr::SubF64 { dst, .. }
-            | IrInstr::MulF64 { dst, .. }
-            | IrInstr::DivF64 { dst, .. }
-            | IrInstr::MakeClosure { dst, .. }
-                if e.abs =>
-            {
-                // No float reasoning and no closure identity: arbitrary values.
+            IrInstr::LoadF64 { dst, val } => {
+                set!(dst, Sv::F(Cnf::constant(val.to_bits(), 64)))
+            }
+            IrInstr::AddF64 { dst, lhs, rhs }
+            | IrInstr::SubF64 { dst, lhs, rhs }
+            | IrInstr::MulF64 { dst, lhs, rhs }
+            | IrInstr::DivF64 { dst, lhs, rhs } => {
+                // SEP-W5T / RO-07-4: bit-precise binary64; the VM never traps.
+                let (Sv::F(a), Sv::F(b)) = (get(frame, lhs)?, get(frame, rhs)?) else {
+                    return Err("unsupported: f64 operands".into());
+                };
+                let c = &mut e.cnf;
+                let (r, inexact) = match instr {
+                    IrInstr::AddF64 { .. } => crate::fp::add(c, &a, &b, false),
+                    IrInstr::SubF64 { .. } => crate::fp::add(c, &a, &b, true),
+                    IrInstr::MulF64 { .. } => crate::fp::mul(c, &a, &b),
+                    _ => crate::fp::div(c, &a, &b),
+                };
+                if inexact != FALSE {
+                    path.causes.push((inexact, "f64 rounding"));
+                }
+                let (nan, inf) = crate::fp::exceptional(c, &r);
+                for (l, why) in [(nan, "f64 NaN"), (inf, "f64 infinity")] {
+                    if l != FALSE {
+                        path.causes.push((l, why));
+                    }
+                }
+                set!(dst, Sv::F(r))
+            }
+            IrInstr::MakeClosure { dst, .. } if e.abs => {
+                // No closure identity: an arbitrary value.
                 path.abstracted = true;
                 set!(dst, Sv::Abs)
             }
@@ -1893,6 +2042,7 @@ fn generalize(cnf: &mut Cnf, v: &Sv) -> Sv {
         Sv::B(_) => Sv::B(cnf.fresh()),
         Sv::I(b, s) => Sv::I(cnf.fresh_bv(b.len() as _), *s),
         Sv::X(_) => Sv::X(cnf.fresh_bv(32)),
+        Sv::F(_) => Sv::F(cnf.fresh_bv(64)),
         Sv::Q(_) => Sv::Q([cnf.fresh(), cnf.fresh()]),
         Sv::Tup(xs) => Sv::Tup(xs.iter().map(|x| generalize(cnf, x)).collect()),
         Sv::Rec { name, fields } => Sv::Rec {
@@ -2027,6 +2177,8 @@ pub(crate) fn render(v: &Value) -> String {
         Value::U32(x) => format!("{x}u32"),
         Value::Int(w) => format!("{}{}", w.value(), int_suffix(w.code)),
         Value::Fx(x) => format!("{x}fx"),
+        // Shortest round-trip text (NaN, inf, -0.0 included).
+        Value::F64(x) => format!("{x:?}"),
         Value::Quad(q) => format!("{q:?}"),
         Value::Unit => "()".to_string(),
         Value::Tuple(items) => format!("({})", list(items)),
@@ -2112,6 +2264,7 @@ fn parse_value(s: &str, ty: &Type, d: &Decls) -> Option<Value> {
             })
         }
         Type::Fx => Value::Fx(s.strip_suffix("fx")?.parse().ok()?),
+        Type::F64 => Value::F64(s.parse().ok()?),
         Type::Quad => Value::Quad(match s {
             "N" => QuadVal::N,
             "F" => QuadVal::F,
@@ -2807,7 +2960,7 @@ fn main() { return; }
                         Cnf::constant(u64::from(a as u32), 32),
                         Cnf::constant(u64::from(b as u32), 32),
                     );
-                    let (r, ok) = e.fx_op(&op, &x, &y);
+                    let (r, ok, _) = e.fx_op(&op, &x, &y);
                     let enc = solve(&e.cnf, ok, &r);
                     match vm(&format!("fx{n}"), vec![Value::Fx(a), Value::Fx(b)]) {
                         Ok(v) => assert_eq!(enc, Some(raw(&v)), "fx{n}({a}, {b})"),
