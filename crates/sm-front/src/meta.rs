@@ -1097,10 +1097,10 @@ fn gen_codec(d: &Decl, cg: &mut CodecGen) -> Result<String, String> {
             ty.push(">".into());
             cg.kind(&ty, &format!("'{}{args}_encode'", prefix))?;
         }
-        return Ok(std::mem::take(&mut cg.extra));
+        return Ok(core::mem::take(&mut cg.extra));
     }
     let mut out = gen_codec_body(d, &d.name, &d.name, &[], cg)?;
-    out.push_str(&std::mem::take(&mut cg.extra));
+    out.push_str(&core::mem::take(&mut cg.extra));
     Ok(out)
 }
 
