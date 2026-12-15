@@ -6012,6 +6012,19 @@ impl RunMetricsRecorder {
 fn cmd_run_controlled_observation(input: &str) -> Result<(), String> {
     reject_leading_unknown_flag(input)?;
     let input_path = Path::new(input);
+    // SEP-W5T / G4-8: the observation run always uses the defaults (O0 +
+    // legacy-v1); a package whose [profile] selects anything else is refused
+    // rather than silently observed under a profile it did not declare.
+    if let Some(m) = crate::package_manifest::manifest_profile_for_input(input_path) {
+        let model = m.cost_model.unwrap_or_default();
+        if m.opt_o1 == Some(true) || model != sm_runtime_core::CostModel::LegacyV1 {
+            return Err(format!(
+                "semantic.toml [profile] selects {}+{}; the controlled observation run uses only the defaults (O0+legacy-v1) and would ignore it. Run it in application mode: smc run {input} --profile <profile> (calibrated models also need --envelope trusted-compiler)",
+                if m.opt_o1 == Some(true) { "O1" } else { "O0" },
+                model.name()
+            ));
+        }
+    }
     let root = if input_path.is_dir() {
         resolve_project_root_check_entry(input_path)?
     } else {
@@ -6770,6 +6783,10 @@ fn cmd_artifact(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_migrate(args: &[String]) -> Result<(), String> {
+    // SEP-W5T / G4-8: per-package profile migration (M3 default flip closed).
+    if args.first().map(String::as_str) == Some("profile") {
+        return crate::profile_migration::cmd_migrate_profile(&args[1..]);
+    }
     if args.is_empty() {
         return Err("usage: smc migrate <check|preview> <path> [--json] [--dry-run]".to_string());
     }

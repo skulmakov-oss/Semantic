@@ -58,6 +58,18 @@ An optional `semantic.toml` table selects a package's profile:
 - Step-delta evidence (319 programs, 4 profiles, no outcome changes):
   SEP_W5_S9 evidence `gap04/g4_6_step_delta.json`.
 
+## M3 tooling with the gate closed (SEP-W5T G4-8)
+`smc migrate profile <root> --to <opt>+<cost-model> [--apply | --rollback | --default]`:
+- preview (default) prints the exact block it would append; nothing is written;
+- `--apply` appends one canonical `[profile]` block (refused when a profile exists) and
+  validates the result with the manifest parser before an atomic replace;
+- `--rollback` removes that block only when it is still byte-identical, so the manifest and
+  every artifact identity return to their previous bytes; a hand-edited table is refused;
+- `--default` is always refused with the gate's three conditions (M1 on an independent host,
+  one release cycle after M2 without regressions plus a Step-delta table, OWNER approval).
+The tool never changes a default, an envelope or an admission rule: a migrated calibrated
+package still needs `--envelope trusted-compiler`. Tests: tests/w5t_m3_migration.rs.
+
 ## M1 kit (SEP-W5S G4-7)
 A portable second-host calibration kit (cases, harness, reference summary, acceptance
 criterion) is in the SEP_W5_S9 evidence `gap04/m1_kit`. Host-1 result on HEAD: i32-map
