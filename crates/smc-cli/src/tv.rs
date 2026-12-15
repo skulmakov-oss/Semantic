@@ -2537,8 +2537,7 @@ fn main() { return; }
     fn emitted_artifact_matches_validated_ir_instruction_for_instruction() {
         for opt in [OptLevel::O0, OptLevel::O1] {
             let (bytes, funcs) =
-                sm_ir::compile_program_to_semcode_and_ir(F, CompileProfile::RustLike, opt)
-                    .unwrap();
+                sm_ir::compile_program_to_semcode_and_ir(F, CompileProfile::RustLike, opt).unwrap();
             let n = emitted_matches(&funcs, &bytes).expect("matches");
             assert!(n > 40);
             let k = funcs.iter().position(|f| f.name == "f").unwrap();

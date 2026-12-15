@@ -501,10 +501,31 @@ mod tests {
     #[test]
     fn sqrt_is_correctly_rounded_like_the_vm() {
         let mut grid = vec![
-            0.0, -0.0, 1.0, -1.0, 2.0, 3.0, 4.0, 0.25, 0.5, 9.0, 1e-300, 1e300,
-            f64::MAX, f64::MIN_POSITIVE, f64::MIN_POSITIVE / 2.0, 5e-324, 1e-320,
-            f64::EPSILON, 1.0 + f64::EPSILON, 1.0 - f64::EPSILON / 2.0,
-            4503599627370497.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -5e-324,
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            2.0,
+            3.0,
+            4.0,
+            0.25,
+            0.5,
+            9.0,
+            1e-300,
+            1e300,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            f64::MIN_POSITIVE / 2.0,
+            5e-324,
+            1e-320,
+            f64::EPSILON,
+            1.0 + f64::EPSILON,
+            1.0 - f64::EPSILON / 2.0,
+            4503599627370497.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            -5e-324,
         ];
         for k in -60..60 {
             grid.push(2f64.powi(k));
@@ -529,14 +550,26 @@ mod tests {
             let (r, inexact) = sqrt(&mut c, &x);
             let want = a.sqrt();
             let got = value(&r);
-            assert!(same(got, want), "sqrt({a:e}) = {:e}, want {want:e}", f64::from_bits(got));
+            assert!(
+                same(got, want),
+                "sqrt({a:e}) = {:e}, want {want:e}",
+                f64::from_bits(got)
+            );
             // (the fma residual underflows to 0 for tiny operands: well-scaled only)
             if want.is_finite() && *a > 1e-280 && *a < 1e280 {
                 let residual = want.mul_add(want, -a);
-                assert_eq!(value(&[inexact]) == 1, residual != 0.0, "sqrt({a:e}) inexact");
+                assert_eq!(
+                    value(&[inexact]) == 1,
+                    residual != 0.0,
+                    "sqrt({a:e}) inexact"
+                );
                 inexact_checked += 1;
             }
         }
-        assert!(grid.len() > 6000 && inexact_checked > 2000, "{} {inexact_checked}", grid.len());
+        assert!(
+            grid.len() > 6000 && inexact_checked > 2000,
+            "{} {inexact_checked}",
+            grid.len()
+        );
     }
 }
