@@ -273,6 +273,52 @@ pub(crate) fn div(c: &mut Cnf, a: &[Lit], b: &[Lit]) -> (Vec<Lit>, Lit) {
     special(c, nan, inf, sign, zero, sign, fin)
 }
 
+/// `sqrt(a)`, as the VM (Rust `f64::sqrt`, which IEEE 754 and Rust specify
+/// as correctly rounded: host-independent, unlike `sin`/`cos`/`tan`/`pow`).
+/// `sqrt(-0) = -0`, a negative non-zero (or `-inf`) gives NaN,
+/// `sqrt(+inf) = +inf`. Digit-by-digit integer square root of the
+/// significand scaled to 114 bits (57 result bits), remainder as sticky.
+pub(crate) fn sqrt(c: &mut Cnf, a: &[Lit]) -> (Vec<Lit>, Lit) {
+    let x = unpack(c, a);
+    let (nm, lz) = normalize(c, &x.m);
+    let e = c.sub(&x.e, &lz).0;
+    // Make the exponent even: an odd one moves a factor 2 into the significand.
+    let odd = e[0];
+    let mut shifted = vec![FALSE];
+    shifted.extend_from_slice(&nm);
+    let mut kept = nm.clone();
+    kept.push(FALSE);
+    let m = c.mux(odd, &shifted, &kept);
+    let mut one = vec![odd];
+    one.resize(EW, FALSE);
+    let e = c.sub(&e, &one).0;
+    // value = m * 2^e = (m * 2^60) * 2^(e - 60); sqrt = isqrt(m * 2^60) * 2^(e/2 - 30).
+    let mut rad = vec![FALSE; 60];
+    rad.extend_from_slice(&m);
+    const W: usize = 62;
+    let mut rem = vec![FALSE; W];
+    let mut q: Vec<Lit> = Vec::new();
+    for i in (0..rad.len() / 2).rev() {
+        let mut r = vec![rad[2 * i], rad[2 * i + 1]];
+        r.extend_from_slice(&rem[..W - 2]);
+        let mut t = vec![TRUE, FALSE];
+        t.extend_from_slice(&q);
+        t.resize(W, FALSE);
+        let (diff, ge) = c.sub(&r, &t);
+        rem = c.mux(ge, &diff, &r);
+        q.insert(0, ge);
+    }
+    let sticky = or_all(c, &rem);
+    q[0] = c.or(q[0], sticky);
+    let mut half = e[1..].to_vec();
+    half.push(e[EW - 1]);
+    let er = c.sub(&half, &konst(30)).0;
+    let fin = round_pack(c, FALSE, &er, &q);
+    let negative = c.and(x.sign, not(x.zero));
+    let nan = c.or(x.nan, negative);
+    special(c, nan, x.inf, FALSE, x.zero, x.sign, fin)
+}
+
 /// IEEE `==`: false on NaN, and `-0 == +0`.
 pub(crate) fn eq(c: &mut Cnf, a: &[Lit], b: &[Lit]) -> Lit {
     let (x, y) = (unpack(c, a), unpack(c, b));
@@ -447,5 +493,50 @@ mod tests {
             }
         }
         assert!(checked > 10_000, "{checked}");
+    }
+
+    /// `sqrt` agrees bit-for-bit with Rust `f64::sqrt` (the VM builtin) on
+    /// the edge grid, every exponent parity, subnormals, perfect squares and
+    /// pseudo-random operands; inexact iff `r*r != a` exactly (fma residual).
+    #[test]
+    fn sqrt_is_correctly_rounded_like_the_vm() {
+        let mut grid = vec![
+            0.0, -0.0, 1.0, -1.0, 2.0, 3.0, 4.0, 0.25, 0.5, 9.0, 1e-300, 1e300,
+            f64::MAX, f64::MIN_POSITIVE, f64::MIN_POSITIVE / 2.0, 5e-324, 1e-320,
+            f64::EPSILON, 1.0 + f64::EPSILON, 1.0 - f64::EPSILON / 2.0,
+            4503599627370497.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -5e-324,
+        ];
+        for k in -60..60 {
+            grid.push(2f64.powi(k));
+            grid.push(2f64.powi(k) * 3.0);
+        }
+        for n in 1..200u64 {
+            grid.push((n * n) as f64);
+            grid.push((n * n + 1) as f64);
+        }
+        let mut s = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..3000 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            grid.push(f64::from_bits(s));
+            grid.push(f64::from_bits(s >> 12)); // subnormal / small
+        }
+        let mut inexact_checked = 0;
+        for a in &grid {
+            let mut c = Cnf::new();
+            let x = bits(&mut c, *a);
+            let (r, inexact) = sqrt(&mut c, &x);
+            let want = a.sqrt();
+            let got = value(&r);
+            assert!(same(got, want), "sqrt({a:e}) = {:e}, want {want:e}", f64::from_bits(got));
+            // (the fma residual underflows to 0 for tiny operands: well-scaled only)
+            if want.is_finite() && *a > 1e-280 && *a < 1e280 {
+                let residual = want.mul_add(want, -a);
+                assert_eq!(value(&[inexact]) == 1, residual != 0.0, "sqrt({a:e}) inexact");
+                inexact_checked += 1;
+            }
+        }
+        assert!(grid.len() > 6000 && inexact_checked > 2000, "{} {inexact_checked}", grid.len());
     }
 }

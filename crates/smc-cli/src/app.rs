@@ -993,19 +993,21 @@ fn cmd_opt_validate(args: &[String]) -> Result<(), String> {
         return Err("usage: smc opt-validate <input.sm|project-root>".to_string());
     };
     let (source, _) = contracts_program(input)?;
-    let profile = cli_profile();
-    let ir = |opt| {
-        compile_program_to_ir_with_options_and_profile(
-            &source,
-            CompileProfile::RustLike,
-            opt,
-            &profile,
-        )
-        .map_err(|e| format!("{e:?}"))
+    // The very IR that is emitted into the artifact at each level (after
+    // derive expansion and staged consts), not a re-lowering of the source.
+    let build = |opt| {
+        sm_ir::compile_program_to_semcode_and_ir(&source, CompileProfile::RustLike, opt)
+            .map_err(|e| format!("{e:?}"))
     };
-    let (o0, o1) = (ir(OptLevel::O0)?, ir(OptLevel::O1)?);
+    let ((bytes0, o0), (bytes1, o1)) = (build(OptLevel::O0)?, build(OptLevel::O1)?);
     let (mut ok, mut total, mut evals) = (0, 0, 0);
     let mut rejected = Vec::new();
+    for (level, bytes, funcs) in [("O0", &bytes0, &o0), ("O1", &bytes1, &o1)] {
+        if let Err(e) = crate::tv::emitted_matches(funcs, bytes) {
+            println!("emitter {level}: REJECTED: {e}");
+            rejected.push(format!("emitter {level}"));
+        }
+    }
     for (name, r) in crate::tv::validate(&o0, &o1) {
         match (name.as_str(), r) {
             ("<vm-evaluations>", Ok(r)) => evals = r.events,
@@ -1024,7 +1026,10 @@ fn cmd_opt_validate(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    println!("validated {ok} of {total} functions ({evals} constant folds re-evaluated in the VM)");
+    println!(
+        "validated {ok} of {total} functions ({evals} constant folds re-evaluated in the VM; emitted code matches the validated IR instruction for instruction: {})",
+        if rejected.iter().any(|r| r.starts_with("emitter")) { "no" } else { "yes" }
+    );
     if rejected.is_empty() {
         Ok(())
     } else {

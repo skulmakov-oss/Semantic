@@ -38,8 +38,17 @@ optimizer's passes or trust their output.
    when a greatest fixpoint over the matched edges shows every predecessor
    leaves it equal.
 6. **Steps.** For each block, O1 executes no more IR instructions and takes
-   no more alias hops per branch than O0. O1 map accesses are a sub-multiset
-   of O0's with equal operands.
+   no more alias hops per branch than O0. O1 operations with a
+   value-dependent VM charge (map access, `ConcatText`, `MakeSequence`,
+   `SequencePush`, `SequencePrepend`; sm-vm `charge_steps`) are a
+   sub-multiset of O0's with equal operand terms; builtin calls are events
+   with equal operands.
+7. **Emitter boundary.** The checker validates the very IR that is emitted
+   (`sm_ir::compile_program_to_semcode_and_ir`: after derive
+   expansion and staged consts, the same bytes as `smc compile`), and reads
+   the artifact back with the VM's disassembler: every function has exactly
+   one bytecode operation per non-label IR instruction, of the same kind, in
+   order, at both levels.
 
 ## Established vs tested
 
@@ -47,7 +56,8 @@ optimizer's passes or trust their output.
 |---|---|
 | For each validated function, every O0 execution is matched by O1 with the same events, traps and result | Established per program by the checker (trust base: term semantics, the `shape` instruction table, VM determinism, the VM for folds) |
 | O1 never needs more IR instructions per block than O0 | Established per program |
-| VM Steps of O1 never exceed O0 | Follows from IR counts only via the shared emitter; checked empirically by the O0/O1 differential, not proved |
+| VM Steps of O1 never exceed O0 | Established per program relative to the VM's charging rules (one Step per dispatched operation plus the value-dependent charges listed in rule 6), which are part of the trust base; rules 6–7 are checked |
+| The validated IR is the shipped code | Established per program (rule 7) |
 | The passes are correct for all programs | **Not** established: the checker validates each compiled program; unvalidated programs are reported (fail-closed) |
-| The checker rejects wrong O1 code | Tested (finite): 169 single-point mutants of a loop/branch/trap function, 167 rejected, 2 accepted and VM-equivalent on a 49-input grid containing traps; malformed IR (missing label, entry re-entry, duplicate label, dropped store, removed trap, missing function) rejected |
+| The checker rejects wrong O1 code | Tested (finite): 169 single-point mutants of a loop/branch/trap function, 167 rejected, 2 accepted and VM-equivalent on a 49-input grid containing traps; malformed IR (missing label, entry re-entry, duplicate label, dropped store, removed trap, missing function) rejected; the 2 accepted mutants are evidence only on that finite grid, not proofs of equivalence; a dropped or substituted instruction against the real artifact is detected by rule 7 |
 | The checker accepts the real O1 output | Tested (finite): 40 seeded generated programs (loops, branches, redefinitions, copies, division) plus the 319-program corpus (253 repo fixtures + 66 SAPA probes): 319/319 validated |

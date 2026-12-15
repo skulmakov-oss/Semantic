@@ -1,0 +1,13 @@
+// A program function named sqrt wins over the builtin (VM rule).
+fn sqrt(x: f64) -> f64 {
+    return x;
+}
+
+fn uses_own_sqrt(x: f64) -> f64
+    requires(x == x)
+    ensures(result == x)
+{
+    return sqrt(x);
+}
+
+fn main() { return; }

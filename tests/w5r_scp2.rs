@@ -670,6 +670,8 @@ fn binary64_claims_are_bit_precise_and_counterexamples_say_why() {
         "fn double_two_ways",
         "fn trichotomy",
         "fn grows",
+        "fn sqrt_nonneg",
+        "fn sqrt_zero",
     ] {
         let (verdict, _, detail) = get(s);
         assert_eq!(verdict, "proved", "{s}: {detail}");
@@ -686,6 +688,8 @@ fn binary64_claims_are_bit_precise_and_counterexamples_say_why() {
         ("fn bad_positive_half", Some("(5e-324)"), "f64 rounding"),
         ("fn bad_round_trip", None, "f64 rounding"),
         ("fn bad_wrap", Some("(2147483647)"), "i32 wrap-around"),
+        ("fn bad_sqrt_nonneg", None, "f64 NaN"),
+        ("fn bad_sqrt_square", None, "f64 rounding"),
     ] {
         let (verdict, w, detail) = get(s);
         assert_eq!(verdict, "refuted", "{s}: {detail}");
@@ -715,6 +719,22 @@ fn binary64_claims_are_bit_precise_and_counterexamples_say_why() {
     fs::write(d.join("forged.proof"), forged).unwrap();
     let o = verify(&d, "w5t_ieee.sm", "forged.proof");
     assert!(!o.status.success(), "forged f64 witness accepted");
+}
+
+/// A program function named `sqrt` wins over the builtin (as in the VM): the
+/// exact builtin encoding must not be applied to it.
+#[test]
+fn program_sqrt_shadows_the_builtin_encoding() {
+    let d = work();
+    let v = findings(&d, "w5t_sqrt_shadow.sm", &[]);
+    let f: Vec<_> = v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["scope"] == "fn uses_own_sqrt")
+        .collect();
+    assert_eq!(f.len(), 1, "{v}");
+    assert_eq!(f[0]["verdict"], "proved", "{v}");
 }
 
 // ---- SEP-W5T / RO-07-1: helper summaries and counterexample synthesis ----

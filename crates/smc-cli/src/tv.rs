@@ -1809,6 +1809,22 @@ fn must_facts(
     Err("must-analysis does not stabilize".into())
 }
 
+/// Operations whose VM Step charge depends on operand values (sm-vm
+/// `charge_steps` beyond the one Step per dispatched operation): map access,
+/// text concatenation and sequence construction/growth. Builtin calls are
+/// events, compared with equal operands, so their charges are equal.
+fn charged(key: &str) -> bool {
+    [
+        "Map",
+        "ConcatText",
+        "MakeSequence",
+        "SequencePush",
+        "SequencePrepend",
+    ]
+    .iter()
+    .any(|p| key.starts_with(p))
+}
+
 /// The outcome of executing one block symbolically.
 #[derive(Default, Debug, PartialEq)]
 struct Run {
@@ -1926,7 +1942,7 @@ fn run_block(
                         op
                     }
                 };
-                if s.key.starts_with("Map") {
+                if charged(&s.key) {
                     run.maps.push((s.key.clone(), args.clone()));
                 }
                 // A trap-capable operation is an event unless it folded to a
@@ -2082,7 +2098,10 @@ pub(crate) fn validate_function(
             let mut left = r0.maps.clone();
             for m in &r1.maps {
                 let Some(p) = left.iter().position(|x| x == m) else {
-                    return Err(format!("block '{name}': O1 map access {} not in O0", m.0));
+                    return Err(format!(
+                        "block '{name}': O1 value-charged operation {} not in O0",
+                        m.0
+                    ));
                 };
                 left.remove(p);
             }
@@ -2097,6 +2116,71 @@ pub(crate) fn validate_function(
             return Ok(report);
         }
     }
+}
+
+/// The emitter boundary: every function of the artifact `bytes` (read back
+/// by the VM's own disassembler) has exactly one bytecode operation per
+/// non-label IR instruction of `funcs`, of the same kind, in order. Then the
+/// per-block IR bounds checked by [`validate`] are bounds on emitted
+/// operations, and the validated IR is the code that runs.
+pub(crate) fn emitted_matches(funcs: &[IrFunction], bytes: &[u8]) -> Result<usize, String> {
+    let text =
+        sm_vm::disasm_semcode(bytes).map_err(|e| format!("artifact does not disassemble: {e}"))?;
+    let mut ops: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut cur: Option<String> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("fn ") {
+            // "fn <name>: code=…" (names may contain "::").
+            let name = rest
+                .rsplit_once(": code=")
+                .map_or(rest, |(n, _)| n)
+                .to_string();
+            ops.insert(name.clone(), Vec::new());
+            cur = Some(name);
+        } else if let (Some(f), Some((_, op))) = (&cur, line.trim_start().split_once(": ")) {
+            let m = op.split_whitespace().next().unwrap_or_default().to_string();
+            ops.get_mut(f).expect("current function").push(m);
+        }
+    }
+    // IR variant `CmpI32Lt` is emitted as opcode `CMP_I32_LT`: compare
+    // case-insensitively with underscores removed.
+    let kind = |s: &str| s.replace('_', "").to_uppercase();
+    let snake = |i: &IrInstr| {
+        let v = format!("{i:?}");
+        kind(
+            &v.chars()
+                .take_while(|c| c.is_alphanumeric())
+                .collect::<String>(),
+        )
+    };
+    let mut n = 0;
+    for f in funcs {
+        let Some(got) = ops.get(&f.name) else {
+            return Err(format!("function '{}' is not in the artifact", f.name));
+        };
+        let want: Vec<String> = f
+            .instrs
+            .iter()
+            .filter(|i| !matches!(i, IrInstr::Label { .. }))
+            .map(snake)
+            .collect();
+        if want.len() != got.len() {
+            return Err(format!(
+                "function '{}': {} IR instructions, {} bytecode operations",
+                f.name,
+                want.len(),
+                got.len()
+            ));
+        }
+        if let Some(k) = want.iter().zip(got).position(|(a, b)| *a != kind(b)) {
+            return Err(format!(
+                "function '{}' op {k}: IR {} emitted as {}",
+                f.name, want[k], got[k]
+            ));
+        }
+        n += want.len();
+    }
+    Ok(n)
 }
 
 /// Validates every function of an O1 module against its O0 module.
@@ -2443,6 +2527,36 @@ fn main() { return; }
                     );
                 }
             }
+        }
+    }
+
+    /// The emitter boundary: the artifact is exactly the validated IR, one
+    /// operation per instruction; a dropped or substituted instruction in the
+    /// IR handed to the checker is detected against the real artifact.
+    #[test]
+    fn emitted_artifact_matches_validated_ir_instruction_for_instruction() {
+        for opt in [OptLevel::O0, OptLevel::O1] {
+            let (bytes, funcs) =
+                sm_ir::compile_program_to_semcode_and_ir(F, CompileProfile::RustLike, opt)
+                    .unwrap();
+            let n = emitted_matches(&funcs, &bytes).expect("matches");
+            assert!(n > 40);
+            let k = funcs.iter().position(|f| f.name == "f").unwrap();
+            let at = funcs[k]
+                .instrs
+                .iter()
+                .position(|i| matches!(i, IrInstr::DivI32 { .. }))
+                .unwrap();
+            let mut dropped = funcs.clone();
+            dropped[k].instrs.remove(at);
+            assert!(emitted_matches(&dropped, &bytes).is_err());
+            let mut swapped = funcs.clone();
+            let IrInstr::DivI32 { dst, lhs, rhs } = swapped[k].instrs[at].clone() else {
+                unreachable!()
+            };
+            swapped[k].instrs[at] = IrInstr::AddI32 { dst, lhs, rhs };
+            assert!(emitted_matches(&swapped, &bytes).is_err());
+            assert!(emitted_matches(&funcs, b"not semcode").is_err());
         }
     }
 }

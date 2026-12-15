@@ -127,6 +127,9 @@ impl Oracle for CheckerOracle<'_> {
     }
 }
 
+/// Literals naming why a failure through an operation happened.
+type Causes = Vec<(Lit, &'static str)>;
+
 /// RO-07-4b: the cause of a failure that went through a NaN comparison.
 const UNORDERED: &str = "f64 NaN operand (unordered comparison)";
 
@@ -811,29 +814,48 @@ impl Engine<'_> {
     /// fx (raw i32 order), and f64 `abs` (clears the sign bit). `None`: not
     /// one of these. Host libm functions have no bit-exact portable result,
     /// so outside the abstraction they are an explicit limit, not a guess.
-    /// The second component holds when an f64 comparison saw a NaN operand.
-    fn real_call(&mut self, name: &str, args: &[u16], frame: &Frame) -> Step<Option<(Sv, Lit)>> {
+    /// A builtin with an exact encoding: its value and the literals that name
+    /// why a failure through it happened (NaN operand, rounding).
+    fn real_call(
+        &mut self,
+        name: &str,
+        args: &[u16],
+        frame: &Frame,
+    ) -> Step<Option<(Sv, Causes)>> {
+        // A program function of that name wins over the builtin (as in the VM).
+        if self.code.contains_key(name) {
+            return Ok(None);
+        }
         match name {
             "$real_lt" | "$real_le" => {
                 let le = name == "$real_le";
                 Ok(Some(match (get(frame, args[0])?, get(frame, args[1])?) {
                     (Sv::F(a), Sv::F(b)) => {
                         let nan = crate::fp::unordered(&mut self.cnf, &a, &b);
-                        (Sv::B(crate::fp::lt(&mut self.cnf, &a, &b, le)), nan)
+                        (Sv::B(crate::fp::lt(&mut self.cnf, &a, &b, le)), vec![(nan, UNORDERED)])
                     }
-                    (Sv::X(a), Sv::X(b)) if le => (Sv::B(not(self.cnf.slt(&b, &a))), FALSE),
-                    (Sv::X(a), Sv::X(b)) => (Sv::B(self.cnf.slt(&a, &b)), FALSE),
-                    _ if self.abs => (Sv::B(self.cnf.fresh()), FALSE),
+                    (Sv::X(a), Sv::X(b)) if le => (Sv::B(not(self.cnf.slt(&b, &a))), vec![]),
+                    (Sv::X(a), Sv::X(b)) => (Sv::B(self.cnf.slt(&a, &b)), vec![]),
+                    _ if self.abs => (Sv::B(self.cnf.fresh()), vec![]),
                     (a, b) => {
                         return Err(format!("unsupported: {name} on {} and {}", kind(&a), kind(&b)))
                     }
                 }))
             }
             "abs" => match get(frame, args[0])? {
-                Sv::F(a) => Ok(Some((Sv::F(crate::fp::abs(&a)), FALSE))),
+                Sv::F(a) => Ok(Some((Sv::F(crate::fp::abs(&a)), vec![]))),
                 _ => Ok(None),
             },
-            "sin" | "cos" | "tan" | "pow" | "sqrt" if !self.abs => Err(format!(
+            "sqrt" => match get(frame, args[0])? {
+                // Correctly rounded in IEEE 754 and Rust: exact, host-independent.
+                Sv::F(a) => {
+                    let (r, inexact) = crate::fp::sqrt(&mut self.cnf, &a);
+                    let (nan, _) = crate::fp::exceptional(&mut self.cnf, &r);
+                    Ok(Some((Sv::F(r), vec![(inexact, "f64 rounding"), (nan, "f64 NaN")])))
+                }
+                _ => Ok(None),
+            },
+            "sin" | "cos" | "tan" | "pow" if !self.abs => Err(format!(
                 "unsupported: f64 '{name}' is the host's libm result, not a bit-exact portable operation; it has no proof semantics (sym-abs treats it as an arbitrary f64)"
             )),
             _ => Ok(None),
@@ -1628,10 +1650,12 @@ fn run_path(
                 name,
                 args: call_args,
             } => {
-                if let Some((r, nan)) = e.real_call(&name, &call_args, frame)? {
-                    // SEP-W5T / RO-07-4: f64/fx order and f64 abs, exact.
-                    if nan != FALSE {
-                        path.causes.push((nan, UNORDERED));
+                if let Some((r, causes)) = e.real_call(&name, &call_args, frame)? {
+                    // SEP-W5T / RO-07-4: f64/fx order, f64 abs and sqrt, exact.
+                    for (l, why) in causes {
+                        if l != FALSE {
+                            path.causes.push((l, why));
+                        }
                     }
                     if let Some(d) = dst {
                         set!(d, r);
