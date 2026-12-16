@@ -406,6 +406,9 @@ pub(crate) struct Decls {
     abs: bool,
     /// Declared return types, by function name (sym-abs recursion rule).
     rets: BTreeMap<String, Type>,
+    /// S11 / RO-07-1 closure witnesses: the program's own lambdas with their
+    /// exact closure type and captured-value types (`decls_ir`).
+    lambdas: Vec<(Type, String, Vec<Type>)>,
 }
 
 pub(crate) fn decls(program: &Program) -> Decls {
@@ -446,7 +449,95 @@ pub(crate) fn decls(program: &Program) -> Decls {
             .iter()
             .map(|f| (name(f.name), f.ret.clone()))
             .collect(),
+        lambdas: Vec::new(),
     }
+}
+
+impl Decls {
+    /// S11: whether a closure witness of type `t` can be built.
+    pub(crate) fn has_lambda(&self, t: &Type) -> bool {
+        self.lambdas.iter().any(|(u, _, _)| u == t)
+    }
+}
+
+/// SEP-W5 S11 / RO-07-1: `decls` plus the lambdas a closure witness may use.
+/// A lambda's type is taken only from a type-checked call: its value (the
+/// register of its `MakeClosure`, or a local it was stored in) is argument `k`
+/// of a call to a program function whose parameter `k` has that closure type.
+/// Its captures must have scalar runtime families (exact types); a lambda
+/// seen with two types, or with another capture, is not used. A witness is
+/// the lambda with sampled captured values: the same code under another
+/// binding of its captures, so a value the language can construct.
+pub(crate) fn decls_ir(program: &Program, ir: &[IrFunction]) -> Decls {
+    use sm_format::semcode_format::CallableValueFamily as F;
+    let mut d = decls(program);
+    let mut typed: BTreeMap<String, Option<Type>> = BTreeMap::new();
+    for g in ir {
+        let mut regs: BTreeMap<u16, String> = BTreeMap::new();
+        let mut vars: BTreeMap<String, String> = BTreeMap::new();
+        for i in &g.instrs {
+            match i {
+                IrInstr::MakeClosure { dst, name, .. } => {
+                    regs.insert(*dst, name.clone());
+                }
+                IrInstr::StoreVar { name, src, .. } => match regs.get(src) {
+                    Some(l) => {
+                        vars.insert(name.clone(), l.clone());
+                    }
+                    None => {
+                        vars.remove(name);
+                    }
+                },
+                IrInstr::LoadVar { dst, name } => match vars.get(name) {
+                    Some(l) => {
+                        regs.insert(*dst, l.clone());
+                    }
+                    None => {
+                        regs.remove(dst);
+                    }
+                },
+                IrInstr::Call { name, args, .. } => {
+                    let Some(ps) = param_types(program, name) else {
+                        continue;
+                    };
+                    for (k, r) in args.iter().enumerate() {
+                        if let (Some(l), Some(t @ Type::Closure(_))) = (regs.get(r), ps.get(k)) {
+                            let e = typed.entry(l.clone()).or_insert_with(|| Some(t.clone()));
+                            if e.as_ref() != Some(t) {
+                                *e = None;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (l, t) in typed {
+        let (Some(t), Some(f)) = (t, ir.iter().find(|f| f.name == l)) else {
+            continue;
+        };
+        let caps: Option<Vec<Type>> = f.params[..f.params.len().saturating_sub(1)]
+            .iter()
+            .map(|fam| {
+                Some(match fam {
+                    F::Bool => Type::Bool,
+                    F::I32 => Type::I32,
+                    F::U32 => Type::U32,
+                    F::Fx => Type::Fx,
+                    F::F64 => Type::F64,
+                    F::Quad => Type::Quad,
+                    F::Text => Type::Text,
+                    F::Unit => Type::Unit,
+                    _ => return None,
+                })
+            })
+            .collect();
+        if let (false, Some(caps)) = (f.params.is_empty(), caps) {
+            d.lambdas.push((t, l, caps));
+        }
+    }
+    d
 }
 
 /// A named type: `Type::Record(s)` and `Type::Adt(s)` may each name either
@@ -2742,6 +2833,8 @@ pub(crate) fn render(v: &Value) -> String {
         ),
         Value::Adt(a) if a.payload.is_empty() => a.variant_name.clone(),
         Value::Adt(a) => format!("{}({})", a.variant_name, list(&a.payload)),
+        // S11: a program lambda with its captured values.
+        Value::Closure(c) => format!("closure {}({})", c.function_name, list(&c.captures)),
         other => format!("{other:?}"),
     }
 }
@@ -2838,6 +2931,16 @@ fn parse_value(s: &str, ty: &Type, d: &Decls) -> Option<Value> {
                     .map(|p| parse_value(p.trim(), &q.item, d))
                     .collect::<Option<_>>()?,
             ))
+        }
+        // S11: only a lambda of exactly this type, with captures of its types.
+        Type::Closure(_) => {
+            let (name, inner) = s.strip_prefix("closure ")?.split_once('(')?;
+            let inner = inner.strip_suffix(')')?;
+            let (_, l, caps) = d.lambdas.iter().find(|(t, l, _)| t == ty && l == name)?;
+            Value::Closure(sm_vm::ClosureValue {
+                function_name: l.clone(),
+                captures: many(inner, caps)?,
+            })
         }
         Type::Map(m) => {
             let inner = s.strip_prefix('{')?.strip_suffix('}')?;
@@ -3008,6 +3111,14 @@ fn default_value(ty: &Type, d: &Decls, depth: usize) -> Option<Value> {
         Type::Sequence(_) => Value::Sequence(std::sync::Arc::new(Vec::new())),
         // SEP-W5T / RO-07-1c: the empty map (a candidate needs no key).
         Type::Map(_) => Value::Map(SemMap::new()),
+        // S11: the first program lambda of this type, default captures.
+        Type::Closure(_) => {
+            let (_, l, caps) = d.lambdas.iter().find(|(t, _, _)| t == ty)?;
+            Value::Closure(sm_vm::ClosureValue {
+                function_name: l.clone(),
+                captures: many(caps)?,
+            })
+        }
         Type::Option(_) => adt("Option", "None", 0, vec![]),
         Type::Result(t, _) => adt("Result", "Ok", 0, many(&[(**t).clone()])?),
         Type::Tuple(ts) => Value::Tuple(many(ts)?),
@@ -3081,6 +3192,35 @@ fn sample_values(ty: &Type, d: &Decls, depth: usize) -> Vec<Value> {
             .into_iter()
             .map(|v| adt("Option", "Some", 1, vec![v]))
             .collect(),
+        // S11: every program lambda of this type, with default captures and
+        // each capture in turn taking its samples.
+        Type::Closure(_) => {
+            let mut out = Vec::new();
+            for (_, l, caps) in d.lambdas.iter().filter(|(t, _, _)| t == ty) {
+                let Some(base) = caps
+                    .iter()
+                    .map(|t| default_value(t, d, depth + 1))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                let close = |captures| {
+                    Value::Closure(sm_vm::ClosureValue {
+                        function_name: l.clone(),
+                        captures,
+                    })
+                };
+                out.push(close(base.clone()));
+                for (i, t) in caps.iter().enumerate() {
+                    for v in sample_values(t, d, depth + 1) {
+                        let mut c = base.clone();
+                        c[i] = v;
+                        out.push(close(c));
+                    }
+                }
+            }
+            out
+        }
         Type::Map(m) => {
             let mut out = Vec::new();
             for k in firsts(&m.key) {

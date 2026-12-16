@@ -17,8 +17,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::contract_symbolic::{
-    candidate_variants, decls, default_args, edge_grid, explore, explore_reusing, param_types,
-    parse_witness, render_args, CheckerOracle, ProverOracle, SymLimits,
+    candidate_variants, decls, decls_ir, default_args, edge_grid, explore, explore_reusing,
+    param_types, parse_witness, render_args, CheckerOracle, ProverOracle, SymLimits,
 };
 
 use sm_front::contract_static::{finite_param_points, ParamPoint};
@@ -929,6 +929,20 @@ fn ens_scope(
     Ok(())
 }
 
+/// S11 / RO-07-1: why no closure witness exists (no program lambda of a
+/// closure parameter's exact type, or one with a non-scalar capture).
+fn closure_gap(types: &[sm_front::types::Type], d: &crate::contract_symbolic::Decls) -> String {
+    types
+        .iter()
+        .filter(|t| matches!(t, sm_front::types::Type::Closure(_)) && !d.has_lambda(t))
+        .map(|t| {
+            format!(
+                "; no program lambda of type {t:?} with scalar captures to build a closure witness"
+            )
+        })
+        .collect()
+}
+
 /// RO-07-1b: why `sym-inv` did not replace an unknown verdict.
 fn note_inv(found: &mut [Finding], why: &str) {
     for f in found.iter_mut().filter(|f| f.verdict == Verdict::Unknown) {
@@ -982,7 +996,7 @@ fn judge(
             .candidates
             .get(&skey)
             .cloned()
-            .or_else(|| default_args(types, &decls(ctx.program)));
+            .or_else(|| default_args(types, &decls_ir(ctx.program, ctx.ir)));
         let (verdict, witness, detail) = match x.failing.get(&skey) {
             Some(Some(args)) => {
                 let (_, seen) = run_verified_function_semcode_observing_asserts(
@@ -1015,7 +1029,7 @@ fn judge(
                 // (from the defaults when the model gives no candidate).
                 let base = synth.as_ref().expect("candidate");
                 let mut tries = vec![base.clone()];
-                tries.extend(candidate_variants(base, types, &decls(ctx.program)));
+                tries.extend(candidate_variants(base, types, &decls_ir(ctx.program, ctx.ir)));
                 let n = tries.len();
                 let hit = tries.into_iter().enumerate().find(|(_, args)| {
                     let (_, seen) = run_verified_function_semcode_observing_asserts(
@@ -1052,8 +1066,10 @@ fn judge(
             Some(None) if method != "sym-sat" => (
                 Verdict::Unknown,
                 None,
-                "abstraction: the over-approximation admits a failing state; no concrete counterexample"
-                    .to_string(),
+                format!(
+                    "abstraction: the over-approximation admits a failing state; no concrete counterexample{}",
+                    closure_gap(types, &decls_ir(ctx.program, ctx.ir))
+                ),
             ),
             Some(None) => (
                 Verdict::Unknown,
@@ -1529,7 +1545,7 @@ pub(crate) fn check_certificate(
                 .collect();
             match verdict {
                 "refuted" => {
-                    let Some(args) = parse_witness(cols[5], &types, &decls(program)) else {
+                    let Some(args) = parse_witness(cols[5], &types, &decls_ir(program, &ir)) else {
                         return reject("unparsable witness");
                     };
                     let (_, seen) = run(&artifact, name, args, config)

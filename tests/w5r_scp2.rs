@@ -949,3 +949,91 @@ fn proved_helper_contracts_are_reused_soundly() {
     let o = verify(&d, "w5t_s11_ens.sm", "relabeled_ens.proof");
     assert!(!o.status.success(), "sym-ens proof accepted as sym-sum");
 }
+
+// ---- SEP-W5 S11 / RO-07-1: closure witnesses from the program's lambdas ----
+
+#[test]
+fn closure_witnesses_use_typed_program_lambdas() {
+    let d = work();
+    let v = findings(&d, "w5t_s11_closure.sm", &[]);
+    let get = |scope: &str| {
+        let f: Vec<_> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["scope"] == scope && f["kind"] == "assert")
+            .collect();
+        assert_eq!(f.len(), 1, "{scope}: {v}");
+        (
+            f[0]["verdict"].as_str().unwrap().to_string(),
+            f[0]["witness"].as_str().unwrap_or("").to_string(),
+            f[0]["detail"].as_str().unwrap().to_string(),
+        )
+    };
+    // A program lambda as the closure argument, and a captured value the
+    // failure needs; both replayed in the VM.
+    let (verdict, w, _) = get("fn apply");
+    assert_eq!(
+        (verdict.as_str(), w.as_str()),
+        ("refuted", "(closure __closure_4smain_0(7), 0)")
+    );
+    let (verdict, w, _) = get("fn at_zero");
+    assert_eq!(
+        (verdict.as_str(), w.as_str()),
+        ("refuted", "(closure __closure_4smain_0(64))")
+    );
+    // No lambda of the exact type: unknown, and the detail says why.
+    let (verdict, _, detail) = get("fn pred");
+    assert_eq!(verdict, "unknown");
+    assert!(detail.contains("no program lambda of type"), "{detail}");
+    let cert = certify(&d, "w5t_s11_closure.sm", "cl.proof", &[]);
+    let o = verify(&d, "w5t_s11_closure.sm", "cl.proof");
+    assert!(o.status.success(), "{}", text(&o));
+    // Forged: an unknown lambda, a capture that does not fail, and a lambda
+    // of another closure type.
+    for (name, forged) in [
+        (
+            "fake.proof",
+            reseal(&cert, |b| {
+                b.replace(
+                    "closure __closure_4smain_0(64)",
+                    "closure __closure_9fake_0(64)",
+                )
+            }),
+        ),
+        (
+            "capture.proof",
+            reseal(&cert, |b| {
+                b.replace(
+                    "closure __closure_4smain_0(64)",
+                    "closure __closure_4smain_0(63)",
+                )
+            }),
+        ),
+        (
+            "typed.proof",
+            reseal(&cert, |b| {
+                b.lines()
+                    .map(|l| {
+                        if l.starts_with("p\tfn pred\t") && l.contains("\tunknown\t") {
+                            let c: Vec<&str> = l.split('\t').collect();
+                            format!(
+                                "p\tfn pred\t{}\trefuted\tsym-abs\t(closure __closure_4smain_0(0), 3)\tforged",
+                                c[2]
+                            )
+                        } else {
+                            l.to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n"
+            }),
+        ),
+    ] {
+        assert_ne!(forged, cert, "{name}");
+        fs::write(d.join(name), forged).unwrap();
+        let o = verify(&d, "w5t_s11_closure.sm", name);
+        assert!(!o.status.success(), "{name} accepted");
+    }
+}

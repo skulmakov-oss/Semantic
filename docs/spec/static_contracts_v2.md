@@ -308,11 +308,30 @@ says `sym-inv: limit-solver`).
 candidate synthesized from the model (or, if there is none, the default
 arguments) is followed by at most 48 deterministic variants: each parameter
 in turn takes small, boundary and short collection values (non-default
-elements, `Some`, one-entry maps), then all parameters together. A variant
+elements, `Some`, one-entry maps, program lambdas), then all parameters together. A variant
 refutes the site only if the VM fails at that very site; the witness is
 rendered in the certificate (maps as `{key: value}`) and replayed by the
-checker. Closure parameters still get no candidate (no admitted closure
-value can be built outside the program).
+checker.
+
+**Closure witnesses (SEP-W5 S11 / RO-07-1).** A closure parameter's
+candidates are the program's own lambdas of exactly its type, each with
+default captured values and then each captured value in turn taking its
+samples (captured environment witnesses). A lambda's type is taken only from
+a type-checked call: its value (the register of its `MakeClosure`, or a local
+it was stored in) is argument *k* of a call to a program function whose
+parameter *k* has that closure type; a lambda seen with two types, or with a
+capture whose runtime family is not a scalar (bool, i32, u32, fx, f64, quad,
+text, unit), is not used. Such a witness is the same lambda code under another
+binding of its captures, i.e. a value the language can construct; it renders
+as `closure NAME(captures)` and the checker parses it only as a lambda of
+exactly the parameter's type with captures of their types, then replays it in
+the VM. The VM's `ClosureValue` is the code name plus captured values, so a
+closure whose code the artifact does not contain cannot be constructed: when
+the program has no lambda of the type, the claim stays `unknown` and the
+detail says so (an intrinsic limit of witnesses built from the admitted
+artifact, not an engine gap). Fixture `w5t_s11_closure.sm`: `apply` refuted by
+`(closure __closure_4smain_0(7), 0)`, `at_zero` by a captured value
+(`closure __closure_4smain_0(64)`), `pred` unknown (no `i32 -> bool` lambda).
 
 **Helper contract reuse (`sym-ens`, SEP-W5 S11 / RO-07-1).** After every
 scope has its own verdicts, a scope with an `unknown` symbolic verdict that
