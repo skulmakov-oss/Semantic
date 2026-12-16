@@ -225,6 +225,125 @@ struct Frame {
     ret_dst: Option<u16>,
     /// sym-abs: loop headers of this frame already generalized on this path.
     headers: std::collections::BTreeSet<usize>,
+    /// SEP-W5 S11 / RO-07-1 (`sym-ens`): a call replaced by its contract.
+    contract: Option<EnsSlice>,
+}
+
+/// SEP-W5 S11 / RO-07-1 (method `sym-ens`, docs/spec/static_contracts_v2.md):
+/// where a contract call runs in the callee's code. `[0, req_end)` binds the
+/// parameters and evaluates `requires` (assumed); the body is skipped and the
+/// result register gets an arbitrary value of the return type; then
+/// `[ens_start, Ret]` evaluates the first return's `ensures` (assumed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EnsSlice {
+    req_end: usize,
+    ens_start: usize,
+    result_reg: u16,
+}
+
+/// The contract slice of `f`, or `None` when a caller may not assume its
+/// `ensures`: hidden state (effects, PRNG, clock, closures), a parameter
+/// prologue of another shape, a parameter reassigned (the clause would read
+/// the final value, not the argument), or a `requires`/`ensures` region that
+/// stores, returns, asserts anything else, reads a non-parameter variable or
+/// jumps out of itself. Whether the `ensures` is *proved* is the caller's
+/// check (`contract_proof::reusable_contracts`).
+fn ens_slice(ir: &[IrFunction], f: &IrFunction) -> Option<EnsSlice> {
+    if crate::contract_proof::hidden_state_reason(ir, &f.name).is_some() {
+        return None;
+    }
+    let code = &f.instrs;
+    let n = f.params.len();
+    let mut params = std::collections::BTreeSet::new();
+    for (i, ins) in code.iter().take(n).enumerate() {
+        match ins {
+            IrInstr::StoreVar { name, src, .. } if usize::from(*src) == i => {
+                params.insert(name.as_str());
+            }
+            _ => return None,
+        }
+    }
+    if params.len() != n
+        || code
+            .iter()
+            .skip(n)
+            .any(|i| matches!(i, IrInstr::StoreVar { name, .. } if params.contains(name.as_str())))
+    {
+        return None;
+    }
+    let req_end = code
+        .iter()
+        .rposition(|i| {
+            matches!(
+                i,
+                IrInstr::Assert {
+                    origin: AssertOrigin::Requires(_),
+                    ..
+                }
+            )
+        })
+        .map_or(n, |k| k + 1);
+    let ens_start = code
+        .iter()
+        .position(|i| matches!(i, IrInstr::StoreVar { name, .. } if name == "result"))?;
+    if ens_start < req_end {
+        return None;
+    }
+    let IrInstr::StoreVar {
+        src: result_reg, ..
+    } = code[ens_start]
+    else {
+        return None;
+    };
+    let ret = ens_start
+        + code[ens_start..]
+            .iter()
+            .position(|i| matches!(i, IrInstr::Ret { .. }))?;
+    if !matches!(code[ret], IrInstr::Ret { src: Some(r) } if r == result_reg) {
+        return None;
+    }
+    let mut any_ens = false;
+    for (lo, hi, ens) in [(n, req_end, false), (ens_start + 1, ret, true)] {
+        let region = &code[lo..hi];
+        let labels: std::collections::BTreeSet<&str> = region
+            .iter()
+            .filter_map(|i| match i {
+                IrInstr::Label { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        for i in region {
+            match i {
+                IrInstr::Assert {
+                    origin: AssertOrigin::Ensures(_),
+                    ..
+                } if ens => any_ens = true,
+                IrInstr::Assert {
+                    origin: AssertOrigin::Requires(_),
+                    ..
+                } if !ens => {}
+                IrInstr::Assert { .. } | IrInstr::Ret { .. } | IrInstr::StoreVar { .. } => {
+                    return None
+                }
+                IrInstr::LoadVar { name, .. }
+                    if !params.contains(name.as_str()) && !(ens && name == "result") =>
+                {
+                    return None
+                }
+                IrInstr::Jmp { label } | IrInstr::JmpIf { label, .. }
+                    if !labels.contains(label.as_str()) =>
+                {
+                    return None
+                }
+                _ => {}
+            }
+        }
+    }
+    any_ens.then_some(EnsSlice {
+        req_end,
+        ens_start,
+        result_reg,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -555,6 +674,8 @@ struct Engine<'a> {
     inv: BTreeMap<(String, usize), Vec<Cand>>,
     /// RO-07-1b: the headers whose candidates this exploration has assumed.
     assumed: std::collections::BTreeSet<(String, usize)>,
+    /// S11 `sym-ens`: helpers whose calls are replaced by their contract.
+    ens: BTreeMap<String, EnsSlice>,
 }
 
 impl Engine<'_> {
@@ -1074,10 +1195,38 @@ pub(crate) fn explore(
     limits: SymLimits,
     abs: bool,
 ) -> Exploration {
+    explore_reusing(
+        ir,
+        entry,
+        params,
+        decls,
+        oracle,
+        limits,
+        abs,
+        &Default::default(),
+    )
+}
+
+/// `explore`, where a call to a helper in `reuse` (whose `ensures` the
+/// caller has checked to be proved) assumes its `requires` and `ensures`
+/// instead of running its body (S11, method `sym-ens`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn explore_reusing(
+    ir: &[IrFunction],
+    entry: &str,
+    params: &[Type],
+    decls: &Decls,
+    oracle: &mut dyn Oracle,
+    limits: SymLimits,
+    abs: bool,
+    reuse: &std::collections::BTreeSet<String>,
+) -> Exploration {
     // RO-07-1b: each restart has strictly fewer candidates, so this ends.
     let mut inv = BTreeMap::new();
     loop {
-        let (out, restart) = explore_round(ir, entry, params, decls, oracle, limits, abs, &mut inv);
+        let (out, restart) = explore_round(
+            ir, entry, params, decls, oracle, limits, abs, &mut inv, reuse,
+        );
         if !restart {
             return out;
         }
@@ -1095,6 +1244,7 @@ fn explore_round(
     limits: SymLimits,
     abs: bool,
     inv: &mut BTreeMap<(String, usize), Vec<Cand>>,
+    reuse: &std::collections::BTreeSet<String>,
 ) -> (Exploration, bool) {
     let mut out = Exploration::default();
     let decls = &Decls {
@@ -1187,6 +1337,12 @@ fn explore_round(
         ring: Default::default(),
         inv: std::mem::take(inv),
         assumed: Default::default(),
+        ens: ir
+            .iter()
+            .filter(|f| f.name != entry && reuse.contains(&f.name))
+            .filter(|f| decls.rets.contains_key(&f.name))
+            .filter_map(|f| Some((f.name.clone(), ens_slice(ir, f)?)))
+            .collect(),
     };
     if !e.code.contains_key(entry) {
         out.aborted = Some(format!("no IR function '{entry}'"));
@@ -1223,6 +1379,7 @@ fn explore_round(
                 vars: BTreeMap::new(),
                 ret_dst: None,
                 headers: Default::default(),
+                contract: None,
             };
             (
                 Path {
@@ -1291,6 +1448,28 @@ fn run_path(
         let fi = depth - 1;
         let func = path.frames[fi].func.clone();
         let ip = path.frames[fi].ip;
+        if let Some(sl) = path.frames[fi].contract {
+            if ip == sl.req_end {
+                // sym-ens: the requires held (else the callee traps and the
+                // path ends); the body is replaced by an arbitrary result of
+                // the return type, constrained by the ensures below.
+                let alts = param_alternatives(&mut e.cnf, &e.decls.rets[&func].clone(), &e.decls);
+                let mut forks: Vec<Path> = alts
+                    .into_iter()
+                    .map(|a| {
+                        let mut p = path.clone();
+                        p.frames[fi].ip = sl.ens_start;
+                        p.frames[fi].regs.insert(sl.result_reg, a);
+                        p
+                    })
+                    .collect();
+                if forks.len() != 1 {
+                    return Ok(forks);
+                }
+                path = forks.pop().expect("one result");
+                continue;
+            }
+        }
         let (instr, ordinal) = {
             let c = &e.code[func.as_str()];
             let instr =
@@ -1715,7 +1894,8 @@ fn run_path(
             IrInstr::Assert { cond, origin } => {
                 let c = as_b(&mut e.cnf, get(frame, cond)?)?;
                 let root = depth == 1 && func == e.entry;
-                if root && matches!(origin, AssertOrigin::Requires(_)) {
+                if frame.contract.is_some() || (root && matches!(origin, AssertOrigin::Requires(_)))
+                {
                     path.pc.push(c);
                 } else {
                     let site = (func.clone(), ordinal.expect("assert ordinal"));
@@ -1852,6 +2032,31 @@ fn run_path(
                     };
                     return Ok(fork_with(&path, fi, d, alts));
                 }
+                if let Some(sl) = e.ens.get(name.as_str()).copied() {
+                    // sym-ens: the call assumes the callee's proved contract.
+                    if depth >= e.limits.max_depth {
+                        return Err(format!(
+                            "limit-depth: call depth {} exceeded",
+                            e.limits.max_depth
+                        ));
+                    }
+                    path.abstracted = true;
+                    let regs = call_args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| Ok((i as u16, get(frame, *r)?)))
+                        .collect::<Step<_>>()?;
+                    path.frames.push(Frame {
+                        func: name,
+                        ip: 0,
+                        regs,
+                        vars: BTreeMap::new(),
+                        ret_dst: dst,
+                        headers: Default::default(),
+                        contract: Some(sl),
+                    });
+                    continue;
+                }
                 if e.pure.contains(name.as_str()) {
                     // sym-sum: a pure helper's result is an arbitrary value of
                     // its declared return type; its own sites are its scope's.
@@ -1883,6 +2088,7 @@ fn run_path(
                     vars: BTreeMap::new(),
                     ret_dst: dst,
                     headers: Default::default(),
+                    contract: None,
                 });
             }
             IrInstr::Ret { src } => {
@@ -3156,6 +3362,91 @@ fn main() { return; }
             .is_some_and(|o| matches!(o, AssertOrigin::Requires(_)))
     }
 
+    /// S11 `sym-ens`: which helpers a call may replace by their contract. A
+    /// reassigned parameter (the clause reads the final value) and a helper
+    /// without `ensures` are never replaced; a replaced call assumes exactly
+    /// requires and ensures, nothing more.
+    #[test]
+    fn contract_reuse_follows_the_frame_and_region_rules() {
+        let src = r#"
+fn sq(x: i32) -> i32
+    requires(x >= 0 && x <= 1000)
+    ensures(result >= x)
+{
+    if x < 2 { return x; }
+    return x * x;
+}
+fn shift(x: i32) -> i32
+    ensures(result == x)
+{
+    x = x + 1;
+    return x;
+}
+fn plain(x: i32) -> i32 { return x; }
+fn use_shift(a: i32) -> i32 {
+    let r: i32 = shift(a);
+    assert(r == a);
+    return r;
+}
+fn use_sq(a: i32) -> i32 {
+    let r: i32 = sq(a);
+    assert(r >= a);
+    return r;
+}
+fn use_sq_more(a: i32) -> i32 {
+    let r: i32 = sq(a);
+    assert(r >= a + 1);
+    return r;
+}
+fn main() { return; }
+"#;
+        let program = sm_front::parse_program(src).expect("parse");
+        let (_, ir) =
+            compile_program_to_semcode_and_ir(src, CompileProfile::RustLike, OptLevel::O0)
+                .expect("compile");
+        let slice = |n: &str| ens_slice(&ir, ir.iter().find(|f| f.name == n).expect("fn"));
+        assert!(slice("sq").is_some(), "requires + ensures helper");
+        assert!(slice("shift").is_none(), "reassigned parameter");
+        assert!(slice("plain").is_none(), "no ensures");
+        let reuse: std::collections::BTreeSet<String> = ["sq", "shift", "plain"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let limits = SymLimits {
+            summaries: true,
+            ..SymLimits::default()
+        };
+        let run = |name: &str| {
+            let types = param_types(&program, name).expect("types");
+            let mut o = ProverOracle {
+                log: String::new(),
+                max_conflicts: limits.max_conflicts,
+            };
+            let x = explore_reusing(
+                &ir,
+                name,
+                &types,
+                &decls(&program),
+                &mut o,
+                limits,
+                true,
+                &reuse,
+            );
+            assert!(x.aborted.is_none(), "{name}: {:?}", x.aborted);
+            x
+        };
+        // shift is inlined, so r == a + 1 and the assert fails.
+        assert!(run("use_shift")
+            .failing
+            .contains_key(&("use_shift".to_string(), 0)));
+        // requires and ensures of sq give r >= a ...
+        assert!(run("use_sq").failing.is_empty());
+        // ... and nothing more.
+        assert!(run("use_sq_more")
+            .failing
+            .contains_key(&("use_sq_more".to_string(), 0)));
+    }
+
     /// Soundness differential: an admissible grid point that fails a site in
     /// the VM must make `explore` report that site as failing (never proved);
     /// every symbolic counterexample must fail at its site in the VM; and the
@@ -3433,6 +3724,7 @@ fn main() { return; }
             ring: Default::default(),
             inv: Default::default(),
             assumed: Default::default(),
+            ens: Default::default(),
         };
         // The value the encoding determines under `ok`, or None if `ok` is
         // unsatisfiable; panics if more than one value is possible.

@@ -17,8 +17,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::contract_symbolic::{
-    candidate_variants, decls, default_args, edge_grid, explore, param_types, parse_witness,
-    render_args, CheckerOracle, ProverOracle, SymLimits,
+    candidate_variants, decls, default_args, edge_grid, explore, explore_reusing, param_types,
+    parse_witness, render_args, CheckerOracle, ProverOracle, SymLimits,
 };
 
 use sm_front::contract_static::{finite_param_points, ParamPoint};
@@ -252,6 +252,51 @@ pub(crate) fn analyze(
             config,
         };
         function_scope(&ctx, f, &name, limits, &mut findings, &mut sym_proofs)?;
+    }
+    // SEP-W5 S11 / RO-07-1: helper ensures reuse (method `sym-ens`), after
+    // every scope has its own verdicts.
+    let reuse = reusable_contracts(
+        &sites,
+        findings.iter().map(|f| {
+            // An enumeration proof counts only if no point stopped by quota.
+            let complete = f.method != "eval-enum" || !f.detail.contains("stopped by quota");
+            (
+                f.scope.as_str(),
+                f.site,
+                f.verdict.as_str(),
+                f.method,
+                complete,
+            )
+        }),
+    );
+    if !reuse.is_empty() {
+        let ctx = ScopeCtx {
+            program,
+            artifact: &artifact,
+            sites: &sites,
+            ir: &ir,
+            config,
+        };
+        for f in &program.functions {
+            let name = program.arena.symbol_name(f.name).to_string();
+            let scope = format!("fn {name}");
+            // ponytail: direct calls only; a contract reached through an
+            // inlined helper is not tried.
+            let calls = ir.iter().find(|g| g.name == name).is_some_and(|g| {
+                g.instrs.iter().any(
+                    |i| matches!(i, IrInstr::Call { name: c, .. } if *c != name && reuse.contains(c)),
+                )
+            });
+            if calls
+                && findings.iter().any(|x| {
+                    x.scope == scope
+                        && x.verdict == Verdict::Unknown
+                        && SYM_BASE.contains(&x.method)
+                })
+            {
+                ens_scope(&ctx, &name, &reuse, &mut findings, &mut sym_proofs)?;
+            }
+        }
     }
     Ok(Analysis {
         config,
@@ -781,6 +826,109 @@ fn symbolic_scope(
     Ok(())
 }
 
+/// Checked symbolic methods whose proofs never rest on another helper's
+/// contract.
+const SYM_BASE: &[&str] = &["sym-sat", "sym-abs", "sym-sum", "sym-inv", "sym-sum-inv"];
+
+/// SEP-W5 S11 / RO-07-1 (`sym-ens`): the helpers whose every `ensures` site
+/// is proved in the helper's own scope by a method of `SYM_BASE`, or by
+/// `eval-enum` with no point stopped by quota (`complete`), so no reuse rests
+/// on another reuse and there are no cycles. Prover and checker compute it
+/// from the same claims `(scope, site, verdict, method, complete)`.
+pub(crate) fn reusable_contracts<'a>(
+    sites: &[Site],
+    claims: impl IntoIterator<Item = (&'a str, usize, &'a str, &'a str, bool)>,
+) -> BTreeSet<String> {
+    let mut proved = BTreeSet::new();
+    for (scope, i, verdict, method, complete) in claims {
+        if verdict == "proved"
+            && complete
+            && (SYM_BASE.contains(&method) || method == "eval-enum")
+            && sites
+                .get(i)
+                .is_some_and(|s| scope.strip_prefix("fn ") == Some(s.function.as_str()))
+        {
+            proved.insert(i);
+        }
+    }
+    let mut all: BTreeMap<&str, bool> = BTreeMap::new();
+    for (i, s) in sites.iter().enumerate() {
+        if matches!(s.origin, Some(AssertOrigin::Ensures(_))) {
+            *all.entry(s.function.as_str()).or_insert(true) &= proved.contains(&i);
+        }
+    }
+    all.into_iter()
+        .filter(|(_, ok)| *ok)
+        .map(|(f, _)| f.to_string())
+        .collect()
+}
+
+/// S11 / RO-07-1: re-explores scope `name` with calls to the helpers in
+/// `reuse` replaced by their proved contracts (`sym-ens`). Only unknown
+/// verdicts may change; the proofs go to the scope's `ens` section.
+fn ens_scope(
+    ctx: &ScopeCtx<'_>,
+    name: &str,
+    reuse: &BTreeSet<String>,
+    findings: &mut [Finding],
+    sym_proofs: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let scope = format!("fn {name}");
+    let types = param_types(ctx.program, name).ok_or("no parameter types")?;
+    let own: Vec<usize> = (0..ctx.sites.len())
+        .filter(|&i| ctx.sites[i].function == name && !is_requires(&ctx.sites[i]))
+        .collect();
+    let pre: BTreeSet<(String, usize)> = ctx
+        .sites
+        .iter()
+        .filter(|s| s.function == name && is_requires(s))
+        .map(|s| (s.function.clone(), s.pc))
+        .collect();
+    let limits = SymLimits {
+        summaries: true,
+        ..SymLimits::default()
+    };
+    let mut oracle = ProverOracle {
+        log: String::new(),
+        max_conflicts: limits.max_conflicts,
+    };
+    let x = explore_reusing(
+        ctx.ir,
+        name,
+        &types,
+        &decls(ctx.program),
+        &mut oracle,
+        limits,
+        true,
+        reuse,
+    );
+    let mine = |f: &Finding| f.scope == scope && f.verdict == Verdict::Unknown;
+    if let Some(why) = &x.aborted {
+        for f in findings.iter_mut().filter(|f| mine(f)) {
+            f.detail.push_str(&format!("; sym-ens: {why}"));
+        }
+        return Ok(());
+    }
+    let (g, _) = judge(ctx, name, &own, &pre, "", &types, &x, "sym-ens", None)?;
+    let (mut changed, mut proved) = (false, false);
+    for n in g.into_iter().filter(|n| n.verdict != Verdict::Unknown) {
+        if let Some(f) = findings.iter_mut().find(|f| mine(f) && f.site == n.site) {
+            proved |= n.verdict == Verdict::Proved;
+            changed = true;
+            *f = n;
+        }
+    }
+    if !changed {
+        for f in findings.iter_mut().filter(|f| mine(f)) {
+            f.detail.push_str("; sym-ens: decides no further site");
+        }
+    }
+    if proved {
+        sym_proofs.insert(format!("{scope} ens"), oracle.log);
+    }
+    Ok(())
+}
+
 /// RO-07-1b: why `sym-inv` did not replace an unknown verdict.
 fn note_inv(found: &mut [Finding], why: &str) {
     for f in found.iter_mut().filter(|f| f.verdict == Verdict::Unknown) {
@@ -1288,6 +1436,37 @@ pub(crate) fn check_certificate(
     let mut main_run: Option<(Result<Value, RuntimeError>, AssertObservation)> = None;
     let mut enumerated: BTreeMap<String, Enumeration> = BTreeMap::new();
     let mut explored: BTreeMap<String, crate::contract_symbolic::Exploration> = BTreeMap::new();
+    // S11 `sym-ens`: the reusable contracts, from the claims themselves (each
+    // of which must re-check below, or the certificate is rejected).
+    let mut complete: BTreeMap<String, bool> = BTreeMap::new();
+    for c in claims
+        .iter()
+        .filter(|c| c[3] == "proved" && c[4] == "eval-enum")
+    {
+        let Some(name) = c[1].strip_prefix("fn ") else {
+            continue;
+        };
+        if complete.contains_key(name) {
+            continue;
+        }
+        let Some(f) = find_fn(program, name) else {
+            return reject(format!("no function '{name}'"));
+        };
+        let e = enumerate(program, f, name, &artifact, &sites, config)
+            .map_err(|e| format!("certificate REJECTED: {e}"))?;
+        complete.insert(name.to_string(), !e.blocked && e.resource_points == 0);
+        enumerated.insert(name.to_string(), e);
+    }
+    let reuse = reusable_contracts(
+        &sites,
+        claims.iter().filter_map(|c| {
+            let ok = c[4] != "eval-enum"
+                || c[1]
+                    .strip_prefix("fn ")
+                    .is_some_and(|n| complete.get(n) == Some(&true));
+            Some((c[1], c[2].parse().ok()?, c[3], c[4], ok))
+        }),
+    );
     for cols in claims {
         let (scope, verdict) = (cols[1], cols[3]);
         let index: usize = cols[2]
@@ -1326,12 +1505,15 @@ pub(crate) fn check_certificate(
             }
         } else if let (
             Some(name),
-            "sym-sat" | "sym-abs" | "sym-sum" | "sym-inv" | "sym-sum-inv" | "edge-grid",
+            "sym-sat" | "sym-abs" | "sym-sum" | "sym-inv" | "sym-sum-inv" | "sym-ens" | "edge-grid",
         ) = (scope.strip_prefix("fn "), cols[4])
         {
-            let abs = matches!(cols[4], "sym-abs" | "sym-sum" | "sym-inv" | "sym-sum-inv");
+            let abs = matches!(
+                cols[4],
+                "sym-abs" | "sym-sum" | "sym-inv" | "sym-sum-inv" | "sym-ens"
+            );
             let limits = SymLimits {
-                summaries: matches!(cols[4], "sym-sum" | "sym-sum-inv"),
+                summaries: matches!(cols[4], "sym-sum" | "sym-sum-inv" | "sym-ens"),
                 invariants: matches!(cols[4], "sym-inv" | "sym-sum-inv"),
                 ..SymLimits::default()
             };
@@ -1358,14 +1540,29 @@ pub(crate) fn check_certificate(
                 "proved" => {
                     let xkey = format!("{name}/{}", cols[4]);
                     if !explored.contains_key(&xkey) {
-                        let Some(section) = stream_section(&proofs, scope) else {
-                            return reject(format!("no proofs for scope '{scope}'"));
+                        let ens = cols[4] == "sym-ens";
+                        let section_name = if ens {
+                            format!("{scope} ens")
+                        } else {
+                            scope.to_string()
+                        };
+                        let Some(section) = stream_section(&proofs, &section_name) else {
+                            return reject(format!("no proofs for scope '{section_name}'"));
                         };
                         let mut oracle = CheckerOracle {
                             lines: section.lines(),
                         };
-                        let x =
-                            explore(&ir, name, &types, &decls(program), &mut oracle, limits, abs);
+                        let none = BTreeSet::new();
+                        let x = explore_reusing(
+                            &ir,
+                            name,
+                            &types,
+                            &decls(program),
+                            &mut oracle,
+                            limits,
+                            abs,
+                            if ens { &reuse } else { &none },
+                        );
                         if let Some(reason) = &x.aborted {
                             return reject(format!(
                                 "{} proofs of '{scope}' do not check: {reason}",
@@ -1423,7 +1620,9 @@ pub(crate) fn check_certificate(
             // authorizes elision only if no reachable code reads such state.
             let own_pure_site = own_site
                 && match cols[4] {
-                    "sym-sat" | "sym-abs" | "sym-sum" | "sym-inv" | "sym-sum-inv" => true,
+                    "sym-sat" | "sym-abs" | "sym-sum" | "sym-inv" | "sym-sum-inv" | "sym-ens" => {
+                        true
+                    }
                     "eval-enum" => hidden_state_reason(&ir, &site.function).is_none(),
                     _ => false,
                 };

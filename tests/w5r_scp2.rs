@@ -873,3 +873,79 @@ fn checked_loop_invariants_and_bounded_search_stay_sound() {
     let o = verify(&d, "w5t_ro07_1b.sm", "forged.proof");
     assert!(!o.status.success(), "forged map witness accepted");
 }
+
+// ---- SEP-W5 S11 / RO-07-1: helper ensures reuse (sym-ens) ----
+
+#[test]
+fn proved_helper_contracts_are_reused_soundly() {
+    let d = work();
+    let v = findings(&d, "w5t_s11_ens.sm", &[]);
+    let get = |scope: &str| {
+        let f: Vec<_> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["scope"] == scope && f["kind"] == "assert")
+            .collect();
+        assert_eq!(f.len(), 1, "{scope}: {v}");
+        (
+            f[0]["verdict"].as_str().unwrap().to_string(),
+            f[0]["method"].as_str().unwrap().to_string(),
+            f[0]["detail"].as_str().unwrap().to_string(),
+        )
+    };
+    // The callers' asserts follow from the helpers' proved contracts (with
+    // and without requires; half's by exhaustive enumeration).
+    for scope in ["fn total", "fn pre_trap"] {
+        let (verdict, method, detail) = get(scope);
+        assert_eq!(
+            (verdict.as_str(), method.as_str()),
+            ("proved", "sym-ens"),
+            "{scope}: {detail}"
+        );
+    }
+    // More than the contract says, a false contract and a reassigned
+    // parameter: never proved.
+    assert_eq!(get("fn bad_weak").0, "refuted");
+    assert_eq!(get("fn bad_subst").0, "refuted");
+    let (verdict, _, detail) = get("fn bad_false");
+    assert_eq!(verdict, "unknown", "{detail}");
+    for f in v["findings"].as_array().unwrap() {
+        let scope = f["scope"].as_str().unwrap();
+        assert!(
+            !(scope.starts_with("fn bad_") && f["verdict"] == "proved" && f["kind"] == "assert"),
+            "{f}"
+        );
+    }
+    let cert = certify(&d, "w5t_s11_ens.sm", "ens.proof", &[]);
+    let o = verify(&d, "w5t_s11_ens.sm", "ens.proof");
+    assert!(o.status.success(), "{}", text(&o));
+    // The checker derives the reusable contracts from the certificate: with
+    // bucket's ensures claims withdrawn, total's sym-ens claim does not
+    // re-check; nor does a sym-ens proof relabelled sym-sum.
+    let withdrawn = reseal(&cert, |b| {
+        b.lines()
+            .map(|l| {
+                if l.starts_with("p\tfn bucket\t") {
+                    l.replacen("\tproved\tsym-sat\t", "\tunknown\tsym-sat\t", 1)
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    });
+    assert_ne!(withdrawn, cert);
+    fs::write(d.join("withdrawn.proof"), withdrawn).unwrap();
+    let o = verify(&d, "w5t_s11_ens.sm", "withdrawn.proof");
+    assert!(
+        !o.status.success(),
+        "sym-ens accepted without the helper's proof"
+    );
+    let relabeled = reseal(&cert, |b| b.replace("\tsym-ens\t", "\tsym-sum\t"));
+    assert_ne!(relabeled, cert);
+    fs::write(d.join("relabeled_ens.proof"), relabeled).unwrap();
+    let o = verify(&d, "w5t_s11_ens.sm", "relabeled_ens.proof");
+    assert!(!o.status.success(), "sym-ens proof accepted as sym-sum");
+}

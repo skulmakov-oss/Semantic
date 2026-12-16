@@ -312,8 +312,37 @@ elements, `Some`, one-entry maps), then all parameters together. A variant
 refutes the site only if the VM fails at that very site; the witness is
 rendered in the certificate (maps as `{key: value}`) and replayed by the
 checker. Closure parameters still get no candidate (no admitted closure
-value can be built outside the program), and helper `ensures` are not reused
-by summaries (`sym-sum` keeps return-type summaries).
+value can be built outside the program).
+
+**Helper contract reuse (`sym-ens`, SEP-W5 S11 / RO-07-1).** After every
+scope has its own verdicts, a scope with an `unknown` symbolic verdict that
+directly calls a *reusable* helper is re-explored (length/havoc abstraction,
+type summaries for other pure helpers) with each such call replaced by the
+helper's contract: the call binds the arguments, evaluates the helper's
+`requires` and assumes it (an argument that violates it makes the VM trap in
+the helper, so no later site of the caller is reached with it), gives the
+result an arbitrary value of the return type and assumes the `ensures` of the
+helper's first return. A helper is reusable only if (1) every `ensures` site
+of it is `proved` in its own scope by `sym-sat`, `sym-abs`, `sym-sum`,
+`sym-inv`, `sym-sum-inv`, or `eval-enum` with no point stopped by quota (never
+by `sym-ens`: no reuse rests on another, so there are no cycles); (2) it reads
+no hidden state (effects, PRNG, clock, closures: §RO-07-5), so its result
+depends on its arguments only and values are immutable (no aliasing); (3) it
+never reassigns a parameter (an `ensures` reads the final value of a
+parameter, not the argument; frame rule); and (4) its `requires` prefix and
+`ensures` check store nothing, read only parameters and `result`, assert only
+their own clauses and do not jump out. Any other call is inlined or
+summarized by type as before. Only `unknown` verdicts can change; each new
+claim carries method `sym-ens`, its oracle log is the side-file section
+`scope fn F ens`, and the checker recomputes the reusable set from the
+certificate's own claims (each of which must re-check; an `eval-enum` claim
+counts only if its enumeration stops no point by quota) before re-exploring.
+Default limits are unchanged. Not covered: contracts reached only through an
+inlined helper (direct calls only) and helpers without `ensures`. Fixture
+`w5t_s11_ens.sm`: `total` (four calls of a 13-path helper, 28561 paths) and
+`pre_trap` (a `requires` helper proved by enumeration) are proved; a caller
+that needs more than the contract, a false contract and a reassigned parameter
+are refuted or stay unknown.
 
 ## 3d. Numeric families and closures (SEP-W5S / RO-07-4)
 
