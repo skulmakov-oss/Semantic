@@ -709,9 +709,11 @@ syntax but is statement-only in the current contract.
 ## Compile-time Constants, Derives and Declarative Macros
 
 SEP-W5, current-main experimental. Top-level `const NAME: T = expr;` is evaluated at compile
-time by a bounded, effect-free evaluator (`item.const.top_level`). `derive(Show, Eq, Schema)`
-generates functions for a following `record`/`enum`. Hygienic `macro name(params) { ... }`
-templates are invoked as `name!(args)`. The normative rules are in `metaprogramming_v1.md`.
+time by a bounded, effect-free evaluator or staged VM pass (`item.const.top_level`).
+`derive(Show, Eq, Schema, Reflect, Codec)` and pure user-defined `derive_macro` generate
+functions for a following `record`/`enum`/`schema`. Hygienic `macro name(params) { ... }`
+and pattern-based `macro_rules! name { ... }` templates are invoked as `name!(args)`. The
+normative rules are in `metaprogramming_v1.md`.
 
 ## ASCII Byte Literal
 

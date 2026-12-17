@@ -934,10 +934,20 @@ pub fn parse_unit(text: &str) -> Result<UnitExponents, String> {
             if !ok {
                 return Err(format!("malformed unit '{text}'"));
             }
-            let e = out.entry(name.to_string()).or_insert(0);
-            *e = e
-                .checked_add(sign.saturating_mul(exp))
+            if exp == i32::MIN {
+                return Err(format!("unit exponent overflow in '{text}'"));
+            }
+            let signed = sign
+                .checked_mul(exp)
                 .ok_or_else(|| format!("unit exponent overflow in '{text}'"))?;
+            let e = out.entry(name.to_string()).or_insert(0);
+            let next = e
+                .checked_add(signed)
+                .ok_or_else(|| format!("unit exponent overflow in '{text}'"))?;
+            if next == i32::MIN {
+                return Err(format!("unit exponent overflow in '{text}'"));
+            }
+            *e = next;
         }
         first = false;
         if end == rest.len() {
@@ -952,22 +962,22 @@ pub fn parse_unit(text: &str) -> Result<UnitExponents, String> {
 
 /// The canonical text of a unit (`kg*m/s^2`); `parse_unit` inverts it.
 pub fn render_unit(u: &UnitExponents) -> String {
-    let part = |n: &String, e: i32| {
-        if e == 1 {
+    let part = |n: &String, mag: u32| {
+        if mag == 1 {
             n.clone()
         } else {
-            format!("{n}^{e}")
+            format!("{n}^{mag}")
         }
     };
     let pos: Vec<String> = u
         .iter()
         .filter(|(_, e)| **e > 0)
-        .map(|(n, e)| part(n, *e))
+        .map(|(n, e)| part(n, e.unsigned_abs()))
         .collect();
     let neg: Vec<String> = u
         .iter()
         .filter(|(_, e)| **e < 0)
-        .map(|(n, e)| part(n, -*e))
+        .map(|(n, e)| part(n, e.unsigned_abs()))
         .collect();
     let num = if pos.is_empty() {
         "1".to_string()
@@ -2618,4 +2628,30 @@ pub fn int_cast_target(name: &str) -> Option<(bool, Type)> {
         other => Type::Int(IntKind::from_name(other)?),
     };
     Some((checked, ty))
+}
+
+#[cfg(test)]
+mod unit_exponent_tests {
+    use super::*;
+    use alloc::string::ToString;
+
+    #[test]
+    fn parse_unit_rejects_exponent_overflow_and_i32_min() {
+        assert!(parse_unit("m^-2147483648").is_err());
+        assert!(parse_unit("1/m^-2147483648").is_err());
+        assert!(parse_unit("m*m^-2147483648").is_err());
+        assert!(parse_unit("m^-2147483648*m").is_err());
+        assert!(parse_unit("m^2000000000*m^2000000000").is_err());
+        assert!(parse_unit("m^-2000000000/m^2000000000").is_err());
+        let ok = parse_unit("kg*m/s^2").unwrap();
+        assert_eq!(render_unit(&ok), "kg*m/s^2");
+        assert_eq!(parse_unit(&render_unit(&ok)).unwrap(), ok);
+    }
+
+    #[test]
+    fn render_unit_never_panics_on_i32_min() {
+        let mut u = UnitExponents::new();
+        u.insert("m".to_string(), i32::MIN);
+        assert_eq!(render_unit(&u), "1/m^2147483648");
+    }
 }

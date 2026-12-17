@@ -304,8 +304,9 @@ Current rules:
 - plain same-family `u32` binary `+`, `-`, `*`, `/`, `%` and `<`, `<=`, `>`, `>=` are
   admitted by SHF-3A2 (`compiler_u32_v0.md`): `+ - *` are checked (overflow and underflow
   trap `ArithmeticOverflow`, unlike wrapping `i32`), `/ %` by zero trap `DivisionByZero`, and
-  ordering is unsigned; measured `u32` arithmetic/ordering and unary `-` on `u32` stay
-  rejected
+  ordering is unsigned; measured `u32` arithmetic and same-unit ordering are
+  admitted under the SEP-W5T unit algebra (`source_semantics.md`), while `%`
+  on measured values and unary `-` on `u32` stay rejected
 - implicit cross-family numeric coercion is not part of the current contract
 
 ## F64

@@ -392,14 +392,18 @@ SEP-W5T / RO-09-6 coherent unit algebra (every measured carrier):
   without unit annotations do not run it.
 - versioned unit definitions: at most one top-level block
   `units version(V) { u = p b; w = p/q b; }` defines each unit `u` as the
-  exact positive rational `p/q` (integers `1..=1e9`, reduced) times a base
-  unit `b`. It expands to `units_version() -> i32`, `units_table() -> text`
-  (the canonical table, so a program can pin the definitions it was built
-  against) and typed conversion functions, so converting an incompatible
+  exact positive rational `p/q` (integers `1..=1e9`, reduced) times a base or
+  earlier-defined unit `b`. Transitive chains within the same base dimension
+  compose via exact rational arithmetic (cycles are rejected; composed factors
+  must stay within `[1e-9, 1e9]` and numerator/denominator `<= 2^53`). It
+  expands to `units_version() -> i32`, `units_table() -> text` (the canonical
+  table, so a program can pin the definitions it was built against) and typed
+  conversion functions for every pair connected by a chain (unless overridden
+  by a user-defined `convert_u_to_v` function), so converting an incompatible
   unit is a type error:
-  - `convert_u_to_b` / `convert_b_to_u` (`f64`): the factor is rounded once
-    to nearest-even binary64 and applied by one multiplication (at most one
-    further rounding).
+  - `convert_u_to_b` / `convert_b_to_u` (`f64`): the composed rational factor
+    is rounded once to nearest-even binary64 and applied by one multiplication
+    (at most one further rounding).
   - only for integer factors (`q == 1`): `convert_u_to_b_i32` /
     `convert_u_to_b_u32` scale up and refuse overflow (`i32`: an exact
     back-division check fails the assertion; `u32`: the checked multiply
@@ -410,7 +414,13 @@ SEP-W5T / RO-09-6 coherent unit algebra (every measured carrier):
     multiplication).
   A conversion a definition cannot provide exactly is not generated: calling
   it is an unknown-function error, not a silent approximation.
-- `%` stays rejected; ordering comparisons on measured `u32` stay excluded.
+- unit exponent arithmetic (`*`, `/`, `^k`) is checked: exponent overflow
+  (including `i32::MIN`, which has no symmetric `i32` negation) is a compile
+  error rather than silent saturation.
+- `%` on measured values stays rejected. Same-carrier, same-unit ordering
+  comparisons (`<`, `<=`, `>`, `>=`) are admitted on measured `i32`, `u32`,
+  `f64` (IEEE semantics, NaN comparisons false), and `fx`; cross-unit or
+  cross-carrier ordering stays rejected.
 
 ## Range Literal
 

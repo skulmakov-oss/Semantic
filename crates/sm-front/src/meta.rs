@@ -941,8 +941,8 @@ fn codec_hex(d: i32) -> text { if d < 10 { return to_text(d); } if d == 10 { ret
 fn codec_hexval(c: i32) -> i32 { if c >= 48 && c <= 57 { return c - 48; } if c >= 97 && c <= 102 { return c - 87; } return -1; }\n\
 fn codec_small_f64(d: i32) -> f64 { let mut r: f64 = 0.0; let mut i: i32 = 0; while i < d { r = r + 1.0; i = i + 1; } return r; }\n\
 fn codec_enc_f64(x: f64) -> text { let zero: f64 = 0.0; if x != x { return \"fnan;\"; } if x == zero { if 1.0 / x < zero { return \"f-0;\"; } return \"f+0;\"; } let mut sign: text = \"+\"; let mut m: f64 = x; if x < zero { sign = \"-\"; m = zero - x; } if m - m != zero { return \"f\" + sign + \"inf;\"; } let mut e: i32 = 0; while m >= 4294967296.0 { m = m / 4294967296.0; e = e + 32; } while m >= 2.0 { m = m / 2.0; e = e + 1; } while m < 0.00000000023283064365386962890625 { m = m * 4294967296.0; e = e - 32; } while m < 1.0 { m = m * 2.0; e = e - 1; } let mut f: f64 = (m - 1.0) * 4503599627370496.0; let mut place: f64 = 281474976710656.0; let mut out: text = \"f\" + sign; let mut i: i32 = 0; while i < 13 { let mut d: i32 = 0; while f >= place { f = f - place; d = d + 1; } out = out + codec_hex(d); place = place / 16.0; i = i + 1; } return out + \"p\" + to_text(e) + \";\"; }\n\
-fn codec_f64_body(b: text) -> Result(f64, text) { let zero: f64 = 0.0; if b == \"nan\" { return Result::Ok(zero / zero); } if b == \"+inf\" { return Result::Ok(1.0 / zero); } if b == \"-inf\" { return Result::Ok((zero - 1.0) / zero); } if b == \"+0\" { return Result::Ok(zero); } if b == \"-0\" { return Result::Ok(zero * (zero - 1.0)); } let s0 = codec_byte(b, 0); if s0 != 43 && s0 != 45 { return Result::Err(\"codec: malformed f64 sign\"); } let mut frac: f64 = 0.0; let mut i: i32 = 1; while i < 14 { let d = codec_hexval(codec_byte(b, i)); if d < 0 { return Result::Err(\"codec: malformed f64 digit\"); } frac = frac * 16.0 + codec_small_f64(d); i = i + 1; } if codec_byte(b, 14) != 112 { return Result::Err(\"codec: malformed f64 exponent\"); } let neg = codec_byte(b, 15) == 45; let mut q: i32 = 15; if neg { q = 16; } let e = codec_digits(b, q, neg)?; if e.pos != (text_len(b) as i32) { return Result::Err(\"codec: malformed f64 exponent\"); } if e.v < -1074 || e.v > 1023 { return Result::Err(\"codec: f64 exponent out of range\"); } let mut v: f64 = 1.0 + frac / 4503599627370496.0; let mut k: i32 = e.v; while k > 0 { v = v * 2.0; k = k - 1; } while k < 0 { v = v / 2.0; k = k + 1; } if s0 == 45 { v = zero - v; } return Result::Ok(v); }\n\
-fn codec_dec_f64(s: text, pos: i32) -> Result(CodecF64, text) { let p = codec_expect(s, pos, 102)?; let mut q: i32 = p; let mut c = codec_byte(s, q); while c >= 0 && c != 59 && q - p < 24 { q = q + 1; c = codec_byte(s, q); } if c < 0 { return Result::Err(\"codec: truncated input\" + codec_at(q)); } if c != 59 { return Result::Err(\"codec: malformed f64\" + codec_at(p)); } match text_slice(s, p as u32, q as u32) { Option::Some(b) => { let v = codec_f64_body(b)?; if codec_enc_f64(v) != \"f\" + b + \";\" { return Result::Err(\"codec: non-canonical f64\" + codec_at(p)); } return Result::Ok(CodecF64 { v: v, pos: q + 1 }); } Option::None => { return Result::Err(\"codec: malformed f64\" + codec_at(p)); } } }\n";
+fn codec_f64_body(s: text, p: i32, q: i32, b: text) -> Result(f64, text) { let zero: f64 = 0.0; if b == \"nan\" { return Result::Ok(zero / zero); } if b == \"+inf\" { return Result::Ok(1.0 / zero); } if b == \"-inf\" { return Result::Ok((zero - 1.0) / zero); } if b == \"+0\" { return Result::Ok(zero); } if b == \"-0\" { return Result::Ok(zero * (zero - 1.0)); } let s0 = codec_byte(b, 0); if s0 != 43 && s0 != 45 { return Result::Err(\"codec: malformed f64 sign\" + codec_at(p)); } let mut frac: f64 = 0.0; let mut i: i32 = 1; while i < 14 { let d = codec_hexval(codec_byte(b, i)); if d < 0 { return Result::Err(\"codec: malformed f64 digit\" + codec_at(p + i)); } frac = frac * 16.0 + codec_small_f64(d); i = i + 1; } if codec_byte(b, 14) != 112 { return Result::Err(\"codec: malformed f64 exponent\" + codec_at(p + 14)); } let neg = codec_byte(b, 15) == 45; let mut exp_off: i32 = 15; if neg { exp_off = 16; } let e = codec_digits(s, p + exp_off, neg)?; if e.pos != q { return Result::Err(\"codec: malformed f64 exponent\" + codec_at(e.pos)); } if e.v < -1074 || e.v > 1023 { return Result::Err(\"codec: f64 exponent out of range\" + codec_at(p + 15)); } let mut v: f64 = 1.0 + frac / 4503599627370496.0; let mut k: i32 = e.v; while k > 0 { v = v * 2.0; k = k - 1; } while k < 0 { v = v / 2.0; k = k + 1; } if s0 == 45 { v = zero - v; } return Result::Ok(v); }\n\
+fn codec_dec_f64(s: text, pos: i32) -> Result(CodecF64, text) { let p = codec_expect(s, pos, 102)?; let mut q: i32 = p; let mut c = codec_byte(s, q); while c >= 0 && c != 59 && q - p < 24 { q = q + 1; c = codec_byte(s, q); } if c < 0 { return Result::Err(\"codec: truncated input\" + codec_at(q)); } if c != 59 { return Result::Err(\"codec: malformed f64\" + codec_at(p)); } match text_slice(s, p as u32, q as u32) { Option::Some(b) => { let v = codec_f64_body(s, p, q, b)?; if codec_enc_f64(v) != \"f\" + b + \";\" { return Result::Err(\"codec: non-canonical f64\" + codec_at(p)); } return Result::Ok(CodecF64 { v: v, pos: q + 1 }); } Option::None => { return Result::Err(\"codec: malformed f64\" + codec_at(p)); } } }\n";
 
 /// Codec generation state shared by every `derive(Codec)` of one program:
 /// helpers and generic instantiations are generated once each.
@@ -1071,9 +1071,42 @@ fn codec_dec(k: &str, pos: &str) -> String {
 /// `G<A>` (its nominal identity on the wire). Anything else is rejected here
 /// with the member and its type, so no value is ever encoded lossily or
 /// decoded into a type that did not opt in.
+fn parse_mangled_codec_ty(
+    parts: &[&str],
+    idx: &mut usize,
+    cg: &CodecGen,
+    depth: usize,
+) -> Option<Vec<String>> {
+    if depth > CODEC_MAX_DEPTH as usize {
+        return None;
+    }
+    let head = *parts.get(*idx)?;
+    *idx += 1;
+    if head == "Seq" {
+        let inner = parse_mangled_codec_ty(parts, idx, cg, depth + 1)?;
+        let mut out = vec!["Sequence".to_string(), "(".to_string()];
+        out.extend(inner);
+        out.push(")".to_string());
+        return Some(out);
+    }
+    if let Some(gd) = cg.generic(head) {
+        let arity = gd.tparams.len();
+        let mut out = vec![head.to_string(), "<".to_string()];
+        for k in 0..arity {
+            if k > 0 {
+                out.push(",".to_string());
+            }
+            out.extend(parse_mangled_codec_ty(parts, idx, cg, depth + 1)?);
+        }
+        out.push(">".to_string());
+        return Some(out);
+    }
+    Some(vec![head.to_string()])
+}
+
 fn gen_codec(d: &Decl, cg: &mut CodecGen) -> Result<String, String> {
     if !d.tparams.is_empty() {
-        // Instantiations the program names directly.
+        // Instantiations the program names directly (including nested Seq / generic args).
         let prefix = format!("{}__", d.name);
         let named: BTreeSet<String> = cg
             .program
@@ -1087,14 +1120,38 @@ fn gen_codec(d: &Decl, cg: &mut CodecGen) -> Result<String, String> {
             })
             .collect();
         for args in named {
-            let mut ty = vec![d.name.clone(), "<".to_string()];
-            for (i, a) in args.split("__").enumerate() {
-                if i > 0 {
-                    ty.push(",".into());
+            let parts: Vec<&str> = args.split("__").collect();
+            let mut idx = 0usize;
+            let mut parsed = Some(vec![d.name.clone(), "<".to_string()]);
+            for k in 0..d.tparams.len() {
+                if let Some(ref mut ty) = parsed {
+                    if k > 0 {
+                        ty.push(",".to_string());
+                    }
+                    if let Some(arg_ty) = parse_mangled_codec_ty(&parts, &mut idx, cg, 0) {
+                        ty.extend(arg_ty);
+                    } else {
+                        parsed = None;
+                    }
                 }
-                ty.push(a.to_string());
             }
-            ty.push(">".into());
+            let ty = match parsed {
+                Some(mut ty) if idx == parts.len() => {
+                    ty.push(">".to_string());
+                    ty
+                }
+                _ => {
+                    let mut fallback = vec![d.name.clone(), "<".to_string()];
+                    for (i, a) in parts.iter().enumerate() {
+                        if i > 0 {
+                            fallback.push(",".into());
+                        }
+                        fallback.push((*a).to_string());
+                    }
+                    fallback.push(">".into());
+                    fallback
+                }
+            };
             cg.kind(&ty, &format!("'{}{args}_encode'", prefix))?;
         }
         return Ok(core::mem::take(&mut cg.extra));
@@ -1859,7 +1916,14 @@ fn canonicalize_hygiene(tokens: &mut [Token]) {
         .collect();
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     for t in tokens.iter_mut().filter(|t| t.kind == K::Ident) {
-        let Some((base, k)) = t.text.split_once("#r") else {
+        let Some((base, k)) = t
+            .text
+            .split_once("#r")
+            .or_else(|| t.text.split_once("#m"))
+            .filter(|(base, k)| {
+                *base != "const" && !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())
+            })
+        else {
             continue;
         };
         let name = match map.get(&t.text) {
@@ -2097,7 +2161,7 @@ pub fn plan_user_derives(input: &str) -> Result<Option<UserDerivePlan>, Frontend
             transformer: transformer.clone(),
         });
     }
-    let roots: Vec<String> = decls.values().map(|(f, _)| f.clone()).collect();
+    let roots: Vec<(String, usize)> = decls.values().cloned().collect();
     let meta = format!(
         "{DERIVE_PRELUDE}{}\n{wrappers}",
         meta_slice(&stripped, &roots)?
@@ -2274,7 +2338,7 @@ fn item_literal(d: &Decl) -> String {
 
 /// The top-level items of `src` a meta program needs: every type and macro
 /// declaration, plus the functions and consts reachable from `roots`.
-fn meta_slice(src: &str, roots: &[String]) -> Result<String, FrontendError> {
+fn meta_slice(src: &str, roots: &[(String, usize)]) -> Result<String, FrontendError> {
     let t = crate::lexer::lex_tokens(src)?;
     struct Seg {
         start: usize,
@@ -2325,7 +2389,7 @@ fn meta_slice(src: &str, roots: &[String]) -> Result<String, FrontendError> {
         i = nx(&t, j + 1);
     }
     let callable = |s: &Seg| s.kind == "fn" || s.kind == "const";
-    let mut reached: BTreeSet<String> = roots.iter().cloned().collect();
+    let mut reached: BTreeSet<String> = roots.iter().map(|(r, _)| r.clone()).collect();
     loop {
         let before = reached.len();
         let more: Vec<String> = segs
@@ -2338,10 +2402,10 @@ fn meta_slice(src: &str, roots: &[String]) -> Result<String, FrontendError> {
             break;
         }
     }
-    for r in roots {
+    for (r, pos) in roots {
         if !segs.iter().any(|s| s.kind == "fn" && &s.name == r) {
             return Err(err(
-                0,
+                *pos,
                 format!("derive_macro transformer '{r}' is not a function"),
             ));
         }
@@ -2659,14 +2723,30 @@ struct Transcriber<'a> {
 
 impl Transcriber<'_> {
     fn run(&self, tm: &[Pat], b: &Bindings, out: &mut Vec<Token>) -> Result<(), String> {
-        for p in tm {
+        for (idx, p) in tm.iter().enumerate() {
             match p {
                 Pat::Tok(t) => {
                     let mut t = t.clone();
                     t.pos = self.origin.pos;
                     t.mark = self.origin.mark;
                     if t.kind == K::Ident && self.hygienic.contains(&t.text) {
-                        t.text = format!("{}#r{}", t.text, self.k);
+                        let mut prev_iter = out.iter().rev().filter(|x| !is_layout(x.kind));
+                        let prev = prev_iter.next();
+                        let prev2 = prev_iter.next();
+                        let binder = prev.is_some_and(|x| matches!(x.kind, K::KwLet | K::KwFor))
+                            || (prev.is_some_and(|x| x.kind == K::Ident && x.text == "mut")
+                                && prev2.is_some_and(|x| x.kind == K::KwLet));
+                        let next_kind = tm[idx + 1..].iter().find_map(|np| match np {
+                            Pat::Tok(nt) if !is_layout(nt.kind) => Some(nt.kind),
+                            Pat::Tok(_) => None,
+                            _ => Some(K::Ident),
+                        });
+                        let skip_member = !binder
+                            && (prev.is_some_and(|x| matches!(x.kind, K::Dot | K::PathSep))
+                                || matches!(next_kind, Some(K::Bang | K::PathSep | K::Colon)));
+                        if !skip_member {
+                            t.text = format!("{}#r{}", t.text, self.k);
+                        }
                     }
                     out.push(t);
                 }
@@ -2919,10 +2999,51 @@ mod tests {
 
     #[test]
     fn macro_hygiene_renames_template_locals_and_binds_args_once() {
-        let out = exp("macro twice(x) { let t = x; t + t }\nfn main() { let t = 5; let r = twice!(t + 1); return; }\n").unwrap();
-        assert!(out.contains("let x#m1 = ( t + 1 ) ;"), "{out}");
-        assert!(out.contains("let t#m1 = x#m1 ;"), "{out}");
-        assert!(out.contains("t#m1 + t#m1"), "{out}");
+        let src =
+            "macro twice(x) { let t = x; t + t }\nfn main() { let t = 5; let r = twice!(t + 1); return; }\n";
+        let dbg = render_expanded_debug(src).unwrap();
+        assert!(dbg.contains("let x#m1 = ( t + 1 ) ;"), "{dbg}");
+        assert!(dbg.contains("let t#m1 = x#m1 ;"), "{dbg}");
+        assert!(dbg.contains("t#m1 + t#m1"), "{dbg}");
+        let canon = render_expanded(src).unwrap();
+        assert!(!canon.contains('#'), "canonical export leaked '#': {canon}");
+        assert!(canon.contains("let x__h1 = ( t + 1 ) ;"), "{canon}");
+        assert!(canon.contains("let t__h1 = x__h1 ;"), "{canon}");
+        assert!(canon.contains("t__h1 + t__h1"), "{canon}");
+        assert_eq!(render_expanded(&canon).unwrap(), canon);
+    }
+
+    #[test]
+    fn type_tree_malformed_tokens_yield_single_opaque_leaf() {
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(
+            type_tree(&[], &empty),
+            vec![("opaque".to_string(), String::new(), 0)]
+        );
+        let malformed = vec![
+            "Sequence".to_string(),
+            "(".to_string(),
+            "i32".to_string(),
+            ",".to_string(),
+        ];
+        let nodes = type_tree(&malformed, &empty);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].0, "opaque");
+        assert_eq!(nodes[0].2, 0);
+    }
+
+    #[test]
+    fn mangled_codec_ty_nesting_is_depth_bounded() {
+        let deep = format!("Box__{}i32_encode", "Seq__".repeat(80));
+        let src = format!(
+            "derive(Codec) record Box<T> {{ v: T }}\nfn main() {{ let _ = {deep}; return; }}\n"
+        );
+        let err = render_expanded(&src).unwrap_err();
+        assert!(
+            err.message.contains("outside the codec domain"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]

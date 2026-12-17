@@ -1,6 +1,6 @@
 # Deterministic metaprogramming v1 (SEP-W5 / GAP-09)
 
-Status: three mechanisms are delivered; the rest is listed under "Research / not delivered".
+Status: delivered mechanisms include compile-time and staged constants (§1–§1b), user derives with structured type carriers and provenance (§1c, §1g), `macro_rules!` and v1 hygienic declarative macros with canonical export (§1d, §1g, §3), record and tagged-union schemas as nominal types (§1e, §1g), structural opt-in runtime reflection (§1f, §1g), built-in derives (§2), and reversible `derive(Codec)` (§1h). Remaining non-delivered boundaries are listed under "Research / not delivered".
 Implementation: `crates/sm-front/src/meta.rs`, hooked into the RustLike parse and admission
 paths (`parser.rs`). Compile-time evaluation reuses the bounded interpreter in
 `contract_static.rs`. CLI: `smc expand <input.sm>`. Tests: unit tests in `meta.rs` and
@@ -84,8 +84,7 @@ built-in derive names cannot be redeclared; transformers must be functions.
 Determinism: same source → same expansion and artifact. Programs without
 `derive_macro` are untouched.
 
-**Limitation (recorded).** Diagnostics inside generated code carry no derive
-provenance (position 0); `smc expand` shows the code.
+**Provenance.** See §1g: diagnostics inside generated derive code are reported at the `derive(...)` invocation site with the generated line/column and expansion stack (or explicitly marked "generated position unavailable" when the checker has no location).
 
 ## 1d. `macro_rules!` (SEP-W5R, R9.3)
 
@@ -122,24 +121,25 @@ position. The schema's role, version and validation plan are unchanged; the
 type carries no role/version at run time. Admission is by shape and is
 total: names are already unique across records, enums, functions and schemas,
 so the type can never shadow another declaration. A **tagged-union** schema is
-not a type (`unknown nominal type`). Programs that do not use a schema as a
+also a nominal enum type (see §1g). Programs that do not use a schema as a
 type compile to identical bytes.
 
 ## 1f. Runtime reflection (SEP-W5R, R9.6)
 
-**Admission.** A type is reflectable iff it derives `Reflect` (non-generic
-records and enums whose members are primitives, text, or types deriving
-`Show`). Reflecting a non-admitted type is a compile error (no such function);
-there is no implicit reflection of arbitrary values.
+**Admission.** A type is reflectable iff it derives `Reflect` (records, enums, or schemas, including generic types via `show_T` dictionary passing — see §1g for structural reflection rules without requiring `Show`). Reflecting a non-admitted type is a compile error (no such function); there is no implicit reflection of arbitrary values.
 
 **Type.** The carrier is declared once per program that derives `Reflect`:
 
     record Reflected { type_name: text, kind: text, variant: text,
-                       names: Sequence(text), values: Sequence(text) }
+                       names: Sequence(text), types: Sequence(text),
+                       values: Sequence(text) }
 
 `T_reflect(v: T) -> Reflected` reports, at run time, the variant actually held
-(`""` for a record), member names (field names, or payload positions `0`,
-`1`, ... for a variant) and each member rendered as by `Show`.
+(`""` for a record), member names (field names for records and tagged-union
+schemas, or payload positions `0`, `1`, ... for ordinary enum variants),
+declared member types, and each member rendered per §1g (Show, structural
+Reflect, Codec, composite Sequence/Option, or `<opaque T: no Show, Reflect or
+Codec>`).
 `T_field(v: T, name: text) -> Option(text)` looks a member up by a run-time
 name (`None` if the held value has no such member). Values are read-only:
 reflection cannot construct or mutate.
@@ -165,8 +165,7 @@ functions, which are then type-checked like hand-written code:
 * A field or payload type is supported if it is a primitive, `text`, a type parameter, or a
   non-generic type in the same file that derives the same trait. Anything else is a compile
   error that names the field type.
-* The only derives are `Show`, `Eq` and `Schema`. User-defined derives do not exist, so no
-  compiler plugin can run.
+* Built-in derives are `Show`, `Eq`, `Schema`, `Reflect`, and `Codec`. Pure, bounded, effect-free user derives are declared with `derive_macro` (§1c, §1g); arbitrary host compiler plugins remain excluded.
 
 ## 3. Hygienic declarative macros
 
@@ -196,7 +195,7 @@ macro swap_sum(x, y) { let t = x; let u = y; t * 10 + u }
 * **Provenance:** generated tokens carry the source position of the invocation (for a derive,
   of the `derive` token). Diagnostics inside an expansion therefore point at the call site.
 * Invoking an unknown macro, passing the wrong number of arguments, or defining a macro twice
-  is a compile error. Rust's `macro_rules!` is not this syntax and stays rejected.
+  is a compile error. Pattern-based `macro_rules!` is specified separately in §1d.
 
 ## Determinism, isolation, reproducibility
 
@@ -209,28 +208,25 @@ without `derive`/`macro`/`name!(`/top-level `const` get back the unchanged token
 
 ## Research / not delivered
 
-* Procedural or user-defined derives, and compiler plugins. These are excluded by design: no
-  host code runs at compile time.
-* Pattern-based macros (repetitions, multiple arms) and item-position macros, meaning macros
-  that generate declarations.
-* Runtime reflection over *non-admitted* values (by design; see §1f).
-* `schema` declarations used as value types (A07_neg_schema_as_type) and compound units.
-  These are separate type-system features and stay rejected.
-* Consts of `text`, sequences or records, and consts inside contract clauses.
+* Arbitrary host compiler plugins or effectful/unbounded compile-time execution (excluded by design: user derives and staged consts run strictly inside the pure, no-host, Step-quota-bounded VM).
+* Runtime reflection over *non-admitted* values (by design; see §1f–§1g).
+* Automatic cross-version schema migration decoding (see §1h).
+* Implicit reflection or codec generation for types that did not opt in.
 
 ## 1g. Expansion export and derive provenance (SEP-W5S, RO-09-1/RO-09-2)
 
 **Canonical export.** `smc expand <file>` prints the expansion as canonical,
-reparsable source, followed by a `// expansion sha256:` line. `macro_rules!`
-hygiene renames a template-introduced binding `name` of expansion K to
-`name#rK` internally. The export maps it to `name__hK`, or to `name__hK_N`
-with the smallest N >= 1 when the program already uses that identifier.
-Distinct marks get distinct names, and no new name equals any existing
-identifier, so this is an alpha-renaming: every reference keeps its binder.
-Round trip: the export parses, checks and runs with the same observable output
-as the original. Re-expanding the export reproduces it byte for byte (a fixed
-point). `smc expand <file> --debug` is the debug view: it keeps the `#rK`
-marks and is deliberately not reparsable.
+reparsable source, followed by a `// expansion sha256:` line. Both `macro_rules!`
+hygiene (`name#rK`) and v1 `macro` hygiene (`name#mK`) rename template-introduced
+bindings internally. The export maps every `#rK` and `#mK` mark to `name__hK`,
+or to `name__hK_N` with the smallest N >= 1 when the program already uses that
+identifier (without touching staged-const `const#` identifiers). Distinct marks
+get distinct names, and no new name equals any existing identifier, so this is
+an alpha-renaming: every reference keeps its binder. Round trip: the export
+parses, checks and runs with the same observable output as the original.
+Re-expanding the export reproduces it byte for byte (a fixed point).
+`smc expand <file> --debug` is the debug view: it keeps the `#rK`/`#mK` marks
+and is deliberately not reparsable.
 
 **Derive provenance.** User-derive code is generated after the user text and
 validated once. A diagnostic inside a generated segment is reported at the
@@ -288,17 +284,18 @@ variant). Matches are exhaustiveness-checked, constructor payloads are
 type-checked (arity and types), and identity is nominal: a structurally equal
 enum is a different type.
 
-`derive(Show, Eq, Schema, Reflect)` may precede a schema, which then derives as
+`derive(Show, Eq, Schema, Reflect, Codec)` may precede a schema, which then derives as
 its type does.
-- **Encoding:** `E_show` is the canonical text encoding (`V(v1, ..)`). The
+- **Encoding:** `E_show` is the canonical text encoding (`V(v1, ..)`), and
+  `derive(Codec)` generates reversible `E_encode` / `E_decode` (§1h). The
   schema's own declaration names the fields.
 - **Tags:** `E_tag` gives the stable variant index.
 - **Compatibility:** versions are classified by
   `smc_cli::classify_tagged_union_schema_compatibility`
   (Equivalent/Additive/Breaking, with per-variant changes; versions must
   increase).
-- **Limits:** there is no generated decoder (text -> E). Reflection names
-  payloads positionally (`0`, `1`, ..), not by schema field name.
+- **Reflection:** tagged-union schema payloads reflect by declared schema field
+  name (§1h), while ordinary enum payloads stay positional (`0`, `1`, ..).
 
 ## §1h derive(Codec): reversible typed encoding (SEP-W5T / RO-09-5)
 
@@ -312,7 +309,13 @@ its type does.
     i32    := "i" ["-"] digits ";"      (canonical: no leading zero, no -0)
     bool   := "b0;" | "b1;"
     text   := "t" byte-length ":" bytes
-    nested := value of a type that derives Codec
+    f64    := "fnan;" | "f+inf;" | "f-inf;" | "f+0;" | "f-0;"
+            | "f" ("+" | "-") 13-lowercase-hex-digits "p" ["-"] digits ";"
+              (exact normalized binary64 significand; re-encoded on decode to
+               enforce uniqueness; exponent in -1074..=1023)
+    seq    := "s" count ":" elem*       (count bounded by remaining input bytes)
+    nested := value of a type deriving Codec (or instantiation G<A, ..> with wire
+              header name "G<A, ..>" and functions G__A_encode / G__A_decode)
 
 **Properties:**
 - Encoding is injective and canonical.
@@ -320,18 +323,19 @@ its type does.
 
 **The decoder rejects, with the reason and byte offset:**
 - truncated input;
-- malformed bytes;
+- malformed bytes or malformed `bool` / `f64` sign, digit, or exponent;
 - a wrong type name;
 - a version mismatch;
 - an unknown variant tag;
 - wrong field types or arity;
 - trailing bytes;
-- out-of-range or non-canonical integers;
+- out-of-range or non-canonical integers / `f64` spellings;
+- sequence lengths exceeding the remaining input;
 - text lengths past the end or off a character boundary.
 
-**Limits:** inputs over 1 MiB (`CODEC_MAX_BYTES`) and nesting deeper than 64 (`CODEC_MAX_DEPTH`).
+**Limits:** inputs over 1 MiB (`CODEC_MAX_BYTES`) and nesting deeper than 64 (`CODEC_MAX_DEPTH`, enforced across both nested Codec values and nested `Sequence(..)` elements).
 
-**Domain:** field types must be `i32`, `bool`, `text` or a non-generic type deriving `Codec`. Anything else, including generics, floats, collections and types that did not opt in, is a derive-time error that names the member and type. A decoder can construct only types that opted in.
+**Domain:** field types must be `i32`, `bool`, `text`, `f64`, `Sequence(..)` of domain types, a type deriving `Codec`, or an instantiation `G<A, ..>` of a generic type deriving `Codec` (instantiated automatically when referenced by a field or named directly via `G__A_encode` / `G__A_decode`, including nested `Seq` / generic arguments). Anything else (e.g. `u32`, `fx`, `quad`, `bytes`, `Map`, `Option`, `Closure`, or types that did not opt in) is a derive-time error that names the member and type. A decoder can construct only types that opted in.
 
 **Version compatibility:** decoding requires the exact version. Cross-version classification stays with `classify_tagged_union_schema_compatibility`. Not provided: decoding older versions through a migration.
 

@@ -424,8 +424,9 @@ none; no layer substitutes a guessed one.
 - SEP-EVO-W1-B (GAP-02): call argument-type, arity and named-argument
   failures, and direct closure-invocation failures, are anchored at the callee
   identifier token; a failure inside an argument expression keeps its own
-  location (or none). Unknown-function and return-type failures remain
-  unlocated
+  location (or inherits the enclosing expression/statement/function anchor per
+  SEP-W5T / RO-09-1 above, which also anchors unknown-function and return-type
+  failures)
 - E0201 type mismatches name nominal types (`Record(Point)`, `Adt(Color)`,
   measured units) by their source names; other type spellings are unchanged
 - an imported helper module that fails to parse still reports `E0009` with
@@ -435,8 +436,8 @@ none; no layer substitutes a guessed one.
   a guard clause, an `if` expression or a match guard is anchored at the
   condition when the parser recorded an anchor for it (a variable, field or
   call); a non-exhaustive `match` statement or expression is anchored at its
-  scrutinee on the same terms. Other conditions (literals, operator
-  expressions) remain unlocated
+  scrutinee on the same terms. Other conditions inherit their enclosing
+  expression/statement/function anchor per SEP-W5T / RO-09-1 above
 - runtime traps such as `SEQUENCE_GET index out of bounds: <i> (length <n>)`
   carry no source location: SemCode has no instruction-to-source map
 - `smc compile` failure text keeps the legacy `at <byte offset>: message`

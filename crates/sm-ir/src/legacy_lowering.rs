@@ -1942,7 +1942,8 @@ fn compile_semcode_with_ir(
 ) -> Result<(Vec<u8>, ImmutableIrProgram), CompilePipelineError> {
     let expanded = expand_user_derives(input).map_err(CompilePipelineError::Frontend)?;
     let input = expanded.as_deref().unwrap_or(input);
-    compile_semcode_with_ir_values(input, profile, opt, debug_symbols).map(|(b, ir, _)| (b, ir))
+    compile_semcode_with_ir_values(input, profile, opt, debug_symbols, true)
+        .map(|(b, ir, _)| (b, ir))
 }
 
 /// The value of each staged const, by const name.
@@ -2017,10 +2018,17 @@ pub fn expand_user_derives(input: &str) -> Result<Option<String>, FrontendError>
         ),
         detail: None,
     };
+    if plan.outputs.is_empty() {
+        let mut out = plan.stripped;
+        out.push('\n');
+        out.push_str(sm_front::meta::DERIVE_PRELUDE);
+        return Ok(Some(out));
+    }
     let values = match compile_semcode_with_ir_values(
         &plan.meta,
         CompileProfile::RustLike,
         OptLevel::O0,
+        false,
         false,
     ) {
         Ok((_, _, values)) => values,
@@ -2029,12 +2037,18 @@ pub fn expand_user_derives(input: &str) -> Result<Option<String>, FrontendError>
                 CompilePipelineError::Frontend(fe) => fe.message,
                 other => other.to_string(),
             };
-            let o = plan
+            let Some(o) = plan
                 .outputs
                 .iter()
                 .find(|o| msg.contains(&format!("'{}'", o.const_name)))
-                .or(plan.outputs.first())
-                .expect("a plan has uses or no meta program");
+                .or_else(|| plan.outputs.first())
+            else {
+                return Err(FrontendError {
+                    pos: 0,
+                    message: msg,
+                    detail: None,
+                });
+            };
             let why = msg.replace(
                 &format!("const '{}' is", o.const_name),
                 "the transformer is",
@@ -2076,7 +2090,7 @@ pub fn expand_user_derives(input: &str) -> Result<Option<String>, FrontendError>
     // in user code keep their offsets (`stripped` preserves them) and are
     // reported by the caller's own compilation.
     if let Err(CompilePipelineError::Frontend(fe)) =
-        compile_semcode_with_ir_values(&out, CompileProfile::RustLike, OptLevel::O0, false)
+        compile_semcode_with_ir_values(&out, CompileProfile::RustLike, OptLevel::O0, false, true)
     {
         let pos = fe
             .detail
@@ -2113,6 +2127,7 @@ pub fn expand_user_derives(input: &str) -> Result<Option<String>, FrontendError>
                     CompileProfile::RustLike,
                     OptLevel::O0,
                     false,
+                    true,
                 )
                 .is_err()
             };
@@ -2145,6 +2160,7 @@ fn compile_semcode_with_ir_values(
     profile: CompileProfile,
     opt: OptLevel,
     debug_symbols: bool,
+    reemit_staged: bool,
 ) -> Result<(Vec<u8>, ImmutableIrProgram, StagedValues), CompilePipelineError> {
     if debug_symbols && !cfg!(feature = "debug-symbols") {
         return Err(CompilePipelineError::Configuration(ConfigurationError {
@@ -2174,21 +2190,31 @@ fn compile_semcode_with_ir_values(
         validate_ir(f)?;
     }
     let bytes = emit_semcode(ir.functions(), &adt_descriptors, debug_symbols)?;
-    evaluate_staged_consts(input, ir, bytes, &adt_descriptors, debug_symbols)
+    evaluate_staged_consts(
+        input,
+        ir,
+        bytes,
+        &adt_descriptors,
+        debug_symbols,
+        reemit_staged,
+    )
 }
 
 /// SEP-W5R / GAP-09: compile-time evaluation of staged consts
 /// (`sm_front::meta::STAGED_CONST_PREFIX`). Each is run once in the VM on the
 /// artifact (no host, no observable effect, verified-local quotas), and its
 /// body becomes the literal materialization of the value; the program is then
-/// re-emitted. Any failure is a compile error at the const. Programs without
-/// staged consts are returned unchanged.
+/// re-emitted (skipped when `reemit_staged == false`, e.g. user-derive meta
+/// programs whose evaluated text outputs are consumed directly). Any failure
+/// is a compile error at the const. Programs without staged consts are
+/// returned unchanged.
 fn evaluate_staged_consts(
     input: &str,
     ir: ImmutableIrProgram,
     bytes: Vec<u8>,
     adt_descriptors: &AdtDescriptorTable,
     debug_symbols: bool,
+    reemit_staged: bool,
 ) -> Result<(Vec<u8>, ImmutableIrProgram, StagedValues), CompilePipelineError> {
     let prefix = sm_front::meta::STAGED_CONST_PREFIX;
     let mut values = StagedValues::new();
@@ -2209,13 +2235,18 @@ fn evaluate_staged_consts(
             fail("no compile-time evaluator is installed in this build".to_string())
         })?;
         let value = evaluate(&bytes, &f.name).map_err(fail)?;
-        let mut instrs = Vec::new();
-        let mut next = 0u16;
-        let r = materialize_value(&value, &mut next, &mut instrs).map_err(fail)?;
-        instrs.push(IrInstr::Ret { src: Some(r) });
-        f.instrs = instrs;
-        f.ownership_events = Vec::new();
+        if reemit_staged {
+            let mut instrs = Vec::new();
+            let mut next = 0u16;
+            let r = materialize_value(&value, &mut next, &mut instrs).map_err(fail)?;
+            instrs.push(IrInstr::Ret { src: Some(r) });
+            f.instrs = instrs;
+            f.ownership_events = Vec::new();
+        }
         values.insert(name, value);
+    }
+    if !reemit_staged {
+        return Ok((bytes, ir, values));
     }
     let ir = ImmutableIrProgram::from_vec(funcs);
     for f in ir.functions() {

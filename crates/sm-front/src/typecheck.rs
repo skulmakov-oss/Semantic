@@ -19742,8 +19742,29 @@ pub fn measured_product(
     };
     let mut e = exps(a)?;
     for (n, k) in exps(b)? {
-        let slot = e.entry(n).or_insert(0);
-        *slot = slot.saturating_add(if div { -k } else { k });
+        let delta = if div {
+            k.checked_neg().ok_or_else(|| FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!("unit exponent overflow for base unit '{n}'"),
+            })?
+        } else {
+            k
+        };
+        let slot = e.entry(n.clone()).or_insert(0);
+        let next = slot.checked_add(delta).ok_or_else(|| FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!("unit exponent overflow for base unit '{n}'"),
+        })?;
+        if next == i32::MIN {
+            return Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!("unit exponent overflow for base unit '{n}'"),
+            });
+        }
+        *slot = next;
     }
     e.retain(|_, k| *k != 0);
     if e.is_empty() {
