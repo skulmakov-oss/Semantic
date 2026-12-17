@@ -19,8 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 mod construct;
 
 use crate::contract_symbolic::{
-    candidate_variants, decls, decls_ir, default_args, edge_grid, explore, explore_reusing,
-    param_types, parse_witness, render_args, CheckerOracle, ProverOracle, SymLimits,
+    can_induct, candidate_variants_with_hints, decls, decls_ir, default_args, edge_grid, explore,
+    explore_reusing, param_types, parse_witness, render_args, CheckerOracle, ProverOracle,
+    SymLimits,
 };
 
 use sm_front::contract_static::{finite_param_points, ParamPoint};
@@ -710,11 +711,49 @@ fn symbolic_scope(
     // length/havoc abstraction (method `sym-abs`, docs/spec/static_contracts_v2.md §3c).
     let mut method = "sym-sat";
     let mut exact_reason = None;
+    let mut tried_ind = false;
     // Abstraction cannot help a solver budget: only re-explore when the exact
     // method stopped on what it does not model or on a path/depth limit.
     if x.aborted
         .as_ref()
         .is_some_and(|r| !r.starts_with("limit-solver"))
+    {
+        let hit_limit = x.aborted.as_ref().is_some_and(|r| {
+            ["limit-queries", "limit-paths", "limit-depth", "limit-steps"]
+                .iter()
+                .any(|l| r.starts_with(l))
+        });
+        if hit_limit && can_induct(ctx.ir, name, &types) {
+            tried_ind = true;
+            let ind_limits = SymLimits {
+                induction: true,
+                ..limits
+            };
+            let mut ind_oracle = ProverOracle {
+                log: String::new(),
+                max_conflicts: limits.max_conflicts,
+            };
+            let z = explore(
+                ctx.ir,
+                name,
+                &types,
+                &decls(ctx.program),
+                &mut ind_oracle,
+                ind_limits,
+                true,
+            );
+            if z.aborted.is_none() {
+                exact_reason = x.aborted.take();
+                x = z;
+                oracle = ind_oracle;
+                method = "sym-ind";
+            }
+        }
+    }
+    if method == "sym-sat"
+        && x.aborted
+            .as_ref()
+            .is_some_and(|r| !r.starts_with("limit-solver"))
     {
         let mut abs_oracle = ProverOracle {
             log: String::new(),
@@ -826,6 +865,89 @@ fn symbolic_scope(
             let why = y.aborted.unwrap_or_default();
             note_inv(&mut found, &why);
         }
+        // S12 / P2: if base order invariants still leave unknown sites, try
+        // modular 32-bit affine equality invariants (`sym-inv-aff` /
+        // `sym-sum-inv-aff`). Never alters old `sym-inv` proof streams.
+        if found.iter().any(|f| f.verdict == Verdict::Unknown) {
+            let aff_limits = SymLimits {
+                invariants: true,
+                affine_invariants: true,
+                summaries: method == "sym-sum",
+                ..limits
+            };
+            let mut aff_oracle = ProverOracle {
+                log: String::new(),
+                max_conflicts: limits.max_conflicts,
+            };
+            let z = explore(
+                ctx.ir,
+                name,
+                &types,
+                &decls(ctx.program),
+                &mut aff_oracle,
+                aff_limits,
+                true,
+            );
+            if z.aborted.is_none() {
+                let m = if method == "sym-sum" {
+                    "sym-sum-inv-aff"
+                } else {
+                    "sym-inv-aff"
+                };
+                let (g, g_proof) = judge(ctx, name, own, pre, why, &types, &z, m, None)?;
+                let decided =
+                    |v: &[Finding]| v.iter().filter(|f| f.verdict != Verdict::Unknown).count();
+                let keeps = found.len() == g.len()
+                    && found.iter().zip(&g).all(|(a, b)| {
+                        a.site == b.site
+                            && (a.verdict == Verdict::Unknown || a.verdict == b.verdict)
+                    });
+                if keeps && decided(&g) > decided(&found) {
+                    found = g;
+                    any_proof = g_proof;
+                    oracle = aff_oracle;
+                }
+            }
+        }
+    }
+    // S12 / P2: well-founded recursive contract induction (`sym-ind`) for pure
+    // self-recursive functions whose ensures remain undecided after earlier
+    // symbolic passes (tried at most once per scope).
+    if !tried_ind
+        && found.iter().any(|f| f.verdict == Verdict::Unknown)
+        && can_induct(ctx.ir, name, &types)
+    {
+        let ind_limits = SymLimits {
+            induction: true,
+            ..limits
+        };
+        let mut ind_oracle = ProverOracle {
+            log: String::new(),
+            max_conflicts: limits.max_conflicts,
+        };
+        let z = explore(
+            ctx.ir,
+            name,
+            &types,
+            &decls(ctx.program),
+            &mut ind_oracle,
+            ind_limits,
+            true,
+        );
+        if z.aborted.is_none() {
+            let (g, g_proof) = judge(ctx, name, own, pre, why, &types, &z, "sym-ind", None)?;
+            let decided =
+                |v: &[Finding]| v.iter().filter(|f| f.verdict != Verdict::Unknown).count();
+            let keeps = found.len() == g.len()
+                && found.iter().zip(&g).all(|(a, b)| {
+                    a.site == b.site && (a.verdict == Verdict::Unknown || a.verdict == b.verdict)
+                });
+            if keeps && decided(&g) > decided(&found) {
+                found = g;
+                any_proof = g_proof;
+                oracle = ind_oracle;
+            }
+        }
     }
     out.extend(found);
     if any_proof {
@@ -836,7 +958,16 @@ fn symbolic_scope(
 
 /// Checked symbolic methods whose proofs never rest on another helper's
 /// contract.
-const SYM_BASE: &[&str] = &["sym-sat", "sym-abs", "sym-sum", "sym-inv", "sym-sum-inv"];
+const SYM_BASE: &[&str] = &[
+    "sym-sat",
+    "sym-abs",
+    "sym-sum",
+    "sym-inv",
+    "sym-sum-inv",
+    "sym-inv-aff",
+    "sym-sum-inv-aff",
+    "sym-ind",
+];
 
 /// SEP-W5 S11 / RO-07-1 (`sym-ens`): the helpers whose every `ensures` site
 /// is proved in the helper's own scope by a method of `SYM_BASE`, or by
@@ -993,6 +1124,19 @@ fn judge(
 ) -> Result<(Vec<Finding>, bool), String> {
     let scope = format!("fn {name}");
     let sum_reach = summarized_reachable(ctx.ir, &x.summarized);
+    // S12 `sym-ind`: simultaneous induction requires EVERY `ensures` site of
+    // `name` to remain unfailed before any `ensures` may be marked proved.
+    let ind_all_ens_ok = x.aborted.is_none()
+        && ctx.sites.iter().enumerate().all(|(idx, st)| {
+            if st.function != name || !matches!(st.origin, Some(AssertOrigin::Ensures(_))) {
+                return true;
+            }
+            let ord = ctx.sites[..idx]
+                .iter()
+                .filter(|t| t.function == name)
+                .count();
+            !x.failing.contains_key(&(name.to_string(), ord))
+        });
     let mut report: BTreeSet<usize> = own.iter().copied().collect();
     for (f, k) in x.reached.keys().chain(x.failing.keys()) {
         if let Some(i) = site_index(ctx.sites, f, *k) {
@@ -1057,7 +1201,13 @@ fn judge(
                 // (from the defaults when the model gives no candidate).
                 let base = synth.as_ref().expect("candidate");
                 let mut tries = vec![base.clone()];
-                tries.extend(candidate_variants(base, types, &decls_ir(ctx.program, ctx.ir)));
+                tries.extend(candidate_variants_with_hints(
+                    base,
+                    types,
+                    &decls_ir(ctx.program, ctx.ir),
+                    ctx.ir,
+                    name,
+                ));
                 let n = tries.len();
                 let hit = tries.into_iter().enumerate().find(|(_, args)| {
                     let (_, seen) = run_verified_function_semcode_observing_asserts(
@@ -1124,6 +1274,17 @@ fn judge(
                         None => format!("{reason} (no finite domain: {why})"),
                     },
                 ),
+                None if method == "sym-ind" && s.function != name => (
+                    Verdict::Unknown,
+                    None,
+                    "sym-ind: recursive induction proves own-function sites only".to_string(),
+                ),
+                None if method == "sym-ind" && !ind_all_ens_ok => (
+                    Verdict::Unknown,
+                    None,
+                    "sym-ind: simultaneous induction requires all own ensures clauses to hold"
+                        .to_string(),
+                ),
                 None if s.function != name
                     && (method == "sym-ens" || sum_reach.contains(&s.function)) =>
                 {
@@ -1137,10 +1298,24 @@ fn judge(
                 None => {
                     any_proof = true;
                     match x.reached.get(&skey) {
+                        Some(n) if method == "sym-ind" => (
+                            Verdict::Proved,
+                            None,
+                            format!("holds on all {n} abstract paths (well-founded recursive induction, RUP-checked)"),
+                        ),
                         Some(n) if method != "sym-sat" => (
                             Verdict::Proved,
                             None,
-                            format!("holds on all {n} abstract paths (length/havoc abstraction, inductive loop rule{}, RUP-checked)", if method.ends_with("-inv") { " with checked candidate invariants" } else { "" }),
+                            format!(
+                                "holds on all {n} abstract paths (length/havoc abstraction, inductive loop rule{}, RUP-checked)",
+                                if method.ends_with("-inv-aff") {
+                                    " with checked modular affine invariants"
+                                } else if method.ends_with("-inv") {
+                                    " with checked candidate invariants"
+                                } else {
+                                    ""
+                                }
+                            ),
                         ),
                         Some(n) => (
                             Verdict::Proved,
@@ -1595,16 +1770,32 @@ pub(crate) fn check_certificate(
             }
         } else if let (
             Some(name),
-            "sym-sat" | "sym-abs" | "sym-sum" | "sym-inv" | "sym-sum-inv" | "sym-ens" | "edge-grid",
+            "sym-sat" | "sym-abs" | "sym-sum" | "sym-inv" | "sym-sum-inv" | "sym-inv-aff"
+            | "sym-sum-inv-aff" | "sym-ind" | "sym-ens" | "edge-grid",
         ) = (scope.strip_prefix("fn "), cols[4])
         {
             let abs = matches!(
                 cols[4],
-                "sym-abs" | "sym-sum" | "sym-inv" | "sym-sum-inv" | "sym-ens"
+                "sym-abs"
+                    | "sym-sum"
+                    | "sym-inv"
+                    | "sym-sum-inv"
+                    | "sym-inv-aff"
+                    | "sym-sum-inv-aff"
+                    | "sym-ind"
+                    | "sym-ens"
             );
             let limits = SymLimits {
-                summaries: matches!(cols[4], "sym-sum" | "sym-sum-inv" | "sym-ens"),
-                invariants: matches!(cols[4], "sym-inv" | "sym-sum-inv"),
+                summaries: matches!(
+                    cols[4],
+                    "sym-sum" | "sym-sum-inv" | "sym-sum-inv-aff" | "sym-ens"
+                ),
+                invariants: matches!(
+                    cols[4],
+                    "sym-inv" | "sym-sum-inv" | "sym-inv-aff" | "sym-sum-inv-aff"
+                ),
+                affine_invariants: matches!(cols[4], "sym-inv-aff" | "sym-sum-inv-aff"),
+                induction: cols[4] == "sym-ind",
                 ..SymLimits::default()
             };
             if cols[4] == "edge-grid" && verdict != "refuted" {
@@ -1672,11 +1863,25 @@ pub(crate) fn check_certificate(
                         .iter()
                         .filter(|t| t.function == site.function)
                         .count();
+                    let ind_all_ens_ok = cols[4] != "sym-ind"
+                        || (can_induct(&ir, name, &types)
+                            && sites.iter().enumerate().all(|(idx, st)| {
+                                if st.function != name
+                                    || !matches!(st.origin, Some(AssertOrigin::Ensures(_)))
+                                {
+                                    return true;
+                                }
+                                let ord =
+                                    sites[..idx].iter().filter(|t| t.function == name).count();
+                                !x.failing.contains_key(&(name.to_string(), ord))
+                            }));
                     let valid_target = site.origin.is_some()
+                        && ind_all_ens_ok
                         && if site.function == name {
                             !is_requires(site)
                         } else {
                             cols[4] != "sym-ens"
+                                && cols[4] != "sym-ind"
                                 && !sum_reach.contains(&site.function)
                                 && x.reached.contains_key(&(site.function.clone(), ordinal))
                         };
@@ -1727,9 +1932,8 @@ pub(crate) fn check_certificate(
             // authorizes elision only if no reachable code reads such state.
             let own_pure_site = own_site
                 && match cols[4] {
-                    "sym-sat" | "sym-abs" | "sym-sum" | "sym-inv" | "sym-sum-inv" | "sym-ens" => {
-                        true
-                    }
+                    "sym-sat" | "sym-abs" | "sym-sum" | "sym-inv" | "sym-sum-inv"
+                    | "sym-inv-aff" | "sym-sum-inv-aff" | "sym-ind" | "sym-ens" => true,
                     "eval-enum" => hidden_state_reason(&ir, &site.function).is_none(),
                     _ => false,
                 };

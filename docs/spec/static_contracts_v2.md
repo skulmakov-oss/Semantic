@@ -282,7 +282,7 @@ proved by `sym-sum`. Adversarial fixture `w5t_ro07_1.sm`: a false law
 through a summary is refuted, a PRNG helper is never summarized, a spurious
 abstract failure stays unknown.
 
-**Methods `sym-inv`, `sym-sum-inv` (SEP-W5T RO-07-1b).** When `sym-abs` or
+**Methods `sym-inv`, `sym-sum-inv` (SEP-W5T RO-07-1b) and `sym-inv-aff`, `sym-sum-inv-aff` (SEP-W5 S12).** When `sym-abs` or
 `sym-sum` ends with an abstract failure, the scope is re-explored with
 checked candidate loop invariants. At a loop header the candidates are every
 order `a <= b` between a 32-bit integer variable or sequence length the loop
@@ -296,20 +296,48 @@ candidates. If a candidate the exploration already assumed fails, the whole
 exploration restarts without it (Houdini); each restart has fewer
 candidates, so this ends, and the final exploration assumes only facts
 checked at every arrival — an inductive invariant. The re-exploration is
-kept only if it decides more sites and changes no decided verdict. The
+kept only if it decides more sites and changes no decided verdict. If
+`sym-inv` / `sym-sum-inv` still leaves `unknown` sites, a second fallback
+pass (`sym-inv-aff` / `sym-sum-inv-aff`) appends up to 64 bit-exact modular
+32-bit affine equality candidates `lhs == coeff * rhs + offset (mod 2^32)`
+between loop-written 32-bit terms with constant entry values (using loop
+constants with `2 <= |c| <= 16` and small multipliers `{-2, -1, 1, 2, 3, 4}`), verified by the
+exact same Houdini check-and-restart discipline. The
 checker re-explores with the same flags and replays every query: RUP proofs
 for kept candidates and assertions, `sat` records for drops (dropping is
-always sound). Relabelling a `sym-inv` claim `sym-abs` does not re-check.
-Old certificates are unaffected: `sym-abs`/`sym-sum` explorations are
-unchanged. Limits: only orders between single terms (no `d == 2 * i`);
-bit-blasted transitivity chains can exceed the solver budget (the finding then
-says `sym-inv: limit-solver`).
+always sound). Relabelling a `sym-inv` or `sym-inv-aff` claim as `sym-abs`
+(or `sym-inv-aff` as `sym-inv`) does not re-check.
+Old certificates are unaffected: `sym-abs`/`sym-sum`/`sym-inv` explorations are
+unchanged. Honest limit: nonlinear loop invariants (e.g. `s == i * i`) and
+relations whose bit-blasted chains exceed the solver budget stay `unknown`.
 
-**Bounded counterexample search (RO-07-1c).** For an abstract failure the
+**Method `sym-ind` (SEP-W5 S12 — well-founded recursive induction).** When a
+pure directly self-recursive function `f` has a valid `ens_slice`, an eligible
+measure parameter (`i32`, `u32`, or `Sequence` length, selected
+deterministically from `f`'s IR), and earlier symbolic passes hit a
+resource/depth limit or leave `unknown` sites, `sym-ind` explores `f` while checking at every recursive self-call
+`f(args')` that the measure strictly decreases (`0 <= m(args') < m(args)` for
+signed `i32` / `Sequence` length, `m(args') < m(args)` for `u32`) via a
+RUP-checked UNSAT query. Only when strict decrease is proved may the recursive
+call assume `f`'s `ens_slice` (`requires -> ensures`). Simultaneous induction
+is enforced in both prover and checker: `sym-ind` may mark an own non-`requires`
+site `proved` only if *every* `ensures` site of `f` has no failing path and
+exploration does not abort; `sym-ind` never proves foreign sites.
+
+**IEEE-754 `sqrt` monotonicity (SEP-W5 S12).** For two or more genuine
+unshadowed `sqrt` calls on a symbolic path (never when a user function shadows
+`sqrt`), the exact bit-blasted `fp::sqrt` encoding is augmented with the
+globally valid IEEE-754 monotonicity implication
+`(0.0 <= x && x <= y) ==> (sqrt(x) <= sqrt(y))` (never the converse and never
+strict `<`). Single-`sqrt` functions emit identical CNF and `.proof.rup`
+streams to S11.
+
+**Bounded counterexample search (RO-07-1c & S12).** For an abstract failure the
 candidate synthesized from the model (or, if there is none, the default
-arguments) is followed by at most 48 deterministic variants: each parameter
-in turn takes small, boundary and short collection values (non-default
-elements, `Some`, one-entry maps, program lambdas), then all parameters together. A variant
+arguments) is followed by at most 96 deterministic variants combining:
+function-local integer literal ±1 neighbours (`c - 1, c, c + 1`), small/boundary
+and short collection samples per parameter, lock-step combinations, and bounded
+2-parameter mixed pairs. A variant
 refutes the site only if the VM fails at that very site; the witness is
 rendered in the certificate (maps as `{key: value}`) and replayed by the
 checker.
@@ -386,7 +414,8 @@ the helper, so no later site of the caller is reached with it), gives the
 result an arbitrary value of the return type and assumes the `ensures` of the
 helper's first return. A helper is reusable only if (1) every `ensures` site
 of it is `proved` in its own scope by `sym-sat`, `sym-abs`, `sym-sum`,
-`sym-inv`, `sym-sum-inv`, or `eval-enum` with no point stopped by quota (never
+`sym-inv`, `sym-sum-inv`, `sym-inv-aff`, `sym-sum-inv-aff`, `sym-ind`, or
+`eval-enum` with no point stopped by quota (never
 by `sym-ens`: no reuse rests on another, so there are no cycles); (2) it reads
 no hidden state (effects, PRNG, clock, closures: §RO-07-5), so its result
 depends on its arguments only and values are immutable (no aliasing); (3) it
@@ -436,7 +465,9 @@ nothing approximate is promoted to a proof.
   The language has no runtime int/f64 casts (an f64 literal in fx position is
   converted at compile time), so there is no cast to encode. Unary minus
   lowers to `0.0 - x`, so `-(0.0)` is `+0.0`, and the encoding follows it.
-  `sin cos tan pow` are the host's libm results and `sqrt` is not encoded:
+  `sqrt` is bit-precisely encoded by IEEE 754 `fp::sqrt` (with the sound
+  monotonicity implication of §3c' across `>= 2` unshadowed calls).
+  `sin cos tan pow` are the host's libm results:
   outside `sym-abs` they are an explicit `unsupported` limit, and under
   `sym-abs` an arbitrary f64 (so a claim about them is never proved by
   guesswork).
@@ -469,7 +500,8 @@ unique); where the VM traps, it is unsatisfiable.
 + a * c`) is `unknown` on the fixed solver budget: multiplier equivalence
 needs word-level ring normalization, which is not implemented (engineering,
 not theory). `<<` discarding high bits is not reported as a wrap cause.
-`sqrt` (correctly rounded by IEEE) is not encoded. The edge-grid refutation
+Host libm transcendentals (`sin`, `cos`, `tan`, `pow`) remain unencoded outside
+`sym-abs`. The edge-grid refutation
 search (§3b) covers i32/u32/bool only.
 
 ## 4. Certificates and the independent checker

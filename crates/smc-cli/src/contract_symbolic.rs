@@ -44,6 +44,14 @@ pub(crate) struct SymLimits {
     /// assumed restarts the exploration without it (Houdini), so the final
     /// exploration assumes only checked, inductive facts.
     pub invariants: bool,
+    /// SEP-W5 S12 / P2 (methods `sym-inv-aff`, `sym-sum-inv-aff`): extends
+    /// checked loop invariants with modular 32-bit affine equalities
+    /// `lhs == coeff * rhs + offset (mod 2^32)`.
+    pub affine_invariants: bool,
+    /// SEP-W5 S12 / P2 (method `sym-ind`): well-founded recursive contract
+    /// induction for pure self-recursive functions with proved strictly
+    /// decreasing measure (`0 <= m(args') < m(args)`).
+    pub induction: bool,
 }
 
 impl Default for SymLimits {
@@ -57,6 +65,8 @@ impl Default for SymLimits {
             max_queries: 2_000,
             summaries: false,
             invariants: false,
+            affine_invariants: false,
+            induction: false,
         }
     }
 }
@@ -364,6 +374,10 @@ struct Path {
     /// SEP-W5T / RO-07-4b: literals that hold when an operation on this path
     /// wrapped, rounded or produced an exceptional float, with the cause.
     causes: Vec<(Lit, &'static str)>,
+    /// S12 / P2: genuine unshadowed `sqrt(arg) -> res` pairs recorded on this
+    /// path, used exclusively to assert sound IEEE-754 monotonicity
+    /// `(0.0 <= x && x <= y) => (sqrt(x) <= sqrt(y))` across `>= 2` calls.
+    sqrts: Vec<(Vec<Lit>, Vec<Lit>)>,
 }
 
 /// The outcome of exploring one function scope.
@@ -394,6 +408,7 @@ pub(crate) struct Exploration {
 /// registers written anywhere in `[header, last back edge]`.
 #[derive(Debug, Default, Clone)]
 struct LoopRegion {
+    end: usize,
     vars: std::collections::BTreeSet<String>,
     regs: std::collections::BTreeSet<u16>,
 }
@@ -778,6 +793,11 @@ struct Engine<'a> {
     assumed: std::collections::BTreeSet<(String, usize)>,
     /// S11 `sym-ens`: helpers whose calls are replaced by their contract.
     ens: BTreeMap<String, EnsSlice>,
+    /// S12 `sym-ind`: entry function's own contract slice when well-founded
+    /// self-recursion induction is enabled.
+    self_ens: Option<EnsSlice>,
+    /// S12 `sym-ind`: deterministic measure parameter index for self-recursion.
+    induct_param: Option<usize>,
 }
 
 impl Engine<'_> {
@@ -1445,6 +1465,21 @@ fn explore_round(
             .filter(|f| decls.rets.contains_key(&f.name))
             .filter_map(|f| Some((f.name.clone(), ens_slice(ir, f)?)))
             .collect(),
+        self_ens: if limits.induction {
+            ir.iter()
+                .find(|f| f.name == entry)
+                .filter(|f| decls.rets.contains_key(&f.name))
+                .and_then(|f| ens_slice(ir, f))
+        } else {
+            None
+        },
+        induct_param: if limits.induction {
+            ir.iter()
+                .find(|f| f.name == entry)
+                .and_then(|f| pick_measure_param(f, params))
+        } else {
+            None
+        },
     };
     if !e.code.contains_key(entry) {
         out.aborted = Some(format!("no IR function '{entry}'"));
@@ -1490,6 +1525,7 @@ fn explore_round(
                     steps: 0,
                     abstracted: false,
                     causes: Vec::new(),
+                    sqrts: Vec::new(),
                 },
                 args,
             )
@@ -1589,7 +1625,14 @@ fn run_path(
                 let key = (func.clone(), ip);
                 if e.limits.invariants {
                     if !e.inv.contains_key(&key) {
-                        let c = loop_candidates(&path.frames[fi], &region);
+                        let f = e.code[func.as_str()].f;
+                        let c = loop_candidates(
+                            &path.frames[fi],
+                            &region,
+                            f,
+                            ip,
+                            e.limits.affine_invariants,
+                        );
                         e.inv.insert(key.clone(), c);
                     }
                     check_invariants(e, oracle, &path, fi, &key)?;
@@ -2045,6 +2088,39 @@ fn run_path(
             } => {
                 if let Some((r, causes)) = e.real_call(&name, &call_args, frame)? {
                     // SEP-W5T / RO-07-4: f64/fx order, f64 abs and sqrt, exact.
+                    // S12 / P2: across 2+ genuine unshadowed `sqrt` calls on a
+                    // path, assert the IEEE-754 monotonicity implication
+                    // `(0.0 <= x && x <= y) => (sqrt(x) <= sqrt(y))` only (no
+                    // strictness, no converse, never for shadowed `sqrt`).
+                    if name == "sqrt" {
+                        if let Some(&arg0) = call_args.first() {
+                            if let (Ok(Sv::F(arg_bits)), Sv::F(res_bits)) = (get(frame, arg0), &r) {
+                                if !path.sqrts.is_empty() {
+                                    let zero = Cnf::constant(0.0f64.to_bits(), 64);
+                                    for (pa, pr) in &path.sqrts {
+                                        let pa_ge_0 = crate::fp::lt(&mut e.cnf, &zero, pa, true);
+                                        let pa_le_a =
+                                            crate::fp::lt(&mut e.cnf, pa, &arg_bits, true);
+                                        let pr_le_r = crate::fp::lt(&mut e.cnf, pr, res_bits, true);
+                                        let prem1 = e.cnf.and(pa_ge_0, pa_le_a);
+                                        let imp1 = e.cnf.or(not(prem1), pr_le_r);
+                                        path.pc.push(imp1);
+                                        let a_ge_0 =
+                                            crate::fp::lt(&mut e.cnf, &zero, &arg_bits, true);
+                                        let a_le_pa =
+                                            crate::fp::lt(&mut e.cnf, &arg_bits, pa, true);
+                                        let r_le_pr = crate::fp::lt(&mut e.cnf, res_bits, pr, true);
+                                        let prem2 = e.cnf.and(a_ge_0, a_le_pa);
+                                        let imp2 = e.cnf.or(not(prem2), r_le_pr);
+                                        path.pc.push(imp2);
+                                    }
+                                }
+                                if path.sqrts.len() < 8 {
+                                    path.sqrts.push((arg_bits, res_bits.clone()));
+                                }
+                            }
+                        }
+                    }
                     for (l, why) in causes {
                         if l != FALSE {
                             path.causes.push((l, why));
@@ -2102,6 +2178,49 @@ fn run_path(
                 }
                 if !e.code.contains_key(name.as_str()) {
                     return Err(format!("unsupported-op call {name}"));
+                }
+                if e.limits.induction && e.abs && name == e.entry && fi == 0 && e.self_ens.is_some()
+                {
+                    let sl = e.self_ens.expect("self_ens");
+                    let Some(m) = e.induct_param else {
+                        return Err("sym-ind: no well-founded measure parameter".into());
+                    };
+                    let Some(&call_reg) = call_args.get(m) else {
+                        return Err("sym-ind: missing measure argument".into());
+                    };
+                    let call_val = get(frame, call_reg)?;
+                    let Some(dec) = measure_decreases(&mut e.cnf, &args[m], &call_val) else {
+                        return Err("sym-ind: unsupported measure shape".into());
+                    };
+                    let mut assume = path.pc.clone();
+                    assume.push(not(dec));
+                    if e.ask(oracle, &assume)?.is_some() {
+                        return Err(
+                            "sym-ind: recursive call does not strictly decrease measure".into()
+                        );
+                    }
+                    if depth >= e.limits.max_depth {
+                        return Err(format!(
+                            "limit-depth: call depth {} exceeded",
+                            e.limits.max_depth
+                        ));
+                    }
+                    path.abstracted = true;
+                    let regs = call_args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| Ok((i as u16, get(frame, *r)?)))
+                        .collect::<Step<_>>()?;
+                    path.frames.push(Frame {
+                        func: name,
+                        ip: 0,
+                        regs,
+                        vars: BTreeMap::new(),
+                        ret_dst: dst,
+                        headers: Default::default(),
+                        contract: Some(sl),
+                    });
+                    continue;
                 }
                 if e.abs && name == e.entry && path.frames.iter().any(|f| f.func == name) && {
                     // Only for the scope's own function and only without
@@ -2638,14 +2757,116 @@ enum Term {
     Const(u64),
 }
 
-/// RO-07-1b: a candidate loop invariant `lo <= hi`.
-type Cand = (Term, Term);
+/// RO-07-1b & S12 P2: a candidate loop invariant (`lo <= hi`, or modular
+/// 32-bit affine equality `lhs == coeff * rhs + offset (mod 2^32)`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Cand {
+    Le(Term, Term),
+    AffineEq {
+        lhs: Term,
+        coeff: i32,
+        rhs: Term,
+        offset: u32,
+    },
+}
 
 /// The restart signal of a failed assumed candidate (never an abort reason).
 const HOUDINI: &str = "sym-inv: restart";
 
-/// Per header at most this many candidates (the first in term order).
+/// Per header at most this many base order candidates (the first in term order).
 const MAX_CANDIDATES: usize = 96;
+
+/// Per header at most this many modular affine candidates (appended only under
+/// `sym-inv-aff` / `sym-sum-inv-aff`).
+const MAX_AFFINE_CANDIDATES: usize = 64;
+
+/// S12 `sym-ind`: deterministically pick a single well-founded measure
+/// parameter (`i32`, `u32`, or `Sequence`) from the function's IR.
+fn pick_measure_param(f: &IrFunction, params: &[Type]) -> Option<usize> {
+    let eligible: Vec<usize> = params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| match t {
+            Type::I32 | Type::U32 | Type::Sequence(_) => Some(i),
+            _ => None,
+        })
+        .collect();
+    if eligible.is_empty() {
+        return None;
+    }
+    let mut param_names: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, ins) in f.instrs.iter().take(params.len()).enumerate() {
+        if let IrInstr::StoreVar { name, src, .. } = ins {
+            if usize::from(*src) == i && eligible.contains(&i) {
+                param_names.insert(name.as_str(), i);
+            }
+        }
+    }
+    // Prefer an eligible parameter whose value feeds a decreasing op (Sub/Div/Pop).
+    let mut loaded: BTreeMap<u16, usize> = BTreeMap::new();
+    let mut decreased = std::collections::BTreeSet::new();
+    for ins in &f.instrs {
+        match ins {
+            IrInstr::LoadVar { dst, name } => {
+                if let Some(&idx) = param_names.get(name.as_str()) {
+                    loaded.insert(*dst, idx);
+                }
+            }
+            IrInstr::SubI32 { lhs, .. }
+            | IrInstr::SubU32 { lhs, .. }
+            | IrInstr::DivI32 { lhs, .. }
+            | IrInstr::DivU32 { lhs, .. } => {
+                if let Some(&idx) = loaded.get(lhs) {
+                    decreased.insert(idx);
+                }
+            }
+            IrInstr::SequencePop { src, .. } => {
+                if let Some(&idx) = loaded.get(src) {
+                    decreased.insert(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    decreased
+        .into_iter()
+        .next()
+        .or_else(|| eligible.first().copied())
+}
+
+/// S12 `sym-ind`: literal asserting strict well-founded decrease
+/// (`0 <= next < init` for signed `i32` / `Sequence` length, `next < init`
+/// for `u32`).
+fn measure_decreases(cnf: &mut Cnf, init: &Sv, next: &Sv) -> Option<Lit> {
+    match (init, next) {
+        (Sv::I(a, true), Sv::I(b, true)) if a.len() == 32 && b.len() == 32 => {
+            let neg = cnf.slt(b, &Cnf::constant(0, 32));
+            let lt = cnf.slt(b, a);
+            Some(cnf.and(not(neg), lt))
+        }
+        (Sv::I(a, false), Sv::I(b, false)) if a.len() == 32 && b.len() == 32 => Some(cnf.ult(b, a)),
+        (Sv::Seq { len: a, .. }, Sv::Seq { len: b, .. }) => {
+            let neg = cnf.slt(b, &Cnf::constant(0, 32));
+            let lt = cnf.slt(b, a);
+            Some(cnf.and(not(neg), lt))
+        }
+        _ => None,
+    }
+}
+
+/// S12 `sym-ind`: whether `f` is eligible for well-founded self-recursion
+/// induction (pure, has a valid `ens_slice`, directly calls itself, and has an
+/// eligible measure parameter).
+pub(crate) fn can_induct(ir: &[IrFunction], name: &str, params: &[Type]) -> bool {
+    let Some(f) = ir.iter().find(|f| f.name == name) else {
+        return false;
+    };
+    let self_call = f
+        .instrs
+        .iter()
+        .any(|i| matches!(i, IrInstr::Call { name: c, .. } if c == name));
+    self_call && ens_slice(ir, f).is_some() && pick_measure_param(f, params).is_some()
+}
 
 fn term(frame: &Frame, t: &Term) -> Option<(Vec<Lit>, bool)> {
     match (
@@ -2663,31 +2884,85 @@ fn term(frame: &Frame, t: &Term) -> Option<(Vec<Lit>, bool)> {
 
 /// The literal of `c` in `frame`; `None` when a term is not there (the
 /// candidate then fails).
-fn cand_lit(cnf: &mut Cnf, frame: &Frame, (lo, hi): &Cand) -> Option<Lit> {
-    let (a, b, signed) = match (term(frame, lo), term(frame, hi)) {
-        (Some((a, s)), Some((b, t))) if s == t => (a, b, s),
-        (Some((a, s)), None) => match hi {
-            Term::Const(k) => (a, Cnf::constant(*k, 32), s),
-            _ => return None,
-        },
-        (None, Some((b, s))) => match lo {
-            Term::Const(k) => (Cnf::constant(*k, 32), b, s),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let gt = if signed {
-        cnf.slt(&b, &a)
-    } else {
-        cnf.ult(&b, &a)
-    };
-    Some(not(gt))
+fn cand_lit(cnf: &mut Cnf, frame: &Frame, cand: &Cand) -> Option<Lit> {
+    match cand {
+        Cand::Le(lo, hi) => {
+            let (a, b, signed) = match (term(frame, lo), term(frame, hi)) {
+                (Some((a, s)), Some((b, t))) if s == t => (a, b, s),
+                (Some((a, s)), None) => match hi {
+                    Term::Const(k) => (a, Cnf::constant(*k, 32), s),
+                    _ => return None,
+                },
+                (None, Some((b, s))) => match lo {
+                    Term::Const(k) => (Cnf::constant(*k, 32), b, s),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let gt = if signed {
+                cnf.slt(&b, &a)
+            } else {
+                cnf.ult(&b, &a)
+            };
+            Some(not(gt))
+        }
+        Cand::AffineEq {
+            lhs,
+            coeff,
+            rhs,
+            offset,
+        } => {
+            let (Some((a, sa)), Some((b, sb))) = (term(frame, lhs), term(frame, rhs)) else {
+                return None;
+            };
+            if sa != sb {
+                return None;
+            }
+            let prod = match *coeff {
+                1 => b,
+                2 => {
+                    let mut s = vec![FALSE];
+                    s.extend_from_slice(&b[..31]);
+                    s
+                }
+                4 => {
+                    let mut s = vec![FALSE, FALSE];
+                    s.extend_from_slice(&b[..30]);
+                    s
+                }
+                -1 => {
+                    cnf.add(
+                        &b.iter().map(|l| not(*l)).collect::<Vec<_>>(),
+                        &Cnf::constant(1, 32),
+                        FALSE,
+                    )
+                    .0
+                }
+                c => cnf.mul(&b, &Cnf::constant(u64::from(c as u32), 32), 32),
+            };
+            let target = if *offset == 0 {
+                prod
+            } else {
+                cnf.add(&prod, &Cnf::constant(u64::from(*offset), 32), FALSE)
+                    .0
+            };
+            Some(cnf.eq(&a, &target))
+        }
+    }
 }
 
 /// The candidates of a header, from the frame at its first arrival: every
 /// order between a term the loop writes and another term of its family, and
-/// between such a term and 0 or its constant entry value.
-fn loop_candidates(frame: &Frame, region: &LoopRegion) -> Vec<Cand> {
+/// between such a term and 0 or its constant entry value. When `affine` is
+/// true (`sym-inv-aff`), also appends modular 32-bit affine equalities
+/// `lhs == coeff * rhs + offset (mod 2^32)`.
+fn loop_candidates(
+    frame: &Frame,
+    region: &LoopRegion,
+    f: &IrFunction,
+    header: usize,
+    affine: bool,
+) -> Vec<Cand> {
     let mut terms = Vec::new();
     for (n, v) in &frame.vars {
         let written = region.vars.contains(n);
@@ -2705,17 +2980,70 @@ fn loop_candidates(frame: &Frame, region: &LoopRegion) -> Vec<Cand> {
             continue;
         }
         for c in [Some(0), *k].into_iter().flatten() {
-            out.insert((a.clone(), Term::Const(c)));
-            out.insert((Term::Const(c), a.clone()));
+            out.insert(Cand::Le(a.clone(), Term::Const(c)));
+            out.insert(Cand::Le(Term::Const(c), a.clone()));
         }
         for (b, t, _, _) in &terms {
             if b != a && s == t {
-                out.insert((a.clone(), b.clone()));
-                out.insert((b.clone(), a.clone()));
+                out.insert(Cand::Le(a.clone(), b.clone()));
+                out.insert(Cand::Le(b.clone(), a.clone()));
             }
         }
     }
-    out.into_iter().take(MAX_CANDIDATES).collect()
+    let mut cands: Vec<Cand> = out.into_iter().take(MAX_CANDIDATES).collect();
+    if !affine {
+        return cands;
+    }
+    let mut coeffs: std::collections::BTreeSet<i32> = [-2, -1, 2, 3, 4].into_iter().collect();
+    let end = region.end.min(f.instrs.len().saturating_sub(1));
+    for ins in &f.instrs[header..=end] {
+        match ins {
+            IrInstr::LoadI32 { val, .. } if (2..=16).contains(&val.saturating_abs()) => {
+                coeffs.insert(*val);
+            }
+            IrInstr::LoadU32 { val, .. } if (2..=16).contains(val) => {
+                coeffs.insert(*val as i32);
+            }
+            _ => {}
+        }
+    }
+    let mut aff = std::collections::BTreeSet::new();
+    for (a, sa, wa, ka) in &terms {
+        if !wa {
+            continue;
+        }
+        let Some(a0) = *ka else {
+            continue;
+        };
+        for (b, sb, wb, kb) in &terms {
+            if a == b || sa != sb || !wb {
+                continue;
+            }
+            let Some(b0) = *kb else {
+                continue;
+            };
+            let diff = (a0 as u32).wrapping_sub(b0 as u32);
+            if diff != 0 {
+                aff.insert(Cand::AffineEq {
+                    lhs: a.clone(),
+                    coeff: 1,
+                    rhs: b.clone(),
+                    offset: diff,
+                });
+            }
+            for &coeff in &coeffs {
+                let offset = (a0 as u32).wrapping_sub((coeff as u32).wrapping_mul(b0 as u32));
+                aff.insert(Cand::AffineEq {
+                    lhs: a.clone(),
+                    coeff,
+                    rhs: b.clone(),
+                    offset,
+                });
+            }
+        }
+    }
+    cands.extend(aff.into_iter().take(MAX_AFFINE_CANDIDATES));
+    cands
 }
 
 /// Checks the candidates of `key` in this arrival's state, one query each
@@ -2797,7 +3125,10 @@ fn loop_regions(f: &IrFunction, labels: &BTreeMap<&str, usize>) -> BTreeMap<usiz
     }
     ends.into_iter()
         .map(|(h, end)| {
-            let mut r = LoopRegion::default();
+            let mut r = LoopRegion {
+                end,
+                ..LoopRegion::default()
+            };
             for instr in &f.instrs[h..=end] {
                 if let IrInstr::StoreVar { name, .. } = instr {
                     r.vars.insert(name.clone());
@@ -3320,34 +3651,121 @@ pub(crate) fn construction_inputs(t: &Type, d: &Decls) -> Vec<Value> {
 }
 
 /// At most this many extra candidates per site.
-const MAX_VARIANTS: usize = 48;
+const MAX_VARIANTS: usize = 96;
 
-/// SEP-W5T / RO-07-1c: candidates beyond the one synthesized from the model:
-/// each parameter in turn takes each of its sample values (the others keep
-/// `base`), then all parameters take their j-th sample together.
-pub(crate) fn candidate_variants(base: &[Value], types: &[Type], d: &Decls) -> Vec<Vec<Value>> {
-    let samples: Vec<Vec<Value>> = types.iter().map(|t| sample_values(t, d, 0)).collect();
+/// S12 / P2: deterministic integer literal neighbours (`c-1, c, c+1`) from `func`
+/// and its direct local callees, used only to guide bounded VM-replayed
+/// counterexample search (never for proofs).
+fn function_literal_hints(ir: &[IrFunction], func: &str) -> (Vec<i32>, Vec<u32>) {
+    let mut i32s = std::collections::BTreeSet::new();
+    let mut u32s = std::collections::BTreeSet::new();
+    let mut funcs = vec![func];
+    if let Some(f) = ir.iter().find(|f| f.name == func) {
+        for ins in &f.instrs {
+            if let IrInstr::Call { name, .. } = ins {
+                if name != func && !funcs.contains(&name.as_str()) {
+                    funcs.push(name.as_str());
+                }
+            }
+        }
+    }
+    for fname in funcs.into_iter().take(8) {
+        let Some(f) = ir.iter().find(|f| f.name == fname) else {
+            continue;
+        };
+        for ins in &f.instrs {
+            match ins {
+                IrInstr::LoadI32 { val, .. } if i32s.len() < 36 => {
+                    for v in [val.saturating_sub(1), *val, val.saturating_add(1)] {
+                        i32s.insert(v);
+                    }
+                }
+                IrInstr::LoadU32 { val, .. } if u32s.len() < 36 => {
+                    for v in [val.saturating_sub(1), *val, val.saturating_add(1)] {
+                        u32s.insert(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (i32s.into_iter().collect(), u32s.into_iter().collect())
+}
+
+#[cfg(test)]
+fn candidate_variants(base: &[Value], types: &[Type], d: &Decls) -> Vec<Vec<Value>> {
+    candidate_variants_with_hints(base, types, d, &[], "")
+}
+
+/// SEP-W5T / RO-07-1c & S12 P2: candidates beyond the one synthesized from the
+/// model: function-literal ±1 neighbours, standard sample values per parameter,
+/// lock-step combinations, and bounded 2-parameter mixed pairs.
+pub(crate) fn candidate_variants_with_hints(
+    base: &[Value],
+    types: &[Type],
+    d: &Decls,
+    ir: &[IrFunction],
+    func: &str,
+) -> Vec<Vec<Value>> {
+    let (i32_hints, u32_hints) = function_literal_hints(ir, func);
+    let samples: Vec<Vec<Value>> = types
+        .iter()
+        .map(|t| {
+            let mut vs = sample_values(t, d, 0);
+            match t {
+                Type::I32 => vs.extend(i32_hints.iter().copied().map(Value::I32)),
+                Type::U32 => vs.extend(u32_hints.iter().copied().map(Value::U32)),
+                _ => {}
+            }
+            vs
+        })
+        .collect();
     let mut out: Vec<Vec<Value>> = Vec::new();
     let mut seen = std::collections::BTreeSet::from([render_args(base)]);
     let mut push = |c: Vec<Value>, out: &mut Vec<Vec<Value>>| {
-        if seen.insert(render_args(&c)) {
+        if out.len() < MAX_VARIANTS && seen.insert(render_args(&c)) {
             out.push(c);
         }
     };
     for (i, vs) in samples.iter().enumerate() {
         for v in vs {
+            if out.len() >= MAX_VARIANTS {
+                break;
+            }
             let mut c = base.to_vec();
             c[i] = v.clone();
             push(c, &mut out);
         }
+        if out.len() >= MAX_VARIANTS {
+            break;
+        }
     }
     for j in 0..4 {
+        if out.len() >= MAX_VARIANTS {
+            break;
+        }
         let c = base
             .iter()
             .zip(&samples)
             .map(|(b, vs)| vs.get(j).cloned().unwrap_or_else(|| b.clone()))
             .collect();
         push(c, &mut out);
+    }
+    // Bounded 2-parameter mixed pairs across distinct parameter positions.
+    'pairs: for i in 0..samples.len() {
+        for j in (i + 1)..samples.len() {
+            for va in samples[i].iter().take(3) {
+                for vb in samples[j].iter().take(3) {
+                    if out.len() >= MAX_VARIANTS {
+                        break 'pairs;
+                    }
+                    let mut c = base.to_vec();
+                    c[i] = va.clone();
+                    c[j] = vb.clone();
+                    push(c, &mut out);
+                }
+            }
+        }
     }
     out.truncate(MAX_VARIANTS);
     out
@@ -3939,6 +4357,8 @@ fn main() { return; }
             inv: Default::default(),
             assumed: Default::default(),
             ens: Default::default(),
+            self_ens: None,
+            induct_param: None,
         };
         // The value the encoding determines under `ok`, or None if `ok` is
         // unsatisfiable; panics if more than one value is possible.

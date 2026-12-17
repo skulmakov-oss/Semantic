@@ -837,11 +837,16 @@ fn checked_loop_invariants_and_bounded_search_stay_sound() {
     // VM-replayed candidate.
     let (verdict, _, w, _) = get("fn entry_only");
     assert_eq!((verdict.as_str(), w.as_str()), ("refuted", "([0])"));
-    // A true relation outside the candidate class stays unknown, and says why.
-    let (verdict, _, _, detail) = get("fn doubled");
-    assert_eq!(verdict, "unknown", "{detail}");
+    // S12 P2: modular 32-bit affine relation (d == 2 * i) is now proved by
+    // checked affine loop invariants (`sym-inv-aff`).
+    let (verdict, method, _, detail) = get("fn doubled");
+    assert_eq!(
+        (verdict.as_str(), method.as_str()),
+        ("proved", "sym-inv-aff"),
+        "{detail}"
+    );
     assert!(
-        detail.contains("bounded candidates") && detail.contains("sym-inv:"),
+        detail.contains("checked modular affine invariants"),
         "{detail}"
     );
     // Non-default elements and a map with an entry, found by the bounded
@@ -1369,5 +1374,377 @@ fn main() { return; }
             !o.status.success() && out.contains(expected_msg),
             "soundness forgery '{name}' not rejected with '{expected_msg}': {out}"
         );
+    }
+}
+
+#[test]
+fn p2_affine_invariants_late_witnesses_sqrt_monotone_and_induction() {
+    let d = work();
+    let src = "s12_p2_suite.sm";
+    fs::write(
+        d.join(src),
+        r#"
+// 1. Modular 32-bit affine loop invariants (`sym-inv-aff`).
+fn doubled(xs: Sequence(i32)) -> i32 {
+    let mut i = 0;
+    let mut d = 0;
+    for x in xs {
+        i = i + 1;
+        d = d + 2;
+    }
+    assert(d == 2 * i);
+    return d;
+}
+
+fn shifted(xs: Sequence(i32)) -> i32 {
+    let mut i = 0;
+    let mut j = 5;
+    for x in xs {
+        i = i + 1;
+        j = j + 1;
+    }
+    assert(j == i + 5);
+    return j;
+}
+
+// Honest nonlinear limit: stays unknown (not falsely proved).
+fn quadratic(xs: Sequence(i32)) -> i32 {
+    let mut i = 0;
+    let mut s = 0;
+    for x in xs {
+        s = s + 2 * i + 1;
+        i = i + 1;
+    }
+    assert(s == i * i);
+    return s;
+}
+
+// 2. Late threshold bug (only fails at k == 6, literal 5 + 1): refuted via VM replay.
+fn bad_late(k: i32) -> i32 {
+    let mut a = 0;
+    let mut b = 0;
+    while b < k {
+        if b == 5 {
+            a = a + 7;
+        }
+        b = b + 1;
+    }
+    assert(a <= b);
+    return a;
+}
+
+// 3. Sound IEEE-754 sqrt monotonicity + negative controls.
+fn sqrt_monotone(a: f64, b: f64) -> bool
+    requires(a >= 0.0 && a <= b)
+    ensures(result)
+{
+    return sqrt(a) <= sqrt(b);
+}
+
+fn bad_sqrt_monotone_neg(a: f64, b: f64) -> bool
+    requires(a <= b)
+    ensures(result)
+{
+    return sqrt(a) <= sqrt(b);
+}
+
+// 4. Well-founded recursive contract induction (`sym-ind`) + negative controls.
+// Truly unbounded (`n < 2147483647` > 2^20 domain cap) exercises `sym-ind`.
+fn rec_count(n: i32) -> i32
+    requires(n >= 0 && n < 2147483647)
+    ensures(result >= 0 && result <= n)
+{
+    if n == 0 {
+        return 0;
+    }
+    let r = rec_count(n - 1);
+    return r + 1;
+}
+
+fn bad_rec_nondec(n: i32) -> i32
+    ensures(result == 42)
+{
+    return bad_rec_nondec(n);
+}
+
+fn bad_rec_no_lower(n: i32) -> i32
+    ensures(result >= 0)
+{
+    if n == 0 {
+        return 0;
+    }
+    return bad_rec_no_lower(n - 1);
+}
+
+fn bad_rec_step(n: i32) -> i32
+    requires(n >= 0 && n < 2147483647)
+    ensures(result >= 0)
+{
+    if n == 0 {
+        return 0;
+    }
+    return bad_rec_step(n - 1) - 1;
+}
+
+fn bad_rec_partial_ensures(n: i32) -> i32
+    requires(n >= 0 && n < 2147483647)
+    ensures(result >= 0)
+    ensures(result >= 10)
+{
+    if n == 0 {
+        return 0;
+    }
+    return bad_rec_partial_ensures(n - 1) - 1;
+}
+
+fn rec_helper(x: i32) -> i32 {
+    assert(x >= 0);
+    return x;
+}
+
+// Shallow self-recursion with a foreign callee site: `sym-sat` runs first and
+// proves BOTH own ensures and the foreign helper site without `sym-ind`
+// hijacking it (R3 F1 regression guard).
+fn rec_shallow_with_helper(n: i32) -> i32
+    requires(n >= 0 && n < 2147483647)
+    ensures(result >= 0)
+{
+    let y = rec_helper(n);
+    if n == 1 {
+        return rec_shallow_with_helper(0);
+    }
+    return y;
+}
+
+fn main() { return; }
+"#,
+    )
+    .unwrap();
+
+    let v = findings(&d, src, &[]);
+    let all_of = |scope: &str| -> Vec<&serde_json::Value> {
+        v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["scope"] == scope)
+            .collect()
+    };
+    let one = |scope: &str| {
+        let rows = all_of(scope);
+        assert_eq!(rows.len(), 1, "{scope}: {v}");
+        (
+            rows[0]["verdict"].as_str().unwrap().to_string(),
+            rows[0]["method"].as_str().unwrap().to_string(),
+            rows[0]["witness"].as_str().unwrap_or("").to_string(),
+        )
+    };
+
+    assert_eq!(
+        one("fn doubled"),
+        ("proved".into(), "sym-inv-aff".into(), String::new())
+    );
+    assert_eq!(
+        one("fn shifted"),
+        ("proved".into(), "sym-inv-aff".into(), String::new())
+    );
+    assert_eq!(one("fn quadratic").0, "unknown");
+    assert_eq!(one("fn bad_late").0, "refuted");
+    assert_eq!(one("fn bad_late").2, "(6)");
+    assert_eq!(
+        one("fn sqrt_monotone"),
+        ("proved".into(), "sym-sat".into(), String::new())
+    );
+    assert_eq!(one("fn bad_sqrt_monotone_neg").0, "refuted");
+    let rec_rows = all_of("fn rec_count");
+    assert_eq!(rec_rows.len(), 2, "rec_count has 2 return ensures: {v}");
+    for row in rec_rows {
+        assert_eq!(row["verdict"], "proved", "{row}");
+        assert_eq!(row["method"], "sym-ind", "{row}");
+    }
+    assert_eq!(one("fn bad_rec_nondec").0, "unknown");
+    let nolow = all_of("fn bad_rec_no_lower");
+    assert!(
+        nolow.iter().any(|r| r["verdict"] == "unknown"),
+        "recursive branch without lower bound must stay unknown: {nolow:?}"
+    );
+    let step_rows = all_of("fn bad_rec_step");
+    assert!(
+        step_rows.iter().any(|r| r["verdict"] == "refuted"),
+        "bad_rec_step inductive branch must be refuted: {step_rows:?}"
+    );
+    let partial_rows = all_of("fn bad_rec_partial_ensures");
+    assert!(
+        partial_rows.iter().any(|r| r["verdict"] == "refuted"),
+        "bad_rec_partial_ensures must refute failing ensures: {partial_rows:?}"
+    );
+    assert!(
+        partial_rows.iter().all(|r| r["verdict"] != "proved"),
+        "simultaneous sym-ind must never prove any ensures when another fails: {partial_rows:?}"
+    );
+
+    // R3 F1 regression guard: shallow self-recursion with foreign callee site
+    // must be proved by exact `sym-sat` for BOTH own ensures and foreign helper.
+    let shallow_rows = all_of("fn rec_shallow_with_helper");
+    assert!(
+        shallow_rows.len() >= 2
+            && shallow_rows
+                .iter()
+                .all(|r| r["verdict"] == "proved" && r["method"] == "sym-sat")
+            && shallow_rows.iter().any(|r| r["function"] == "rec_helper"),
+        "sym-sat must prove shallow recursion and foreign callee: {shallow_rows:?}"
+    );
+
+    let cert = certify(&d, src, "p2.proof", &[]);
+    let o = verify(&d, src, "p2.proof");
+    assert!(o.status.success(), "{}", text(&o));
+
+    // Relabelling `sym-inv-aff` -> `sym-inv` or `sym-ind` -> `sym-abs` must be rejected.
+    fs::copy(d.join("p2.proof.rup"), d.join("relabel_aff.proof.rup")).unwrap();
+    fs::write(
+        d.join("relabel_aff.proof"),
+        reseal(&cert, |b| b.replace("\tsym-inv-aff\t", "\tsym-inv\t")),
+    )
+    .unwrap();
+    assert!(!verify(&d, src, "relabel_aff.proof").status.success());
+
+    fs::copy(d.join("p2.proof.rup"), d.join("relabel_ind.proof.rup")).unwrap();
+    fs::write(
+        d.join("relabel_ind.proof"),
+        reseal(&cert, |b| b.replace("\tsym-ind\t", "\tsym-abs\t")),
+    )
+    .unwrap();
+    assert!(!verify(&d, src, "relabel_ind.proof").status.success());
+
+    // R3 F6 negative `sym-ind` forgery vectors:
+    // (1) Forging `sym-ind` on a non-recursive function (`doubled`) -> rejected.
+    fs::copy(d.join("p2.proof.rup"), d.join("forge_ind_nonrec.proof.rup")).unwrap();
+    fs::write(
+        d.join("forge_ind_nonrec.proof"),
+        reseal(&cert, |b| {
+            b.replacen("\tproved\tsym-inv-aff\t", "\tproved\tsym-ind\t", 1)
+        }),
+    )
+    .unwrap();
+    assert!(!verify(&d, src, "forge_ind_nonrec.proof").status.success());
+
+    // (2) Forging `sym-ind` claiming one `ensures` proved on `bad_rec_partial_ensures` -> rejected.
+    let partial_site: usize = cert
+        .lines()
+        .find_map(|l| {
+            let c: Vec<_> = l.split('\t').collect();
+            (c.first() == Some(&"s")
+                && c.get(2) == Some(&"bad_rec_partial_ensures")
+                && c.get(4) == Some(&"ensures"))
+            .then(|| c[1].parse().ok())
+            .flatten()
+        })
+        .expect("bad_rec_partial_ensures ensures site");
+    fs::copy(
+        d.join("p2.proof.rup"),
+        d.join("forge_ind_partial.proof.rup"),
+    )
+    .unwrap();
+    fs::write(
+        d.join("forge_ind_partial.proof"),
+        reseal(&cert, |b| {
+            b.lines()
+                .map(|l| {
+                    if l.starts_with(&format!("p\tfn bad_rec_partial_ensures\t{partial_site}\tunknown\t")) {
+                        format!("p\tfn bad_rec_partial_ensures\t{partial_site}\tproved\tsym-ind\t-\tforged\n")
+                    } else {
+                        format!("{l}\n")
+                    }
+                })
+                .collect()
+        }),
+    )
+    .unwrap();
+    assert!(!verify(&d, src, "forge_ind_partial.proof").status.success());
+
+    // (3) Forging `sym-ind` claiming a foreign callee site (`rec_helper`) proved in `fn rec_count` -> rejected.
+    let helper_site: usize = cert
+        .lines()
+        .find_map(|l| {
+            let c: Vec<_> = l.split('\t').collect();
+            (c.first() == Some(&"s") && c.get(2) == Some(&"rec_helper"))
+                .then(|| c[1].parse().ok())
+                .flatten()
+        })
+        .expect("rec_helper site");
+    fs::copy(
+        d.join("p2.proof.rup"),
+        d.join("forge_ind_foreign.proof.rup"),
+    )
+    .unwrap();
+    fs::write(
+        d.join("forge_ind_foreign.proof"),
+        reseal(&cert, |b| {
+            format!("{b}p\tfn rec_count\t{helper_site}\tproved\tsym-ind\t-\tforged_foreign\n")
+        }),
+    )
+    .unwrap();
+    assert!(!verify(&d, src, "forge_ind_foreign.proof").status.success());
+
+    // User-defined `sqrt` shadowing must NEVER inherit builtin monotonicity.
+    let shadow_src = "s12_p2_shadow_sqrt.sm";
+    fs::write(
+        d.join(shadow_src),
+        r#"
+fn sqrt(x: f64) -> f64 {
+    return 0.0 - x;
+}
+fn shadowed_sqrt_not_monotone(a: f64, b: f64) -> bool
+    requires(a >= 0.0 && a <= b)
+    ensures(result)
+{
+    return sqrt(a) <= sqrt(b);
+}
+fn main() { return; }
+"#,
+    )
+    .unwrap();
+    let sv = findings(&d, shadow_src, &[]);
+    let srows: Vec<_> = sv["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["scope"] == "fn shadowed_sqrt_not_monotone")
+        .collect();
+    assert_eq!(srows.len(), 1, "{sv}");
+    assert_eq!(srows[0]["verdict"], "refuted", "{sv}");
+
+    // Negative IEEE-754 rounding-tie controls (strict monotonicity & converse
+    // must NEVER be proved; run once in findings to keep test runtime bounded).
+    let neg_sqrt_src = "s12_p2_neg_sqrt.sm";
+    fs::write(
+        d.join(neg_sqrt_src),
+        r#"
+fn bad_sqrt_strict(a: f64, b: f64) -> bool
+    requires(a >= 0.0 && a < b)
+    ensures(result)
+{
+    return sqrt(a) < sqrt(b);
+}
+fn bad_sqrt_converse(a: f64, b: f64) -> bool
+    requires(a >= 0.0 && b >= 0.0 && sqrt(a) <= sqrt(b))
+    ensures(result)
+{
+    return a <= b;
+}
+fn main() { return; }
+"#,
+    )
+    .unwrap();
+    let nv = findings(&d, neg_sqrt_src, &[]);
+    for scope in ["fn bad_sqrt_strict", "fn bad_sqrt_converse"] {
+        let rows: Vec<_> = nv["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["scope"] == scope)
+            .collect();
+        assert_eq!(rows.len(), 1, "{scope}: {nv}");
+        assert_ne!(rows[0]["verdict"], "proved", "{scope}: {nv}");
     }
 }
