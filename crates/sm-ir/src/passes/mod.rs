@@ -31,17 +31,26 @@ pub struct IrModule {
 /// #1726 Checkpoint C normative boundary — read before adding a new pass or
 /// changing an existing one's instruction-rewrite strategy.
 ///
-/// This trait's current implementors (StructuralCleanupPass, CrystalFoldPass)
-/// are proven coherent with `ActivationSiteId` ONLY because every rewrite they
-/// perform is one of: keep a surviving instruction exactly as-is and in its
-/// original relative order, drop it wholesale (StructuralCleanupPass's proven
-/// Ret/Jmp-until-Label unreachable deletion, reported via an explicit removal
-/// receipt), or rewrite a non-StoreVar instruction's own operands in place
-/// (CrystalFold's constant folding). Neither pass ever clones, splits, merges,
-/// substitutes, or re-materializes a `StoreVar`, and neither reorders
-/// survivors relative to each other — `validate_activation_sites` plus
-/// CrystalFold's exact name/activation-site passthrough check verify exactly
-/// this and fail closed if it's ever violated.
+/// This trait's current implementors (`StructuralCleanupPass`, `CrystalFoldPass`,
+/// and `LoadPropagationPass`) are proven coherent with `ActivationSiteId` ONLY
+/// because every rewrite they perform is one of: keep a surviving instruction
+/// in its original relative order (at most rewriting a source register operand
+/// to a provably equivalent live register in `LoadPropagationPass`), drop it
+/// wholesale (`StructuralCleanupPass`'s proven Ret/Jmp-until-Label unreachable
+/// deletion, reported via an explicit removal receipt), or rewrite a
+/// non-StoreVar/non-MakeRecord instruction in place (`CrystalFoldPass` constant
+/// folding, `LoadPropagationPass` eliminating redundant `LoadVar`/pure ops).
+/// None of the three passes ever clones, splits, merges, substitutes, reorders,
+/// or re-materializes a `StoreVar` or `MakeRecord` carrying an ownership site —
+/// `validate_activation_sites` and `validate_write_sites` run before and after
+/// every pass and fail closed on any mismatch.
+///
+/// S12-03 TCB note: `CrystalFoldPass` folds `CmpEq`/`CmpNe` only on matching
+/// `ConstVal` variants (never erasing `TypeMismatchRuntime`). `LoadPropagationPass`
+/// bails out fail-closed on empty functions, `GateRead`/`GateWrite`, duplicate
+/// labels, or unresolved jump targets. Per-program translation validation
+/// (`crates/smc-cli/src/tv.rs`, `docs/spec/o1_translation_validation.md`) checks
+/// O1 against O0 independently without trusting these passes or the emitter.
 ///
 /// `ActivationSiteId` is authority-bearing metadata, not an ordinary IR field.
 /// A future pass with the authority to CLONE, MERGE, SUBSTITUTE, or MOVE an
@@ -51,7 +60,7 @@ pub struct IrModule {
 /// itself, detect a pass that coherently moves a site from one legitimate
 /// introduction to a different, wrong one (the "moving a marker to a
 /// same-target reassignment" case) unless that pass proves its own
-/// preservation of input-instruction origin, the way the two passes above do
+/// preservation of input-instruction origin, the way the three passes above do
 /// here. Any such future pass must define and implement its own explicit
 /// provenance/removal-receipt mechanism before this checkpoint's coherence
 /// claim can be extended to cover it.
