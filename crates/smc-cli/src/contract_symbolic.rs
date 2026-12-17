@@ -132,6 +132,10 @@ pub(crate) struct CheckerOracle<'a> {
     pub lines: std::str::Lines<'a>,
 }
 
+/// Maximum RUP lemmas accepted in a single proof record (prevents OOM from
+/// untrusted length prefixes in `.proof.rup`).
+const MAX_PROOF_LEMMAS: usize = 2_000_000;
+
 impl Oracle for CheckerOracle<'_> {
     fn query(&mut self, cnf: &Cnf, assume: &[Lit]) -> Result<Option<Vec<bool>>, String> {
         match self.lines.next() {
@@ -140,14 +144,17 @@ impl Oracle for CheckerOracle<'_> {
                 let n: usize = line[6..]
                     .parse()
                     .map_err(|_| "bad proof record".to_string())?;
-                let mut proof = Vec::with_capacity(n);
+                if n > MAX_PROOF_LEMMAS {
+                    return Err("bad proof record: lemma count exceeds bound".to_string());
+                }
+                let mut proof = Vec::with_capacity(n.min(4096));
                 for _ in 0..n {
                     let l = self.lines.next().ok_or("proof stream ends early")?;
                     let lemma: Result<Vec<Lit>, _> =
                         l.split_whitespace().map(str::parse::<u32>).collect();
                     proof.push(lemma.map_err(|_| "bad lemma".to_string())?);
                 }
-                if assume.contains(&FALSE)
+                if (assume.contains(&FALSE) && proof.len() == 1 && proof[0].is_empty())
                     || sat::check_rup(cnf.vars, &with_units(cnf, assume), &proof)
                 {
                     Ok(None)
@@ -375,6 +382,10 @@ pub(crate) struct Exploration {
     /// scalars and lengths from the model, default elements and text. It is
     /// only a candidate: a refutation needs the VM to fail at the site.
     pub candidates: BTreeMap<(String, usize), Vec<Value>>,
+    /// S12 / R3 soundness: helpers whose bodies were skipped via `sym-sum` or
+    /// `sym-ens` summaries during this exploration; foreign sites inside them
+    /// were not checked by this scope.
+    pub summarized: std::collections::BTreeSet<String>,
     pub aborted: Option<String>,
     pub paths: usize,
 }
@@ -2132,6 +2143,7 @@ fn run_path(
                         ));
                     }
                     path.abstracted = true;
+                    out.summarized.insert(name.clone());
                     let regs = call_args
                         .iter()
                         .enumerate()
@@ -2152,6 +2164,7 @@ fn run_path(
                     // sym-sum: a pure helper's result is an arbitrary value of
                     // its declared return type; its own sites are its scope's.
                     path.abstracted = true;
+                    out.summarized.insert(name.clone());
                     let Some(d) = dst else {
                         continue;
                     };
@@ -3085,14 +3098,21 @@ fn concretize(model: &[bool], v: &Sv, ty: &Type, d: &Decls, depth: usize) -> Opt
 }
 
 /// The simplest value of `ty` (zero, false, N, empty text and sequence,
-/// None, the first variant that has one), or `None` (maps, closures, depth).
+/// None, the first variant that has one), or `None` (maps, closures, depth or
+/// materialized node budget exceeded).
 fn default_value(ty: &Type, d: &Decls, depth: usize) -> Option<Value> {
+    let mut budget = 1024usize;
+    default_value_bounded(ty, d, depth, &mut budget)
+}
+
+fn default_value_bounded(ty: &Type, d: &Decls, depth: usize, budget: &mut usize) -> Option<Value> {
     if depth > 8 {
         return None;
     }
-    let many = |ts: &[Type]| {
+    *budget = budget.checked_sub(1)?;
+    let many = |ts: &[Type], budget: &mut usize| {
         ts.iter()
-            .map(|t| default_value(t, d, depth + 1))
+            .map(|t| default_value_bounded(t, d, depth + 1, budget))
             .collect::<Option<Vec<_>>>()
     };
     Some(match ty {
@@ -3116,21 +3136,23 @@ fn default_value(ty: &Type, d: &Decls, depth: usize) -> Option<Value> {
             let (_, l, caps) = d.lambdas.iter().find(|(t, _, _)| t == ty)?;
             Value::Closure(sm_vm::ClosureValue {
                 function_name: l.clone(),
-                captures: many(caps)?,
+                captures: many(caps, budget)?,
             })
         }
         Type::Option(_) => adt("Option", "None", 0, vec![]),
-        Type::Result(t, _) => adt("Result", "Ok", 0, many(&[(**t).clone()])?),
-        Type::Tuple(ts) => Value::Tuple(many(ts)?),
+        Type::Result(t, _) => adt("Result", "Ok", 0, many(&[(**t).clone()], budget)?),
+        Type::Tuple(ts) => Value::Tuple(many(ts, budget)?),
         Type::Record(_) | Type::Adt(_) => match named(d, ty)? {
             (name, Named::Record(ts)) => Value::Record(RecordCarrier {
                 type_name: name,
-                slots: many(ts)?,
+                slots: many(ts, budget)?,
             }),
-            (name, Named::Adt(vs)) => vs
-                .iter()
-                .enumerate()
-                .find_map(|(tag, (v, ts))| Some(adt(&name, v, tag as u16, many(ts)?)))?,
+            (name, Named::Adt(vs)) => vs.iter().enumerate().find_map(|(tag, (v, ts))| {
+                let mut branch_budget = *budget;
+                let payload = many(ts, &mut branch_budget)?;
+                *budget = branch_budget;
+                Some(adt(&name, v, tag as u16, payload))
+            })?,
         },
         _ => return None,
     })
@@ -3243,6 +3265,58 @@ fn sample_values(ty: &Type, d: &Decls, depth: usize) -> Vec<Value> {
 /// the model gives no candidate).
 pub(crate) fn default_args(types: &[Type], d: &Decls) -> Option<Vec<Value>> {
     types.iter().map(|t| default_value(t, d, 0)).collect()
+}
+
+/// Bound expansion *before* materializing a nominal product. A depth limit
+/// alone permits huge records. Follow the same depth cut as default_value.
+fn bounded_product(t: &Type, d: &Decls, left: &mut usize, depth: usize) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    let Some(n) = left.checked_sub(1) else {
+        return false;
+    };
+    *left = n;
+    let mut child = |t| bounded_product(t, d, left, depth + 1);
+    match t {
+        Type::Record(_) | Type::Adt(_) => match named(d, t) {
+            Some((_, Named::Record(fields))) => fields.iter().all(child),
+            Some((_, Named::Adt(variants))) => {
+                variants.iter().flat_map(|(_, fields)| fields).all(child)
+            }
+            None => false,
+        },
+        Type::Tuple(ts) => ts.iter().all(child),
+        Type::Option(t) => child(t),
+        Type::Result(t, u) => child(t) && child(u),
+        Type::Sequence(s) => child(&s.item),
+        Type::Map(m) => child(&m.key) && child(&m.val),
+        _ => true,
+    }
+}
+
+/// Finite, typed input box for construct-v1, without program lambdas.
+pub(crate) fn construction_inputs(t: &Type, d: &Decls) -> Vec<Value> {
+    if !bounded_product(t, d, &mut 64, 0) {
+        return Vec::new();
+    }
+    let mut values: Vec<_> = default_value(t, d, 0).into_iter().collect();
+    values.extend(sample_values(t, d, 0));
+    match t {
+        Type::I32 => values.extend([3, 6].map(Value::I32)),
+        Type::F64 => values.extend([1.0, -1.0, -0.0, 0.5].map(Value::F64)),
+        Type::Fx => values.extend([1, -1].map(Value::Fx)),
+        Type::Quad => values.extend([QuadVal::T, QuadVal::F, QuadVal::S].map(Value::Quad)),
+        _ => {}
+    }
+    values
+        .into_iter()
+        .filter_map(|v| {
+            let text = render(&v);
+            let reparsed = parse_value(&text, t, d)?;
+            (render(&reparsed) == text).then_some(reparsed)
+        })
+        .collect()
 }
 
 /// At most this many extra candidates per site.
@@ -4052,5 +4126,56 @@ fn main() { return; }
             }
         }
         assert!(checked > 5_000, "{checked}");
+    }
+
+    #[test]
+    fn checker_oracle_rejects_untrusted_length_and_malformed_false_proof() {
+        let cnf = Cnf::new();
+        let mut huge = CheckerOracle {
+            lines: "unsat 999999999999999999\n".lines(),
+        };
+        let err = huge.query(&cnf, &[FALSE]).unwrap_err();
+        assert!(
+            err.contains("exceeds bound") || err.contains("bad proof"),
+            "{err}"
+        );
+
+        let mut bogus = CheckerOracle {
+            lines: "unsat 1\n999999\n".lines(),
+        };
+        assert!(bogus.query(&cnf, &[FALSE]).is_err());
+
+        let mut ok = CheckerOracle {
+            lines: "unsat 1\n\n".lines(),
+        };
+        assert!(ok.query(&cnf, &[FALSE]).unwrap().is_none());
+    }
+
+    #[test]
+    fn default_value_keeps_recursive_adt_and_bounds_wide_record_product() {
+        let src = r#"
+enum QuadTree {
+    Leaf,
+    Node(QuadTree, QuadTree, QuadTree, QuadTree),
+}
+record W1 { a: i32, b: i32, c: i32, d: i32 }
+record W2 { a: W1, b: W1, c: W1, d: W1 }
+record W3 { a: W2, b: W2, c: W2, d: W2 }
+record W4 { a: W3, b: W3, c: W3, d: W3 }
+record W5 { a: W4, b: W4, c: W4, d: W4 }
+fn f(t: QuadTree, w: W5) -> i32 { return 0; }
+fn main() { return; }
+"#;
+        let p = sm_front::parse_program(src).unwrap();
+        let d = decls(&p);
+        let ts = param_types(&p, "f").unwrap();
+        assert!(
+            default_value(&ts[0], &d, 0).is_some(),
+            "recursive ADT base variant must succeed"
+        );
+        assert!(
+            default_value(&ts[1], &d, 0).is_none(),
+            "huge product record must fail closed"
+        );
     }
 }

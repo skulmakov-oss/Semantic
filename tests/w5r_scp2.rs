@@ -982,10 +982,10 @@ fn closure_witnesses_use_typed_program_lambdas() {
         (verdict.as_str(), w.as_str()),
         ("refuted", "(closure __closure_4smain_0(64))")
     );
-    // No lambda of the exact type: unknown, and the detail says why.
-    let (verdict, _, detail) = get("fn pred");
-    assert_eq!(verdict, "unknown");
-    assert!(detail.contains("no program lambda of type"), "{detail}");
+    // No program lambda of the exact type. Use an admitted construction.
+    let (verdict, w, _) = get("fn pred");
+    assert_eq!(verdict, "refuted");
+    assert!(w.starts_with("construct-v1|") && w.ends_with(", 3)"), "{w}");
     let cert = certify(&d, "w5t_s11_closure.sm", "cl.proof", &[]);
     let o = verify(&d, "w5t_s11_closure.sm", "cl.proof");
     assert!(o.status.success(), "{}", text(&o));
@@ -1015,7 +1015,7 @@ fn closure_witnesses_use_typed_program_lambdas() {
             reseal(&cert, |b| {
                 b.lines()
                     .map(|l| {
-                        if l.starts_with("p\tfn pred\t") && l.contains("\tunknown\t") {
+                        if l.starts_with("p\tfn pred\t") && l.contains("\tconstruct-v1\t") {
                             let c: Vec<&str> = l.split('\t').collect();
                             format!(
                                 "p\tfn pred\t{}\trefuted\tsym-abs\t(closure __closure_4smain_0(0), 3)\tforged",
@@ -1035,5 +1035,339 @@ fn closure_witnesses_use_typed_program_lambdas() {
         fs::write(d.join(name), forged).unwrap();
         let o = verify(&d, "w5t_s11_closure.sm", name);
         assert!(!o.status.success(), "{name} accepted");
+    }
+}
+
+#[test]
+fn constructive_closures_replay_only_canonical_admitted_failures() {
+    let d = work();
+    let src = "w5u_construct.sm";
+    for opts in [
+        &[][..],
+        &["--opt-level", "O1", "--cost-model", "calibrated-v3"],
+    ] {
+        let cert = certify(&d, src, "c.proof", opts);
+        assert_eq!(cert, certify(&d, src, "repeat.proof", opts));
+        let o = verify(&d, src, "c.proof");
+        assert!(o.status.success(), "{}", text(&o));
+        let o = smc(
+            &d,
+            &["contracts-run", src, "c.proof", "--check-equivalence"],
+        );
+        assert!(
+            o.status.success() && text(&o).contains("equivalence checked: identical result"),
+            "{}",
+            text(&o)
+        );
+        assert!(!cert
+            .lines()
+            .any(|l| l.starts_with("p\tprogram\t") && l.contains("construct-v1")));
+        for name in [
+            "varying",
+            "affine",
+            "paired",
+            "many",
+            "captured",
+            "constrained",
+        ] {
+            assert!(
+                cert.lines()
+                    .any(|l| l.starts_with(&format!("p\tfn {name}\t"))
+                        && l.contains("\trefuted\tconstruct-v1\tconstruct-v1|")),
+                "{cert}"
+            );
+        }
+        assert!(
+            cert.lines()
+                .any(|l| l.starts_with("p\tfn repeated\t") && l.contains("\tunknown\t")),
+            "{cert}"
+        );
+        assert!(
+            cert.lines()
+                .any(|l| l.starts_with("p\tfn unavailable\t") && l.contains("\tunknown\t")),
+            "{cert}"
+        );
+        assert!(
+            cert.lines()
+                .any(|l| l.starts_with("p\tfn excluded\t") && !l.contains("\trefuted\t")),
+            "{cert}"
+        );
+        assert!(
+            cert.lines()
+                .any(|l| l.starts_with("p\tfn impossible\t") && !l.contains("\trefuted\t")),
+            "{cert}"
+        );
+        let line = cert
+            .lines()
+            .find(|l| l.starts_with("p\tfn varying\t"))
+            .unwrap();
+        let witness = line.split('\t').nth(5).unwrap();
+        let fields: Vec<_> = witness.split('|').collect();
+        let swap = cert
+            .lines()
+            .find(|l| l.starts_with("p\tfn constrained\t") && l.contains("construct-v1"))
+            .unwrap()
+            .split('\t')
+            .nth(5)
+            .unwrap();
+        for edited in [
+            format!("{line}\n{line}"),
+            line.replace(witness, swap),
+            line.replace("\trefuted\t", "\tproved\t"),
+            line.replace("\trefuted\t", "\tunknown\t"),
+            line.replace("\tconstruct-v1\t", "\tsym-abs\t"),
+            line.replace("fn varying", "fn repeated"),
+            line.replace(witness, &witness.replace(fields[1], "sha256:0")),
+            line.replace(
+                witness,
+                &witness.replace(&format!("|{}|{}|", fields[3], fields[4]), "|0|0|"),
+            ),
+            line.replace(witness, &witness.replacen('|', "|18446744073709551616|", 1)),
+            line.replace(witness, &witness.replace("closure ", "closure impostor")),
+            line.replace(witness, &witness.replace("(7)", "(6)")),
+            line.replace(witness, &format!("{witness}|fn fake() {{ return; }}")),
+        ] {
+            assert_ne!(line, edited);
+            let forged = reseal(&cert, |s| s.replace(line, &edited));
+            fs::write(d.join("c.proof"), forged).unwrap();
+            let o = verify(&d, src, "c.proof");
+            assert!(!o.status.success(), "accepted {edited}");
+        }
+    }
+    let tiny = findings(&d, src, &["--max-steps", "1"]);
+    assert_eq!(of(&tiny, "fn varying", "unknown").len(), 1, "{tiny}");
+    // Forged construct-v1 claim under --max-steps 1 must be rejected.
+    let tiny_cert = certify(&d, src, "tiny.proof", &["--max-steps", "1"]);
+    let full_cert = certify(&d, src, "full.proof", &[]);
+    let full_varying = full_cert
+        .lines()
+        .find(|l| l.starts_with("p\tfn varying\t"))
+        .unwrap();
+    let tiny_varying = tiny_cert
+        .lines()
+        .find(|l| l.starts_with("p\tfn varying\t"))
+        .unwrap();
+    let forged_tiny = reseal(&tiny_cert, |s| s.replace(tiny_varying, full_varying));
+    fs::write(d.join("tiny_forged.proof"), forged_tiny).unwrap();
+    fs::copy(d.join("tiny.proof.rup"), d.join("tiny_forged.proof.rup")).unwrap();
+    let o = verify(&d, src, "tiny_forged.proof");
+    assert!(
+        !o.status.success(),
+        "accepted construct-v1 under max-steps=1"
+    );
+}
+
+#[test]
+fn checker_rejects_forged_own_requires_foreign_summarized_and_malformed_rup() {
+    let d = work();
+    let src = "s12_soundness_repro.sm";
+    fs::write(
+        d.join(src),
+        r#"
+fn leaf(x: i32) -> i32
+    requires(x != 999)
+{
+    assert(x > 0);
+    return x;
+}
+
+fn mid(x: i32) -> i32 {
+    if x > 0 {
+        return mid(x - 1);
+    }
+    assert(x == 0);
+    return leaf(x);
+}
+
+fn top(x: i32) -> i32
+    requires(x > 0)
+{
+    let a = leaf(1);
+    let b = mid(x);
+    assert(x > 0);
+    return a + b;
+}
+
+fn evil(y: i32) -> i32 {
+    assert(y == 0);
+    return y;
+}
+
+fn finite_req(b: bool) -> bool
+    requires(b)
+{
+    assert(b);
+    return b;
+}
+
+fn main() { return; }
+"#,
+    )
+    .unwrap();
+    let cert = certify(&d, src, "orig.proof", &[]);
+    let orig_rup = fs::read_to_string(d.join("orig.proof.rup")).unwrap();
+    let o = verify(&d, src, "orig.proof");
+    assert!(o.status.success(), "{}", text(&o));
+
+    let site_of = |fn_name: &str, kind: &str| -> usize {
+        cert.lines()
+            .filter(|l| l.starts_with("s\t"))
+            .map(|l| l.split('\t').collect::<Vec<_>>())
+            .find(|c| c[2] == fn_name && c[4] == kind)
+            .unwrap()[1]
+            .parse()
+            .unwrap()
+    };
+    let top_req = site_of("top", "requires");
+    let top_assert = site_of("top", "assert");
+    let mid_assert = site_of("mid", "assert");
+    let leaf_assert = site_of("leaf", "assert");
+    let evil_assert = site_of("evil", "assert");
+    let finite_req_site = site_of("finite_req", "requires");
+
+    // `top` must genuinely use `sym-sum` (because `mid` is recursive), and
+    // must NEVER credit `leaf`'s assert as proved under `fn top`.
+    let top_claim = cert
+        .lines()
+        .find(|l| l.starts_with(&format!("p\tfn top\t{top_assert}\tproved\t")))
+        .unwrap_or_else(|| panic!("expected proved top assert in:\n{cert}"));
+    let top_method = top_claim.split('\t').nth(4).unwrap();
+    assert_eq!(top_method, "sym-sum", "{cert}");
+    assert!(
+        !cert
+            .lines()
+            .any(|l| l.starts_with(&format!("p\tfn top\t{leaf_assert}\tproved\t"))),
+        "prover credited transitively summarized foreign site:\n{cert}"
+    );
+    assert!(
+        cert.lines()
+            .any(|l| l.starts_with("p\tfn finite_req\t") && l.contains("\tproved\teval-enum\t")),
+        "expected eval-enum proof for finite_req:\n{cert}"
+    );
+
+    let reseal_with_rup = |body_edit: &dyn Fn(&str) -> String, rup: &str| {
+        let rup_hash = sm_format::sha256::sha256_prefixed_hex(rup.as_bytes());
+        reseal(&cert, |b| {
+            let replaced: String = b
+                .lines()
+                .map(|l| {
+                    if l.starts_with("proofs ") {
+                        format!("proofs {rup_hash}\n")
+                    } else {
+                        format!("{l}\n")
+                    }
+                })
+                .collect();
+            body_edit(&replaced)
+        })
+    };
+
+    let drop_top_site = |b: &str, idx: usize| -> String {
+        let prefix = format!("p\tfn top\t{idx}\t");
+        b.lines()
+            .filter(|l| !l.starts_with(&prefix))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    };
+
+    let dup_rup = format!("{orig_rup}scope fn top\nsat\nend\n");
+    let trail_rup = orig_rup.replacen("\nend\n", "\ngarbage trailing record\nend\n", 1);
+    let huge_rup = orig_rup.replacen("unsat ", "unsat 999999999999999999\n# ", 1);
+
+    let cases: Vec<(&str, String, String, &str)> = vec![
+        (
+            "own_requires_proved_sym",
+            reseal_with_rup(
+                &|b| format!("{b}p\tfn top\t{top_req}\tproved\t{top_method}\t-\tforged_req\n"),
+                &orig_rup,
+            ),
+            orig_rup.clone(),
+            "does not re-check",
+        ),
+        (
+            "own_requires_proved_enum",
+            reseal_with_rup(
+                &|b| {
+                    format!(
+                        "{b}p\tfn finite_req\t{finite_req_site}\tproved\teval-enum\t-\tforged_enum_req\n"
+                    )
+                },
+                &orig_rup,
+            ),
+            orig_rup.clone(),
+            "does not re-check",
+        ),
+        (
+            "unvisited_foreign_proved",
+            reseal_with_rup(
+                &|b| format!("{b}p\tfn top\t{evil_assert}\tproved\t{top_method}\t-\tforged_evil\n"),
+                &orig_rup,
+            ),
+            orig_rup.clone(),
+            "does not re-check",
+        ),
+        (
+            "direct_summarized_foreign_proved",
+            reseal_with_rup(
+                &|b| {
+                    let base = drop_top_site(b, mid_assert);
+                    format!(
+                        "{base}p\tfn top\t{mid_assert}\tproved\tsym-sum\t-\tforged_direct_sum\n"
+                    )
+                },
+                &orig_rup,
+            ),
+            orig_rup.clone(),
+            "does not re-check",
+        ),
+        (
+            "transitive_summarized_foreign_proved",
+            reseal_with_rup(
+                &|b| {
+                    let base = drop_top_site(b, leaf_assert);
+                    format!(
+                        "{base}p\tfn top\t{leaf_assert}\tproved\tsym-sum\t-\tforged_trans_sum\n"
+                    )
+                },
+                &orig_rup,
+            ),
+            orig_rup.clone(),
+            "does not re-check",
+        ),
+        (
+            "duplicate_symbolic_claim",
+            reseal_with_rup(&|b| format!("{b}{top_claim}\n"), &orig_rup),
+            orig_rup.clone(),
+            "duplicate claim",
+        ),
+        (
+            "duplicate_scope_section_rup",
+            reseal_with_rup(&|b| b.to_string(), &dup_rup),
+            dup_rup,
+            "no proofs for scope",
+        ),
+        (
+            "trailing_rup_records",
+            reseal_with_rup(&|b| b.to_string(), &trail_rup),
+            trail_rup,
+            "trailing proof records",
+        ),
+        (
+            "untrusted_huge_rup_len",
+            reseal_with_rup(&|b| b.to_string(), &huge_rup),
+            huge_rup,
+            "exceeds bound",
+        ),
+    ];
+
+    for (name, bad_cert, bad_rup, expected_msg) in cases {
+        fs::write(d.join(format!("{name}.proof")), bad_cert).unwrap();
+        fs::write(d.join(format!("{name}.proof.rup")), bad_rup).unwrap();
+        let o = verify(&d, src, &format!("{name}.proof"));
+        let out = text(&o);
+        assert!(
+            !o.status.success() && out.contains(expected_msg),
+            "soundness forgery '{name}' not rejected with '{expected_msg}': {out}"
+        );
     }
 }

@@ -1,0 +1,81 @@
+// No program lambdas. None of the failing closures can be copied from main.
+fn smwitness0(x: i32) -> i32 { return x; }
+
+fn varying(f: Closure(i32 -> i32)) -> i32 {
+    let a: i32 = f(5);
+    let b: i32 = f(6);
+    assert(a != 12 || b != 13);
+    return a;
+}
+
+fn paired(f: Closure(i32 -> i32), g: Closure(i32 -> i32), flag: bool) -> i32 {
+    let a: i32 = f(0);
+    let b: i32 = g(0);
+    assert(a != 2 || b != 7 || !flag);
+    return a;
+}
+
+fn many(f: Closure(i32, i32 -> i32)) -> i32 {
+    let a: i32 = f(1, 2);
+    let b: i32 = f(2, 3);
+    assert(a != 3 || b != 5);
+    return b;
+}
+
+fn affine(f: Closure(i32 -> i32)) -> i32 {
+    let a: i32 = f(1);
+    let b: i32 = f(2);
+    assert(a != 9 || b != 11);
+    return a;
+}
+
+fn captured(f: Closure(i32 -> Sequence(i32))) -> i32 {
+    let a: Sequence(i32) = f(1);
+    let longer: Sequence(i32) = push(a, 9);
+    let b: Sequence(i32) = f(2);
+    assert(len(longer) != 3 || len(b) != 2);
+    return len(b);
+}
+
+fn unavailable(f: Closure(i32 -> i32)) -> i32 {
+    let t = stdin_read_text();
+    let a: i32 = f(0);
+    assert(a != 0 || t == "x");
+    return a;
+}
+
+fn constrained(f: Closure(i32 -> bool), x: i32) -> bool
+    requires(x == 3)
+{
+    let a: bool = f(x);
+    assert(a);
+    return a;
+}
+
+// No failure is admissible, even if a synthesized body would fail at x == 3.
+fn excluded(f: Closure(i32 -> bool), x: i32) -> bool
+    requires(x != 3)
+{
+    let a: bool = f(x);
+    assert(a || x != 3);
+    return a;
+}
+
+// Unsatisfiable precondition: no input is admissible.
+fn impossible(f: Closure(i32 -> bool), x: i32) -> bool
+    requires(false)
+{
+    let a: bool = f(x);
+    assert(a);
+    return a;
+}
+
+// Finite pure search cannot establish this for arbitrary closures.
+fn repeated(f: Closure(i32 -> i32)) -> i32 {
+    let a: i32 = f(0);
+    let b: i32 = f(0);
+    assert(a == b);
+    return a;
+}
+
+fn main() { assert(smwitness0(1) == 1); return; }

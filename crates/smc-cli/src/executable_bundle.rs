@@ -885,7 +885,7 @@ fn render_type_params_with_bounds(
     format!("<{}>", rendered.join(", "))
 }
 
-fn render_type(arena: &AstArena, ty: &Type) -> String {
+pub(crate) fn render_type(arena: &AstArena, ty: &Type) -> String {
     match ty {
         Type::Quad => "quad".to_string(),
         Type::QVec(width) => format!("qvec{}", width),

@@ -49,6 +49,7 @@ CLI:
 | `P ⊢ program: σ fails` | that execution fails at `σ` |
 | `P ⊢ fn F: σ holds` | for every admissible `v⃗` (one on which `F`'s own `requires` sites do not fail), `⟦A, F, v⃗⟧_P` never fails at `σ` |
 | `P ⊢ fn F: σ fails at v⃗` | `v⃗` is admissible and `⟦A, F, v⃗⟧_P` fails at `σ` |
+| `P ⊢ fn F: σ fails in context A+ at v⃗` | Method `construct-v1` only. The typed extension preserves every original function. Its admitted arguments cause `⟦A+, F, v⃗⟧_P` to fail at that exact original site. |
 
 These are **partial-correctness claims relative to `P`**: "never fails" includes never
 reaching `σ`. Every proof names its profile, so a claim cannot be transferred to
@@ -325,13 +326,55 @@ text, unit), is not used. Such a witness is the same lambda code under another
 binding of its captures, i.e. a value the language can construct; it renders
 as `closure NAME(captures)` and the checker parses it only as a lambda of
 exactly the parameter's type with captures of their types, then replays it in
-the VM. The VM's `ClosureValue` is the code name plus captured values, so a
-closure whose code the artifact does not contain cannot be constructed: when
-the program has no lambda of the type, the claim stays `unknown` and the
-detail says so (an intrinsic limit of witnesses built from the admitted
-artifact, not an engine gap). Fixture `w5t_s11_closure.sm`: `apply` refuted by
+the VM. These witnesses use only code present in A. In fixture
+`w5t_s11_closure.sm`, `apply` is refuted by
 `(closure __closure_4smain_0(7), 0)`, `at_zero` by a captured value
-(`closure __closure_4smain_0(64)`), `pred` unknown (no `i32 -> bool` lambda).
+(`closure __closure_4smain_0(64)`). S11 found no `i32 -> bool` lambda for
+`pred`. S12 refutes it in a typed context at x = 3.
+
+**Constructive contexts (`construct-v1`, S12).** This method is a separate
+function-scope refutation rule. A+ appends private source-level factories to
+the bundled source, using deterministic fresh names and the parsed types,
+then compiles at the recorded opt level. It must match A's header and ADT
+table and preserve the full code block of every original function by name,
+including signatures, ownership, operands and local tables. EVR0 is excluded.
+Both artifacts must verify with P's quotas. Every invoked entry must resolve
+through its verified token. The certified program, program judgements and
+elision target remain A. This method makes no claim that `main` can produce
+the new closure, that A alone contains its code, or that all extensions have
+identical state. It cannot prove, authorize elision or supply helper lemmas.
+
+The closed grammar includes a captured constant and, at equal types, identity.
+For i32 it also includes addition, subtraction and multiplication by a capture,
+two-capture scale plus bias, equality and less-than predicates. It includes
+boolean negation and two-i32 tuple addition. The compiler checks each lambda
+at its exact declared closure type. Captures are immutable. No external name,
+code fragment or value from a certificate enters generated source. Scalar and
+aggregate inputs use the canonical typed value parser on defaults and bounded
+samples, with extra i32 values 3 and 6, signed zeros and small finite f64, fx
+and quad cases. The two-capture box uses 1, −1, 2 and 7 on each axis.
+Construction rejects nested closure inputs and products whose type expansion
+exceeds 64 nodes. A missing value or inadmissible extension leaves the ordinary
+judgement unchanged.
+
+Search covers up to eight parameters. It grows the Cartesian box one value
+per axis per round, stopping at the smaller of 1024 points and the recorded
+point limit. All VM invocations use fresh P with host unavailable. Reserve a
+full per-invocation Step allowance before starting and debit actual Steps
+including failed attempts from the scope's search budget. Factory invocations
+return genuine VM closures, including the compiler's capture ordering. The
+target receives those values directly, with no wrapper frame or extra Step
+allowance. Only a VM assertion trap at the named, attributed, non-requires site
+in F counts. Earlier precondition failures, quota, effects that cannot run and
+other traps give no such evidence. Exhausting search never proves a property.
+
+Witness syntax is `construct-v1|hash(A+)|indices|factory-steps|target-steps|args`.
+Indices are decimal, comma separated, one per argument. The checker rebuilds
+the finite domains, checks bounds and exact embedding, constructs only the
+selected inputs and independently runs the target. It compares every byte of
+the canonical witness, including the total factory cost, target cost and VM
+values. It rejects duplicate contextual claims at a site. It never trusts the
+prover's search coverage or calls the search algorithm.
 
 **Helper contract reuse (`sym-ens`, SEP-W5 S11 / RO-07-1).** After every
 scope has its own verdicts, a scope with an `unknown` symbolic verdict that
@@ -460,10 +503,18 @@ digest sha256:<all preceding bytes>
 4. The profile is verified-local, with only `max_steps` free.
 5. The `s` lines equal the artifact's sites, all of them and in order.
 6. Every `proved` or `refuted` claim **re-checks**. The checker applies the rules of §3 with
-   its own code, sharing with the prover only the compiler (for identity), the domain box
-   and the VM:
+   its own code, sharing the compiler, typed domain and construction grammar,
+   artifact checks, verified VM and symbolic semantics with the prover.
+   For `construct-v1`, the separate contextual rule above applies.
+   * duplicate `(scope, site)` claims are rejected;
    * program claims re-run `main`;
    * function claims re-enumerate the whole box, with no work budget;
+   * symbolic and `eval-enum` `proved` claims require attributed sites (`origin` present)
+     and never credit a function's own assumed `requires` sites;
+   * symbolic `proved` claims never credit unvisited foreign sites, never credit sites
+     inside helpers directly or transitively reachable through a `sym-sum` or `sym-ens`
+     summary, and reject duplicate scope sections, trailing `.proof.rup` records, or
+     unbounded proof lemma counts;
    * a refutation's witness must be the first failing admissible point.
 
 `unknown` lines claim nothing. Tests cover all of the following, each with a recomputed

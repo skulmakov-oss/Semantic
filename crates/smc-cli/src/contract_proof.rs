@@ -16,6 +16,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod construct;
+
 use crate::contract_symbolic::{
     candidate_variants, decls, decls_ir, default_args, edge_grid, explore, explore_reusing,
     param_types, parse_witness, render_args, CheckerOracle, ProverOracle, SymLimits,
@@ -252,6 +254,12 @@ pub(crate) fn analyze(
             config,
         };
         function_scope(&ctx, f, &name, limits, &mut findings, &mut sym_proofs)?;
+        if f.params
+            .iter()
+            .any(|(_, t)| matches!(t, sm_front::types::Type::Closure(_)))
+        {
+            construct::search(&ctx, source, opt, &name, limits, &mut findings);
+        }
     }
     // SEP-W5 S11 / RO-07-1: helper ensures reuse (method `sym-ens`), after
     // every scope has its own verdicts.
@@ -950,6 +958,25 @@ fn note_inv(found: &mut [Finding], why: &str) {
     }
 }
 
+/// Every function directly summarized in `roots` plus every IR function
+/// transitively reachable from them by direct calls.
+fn summarized_reachable(ir: &[IrFunction], roots: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut reach: BTreeSet<String> = roots.clone();
+    let mut todo: Vec<String> = roots.iter().cloned().collect();
+    while let Some(f) = todo.pop() {
+        if let Some(func) = ir.iter().find(|g| g.name == f) {
+            for i in &func.instrs {
+                if let IrInstr::Call { name: c, .. } = i {
+                    if ir.iter().any(|g| &g.name == c) && reach.insert(c.clone()) {
+                        todo.push(c.clone());
+                    }
+                }
+            }
+        }
+    }
+    reach
+}
+
 /// The verdicts of one exploration `x` of scope `name` by `method`, and
 /// whether any is a proof (its oracle log is then the scope's proof stream).
 #[allow(clippy::too_many_arguments)]
@@ -965,6 +992,7 @@ fn judge(
     exact_reason: Option<&str>,
 ) -> Result<(Vec<Finding>, bool), String> {
     let scope = format!("fn {name}");
+    let sum_reach = summarized_reachable(ctx.ir, &x.summarized);
     let mut report: BTreeSet<usize> = own.iter().copied().collect();
     for (f, k) in x.reached.keys().chain(x.failing.keys()) {
         if let Some(i) = site_index(ctx.sites, f, *k) {
@@ -1096,6 +1124,16 @@ fn judge(
                         None => format!("{reason} (no finite domain: {why})"),
                     },
                 ),
+                None if s.function != name
+                    && (method == "sym-ens" || sum_reach.contains(&s.function)) =>
+                {
+                    (
+                        Verdict::Unknown,
+                        None,
+                        "summarized helper: foreign site may also be reached through a summarized call"
+                            .to_string(),
+                    )
+                }
                 None => {
                     any_proof = true;
                     match x.reached.get(&skey) {
@@ -1141,8 +1179,23 @@ pub(crate) fn proof_stream(a: &Analysis) -> String {
 
 fn stream_section<'s>(stream: &'s str, scope: &str) -> Option<&'s str> {
     let head = format!("scope {scope}\n");
-    let start = stream.find(&head)? + head.len();
+    let find_anchored = |s: &str| -> Option<usize> {
+        let mut off = 0;
+        while let Some(pos) = s[off..].find(&head) {
+            let abs = off + pos;
+            if abs == 0 || s.as_bytes()[abs - 1] == b'\n' {
+                return Some(abs);
+            }
+            off = abs + 1;
+        }
+        None
+    };
+    let start = find_anchored(stream)? + head.len();
     let rest = &stream[start..];
+    // Reject duplicate line-anchored scope headers for the same scope.
+    if find_anchored(rest).is_some() {
+        return None;
+    }
     let end = rest.find("end\n")?;
     Some(&rest[..end])
 }
@@ -1483,6 +1536,8 @@ pub(crate) fn check_certificate(
             Some((c[1], c[2].parse().ok()?, c[3], c[4], ok))
         }),
     );
+    let mut contextual = BTreeSet::new();
+    let mut seen_claims: BTreeSet<(&str, usize)> = BTreeSet::new();
     for cols in claims {
         let (scope, verdict) = (cols[1], cols[3]);
         let index: usize = cols[2]
@@ -1491,7 +1546,26 @@ pub(crate) fn check_certificate(
         let Some(site) = sites.get(index) else {
             return reject("site index out of range");
         };
+        if !seen_claims.insert((scope, index)) {
+            return reject(format!(
+                "duplicate claim for site {index} in scope '{scope}'"
+            ));
+        }
         let key = (site.function.clone(), site.pc);
+        if cols[4] == construct::METHOD || cols[5].starts_with("construct-v1|") {
+            if verdict != "refuted"
+                || cols[4] != construct::METHOD
+                || scope.strip_prefix("fn ") != Some(site.function.as_str())
+                || site.origin.is_none()
+                || is_requires(site)
+                || !contextual.insert(index)
+                || !construct::check(source, program, opt, &artifact, config, site, cols[5])
+            {
+                return reject("invalid contextual closure witness");
+            }
+            report.refuted += 1;
+            continue;
+        }
         if verdict == "unknown" {
             report.unknown += 1;
             continue;
@@ -1585,14 +1659,29 @@ pub(crate) fn check_certificate(
                                 cols[4]
                             ));
                         }
+                        if oracle.lines.next().is_some() {
+                            return reject(format!(
+                                "trailing proof records in scope '{section_name}'"
+                            ));
+                        }
                         explored.insert(xkey.clone(), x);
                     }
                     let x = &explored[&xkey];
+                    let sum_reach = summarized_reachable(&ir, &x.summarized);
                     let ordinal = sites[..index]
                         .iter()
                         .filter(|t| t.function == site.function)
                         .count();
-                    x.aborted.is_none()
+                    let valid_target = site.origin.is_some()
+                        && if site.function == name {
+                            !is_requires(site)
+                        } else {
+                            cols[4] != "sym-ens"
+                                && !sum_reach.contains(&site.function)
+                                && x.reached.contains_key(&(site.function.clone(), ordinal))
+                        };
+                    valid_target
+                        && x.aborted.is_none()
                         && !x.failing.contains_key(&(site.function.clone(), ordinal))
                 }
                 _ => false,
@@ -1613,7 +1702,9 @@ pub(crate) fn check_certificate(
             match verdict {
                 "refuted" => e.failures.get(&key).is_some_and(|w| w == cols[5]),
                 "proved" => {
-                    !e.blocked
+                    site.origin.is_some()
+                        && !(site.function == name && is_requires(site))
+                        && !e.blocked
                         && !e.failures.contains_key(&key)
                         && (e.held.contains(&key) || e.resource_points == 0)
                 }
