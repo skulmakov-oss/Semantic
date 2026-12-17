@@ -39,13 +39,13 @@ change verifier admission.
 
     [profile]
     opt = "O1"                    # "O0" | "O1"
-    cost_model = "calibrated-v3"  # "legacy-v1" | "calibrated-v2" | "calibrated-v3"
+    cost_model = "calibrated-v3"  # "legacy-v1" | "calibrated-v2" | "calibrated-v3" | "calibrated-v4-effects"
 
 - Both keys are optional strings. Unknown keys or values and duplicate keys are manifest
   errors. There are no keys for envelopes, quotas, capabilities or trust.
 - Precedence: CLI flag (`--opt-level`, `--cost-model`) > `[profile]` > default (`O0`,
   `legacy-v1`). Only project-root inputs (`smc compile|run <dir>`) read the table.
-- Admission is unchanged. `calibrated-v2`/`calibrated-v3` still require
+- Admission is unchanged. `calibrated-v2`/`calibrated-v3`/`calibrated-v4-effects` still require
   `--envelope trusted-compiler`, whichever source selected them. A profile cannot select an
   envelope.
 - Identity: when the table is present, the companion provenance records `profile` (`id`

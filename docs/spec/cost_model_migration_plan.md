@@ -10,6 +10,7 @@ legacy-v1 accounting and the O0 compile.
 | legacy-v1 | S6 accounting; scalar Map access = 1 Step | default, frozen |
 | calibrated-v2 | v1 + calibrated record-key charge | admitted with trusted-compiler (S7) |
 | calibrated-v3 | v2 + scalar Map charge | admitted with trusted-compiler (S8) |
+| calibrated-v4-effects | v3 + deterministic host-effect latency & per-4KiB payload charges | admitted with trusted-compiler (S12; local opt-in only, not default) |
 | O1 | + available-value elimination | opt-in compile flag |
 
 ## Compatibility rules
@@ -46,7 +47,7 @@ An optional `semantic.toml` table selects a package's profile:
 
     [profile]
     opt = "O1"                    # O0 | O1
-    cost_model = "calibrated-v3"  # legacy-v1 | calibrated-v2 | calibrated-v3
+    cost_model = "calibrated-v3"  # legacy-v1 | calibrated-v2 | calibrated-v3 | calibrated-v4-effects
 
 - Identity: the profile id is `<opt>+<cost_model>`. It is recorded in artifact provenance,
   and since manifest bytes already feed artifact identity, a profile change is a new identity.

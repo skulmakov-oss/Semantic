@@ -6177,7 +6177,9 @@ fn parse_application_run_options(
                 index += 1;
                 let value = args.get(index).ok_or_else(application_run_usage)?;
                 cost_model = Some(sm_runtime_core::CostModel::parse(value).ok_or_else(|| {
-                    format!("unknown cost model '{value}'; expected legacy-v1 or calibrated-v2")
+                    format!(
+                        "unknown cost model '{value}'; expected legacy-v1, calibrated-v2, calibrated-v3 or calibrated-v4-effects"
+                    )
                 })?);
             }
             "--expect-sha256" if stored => {
@@ -6307,10 +6309,11 @@ fn parse_application_run_options(
         if max_calls.is_some() {
             return Err("--max-calls requires --envelope trusted-compiler".to_string());
         }
-        if cost_model.is_some_and(|m| m != sm_runtime_core::CostModel::LegacyV1) {
-            return Err(
-                "--cost-model calibrated-v2 requires --envelope trusted-compiler".to_string(),
-            );
+        if let Some(model) = cost_model.filter(|m| *m != sm_runtime_core::CostModel::LegacyV1) {
+            return Err(format!(
+                "--cost-model {} requires --envelope trusted-compiler",
+                model.name()
+            ));
         }
     }
     let quotas = match envelope {
@@ -6361,11 +6364,11 @@ fn parse_application_run_options(
 }
 
 fn stored_run_usage() -> String {
-    "usage: smc run-smc <input.smc>\n       smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2|calibrated-v3>] [--metrics json] [-- <application-args...>]".to_string()
+    "usage: smc run-smc <input.smc>\n       smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2|calibrated-v3|calibrated-v4-effects>] [--metrics json] [-- <application-args...>]".to_string()
 }
 
 fn application_run_usage() -> String {
-    "usage: smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2|calibrated-v3>] [--metrics json] [-- <application-args...>]".to_string()
+    "usage: smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2|calibrated-v3|calibrated-v4-effects>] [--metrics json] [-- <application-args...>]".to_string()
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), String> {
@@ -6892,9 +6895,9 @@ fn usage() -> String {
         "  smc test <project-root>",
         "  smc package inspect <project-root>",
         "  smc run <input.sm|project-root>",
-        "  smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2|calibrated-v3>] [--metrics json] [-- <application-args...>]",
+        "  smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2|calibrated-v3|calibrated-v4-effects>] [--metrics json] [-- <application-args...>]",
         "  smc run-smc <input.smc>",
-        "  smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2|calibrated-v3>] [--metrics json] [-- <application-args...>]",
+        "  smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2|calibrated-v3|calibrated-v4-effects>] [--metrics json] [-- <application-args...>]",
         "  smc disasm <input.smc>",
         "  smc 7hell <input.sm> [--json]",
         "  smc look ui frame --from <snapshot> [--frame <n>] [--format text|draw-json] [--out <path>]",

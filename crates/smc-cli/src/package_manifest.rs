@@ -1652,7 +1652,7 @@ pub(crate) fn parse_semantic_toml_manifest(
                         profile.cost_model = Some(
                             sm_runtime_core::CostModel::parse(&text).ok_or_else(|| {
                                 invalid(&format!(
-                                    "unknown profile.cost_model '{text}'; expected legacy-v1, calibrated-v2 or calibrated-v3"
+                                    "unknown profile.cost_model '{text}'; expected legacy-v1, calibrated-v2, calibrated-v3 or calibrated-v4-effects"
                                 ))
                             })?,
                         );

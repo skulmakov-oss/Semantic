@@ -312,10 +312,27 @@ impl RuntimeQuotas {
     }
 }
 
+/// SEP-W5 / S12-04 (G4-5b): deterministic host-effect latency classes for
+/// `CostModel::CalibratedV4Effects`. Every admitted application host builtin
+/// belongs to exactly one class; Step charges depend only on the class and
+/// deterministic byte payload length (never on host clock or OS timing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostEffectClass {
+    /// `args_read`, `stdin_read_text`, `time_duration_ms`, `stdout_write`.
+    InMemory,
+    /// `stderr_write`.
+    Stderr,
+    /// `path_inspect`.
+    PathInspect,
+    /// `fs_read_text`.
+    FsRead,
+    /// `fs_write_text`.
+    FsWrite,
+}
+
 /// SEP-W5 / GAP-04: versioned Step accounting (`docs/spec/cost_model_v2.md`).
-/// Only the charge of structural (record-keyed) Map access differs between
-/// versions; every other charge is identical. The legacy model is the default
-/// and a run selects another one only explicitly.
+/// The legacy model is the default and a run selects another one only
+/// explicitly (`--envelope trusted-compiler`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CostModel {
     /// `size * (height + 2)` Steps per structural Map access: one Step per
@@ -331,6 +348,10 @@ pub enum CostModel {
     /// `(height + 2) * ceil(max(key_bytes, 1) / 64)` extra Steps per access
     /// (one per comparison per started 64-byte key word).
     CalibratedV3,
+    /// SEP-W5 / S12-04 (G4-5b): `calibrated-v3` plus deterministic per-class
+    /// Step weights and per-4KiB payload scaling for the 8 admitted
+    /// application host effects. Local opt-in only (never default).
+    CalibratedV4Effects,
 }
 
 impl CostModel {
@@ -339,6 +360,7 @@ impl CostModel {
             CostModel::LegacyV1 => "legacy-v1",
             CostModel::CalibratedV2 => "calibrated-v2",
             CostModel::CalibratedV3 => "calibrated-v3",
+            CostModel::CalibratedV4Effects => "calibrated-v4-effects",
         }
     }
 
@@ -347,6 +369,7 @@ impl CostModel {
             "legacy-v1" => Some(CostModel::LegacyV1),
             "calibrated-v2" => Some(CostModel::CalibratedV2),
             "calibrated-v3" => Some(CostModel::CalibratedV3),
+            "calibrated-v4-effects" => Some(CostModel::CalibratedV4Effects),
             _ => None,
         }
     }
@@ -357,7 +380,7 @@ impl CostModel {
         let comparisons = height.saturating_add(2);
         match self {
             CostModel::LegacyV1 => key_bytes.saturating_mul(comparisons),
-            CostModel::CalibratedV2 | CostModel::CalibratedV3 => {
+            CostModel::CalibratedV2 | CostModel::CalibratedV3 | CostModel::CalibratedV4Effects => {
                 comparisons.saturating_mul(2 + key_bytes.div_ceil(64))
             }
         }
@@ -368,7 +391,7 @@ impl CostModel {
     pub const fn scalar_map_access(self, key_bytes: usize, height: usize) -> usize {
         match self {
             CostModel::LegacyV1 | CostModel::CalibratedV2 => 0,
-            CostModel::CalibratedV3 => {
+            CostModel::CalibratedV3 | CostModel::CalibratedV4Effects => {
                 let words = if key_bytes == 0 {
                     1
                 } else {
@@ -378,11 +401,122 @@ impl CostModel {
             }
         }
     }
+
+    /// Base extra Steps for one admitted application host effect beyond the
+    /// VM's instruction Steps. Zero for `legacy-v1`, `calibrated-v2`, and
+    /// `calibrated-v3`.
+    const fn host_effect_base_steps(self, class: HostEffectClass) -> usize {
+        match self {
+            CostModel::LegacyV1 | CostModel::CalibratedV2 | CostModel::CalibratedV3 => 0,
+            CostModel::CalibratedV4Effects => match class {
+                HostEffectClass::InMemory => 260,
+                HostEffectClass::Stderr => 480,
+                HostEffectClass::PathInspect => 2_200,
+                HostEffectClass::FsRead => 3_200,
+                HostEffectClass::FsWrite => 5_200,
+            },
+        }
+    }
+
+    /// Deterministic payload-scaling extra Steps beyond the first 4 KiB
+    /// (`payload_bytes <= 4096` adds 0; each additional started 4 KiB adds a
+    /// class-specific constant). Zero for `legacy-v1`, `calibrated-v2`, and
+    /// `calibrated-v3`.
+    pub const fn host_effect_payload_steps(
+        self,
+        class: HostEffectClass,
+        payload_bytes: usize,
+    ) -> usize {
+        match self {
+            CostModel::LegacyV1 | CostModel::CalibratedV2 | CostModel::CalibratedV3 => 0,
+            CostModel::CalibratedV4Effects => {
+                if payload_bytes <= 4_096 {
+                    return 0;
+                }
+                let extra_chunks = (payload_bytes - 1) / 4_096;
+                let per_4k = match class {
+                    HostEffectClass::InMemory | HostEffectClass::Stderr => 8,
+                    HostEffectClass::PathInspect => 16,
+                    HostEffectClass::FsRead | HostEffectClass::FsWrite => 128,
+                };
+                extra_chunks.saturating_mul(per_4k)
+            }
+        }
+    }
+
+    /// Total extra Steps for one admitted application host effect with known
+    /// `payload_bytes` (base + payload scaling, saturating).
+    pub const fn host_effect_steps(self, class: HostEffectClass, payload_bytes: usize) -> usize {
+        self.host_effect_base_steps(class)
+            .saturating_add(self.host_effect_payload_steps(class, payload_bytes))
+    }
 }
 
 #[cfg(test)]
 mod cost_model_tests {
-    use super::CostModel;
+    use super::{CostModel, HostEffectClass};
+
+    #[test]
+    fn host_effect_charge_exists_only_in_v4_effects_and_saturates() {
+        let all_classes = [
+            HostEffectClass::InMemory,
+            HostEffectClass::Stderr,
+            HostEffectClass::PathInspect,
+            HostEffectClass::FsRead,
+            HostEffectClass::FsWrite,
+        ];
+        for model in [
+            CostModel::LegacyV1,
+            CostModel::CalibratedV2,
+            CostModel::CalibratedV3,
+        ] {
+            for class in all_classes {
+                assert_eq!(model.host_effect_base_steps(class), 0);
+                assert_eq!(model.host_effect_payload_steps(class, 0), 0);
+                assert_eq!(model.host_effect_payload_steps(class, 16_384), 0);
+                assert_eq!(model.host_effect_steps(class, usize::MAX), 0);
+            }
+        }
+        let v4 = CostModel::CalibratedV4Effects;
+        assert_eq!(CostModel::parse("calibrated-v4-effects"), Some(v4));
+        assert_eq!(v4.name(), "calibrated-v4-effects");
+        assert_eq!(CostModel::default(), CostModel::LegacyV1);
+        // Inherits v3 structural and scalar Map charges verbatim.
+        assert_eq!(
+            v4.structural_map_access(20, 8),
+            CostModel::CalibratedV3.structural_map_access(20, 8)
+        );
+        assert_eq!(
+            v4.scalar_map_access(2005, 14),
+            CostModel::CalibratedV3.scalar_map_access(2005, 14)
+        );
+        // Exact base weights and 4 KiB boundary.
+        assert_eq!(v4.host_effect_steps(HostEffectClass::InMemory, 0), 260);
+        assert_eq!(v4.host_effect_steps(HostEffectClass::InMemory, 4_096), 260);
+        assert_eq!(v4.host_effect_steps(HostEffectClass::InMemory, 4_097), 268);
+        assert_eq!(v4.host_effect_steps(HostEffectClass::Stderr, 4_096), 480);
+        assert_eq!(v4.host_effect_steps(HostEffectClass::Stderr, 4_097), 488);
+        assert_eq!(
+            v4.host_effect_steps(HostEffectClass::PathInspect, 4_096),
+            2_200
+        );
+        assert_eq!(
+            v4.host_effect_steps(HostEffectClass::PathInspect, 4_097),
+            2_216
+        );
+        assert_eq!(v4.host_effect_steps(HostEffectClass::FsRead, 4_096), 3_200);
+        assert_eq!(v4.host_effect_steps(HostEffectClass::FsRead, 4_097), 3_328);
+        assert_eq!(v4.host_effect_steps(HostEffectClass::FsWrite, 4_096), 5_200);
+        assert_eq!(v4.host_effect_steps(HostEffectClass::FsWrite, 4_097), 5_328);
+        assert_eq!(
+            v4.host_effect_steps(HostEffectClass::FsWrite, 16_384),
+            5_200 + 3 * 128
+        );
+        // Saturating arithmetic at usize::MAX never wraps or panics.
+        for class in all_classes {
+            assert!(v4.host_effect_steps(class, usize::MAX) >= v4.host_effect_base_steps(class));
+        }
+    }
 
     #[test]
     fn scalar_map_charge_exists_only_from_v3() {

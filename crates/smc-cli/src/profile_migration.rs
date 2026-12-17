@@ -17,7 +17,7 @@ use crate::package_manifest::{parse_semantic_toml_manifest, SEMANTIC_TOML_FILE_N
 /// tool cannot satisfy or record by itself.
 pub(crate) const M3_GATE_CLOSED: &str = "M3 default flip is closed: defaults stay O0 + legacy-v1. Opening it needs (1) M1: the cost-model calibration reproduced on an independent second host and admitted by OWNER, (2) one release cycle after M2 with no output or trap regressions on the corpus and a published Step-delta table, and (3) explicit OWNER approval. Use 'smc migrate profile <root> --to <opt>+<cost-model> --apply' to opt one package in explicitly.";
 
-const USAGE: &str = "usage: smc migrate profile <project-root> [--to <O0|O1>+<legacy-v1|calibrated-v2|calibrated-v3>] [--apply | --rollback | --default]";
+const USAGE: &str = "usage: smc migrate profile <project-root> [--to <O0|O1>+<legacy-v1|calibrated-v2|calibrated-v3|calibrated-v4-effects>] [--apply | --rollback | --default]";
 
 /// The block `--apply` appends. Rollback recognises exactly these bytes.
 fn block(opt: &str, model: &str) -> String {
@@ -33,7 +33,7 @@ fn parse_target(to: &str) -> Result<(&str, &str), String> {
     }
     if sm_runtime_core::CostModel::parse(model).is_none() {
         return Err(format!(
-            "unknown cost model '{model}'; expected legacy-v1, calibrated-v2 or calibrated-v3"
+            "unknown cost model '{model}'; expected legacy-v1, calibrated-v2, calibrated-v3 or calibrated-v4-effects"
         ));
     }
     Ok((opt, model))
@@ -42,7 +42,12 @@ fn parse_target(to: &str) -> Result<(&str, &str), String> {
 /// The canonical block at the end of `source`, if any.
 fn applied_block(source: &str) -> Option<String> {
     for opt in ["O0", "O1"] {
-        for model in ["legacy-v1", "calibrated-v2", "calibrated-v3"] {
+        for model in [
+            "legacy-v1",
+            "calibrated-v2",
+            "calibrated-v3",
+            "calibrated-v4-effects",
+        ] {
             let b = block(opt, model);
             if source.ends_with(&b) {
                 return Some(b);

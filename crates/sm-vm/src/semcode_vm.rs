@@ -2814,26 +2814,81 @@ trait VmHostBridge {
     fn args_read(&mut self, _index: u32) -> Result<Value, RuntimeError> {
         Err(unavailable_host_call(HostCallId::ArgsRead))
     }
+    fn args_read_with_charge(
+        &mut self,
+        index: u32,
+        _charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.args_read(index)
+    }
     fn stdin_read_text(&mut self) -> Result<Value, RuntimeError> {
         Err(unavailable_host_call(HostCallId::StdinReadText))
+    }
+    fn stdin_read_text_with_charge(
+        &mut self,
+        _charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.stdin_read_text()
     }
     fn stdout_write(&mut self, _text: &str) -> Result<(), RuntimeError> {
         Err(unavailable_host_call(HostCallId::StdoutWrite))
     }
+    fn stdout_write_with_charge(
+        &mut self,
+        text: &str,
+        _charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.stdout_write(text)
+    }
     fn stderr_write(&mut self, _text: &str) -> Result<(), RuntimeError> {
         Err(unavailable_host_call(HostCallId::StderrWrite))
+    }
+    fn stderr_write_with_charge(
+        &mut self,
+        text: &str,
+        _charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.stderr_write(text)
     }
     fn path_inspect(&mut self, _path: &str) -> Result<Value, RuntimeError> {
         Err(unavailable_host_call(HostCallId::PathInspect))
     }
+    fn path_inspect_with_charge(
+        &mut self,
+        path: &str,
+        _charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.path_inspect(path)
+    }
     fn fs_read_text(&mut self, _path: &str) -> Result<Value, RuntimeError> {
         Err(unavailable_host_call(HostCallId::FsRead))
+    }
+    fn fs_read_text_with_charge(
+        &mut self,
+        path: &str,
+        _charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.fs_read_text(path)
     }
     fn fs_write_text(&mut self, _path: &str, _text: &str) -> Result<(), RuntimeError> {
         Err(unavailable_host_call(HostCallId::FsWrite))
     }
+    fn fs_write_text_with_charge(
+        &mut self,
+        path: &str,
+        text: &str,
+        _charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.fs_write_text(path, text)
+    }
     fn time_duration_millis(&mut self) -> Result<Value, RuntimeError> {
         Err(unavailable_host_call(HostCallId::TimeDuration))
+    }
+    fn time_duration_millis_with_charge(
+        &mut self,
+        _charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.time_duration_millis()
     }
 }
 
@@ -2991,12 +3046,33 @@ impl<'a, H: ApplicationHostAbi, C: CapabilityChecker> ApplicationVmHost<'a, H, C
     /// State/Event/Clock opcodes, but charging the identical `QuotaKind`.
     /// Both must share one arithmetic authority; this was the sibling
     /// unchecked increment discovered while repairing the other.
+    #[cfg(test)]
     fn bump_effect_calls(&mut self) -> Result<(), RuntimeError> {
         self.effect_calls = charge_counter(
             self.effect_calls,
             self.quotas.max_effect_calls,
             QuotaKind::EffectCalls,
         )?;
+        Ok(())
+    }
+
+    fn admit_app_call(
+        &mut self,
+        call: HostCallId,
+        needs_obs: bool,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.require(call)?;
+        if needs_obs {
+            self.require_observation(call)?;
+        }
+        let next_calls = charge_counter(
+            self.effect_calls,
+            self.quotas.max_effect_calls,
+            QuotaKind::EffectCalls,
+        )?;
+        charge_before()?;
+        self.effect_calls = next_calls;
         Ok(())
     }
 }
@@ -3036,38 +3112,70 @@ impl<'a, H: ApplicationHostAbi, C: CapabilityChecker> VmHostBridge for Applicati
     }
 
     fn args_read(&mut self, index: u32) -> Result<Value, RuntimeError> {
-        self.require(HostCallId::ArgsRead)?;
-        self.bump_effect_calls()?;
+        self.args_read_with_charge(index, &mut || Ok(()))
+    }
+
+    fn args_read_with_charge(
+        &mut self,
+        index: u32,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.admit_app_call(HostCallId::ArgsRead, false, charge_before)?;
         let value = self.host.args_read(index).map_err(RuntimeError::HostAbi)?;
         self.observed = true;
         Ok(Value::Text(value))
     }
 
     fn stdin_read_text(&mut self) -> Result<Value, RuntimeError> {
-        self.require(HostCallId::StdinReadText)?;
-        self.bump_effect_calls()?;
+        self.stdin_read_text_with_charge(&mut || Ok(()))
+    }
+
+    fn stdin_read_text_with_charge(
+        &mut self,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.admit_app_call(HostCallId::StdinReadText, false, charge_before)?;
         let value = self.host.stdin_read_text().map_err(RuntimeError::HostAbi)?;
         self.observed = true;
         Ok(Value::Text(value))
     }
 
     fn stdout_write(&mut self, text: &str) -> Result<(), RuntimeError> {
-        self.require(HostCallId::StdoutWrite)?;
-        self.require_observation(HostCallId::StdoutWrite)?;
-        self.bump_effect_calls()?;
+        self.stdout_write_with_charge(text, &mut || Ok(()))
+    }
+
+    fn stdout_write_with_charge(
+        &mut self,
+        text: &str,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.admit_app_call(HostCallId::StdoutWrite, true, charge_before)?;
         self.host.stdout_write(text).map_err(RuntimeError::HostAbi)
     }
 
     fn stderr_write(&mut self, text: &str) -> Result<(), RuntimeError> {
-        self.require(HostCallId::StderrWrite)?;
-        self.require_observation(HostCallId::StderrWrite)?;
-        self.bump_effect_calls()?;
+        self.stderr_write_with_charge(text, &mut || Ok(()))
+    }
+
+    fn stderr_write_with_charge(
+        &mut self,
+        text: &str,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.admit_app_call(HostCallId::StderrWrite, true, charge_before)?;
         self.host.stderr_write(text).map_err(RuntimeError::HostAbi)
     }
 
     fn path_inspect(&mut self, path: &str) -> Result<Value, RuntimeError> {
-        self.require(HostCallId::PathInspect)?;
-        self.bump_effect_calls()?;
+        self.path_inspect_with_charge(path, &mut || Ok(()))
+    }
+
+    fn path_inspect_with_charge(
+        &mut self,
+        path: &str,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.admit_app_call(HostCallId::PathInspect, false, charge_before)?;
         let value = self
             .host
             .path_inspect(path)
@@ -3077,8 +3185,15 @@ impl<'a, H: ApplicationHostAbi, C: CapabilityChecker> VmHostBridge for Applicati
     }
 
     fn fs_read_text(&mut self, path: &str) -> Result<Value, RuntimeError> {
-        self.require(HostCallId::FsRead)?;
-        self.bump_effect_calls()?;
+        self.fs_read_text_with_charge(path, &mut || Ok(()))
+    }
+
+    fn fs_read_text_with_charge(
+        &mut self,
+        path: &str,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.admit_app_call(HostCallId::FsRead, false, charge_before)?;
         let value = self
             .host
             .fs_read_text(path)
@@ -3088,17 +3203,30 @@ impl<'a, H: ApplicationHostAbi, C: CapabilityChecker> VmHostBridge for Applicati
     }
 
     fn fs_write_text(&mut self, path: &str, text: &str) -> Result<(), RuntimeError> {
-        self.require(HostCallId::FsWrite)?;
-        self.require_observation(HostCallId::FsWrite)?;
-        self.bump_effect_calls()?;
+        self.fs_write_text_with_charge(path, text, &mut || Ok(()))
+    }
+
+    fn fs_write_text_with_charge(
+        &mut self,
+        path: &str,
+        text: &str,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.admit_app_call(HostCallId::FsWrite, true, charge_before)?;
         self.host
             .fs_write_text(path, text)
             .map_err(RuntimeError::HostAbi)
     }
 
     fn time_duration_millis(&mut self) -> Result<Value, RuntimeError> {
-        self.require(HostCallId::TimeDuration)?;
-        self.bump_effect_calls()?;
+        self.time_duration_millis_with_charge(&mut || Ok(()))
+    }
+
+    fn time_duration_millis_with_charge(
+        &mut self,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.admit_app_call(HostCallId::TimeDuration, false, charge_before)?;
         let value = self
             .host
             .time_duration_millis()
@@ -7694,29 +7822,103 @@ fn try_eval_builtin_call<'a, H: VmHostBridge>(
         }
         "args_read" => {
             let index = expect_builtin_u32(name, args)?;
-            host.args_read(index)?
+            let extra = vm
+                .config
+                .cost_model
+                .host_effect_steps(sm_runtime_core::HostEffectClass::InMemory, 0);
+            let out = host.args_read_with_charge(index, &mut || {
+                if extra > 0 {
+                    charge_steps(vm, extra)?;
+                }
+                Ok(())
+            })?;
+            if let Value::Text(ref s) = out {
+                charge_host_effect_response(
+                    vm,
+                    sm_runtime_core::HostEffectClass::InMemory,
+                    s.len(),
+                )?;
+            }
+            out
         }
         "stdin_read_text" => {
             expect_builtin_arity(name, args, 0)?;
-            host.stdin_read_text()?
+            let extra = vm
+                .config
+                .cost_model
+                .host_effect_steps(sm_runtime_core::HostEffectClass::InMemory, 0);
+            let out = host.stdin_read_text_with_charge(&mut || {
+                if extra > 0 {
+                    charge_steps(vm, extra)?;
+                }
+                Ok(())
+            })?;
+            if let Value::Text(ref s) = out {
+                charge_host_effect_response(
+                    vm,
+                    sm_runtime_core::HostEffectClass::InMemory,
+                    s.len(),
+                )?;
+            }
+            out
         }
         "stdout_write" => {
             let text = expect_builtin_text(name, args, 1)?;
-            host.stdout_write(text)?;
+            let extra = vm
+                .config
+                .cost_model
+                .host_effect_steps(sm_runtime_core::HostEffectClass::InMemory, text.len());
+            host.stdout_write_with_charge(text, &mut || {
+                if extra > 0 {
+                    charge_steps(vm, extra)?;
+                }
+                Ok(())
+            })?;
             Value::Unit
         }
         "stderr_write" => {
             let text = expect_builtin_text(name, args, 1)?;
-            host.stderr_write(text)?;
+            let extra = vm
+                .config
+                .cost_model
+                .host_effect_steps(sm_runtime_core::HostEffectClass::Stderr, text.len());
+            host.stderr_write_with_charge(text, &mut || {
+                if extra > 0 {
+                    charge_steps(vm, extra)?;
+                }
+                Ok(())
+            })?;
             Value::Unit
         }
         "path_inspect" => {
             let path = expect_builtin_text(name, args, 1)?;
-            host.path_inspect(path)?
+            let extra = vm
+                .config
+                .cost_model
+                .host_effect_steps(sm_runtime_core::HostEffectClass::PathInspect, path.len());
+            host.path_inspect_with_charge(path, &mut || {
+                if extra > 0 {
+                    charge_steps(vm, extra)?;
+                }
+                Ok(())
+            })?
         }
         "fs_read_text" => {
             let path = expect_builtin_text(name, args, 1)?;
-            host.fs_read_text(path)?
+            let extra = vm
+                .config
+                .cost_model
+                .host_effect_steps(sm_runtime_core::HostEffectClass::FsRead, path.len());
+            let out = host.fs_read_text_with_charge(path, &mut || {
+                if extra > 0 {
+                    charge_steps(vm, extra)?;
+                }
+                Ok(())
+            })?;
+            if let Value::Text(ref s) = out {
+                charge_host_effect_response(vm, sm_runtime_core::HostEffectClass::FsRead, s.len())?;
+            }
+            out
         }
         "fs_write_text" => {
             expect_builtin_arity(name, args, 2)?;
@@ -7736,16 +7938,52 @@ fn try_eval_builtin_call<'a, H: VmHostBridge>(
                     )))
                 }
             };
-            host.fs_write_text(path, text)?;
+            let extra = vm.config.cost_model.host_effect_steps(
+                sm_runtime_core::HostEffectClass::FsWrite,
+                path.len().saturating_add(text.len()),
+            );
+            host.fs_write_text_with_charge(path, text, &mut || {
+                if extra > 0 {
+                    charge_steps(vm, extra)?;
+                }
+                Ok(())
+            })?;
             Value::Unit
         }
         "time_duration_ms" => {
             expect_builtin_arity(name, args, 0)?;
-            host.time_duration_millis()?
+            let extra = vm
+                .config
+                .cost_model
+                .host_effect_steps(sm_runtime_core::HostEffectClass::InMemory, 0);
+            host.time_duration_millis_with_charge(&mut || {
+                if extra > 0 {
+                    charge_steps(vm, extra)?;
+                }
+                Ok(())
+            })?
         }
         _ => return Ok(None),
     };
     Ok(Some(value))
+}
+
+/// SEP-W5 / S12-04: charges deterministic per-4KiB response-payload scaling
+/// Steps after a read effect returns > 4 KiB. No-op under `legacy-v1`..`v3` or
+/// for responses <= 4 KiB.
+fn charge_host_effect_response(
+    vm: &mut ExecState<'_>,
+    class: sm_runtime_core::HostEffectClass,
+    resp_bytes: usize,
+) -> Result<(), RuntimeError> {
+    let extra = vm
+        .config
+        .cost_model
+        .host_effect_payload_steps(class, resp_bytes);
+    if extra > 0 {
+        charge_steps(vm, extra)?;
+    }
+    Ok(())
 }
 
 /// SHF-1B (#2004): the seven `semantic.compiler.text/0.1` operations
@@ -18413,5 +18651,120 @@ mod godmode_equality_tests {
             .expect("spawn cleanup fixture")
             .join()
             .expect("partial collection cleanup");
+    }
+
+    #[test]
+    fn v4_effects_unavailable_host_returns_unavailable_with_zero_extra_steps() {
+        let src = "fn main() { let _ = args_read(0u32); return; }\n";
+        let bytes = sm_ir::compile_program_to_semcode(src).expect("compile");
+        let verified = sm_verify::verify_semcode_token(&bytes).expect("verify");
+        let entry = verified.require_entry("main").expect("entry");
+        let run_no_host = |model: sm_runtime_core::CostModel| {
+            let cfg = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal)
+                .with_cost_model(model);
+            let program = prepare_verified_execution(&entry, cfg.quotas).expect("prepare");
+            let mut vm = VM {
+                functions: program.functions,
+                callstack: Vec::new(),
+                config: cfg,
+                effect_calls: 0,
+                steps: 0,
+                calls: 0,
+                symbols: program.runtime_symbols,
+                prng_state: 0,
+                peak_frames: 0,
+                arg_governor: None,
+            };
+            let mut host = UnavailableVmHost;
+            let mut obs = HelloObservationRuntime::discard();
+            let res = push_frame(&mut vm, entry.entry(), Vec::new(), None)
+                .and_then(|()| exec_loop(&mut vm, &mut host, &mut obs).map(retire_value));
+            (res, vm.steps)
+        };
+        let (res_v3, steps_v3) = run_no_host(sm_runtime_core::CostModel::CalibratedV3);
+        let (res_v4, steps_v4) = run_no_host(sm_runtime_core::CostModel::CalibratedV4Effects);
+        assert!(matches!(
+            res_v4,
+            Err(RuntimeError::HostAbi(ref e)) if e.kind == AbiFailureKind::Unavailable
+        ));
+        assert_eq!(res_v3, res_v4);
+        assert_eq!(steps_v3, steps_v4);
+    }
+
+    #[test]
+    fn v4_effects_invokes_capability_checker_exactly_once_per_effect() {
+        struct CountingCap {
+            inner: prom_cap::CapabilityManifest,
+            calls: std::cell::Cell<usize>,
+        }
+        impl prom_cap::CapabilityChecker for CountingCap {
+            fn require(
+                &self,
+                capability: prom_cap::CapabilityKind,
+            ) -> Result<(), prom_cap::CapabilityDenied> {
+                self.calls.set(self.calls.get() + 1);
+                self.inner.require(capability)
+            }
+
+            fn manifest_metadata(&self) -> prom_cap::CapabilityManifestMetadata {
+                self.inner.manifest_metadata()
+            }
+        }
+        struct StubAppHost;
+        impl prom_abi::ApplicationHostAbi for StubAppHost {
+            fn args_read(&mut self, _index: u32) -> Result<String, prom_abi::AbiError> {
+                Ok("ok".to_string())
+            }
+            fn stdin_read_text(&mut self) -> Result<String, prom_abi::AbiError> {
+                Ok(String::new())
+            }
+            fn stdout_write(&mut self, _text: &str) -> Result<(), prom_abi::AbiError> {
+                Ok(())
+            }
+            fn stderr_write(&mut self, _text: &str) -> Result<(), prom_abi::AbiError> {
+                Ok(())
+            }
+            fn path_inspect(&mut self, _path: &str) -> Result<bool, prom_abi::AbiError> {
+                Ok(true)
+            }
+            fn fs_read_text(&mut self, _path: &str) -> Result<String, prom_abi::AbiError> {
+                Ok(String::new())
+            }
+            fn fs_write_text(
+                &mut self,
+                _path: &str,
+                _text: &str,
+            ) -> Result<(), prom_abi::AbiError> {
+                Ok(())
+            }
+            fn time_duration_millis(&mut self) -> Result<u32, prom_abi::AbiError> {
+                Ok(5)
+            }
+        }
+        let src = "fn main() { let _ = args_read(0u32); stdout_write(\"hi\"); return; }\n";
+        let bytes = sm_ir::compile_program_to_semcode(src).expect("compile");
+        let verified = sm_verify::verify_semcode_token(&bytes).expect("verify");
+        let entry = verified.require_entry("main").expect("entry");
+        let mut inner = prom_cap::CapabilityManifest::new();
+        inner.allow(prom_cap::CapabilityKind::ArgsRead);
+        inner.allow(prom_cap::CapabilityKind::StdoutWrite);
+        let cap = CountingCap {
+            inner,
+            calls: std::cell::Cell::new(0),
+        };
+        let mut host = StubAppHost;
+        let cfg_v4 = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal)
+            .with_cost_model(sm_runtime_core::CostModel::CalibratedV4Effects);
+        let metered =
+            run_verified_entry_semcode_with_application_host_and_capabilities_and_config_metered(
+                &entry, &mut host, &cap, cfg_v4,
+            );
+        assert!(metered.result.is_ok(), "{:?}", metered.result);
+        assert_eq!(metered.counters.expect("counters").effect_calls, 2);
+        assert_eq!(
+            cap.calls.get(),
+            2,
+            "CapabilityChecker must be invoked exactly once per admitted host effect"
+        );
     }
 }

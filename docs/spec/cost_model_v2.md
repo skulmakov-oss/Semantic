@@ -104,6 +104,72 @@ temporaries used later in the same block). On all 65 compiling SAPA probes the O
 gives identical output, outcome and errors and never more Steps than O0 (2 545 286 → 2 453 106
 Steps in total). O0 artifacts are byte-identical to S7.
 
+## calibrated-v4-effects (SEP-W5 / S12-04, G4-5b)
+
+`calibrated-v4-effects` is `calibrated-v3` plus deterministic per-class Step weights and
+per-4KiB payload scaling for the 8 admitted application host effects (`sm_runtime_core::HostEffectClass`).
+Under `legacy-v1`, `calibrated-v2`, and `calibrated-v3`, all 8 host effects charge `0` extra
+Steps (identical to earlier releases; only `max_effect_calls = 1024` and wall clock bounded them).
+
+| `HostEffectClass` | Covered builtins | Base extra Steps (`<= 4096 B`) | Extra per started 4 KiB (`> 4096 B`) |
+|---|---|---:|---:|
+| `InMemory` | `args_read`, `stdin_read_text`, `time_duration_ms`, `stdout_write` | `260` | `+8` |
+| `Stderr` | `stderr_write` | `480` | `+8` |
+| `PathInspect` | `path_inspect` | `2,200` | `+16` |
+| `FsRead` | `fs_read_text` | `3,200` | `+128` |
+| `FsWrite` | `fs_write_text` | `5,200` | `+128` |
+
+Formula (`CostModel::host_effect_steps`, saturating arithmetic, never wraps):
+- `base + ((payload_bytes - 1) / 4096) * per_4k` when `payload_bytes > 4096`, else `base`.
+- Request payload bytes are `path.len() + text.len()` for `fs_write_text`, `text.len()` for
+  `stdout_write`/`stderr_write`, `path.len()` for `path_inspect`/`fs_read_text`, and `0` for
+  `args_read`/`stdin_read_text`/`time_duration_ms`. Read effects (`args_read`, `stdin_read_text`,
+  `fs_read_text`) charge the deterministic response payload term (`host_effect_payload_steps`)
+  upon return if `response.len() > 4096`.
+
+**Charging order & failure semantics:**
+1. **Admission:** `--cost-model calibrated-v4-effects` (and `semantic.toml [profile]`) is accepted
+   ONLY together with `--envelope trusted-compiler`. `legacy-v1` remains the default; `legacy-v1`,
+   `calibrated-v2`, and `calibrated-v3` remain bit-for-bit unchanged.
+2. **Manifest/observation denials:** Capability denials (`CapabilityDenied`) and writes before a
+   host observation (`InvalidInput`) fail before effect-Step charging and before `effect_calls`
+   increment, charging `0` extra effect Steps.
+3. **Independent `EffectCalls` & wall-clock quotas:** `max_effect_calls` (`1024`) and wall-clock
+   limits remain independently enforced alongside Steps.
+4. **Fail-closed pre-adapter charging:** Base + request-payload Steps are charged strictly BEFORE
+   invoking the host adapter. If Steps are exhausted, execution fails with `QuotaExceeded { kind: Steps }`
+   and no host I/O (e.g., `fs_write_text`) is executed.
+5. **Host-adapter refusals:** Once admitted by the manifest, a host-adapter refusal (e.g., reading a
+   missing file) IS charged both 1 `effect_calls` unit and the base effect Step charge, preventing
+   unmetered host-probing loops.
+6. **Determinism:** Charges depend strictly on `HostEffectClass` and deterministic UTF-8 byte
+   lengths, never on host clock or OS I/O latency.
+
+**Calibration (host 1 only, release build, 15 seeded paired randomized rounds, seed `2026121704`,
+`s12_04_trials_v2/summary.json`):**
+
+Live plain-loop reference on the same run: `214.62 ns/Step` median (CI95 `[197.23, 223.43]`);
+S10 plain-loop reference upper bound: `212.22 ns/Step`. All 8 effects at `N=256` and `N=1023`, plus
+9 KiB `fs_read_text`/`fs_write_text` payloads (`N=16 -> 256`), stay strictly conservative
+(`CI95 upper <= 212.22 ns/Step`):
+
+| workload | legacy-v1 CI95 upper (ns/Step) | v4-effects N=1023 slope median (ns/Step) | v4-effects N=1023 slope CI95 upper (ns/Step) |
+|---|---:|---:|---:|
+| `args_read` | `2,286.90` | `92.33` | `100.76` |
+| `stdin_read_text` | `2,618.13` | `115.24` | `135.71` |
+| `time_duration_ms` | `2,795.53` | `99.09` | `106.81` |
+| `stdout_write` | `2,730.00` | `103.94` | `113.65` |
+| `stderr_write` | `6,174.15` | `137.92` | `142.44` |
+| `path_inspect` | `30,523.56` | `149.87` | `158.29` |
+| `fs_read_text` (small / 9 KiB) | `44,118.83` | `147.46` / `165.06` | `153.85` / `170.42` |
+| `fs_write_text` (small / 9 KiB) | `67,776.30` | `137.58` / `129.62` | `149.74` / `163.20` |
+
+*Disclosure:* `N=1` paired differences (and `N=16` for fast in-memory effects) remain dominated by
+OS process-startup jitter (fixed overhead independent of `N`); per-effect marginal slopes
+(`N=1 -> 256` and `N=1 -> 1023`, plus `N=16 -> 256` for 9 KiB payloads) measure steady-state effect
+cost. Measurements are from host 1 only and do NOT satisfy M1 (independent second physical host);
+`calibrated-v4-effects` is local opt-in only, NOT default, and NOT activated.
+
 ## What this is not
 
 No speedup is claimed from v2. It changes accounting only, and the execution time of the same
