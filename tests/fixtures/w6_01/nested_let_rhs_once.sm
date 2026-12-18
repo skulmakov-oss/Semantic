@@ -1,0 +1,12 @@
+fn make() -> ((i32, (bool, i32)), i32) {
+    print("rhs");
+    return ((1, (true, 2)), 3);
+}
+fn main() {
+    let ((a, (b, c)), d) = make();
+    assert(b);
+    assert(a + c + d == 6);
+    let ((x, _), y): ((i32, i32), i32) = ((7, 8), 9);
+    assert(x + y == 16);
+    return;
+}

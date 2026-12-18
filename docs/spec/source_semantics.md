@@ -714,6 +714,10 @@ Current v0 limit:
   lists
 - tuple destructuring assignment does not introduce new bindings; every named
   item must already resolve to an existing non-const local
+- SEP-W6-01 successor candidate (`foundation_source_profile_v1_3.md`): plain
+  tuple `let` and tuple `let-else` also accept nested tuple items, bound
+  through typed temporaries with the right-hand side evaluated once; the
+  remaining items of this list are unchanged
 - nested tuple patterns, tuple field access, and general tuple pattern matching
   are not yet part of the stable source contract
 - plain `let name = expr else ...` is not yet part of the stable source
@@ -758,7 +762,10 @@ expression with exactly the meaning of
 - `PATTERN` admits exactly the `match` arm patterns, with the same
   boundaries: or-patterns are rejected by the type checker, and integer
   range patterns are type-checked but rejected deterministically by the IR
-  backend, as for `match`
+  backend, as for `match` (Foundation Source 1.2; under the SEP-W6-01
+  successor candidate `foundation_source_profile_v1_3.md`, or-patterns with
+  consistent bindings and nonempty `i32`/`u32` ranges are accepted here
+  exactly as in `match`)
 - it compiles through the verifier-first path at every optimization level
   with no instruction, SemCode revision or VM behavior of its own
 - a `match` or `if let` expression with a `ref` capture, nested in `THEN`

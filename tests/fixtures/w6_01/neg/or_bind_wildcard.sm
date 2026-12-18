@@ -1,0 +1,10 @@
+fn f(o: Option(i32)) -> i32 {
+    let r: i32 = match o {
+        Option::Some(v) | _ => { v }
+    };
+    return r;
+}
+fn main() {
+    assert(f(Option::Some(1)) == 1);
+    return;
+}

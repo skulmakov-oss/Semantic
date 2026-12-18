@@ -12669,11 +12669,11 @@ mod tests {
     }
 
     #[test]
-    fn or_pattern_match_arm_rejects_even_when_it_would_cover_two_variants() {
-        // SSF-07: or-patterns have no lowering implementation for any
-        // scrutinee family, so `match` rejects them deterministically at
-        // typecheck regardless of whether they would otherwise contribute
-        // useful exhaustiveness coverage.
+    fn or_pattern_match_arm_covers_two_variants_under_1_3() {
+        // SEP-W6-01 successor of SSF-07's
+        // `or_pattern_match_arm_rejects_even_when_it_would_cover_two_variants`:
+        // Foundation Source 1.3 admits or-pattern arms, and the or-arm's
+        // alternatives contribute exhaustiveness coverage.
         let src = r#"
             enum Color { Red, Blue, Green }
 
@@ -12686,16 +12686,13 @@ mod tests {
                 return;
             }
         "#;
-        let err = typecheck_source(src).expect_err("or-pattern match arm must be rejected");
-        assert!(
-            err.message.contains("or-pattern match arms"),
-            "unexpected error: {}",
-            err.message
-        );
+        typecheck_source(src).expect("or-pattern match arm covering two variants must typecheck");
     }
 
     #[test]
-    fn or_pattern_match_arm_rejects_even_when_it_would_be_exhaustive() {
+    fn or_pattern_match_arm_is_exhaustive_under_1_3() {
+        // SEP-W6-01 successor of SSF-07's
+        // `or_pattern_match_arm_rejects_even_when_it_would_be_exhaustive`.
         let src = r#"
             enum Flag { A, B }
 
@@ -12707,16 +12704,15 @@ mod tests {
                 return;
             }
         "#;
-        let err = typecheck_source(src).expect_err("or-pattern match arm must be rejected");
-        assert!(
-            err.message.contains("or-pattern match arms"),
-            "unexpected error: {}",
-            err.message
-        );
+        typecheck_source(src).expect("exhaustive or-pattern match arm must typecheck without '_'");
     }
 
     #[test]
-    fn or_pattern_match_arm_rejects_inside_value_producing_loop_body_too() {
+    fn or_pattern_match_arm_typechecks_inside_value_producing_loop_body_under_1_3() {
+        // SEP-W6-01 successor of SSF-07's
+        // `or_pattern_match_arm_rejects_inside_value_producing_loop_body_too`:
+        // the loop-expression match path now admits the exhaustive or-arm
+        // instead of surfacing any default-arm diagnostic.
         // Regression for a real ordering bug: check_loop_expr_stmt's own
         // "match requires default arm '_'" check used to run before its
         // per-arm build_and_apply_match_plan loop, so a no-wildcard
@@ -12744,12 +12740,7 @@ mod tests {
                 return;
             }
         "#;
-        let err = typecheck_source(src).expect_err("or-pattern match arm must be rejected");
-        assert!(
-            err.message.contains("or-pattern match arms"),
-            "unexpected error: {}",
-            err.message
-        );
+        typecheck_source(src).expect("exhaustive or-pattern arm in a loop body must typecheck");
     }
 
     #[test]
@@ -14803,10 +14794,10 @@ mod tests {
     }
 
     #[test]
-    fn match_or_pattern_rejects_regardless_of_consistent_capture_modes() {
-        // Or-pattern where all alternatives borrow the same way is still
-        // rejected — SSF-07 blanket-rejects or-pattern match arms before
-        // capture-mode consistency is even considered.
+    fn match_or_pattern_with_consistent_capture_modes_typechecks_under_1_3() {
+        // SEP-W6-01 successor of SSF-07's
+        // `match_or_pattern_rejects_regardless_of_consistent_capture_modes`:
+        // binding-free alternatives are trivially consistent and admitted.
         let src = r#"
             enum Flag { A, B, C }
             fn main() {
@@ -14818,23 +14809,15 @@ mod tests {
                 return;
             }
         "#;
-        let err = typecheck_source(src).expect_err("or-pattern match arm must be rejected");
-        assert!(
-            err.message.contains("or-pattern match arms"),
-            "unexpected error: {}",
-            err.message
-        );
+        typecheck_source(src).expect("binding-free or-pattern arm must typecheck");
     }
 
     #[test]
-    fn match_or_pattern_rejects_before_capture_mode_conflict_is_checked() {
-        // One arm binds with ref, the other without. Before SSF-07's
-        // blanket or-pattern rejection this failed on capture-mode
-        // inconsistency instead; now the blanket rejection fires first,
-        // regardless of whether the alternatives would have been internally
-        // consistent. The underlying capture-mode-conflict check itself is
-        // still exercised via `if let`, which does not route through this
-        // match-arm entry point.
+    fn match_or_pattern_rejects_inconsistent_names_and_capture_modes_under_1_3() {
+        // SEP-W6-01 successor of SSF-07's
+        // `match_or_pattern_rejects_before_capture_mode_conflict_is_checked`:
+        // with the blanket rejection gone, alternatives binding different
+        // names with different capture modes hit the binding-shape check.
         let src = r#"
             enum Wrap { Val(i32) }
             fn make() -> Wrap { return Wrap::Val(1); }
@@ -14846,10 +14829,72 @@ mod tests {
                 return;
             }
         "#;
-        let err = typecheck_source(src).expect_err("or-pattern match arm must be rejected");
+        let err =
+            typecheck_source(src).expect_err("inconsistent or-pattern bindings must be rejected");
         assert!(
-            err.message.contains("or-pattern match arms"),
+            err.message.contains(
+                "all or-pattern alternatives must bind the same names with the same capture modes"
+            ),
             "unexpected error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn match_or_pattern_rejects_binding_type_mismatch_under_1_3() {
+        // SEP-W6-01 P1-A: alternatives binding the same name must agree on type.
+        let src = r#"
+            fn f(r: Result(i32, bool)) -> i32 {
+                let x: i32 = match r {
+                    Result::Ok(v) | Result::Err(v) => { 1 }
+                };
+                return x;
+            }
+            fn main() { return; }
+        "#;
+        let err = typecheck_source(src).expect_err("binding type mismatch must reject");
+        assert!(
+            err.message
+                .contains("or-pattern binding 'v' must have the same type in every alternative"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn exclusive_singleton_range_is_empty_at_typecheck_under_1_3() {
+        // SEP-W6-01 P1-B: `5..5` stays negative; the rejection moves from
+        // lowering (Foundation Source 1.2) to typecheck (1.3).
+        let src = r#"
+            fn f(x: i32) -> i32 {
+                let r: i32 = match x { 5..5 => { 1 } _ => { 0 } };
+                return r;
+            }
+            fn main() { return; }
+        "#;
+        let err = typecheck_source(src).expect_err("empty exclusive range must reject");
+        assert!(
+            err.message
+                .contains("integer range match pattern 5..5 is empty"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn reversed_inclusive_range_still_rejects_under_1_3() {
+        let src = r#"
+            fn f(x: i32) -> i32 {
+                let r: i32 = match x { 5..=4 => { 1 } _ => { 0 } };
+                return r;
+            }
+            fn main() { return; }
+        "#;
+        let err = typecheck_source(src).expect_err("reversed range must reject");
+        assert!(
+            err.message
+                .contains("int range pattern start (5) must be <= end (4)"),
+            "{}",
             err.message
         );
     }
@@ -16208,6 +16253,19 @@ fn infer_value_block_type(
                     impl_list,
                 )?;
             }
+            Stmt::LetElseTuple {
+                items,
+                else_return: None,
+                ..
+            } if is_plain_nested_tuple_let(items) => {
+                // SEP-W6-01 P1-C: plain nested tuple `let` is not yet admitted
+                // before a block's tail value.
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: "value-producing block does not yet support nested tuple let destructuring before the tail value".to_string(),
+                });
+            }
             _ => {
                 return Err(FrontendError {
                     detail: None,
@@ -16253,13 +16311,11 @@ fn build_pattern_arm_env(
     record_table: &RecordTable,
     adt_table: &AdtTable,
 ) -> Result<ScopeEnv, FrontendError> {
-    if matches!(pattern, MatchPattern::Or(_)) {
-        return Err(FrontendError {
-            detail: None,
-            pos: 0,
-            message: "or-pattern match arms ('A | B') are not supported; split into separate arms with identical bodies instead".to_string(),
-        });
-    }
+    // SEP-W6-01 P1-A (Foundation Source 1.3): or-pattern arms are admitted;
+    // `build_match_pattern_plan` checks that every alternative binds the
+    // same names with the same types and capture modes and records each
+    // alternative's capture paths, so the capture applied below covers
+    // whichever alternative matches at runtime.
     let mut plan = BindingPlan::default();
     build_match_pattern_plan(
         pattern,
@@ -16474,6 +16530,22 @@ fn infer_loop_expr_type(
     })
 }
 
+/// SEP-W6-01 P1-C: a `LetElseTuple` with no else arm and only name, `_` and
+/// nested items is the parser's carrier for a plain nested tuple `let`.
+fn is_plain_nested_tuple_let(items: &[TuplePatternItem]) -> bool {
+    fn irrefutable(items: &[TuplePatternItem]) -> bool {
+        items.iter().all(|item| match item {
+            TuplePatternItem::Bind { .. } | TuplePatternItem::Discard => true,
+            TuplePatternItem::Nested(nested) => irrefutable(nested),
+            TuplePatternItem::QuadLiteral(_) => false,
+        })
+    }
+    items
+        .iter()
+        .any(|item| matches!(item, TuplePatternItem::Nested(_)))
+        && irrefutable(items)
+}
+
 fn check_loop_expr_stmt(
     stmt_id: StmtId,
     arena: &AstArena,
@@ -16486,6 +16558,18 @@ fn check_loop_expr_stmt(
     impl_list: &[ImplDecl],
 ) -> Result<StmtFlow, FrontendError> {
     match arena.stmt(stmt_id) {
+        // SEP-W6-01 P1-C: a plain nested tuple `let` is carried as an
+        // irrefutable `LetElseTuple`; name it so the diagnostic does not
+        // claim the user wrote a let-else.
+        Stmt::LetElseTuple {
+            items,
+            else_return: None,
+            ..
+        } if is_plain_nested_tuple_let(items) => Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: "loop expression body currently does not allow let-else or nested tuple let destructuring".to_string(),
+        }),
         Stmt::LetElseTuple { .. } | Stmt::LetElseRecord { .. } => Err(FrontendError {
             detail: None,
             pos: 0,
@@ -20189,6 +20273,18 @@ pub(crate) fn build_match_pattern_plan(
                     ),
                 });
             }
+            // SEP-W6-01 P1-B: an exclusive range with equal bounds (`5..5`)
+            // matches no value; it is rejected here rather than in lowering.
+            if !range.inclusive && range.start == range.end {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "integer range match pattern {}..{} is empty",
+                        range.start, range.end
+                    ),
+                });
+            }
             Ok(())
         }
         MatchPattern::Adt(adt_pat) => build_adt_pattern_plan(
@@ -20220,11 +20316,19 @@ pub(crate) fn build_match_pattern_plan(
             )?;
             validate_binding_plan_conflicts(&first_plan)?;
 
-            let baseline: Vec<(u32, CaptureMode)> = first_plan
-                .items
-                .iter()
-                .map(|it| (it.name.0, it.capture))
-                .collect();
+            // SEP-W6-01 P1-A: alternatives must bind the same set of names
+            // (in any order) with the same capture modes and the same types.
+            let shape_of = |plan: &BindingPlan| {
+                let mut shape: Vec<(u32, CaptureMode)> = plan
+                    .items
+                    .iter()
+                    .map(|it| (it.name.0, it.capture))
+                    .collect();
+                shape.sort_by_key(|(name, _)| *name);
+                shape
+            };
+            let baseline = shape_of(&first_plan);
+            let mut alt_plans = Vec::new();
 
             for alt in &alts[1..] {
                 let mut alt_plan = BindingPlan::default();
@@ -20239,21 +20343,48 @@ pub(crate) fn build_match_pattern_plan(
                 )?;
                 validate_binding_plan_conflicts(&alt_plan)?;
 
-                let shape: Vec<(u32, CaptureMode)> = alt_plan
-                    .items
-                    .iter()
-                    .map(|it| (it.name.0, it.capture))
-                    .collect();
-
-                if shape != baseline {
+                if shape_of(&alt_plan) != baseline {
                     return Err(FrontendError {
                         detail: None,
                         pos: 0,
                         message: "all or-pattern alternatives must bind the same names with the same capture modes".to_string(),
                     });
                 }
+                for item in &alt_plan.items {
+                    let first_item = first_plan
+                        .items
+                        .iter()
+                        .find(|first| first.name == item.name)
+                        .expect("or-pattern shapes were compared above");
+                    if first_item.ty != item.ty {
+                        return Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!(
+                                "or-pattern binding '{}' must have the same type in every alternative",
+                                resolve_symbol_name(arena, item.name)?
+                            ),
+                        });
+                    }
+                }
+                alt_plans.push(alt_plan);
             }
+            // Binding names and types come from the first alternative; the
+            // capture paths of every alternative are kept (they are
+            // variant-disjoint), so the arm's capture effect covers
+            // whichever alternative matched.
             out.items.extend(first_plan.items);
+            for alt_plan in alt_plans {
+                for item in alt_plan.items {
+                    // A repeated alternative (`Some(v) | Some(v)`) adds no
+                    // new capture path.
+                    if !out.items.iter().any(|existing| {
+                        existing.path == item.path && existing.capture == item.capture
+                    }) {
+                        out.items.push(item);
+                    }
+                }
+            }
             Ok(())
         }
     }

@@ -231,6 +231,8 @@ Current statement rules:
 - `const` initializer syntax mirrors `let` but uses a narrower compile-time-safe expression subset
 - `let _ = expr;` is the current discard-bind surface
 - tuple destructuring bind is currently flat only and accepts only names or `_`
+  (Foundation Source 1.2; the SEP-W6-01 successor candidate
+  `foundation_source_profile_v1_3.md` also accepts nested tuple items)
 - record destructuring bind is currently statement-level only
 - record destructuring bind uses `RecordName { field: target }` and now also allows field shorthand `RecordName { field }`
 - record destructuring bind currently supports only named targets or `_`
@@ -265,6 +267,9 @@ Current statement rules:
 - standard-form match patterns currently require explicit `Option::Some`,
   `Option::None`, `Result::Ok`, or `Result::Err`
 - enum match payload patterns are currently flat only and accept only names or `_`
+- or-pattern arms (`P1 | P2 => ...`) and nonempty `lo..hi` / `lo..=hi` arms
+  over `i32`/`u32` are specified by the SEP-W6-01 successor candidate
+  `foundation_source_profile_v1_3.md`
 - unit-returning calls may be used as statements
 - extended numeric literal spelling does not itself widen arithmetic support
 

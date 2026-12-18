@@ -1,0 +1,8 @@
+fn main() {
+    let t: i32 = loop {
+        let ((a, b), c) = ((1, 2), 3);
+        break a + b + c;
+    };
+    assert(t == 6);
+    return;
+}

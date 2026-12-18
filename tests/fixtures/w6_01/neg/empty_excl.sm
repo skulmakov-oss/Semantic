@@ -1,0 +1,2 @@
+fn f(x: i32) -> i32 { let r: i32 = match x { 5..5 => { 1 } _ => { 0 } }; return r; }
+fn main() { return; }

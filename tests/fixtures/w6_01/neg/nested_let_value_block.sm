@@ -1,0 +1,10 @@
+fn main() {
+    let t: i32 = if true {
+        let ((a, b), c) = ((1, 2), 3);
+        a + b + c
+    } else {
+        0
+    };
+    assert(t == 6);
+    return;
+}

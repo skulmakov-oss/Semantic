@@ -8932,6 +8932,212 @@ fn lower_for_explicit_iterable_stmt_from_reg(
     Ok(())
 }
 
+/// SEP-W6-01 P1-C: one tuple level of a let-else (or desugared plain
+/// nested) tuple pattern. Emits element extraction and literal checks in
+/// source order and defers every binding, with the ownership path of the
+/// sub-tuple that holds it, to the caller.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn lower_let_else_tuple_level(
+    items: &[TuplePatternItem],
+    tuple_reg: u16,
+    item_tys: &[Type],
+    level_path: Option<SequenceOwnershipPath>,
+    prefix: &str,
+    pattern_id: u16,
+    else_return: Option<ExprId>,
+    contract_ensures: &[ExprId],
+    contract_result_symbol: Option<SymbolId>,
+    contract_invariants: &[ExprId],
+    contract_invariant_result_symbol: Option<SymbolId>,
+    arena: &AstArena,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+    ownership_events: &mut Vec<OwnershipPathEvent>,
+    lowered_locals: &mut LoweredLocalEnv,
+    env: &mut ScopeEnv,
+    loop_stack: &mut Vec<LoopLoweringFrame>,
+    fn_table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    ret_ty: &Type,
+    closure_state: &mut ClosureLoweringState,
+    deferred_binds: &mut Vec<(
+        SymbolId,
+        sm_front::types::CaptureMode,
+        u16,
+        Type,
+        Option<SequenceOwnershipPath>,
+        u16,
+        Option<ActivationSiteId>,
+    )>,
+    emitted_dynamic_root: &mut bool,
+) -> Result<(), FrontendError> {
+    let tuple_path = level_path.as_ref();
+    for (index, (item, item_ty)) in items.iter().zip(item_tys.iter()).enumerate() {
+        let reg = alloc(next)?;
+        let index = u16::try_from(index).map_err(|_| FrontendError {
+            detail: None,
+            pos: 0,
+            message: "let-else tuple destructuring bind index exceeds v0 limit".to_string(),
+        })?;
+        out.push(IrInstr::TupleGet {
+            dst: reg,
+            src: tuple_reg,
+            index,
+        });
+        match item {
+            TuplePatternItem::Bind { name, capture } => {
+                let activation_site = if *capture == sm_front::types::CaptureMode::Borrow
+                    && tuple_path.is_some()
+                    && (!tuple_path.is_some_and(SequenceOwnershipPath::is_dynamic_fallback)
+                        || !*emitted_dynamic_root)
+                {
+                    Some(lowered_locals.fresh_activation_site()?)
+                } else {
+                    None
+                };
+                if activation_site.is_some()
+                    && tuple_path.is_some_and(SequenceOwnershipPath::is_dynamic_fallback)
+                {
+                    *emitted_dynamic_root = true;
+                }
+                deferred_binds.push((
+                    *name,
+                    *capture,
+                    reg,
+                    item_ty.clone(),
+                    level_path.clone(),
+                    index,
+                    activation_site,
+                ))
+            }
+            TuplePatternItem::Discard => {}
+            TuplePatternItem::QuadLiteral(pat) => {
+                if *item_ty != Type::Quad {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "let-else tuple literal pattern requires quad element, got {:?}",
+                            item_ty
+                        ),
+                    });
+                }
+                let lit_reg = alloc(next)?;
+                out.push(IrInstr::LoadQ {
+                    dst: lit_reg,
+                    val: *pat,
+                });
+                let cmp_reg = alloc(next)?;
+                out.push(IrInstr::CmpEq {
+                    dst: cmp_reg,
+                    lhs: reg,
+                    rhs: lit_reg,
+                });
+                let continue_label = if prefix.is_empty() {
+                    format!("let_else_tuple_{}_item_{}_ok", pattern_id, index)
+                } else {
+                    format!("let_else_tuple_{}_item_{}_{}_ok", pattern_id, prefix, index)
+                };
+                out.push(IrInstr::JmpIf {
+                    cond: cmp_reg,
+                    label: continue_label.clone(),
+                });
+                lower_return_payload(
+                    else_return,
+                    contract_ensures,
+                    contract_result_symbol,
+                    contract_invariants,
+                    contract_invariant_result_symbol,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                out.push(IrInstr::Label {
+                    name: continue_label,
+                });
+            }
+            // SEP-W6-01 P1-C: a nested tuple item destructures the typed
+            // temporary `reg` holding this element; the RHS itself is never
+            // re-evaluated, literal checks keep left-to-right order, and
+            // every binding is still deferred until all checks pass.
+            TuplePatternItem::Nested(nested) => {
+                let Type::Tuple(nested_tys) = item_ty else {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: "let-else tuple destructuring bind requires tuple value"
+                            .to_string(),
+                    });
+                };
+                if nested_tys.len() != nested.len() {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "let-else tuple destructuring bind arity mismatch: expected {}, got {}",
+                            nested.len(),
+                            nested_tys.len()
+                        ),
+                    });
+                }
+                let nested_path = match &level_path {
+                    Some(SequenceOwnershipPath::Exact(path)) => {
+                        Some(SequenceOwnershipPath::Exact(path.tuple_index(index)))
+                    }
+                    Some(SequenceOwnershipPath::DynamicFallback(path)) => {
+                        Some(SequenceOwnershipPath::DynamicFallback(path.clone()))
+                    }
+                    None => None,
+                };
+                let nested_prefix = if prefix.is_empty() {
+                    index.to_string()
+                } else {
+                    format!("{}_{}", prefix, index)
+                };
+                lower_let_else_tuple_level(
+                    nested,
+                    reg,
+                    nested_tys,
+                    nested_path,
+                    &nested_prefix,
+                    pattern_id,
+                    else_return,
+                    contract_ensures,
+                    contract_result_symbol,
+                    contract_invariants,
+                    contract_invariant_result_symbol,
+                    arena,
+                    next,
+                    out,
+                    ownership_events,
+                    lowered_locals,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    ret_ty,
+                    closure_state,
+                    deferred_binds,
+                    emitted_dynamic_root,
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn bind_let_else_tuple_items(
     items: &[TuplePatternItem],
     tuple_reg: u16,
@@ -8977,107 +9183,37 @@ fn bind_let_else_tuple_items(
     let pattern_id = alloc_loop_expr_id(next);
     let mut deferred_binds = Vec::new();
     let mut emitted_dynamic_root = false;
-    for (index, (item, item_ty)) in items.iter().zip(item_tys.iter()).enumerate() {
-        let reg = alloc(next)?;
-        let index = u16::try_from(index).map_err(|_| FrontendError {
-            detail: None,
-            pos: 0,
-            message: "let-else tuple destructuring bind index exceeds v0 limit".to_string(),
-        })?;
-        out.push(IrInstr::TupleGet {
-            dst: reg,
-            src: tuple_reg,
-            index,
-        });
-        match item {
-            TuplePatternItem::Bind { name, capture } => {
-                let activation_site = if *capture == sm_front::types::CaptureMode::Borrow
-                    && tuple_path.is_some()
-                    && (!tuple_path.is_some_and(SequenceOwnershipPath::is_dynamic_fallback)
-                        || !emitted_dynamic_root)
-                {
-                    Some(lowered_locals.fresh_activation_site()?)
-                } else {
-                    None
-                };
-                if activation_site.is_some()
-                    && tuple_path.is_some_and(SequenceOwnershipPath::is_dynamic_fallback)
-                {
-                    emitted_dynamic_root = true;
-                }
-                deferred_binds.push((
-                    *name,
-                    *capture,
-                    reg,
-                    item_ty.clone(),
-                    index,
-                    activation_site,
-                ))
-            }
-            TuplePatternItem::Discard => {}
-            TuplePatternItem::QuadLiteral(pat) => {
-                if *item_ty != Type::Quad {
-                    return Err(FrontendError {
-                        detail: None,
-                        pos: 0,
-                        message: format!(
-                            "let-else tuple literal pattern requires quad element, got {:?}",
-                            item_ty
-                        ),
-                    });
-                }
-                let lit_reg = alloc(next)?;
-                out.push(IrInstr::LoadQ {
-                    dst: lit_reg,
-                    val: *pat,
-                });
-                let cmp_reg = alloc(next)?;
-                out.push(IrInstr::CmpEq {
-                    dst: cmp_reg,
-                    lhs: reg,
-                    rhs: lit_reg,
-                });
-                let continue_label = format!("let_else_tuple_{}_item_{}_ok", pattern_id, index);
-                out.push(IrInstr::JmpIf {
-                    cond: cmp_reg,
-                    label: continue_label.clone(),
-                });
-                lower_return_payload(
-                    else_return,
-                    contract_ensures,
-                    contract_result_symbol,
-                    contract_invariants,
-                    contract_invariant_result_symbol,
-                    arena,
-                    next,
-                    out,
-                    env,
-                    loop_stack,
-                    fn_table,
-                    record_table,
-                    adt_table,
-                    ret_ty.clone(),
-                    closure_state,
-                    ownership_events,
-                    lowered_locals,
-                )?;
-                out.push(IrInstr::Label {
-                    name: continue_label,
-                });
-            }
-            // M9.4 Wave 1: nested tuple lowering is deferred.
-            TuplePatternItem::Nested(_) => {
-                return Err(FrontendError {
-                    detail: None,
-                    pos: 0,
-                    message: "nested tuple lowering is not yet implemented in the IR backend"
-                        .to_string(),
-                })
-            }
-        }
-    }
+    lower_let_else_tuple_level(
+        items,
+        tuple_reg,
+        item_tys,
+        tuple_path.cloned(),
+        "",
+        pattern_id,
+        else_return,
+        contract_ensures,
+        contract_result_symbol,
+        contract_invariants,
+        contract_invariant_result_symbol,
+        arena,
+        next,
+        out,
+        ownership_events,
+        lowered_locals,
+        env,
+        loop_stack,
+        fn_table,
+        record_table,
+        adt_table,
+        &ret_ty,
+        closure_state,
+        &mut deferred_binds,
+        &mut emitted_dynamic_root,
+    )?;
 
-    for (name, capture, reg, item_ty, index, activation_site) in deferred_binds {
+    for (name, capture, reg, item_ty, level_path, index, activation_site) in deferred_binds {
+        // SEP-W6-01 P1-C: a nested item borrows through its own sub-tuple path.
+        let tuple_path = level_path.as_ref();
         env.insert(name, item_ty);
         out.push(IrInstr::StoreVar {
             name: lowered_locals.bind(arena, name)?,
@@ -9997,21 +10133,14 @@ fn lower_stmt(
             match scr_ty {
                 Type::Quad if arms.iter().all(|arm| arm.guard.is_none()) => {
                     for (i, arm) in arms.iter().enumerate() {
-                        let lit_reg = alloc(&mut ctx.next_reg)?;
-                        ctx.instrs.push(IrInstr::LoadQ {
-                            dst: lit_reg,
-                            val: expect_quad_match_pattern(&arm.pat)?,
-                        });
-                        let cmp_reg = alloc(&mut ctx.next_reg)?;
-                        ctx.instrs.push(IrInstr::CmpEq {
-                            dst: cmp_reg,
-                            lhs: scr_reg,
-                            rhs: lit_reg,
-                        });
-                        ctx.instrs.push(IrInstr::JmpIf {
-                            cond: cmp_reg,
-                            label: arm_labels[i].clone(),
-                        });
+                        lower_scalar_match_test(
+                            &arm.pat,
+                            scr_reg,
+                            &scr_ty,
+                            &arm_labels[i],
+                            &mut ctx.next_reg,
+                            &mut ctx.instrs,
+                        )?;
                     }
                     ctx.instrs.push(IrInstr::Jmp {
                         label: default_label.clone(),
@@ -10054,21 +10183,14 @@ fn lower_stmt(
                             default_label.clone()
                         };
 
-                        let lit_reg = alloc(&mut ctx.next_reg)?;
-                        ctx.instrs.push(IrInstr::LoadQ {
-                            dst: lit_reg,
-                            val: expect_quad_match_pattern(&arm.pat)?,
-                        });
-                        let cmp_reg = alloc(&mut ctx.next_reg)?;
-                        ctx.instrs.push(IrInstr::CmpEq {
-                            dst: cmp_reg,
-                            lhs: scr_reg,
-                            rhs: lit_reg,
-                        });
-                        ctx.instrs.push(IrInstr::JmpIf {
-                            cond: cmp_reg,
-                            label: arm_labels[i].clone(),
-                        });
+                        lower_scalar_match_test(
+                            &arm.pat,
+                            scr_reg,
+                            &scr_ty,
+                            &arm_labels[i],
+                            &mut ctx.next_reg,
+                            &mut ctx.instrs,
+                        )?;
                         ctx.instrs.push(IrInstr::Jmp {
                             label: next_label.clone(),
                         });
@@ -10143,25 +10265,14 @@ fn lower_stmt(
                             default_label.clone()
                         };
 
-                        let lit_reg = alloc(&mut ctx.next_reg)?;
-                        match expect_int_match_pattern(&arm.pat, &scr_ty)? {
-                            IntMatchLiteral::I32(val) => {
-                                ctx.instrs.push(IrInstr::LoadI32 { dst: lit_reg, val })
-                            }
-                            IntMatchLiteral::U32(val) => {
-                                ctx.instrs.push(IrInstr::LoadU32 { dst: lit_reg, val })
-                            }
-                        }
-                        let cmp_reg = alloc(&mut ctx.next_reg)?;
-                        ctx.instrs.push(IrInstr::CmpEq {
-                            dst: cmp_reg,
-                            lhs: scr_reg,
-                            rhs: lit_reg,
-                        });
-                        ctx.instrs.push(IrInstr::JmpIf {
-                            cond: cmp_reg,
-                            label: arm_labels[i].clone(),
-                        });
+                        lower_scalar_match_test(
+                            &arm.pat,
+                            scr_reg,
+                            &scr_ty,
+                            &arm_labels[i],
+                            &mut ctx.next_reg,
+                            &mut ctx.instrs,
+                        )?;
                         ctx.instrs.push(IrInstr::Jmp {
                             label: next_label.clone(),
                         });
@@ -10235,7 +10346,7 @@ fn lower_stmt(
                     let resolved_patterns = arms
                         .iter()
                         .map(|arm| {
-                            resolve_sum_match_pattern_for_lowering(
+                            resolve_sum_match_arm_for_lowering(
                                 &arm.pat,
                                 &scr_ty,
                                 arena,
@@ -10256,37 +10367,15 @@ fn lower_stmt(
                         } else {
                             default_label.clone()
                         };
-                        let expected_tag_reg = alloc(&mut ctx.next_reg)?;
-                        ctx.instrs.push(IrInstr::LoadI32 {
-                            dst: expected_tag_reg,
-                            val: resolved_patterns[i].tag,
-                        });
-                        let cmp_reg = alloc(&mut ctx.next_reg)?;
-                        ctx.instrs.push(IrInstr::CmpEq {
-                            dst: cmp_reg,
-                            lhs: scr_tag_reg,
-                            rhs: expected_tag_reg,
-                        });
-                        ctx.instrs.push(IrInstr::JmpIf {
-                            cond: cmp_reg,
-                            label: arm_labels[i].clone(),
-                        });
-                        ctx.instrs.push(IrInstr::Jmp {
-                            label: next_label.clone(),
-                        });
-
-                        ctx.instrs.push(IrInstr::Label {
-                            name: arm_labels[i].clone(),
-                        });
-                        let mut arm_env = env.clone();
-                        arm_env.push_scope();
-                        ctx.lowered_locals.push_scope();
-                        lower_adt_match_bindings(
+                        let mut arm_env = lower_sum_match_arm_entry(
                             &resolved_patterns[i],
                             scr_reg,
+                            scr_tag_reg,
+                            &arm_labels[i],
+                            &next_label,
                             &mut ctx.next_reg,
                             &mut ctx.instrs,
-                            &mut arm_env,
+                            env,
                             arena,
                             &mut ctx.lowered_locals,
                         )?;
@@ -11339,6 +11428,430 @@ fn lower_adt_match_bindings(
     Ok(())
 }
 
+/// SEP-W6-01 P1-A: the alternatives of a match pattern, with nested
+/// or-patterns flattened left to right. A pattern that is not an
+/// or-pattern is its own single alternative, so callers that iterate this
+/// for legacy patterns see exactly the pattern they saw before.
+fn match_or_alternatives(pat: &MatchPattern) -> Vec<&MatchPattern> {
+    match pat {
+        MatchPattern::Or(alternatives) => alternatives
+            .iter()
+            .flat_map(match_or_alternatives)
+            .collect(),
+        other => vec![other],
+    }
+}
+
+/// SEP-W6-01 P1-A/P1-B: emits the dispatch test of one quad or integer
+/// match pattern. Control jumps to `target` when the scrutinee matches and
+/// falls through otherwise; the scrutinee register is only read, never
+/// re-evaluated. A legacy single-literal pattern emits exactly the pre-W6
+/// sequence (allocate literal, load it, allocate compare, `CmpEq`,
+/// `JmpIf`), so artifacts of legacy programs stay byte-identical. An
+/// or-pattern emits one such test per alternative, in source order, all
+/// targeting the same arm; a nonempty multi-value integer range emits two
+/// signed or unsigned bound compares joined by `BoolAnd`, never computing
+/// `hi + 1`.
+fn lower_scalar_match_test(
+    pat: &MatchPattern,
+    scr_reg: u16,
+    scr_ty: &Type,
+    target: &str,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+) -> Result<(), FrontendError> {
+    if let MatchPattern::Or(_) = pat {
+        for alternative in match_or_alternatives(pat) {
+            if matches!(alternative, MatchPattern::Wildcard) {
+                out.push(IrInstr::Jmp {
+                    label: target.to_string(),
+                });
+            } else {
+                lower_scalar_match_test(alternative, scr_reg, scr_ty, target, next, out)?;
+            }
+        }
+        return Ok(());
+    }
+    if matches!(scr_ty, Type::Quad) {
+        let lit_reg = alloc(next)?;
+        out.push(IrInstr::LoadQ {
+            dst: lit_reg,
+            val: expect_quad_match_pattern(pat)?,
+        });
+        let cmp_reg = alloc(next)?;
+        out.push(IrInstr::CmpEq {
+            dst: cmp_reg,
+            lhs: scr_reg,
+            rhs: lit_reg,
+        });
+        out.push(IrInstr::JmpIf {
+            cond: cmp_reg,
+            label: target.to_string(),
+        });
+        return Ok(());
+    }
+    if let MatchPattern::IntRange(range) = pat {
+        if !(range.start == range.end && range.inclusive) && matches!(scr_ty, Type::I32 | Type::U32)
+        {
+            return lower_int_range_match_test(range, scr_reg, scr_ty, target, next, out);
+        }
+    }
+    let lit_reg = alloc(next)?;
+    match expect_int_match_pattern(pat, scr_ty)? {
+        IntMatchLiteral::I32(val) => out.push(IrInstr::LoadI32 { dst: lit_reg, val }),
+        IntMatchLiteral::U32(val) => out.push(IrInstr::LoadU32 { dst: lit_reg, val }),
+    }
+    let cmp_reg = alloc(next)?;
+    out.push(IrInstr::CmpEq {
+        dst: cmp_reg,
+        lhs: scr_reg,
+        rhs: lit_reg,
+    });
+    out.push(IrInstr::JmpIf {
+        cond: cmp_reg,
+        label: target.to_string(),
+    });
+    Ok(())
+}
+
+/// SEP-W6-01 P1-B: one integer bound of a multi-value range, checked
+/// against the scrutinee's own runtime type with the same diagnostics the
+/// singleton literal path uses for an oversized value.
+fn int_range_bound_literal(value: i64, scr_ty: &Type) -> Result<IntMatchLiteral, FrontendError> {
+    if matches!(scr_ty, Type::U32) {
+        u32::try_from(value)
+            .map(IntMatchLiteral::U32)
+            .map_err(|_| FrontendError {
+                detail: None,
+                pos: 0,
+                message: "integer match pattern literal is outside u32 range".to_string(),
+            })
+    } else {
+        i32::try_from(value)
+            .map(IntMatchLiteral::I32)
+            .map_err(|_| FrontendError {
+                detail: None,
+                pos: 0,
+                message: "integer match pattern literal is outside i32 range".to_string(),
+            })
+    }
+}
+
+/// SEP-W6-01 P1-B: `lo..=hi` matches `lo <= x && x <= hi`; `lo..hi`
+/// matches `lo <= x && x < hi`. Both bounds must fit the scrutinee type
+/// and the range must be nonempty; the type checker rejects empty ranges
+/// first, and this check keeps lowering fail-closed for any AST that
+/// bypasses it.
+fn lower_int_range_match_test(
+    range: &sm_front::types::IntRangePattern,
+    scr_reg: u16,
+    scr_ty: &Type,
+    target: &str,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+) -> Result<(), FrontendError> {
+    let nonempty = if range.inclusive {
+        range.start <= range.end
+    } else {
+        range.start < range.end
+    };
+    if !nonempty {
+        return Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!(
+                "integer range match pattern {}{}{} is empty",
+                range.start,
+                if range.inclusive { "..=" } else { ".." },
+                range.end
+            ),
+        });
+    }
+    let lo = int_range_bound_literal(range.start, scr_ty)?;
+    let hi = int_range_bound_literal(range.end, scr_ty)?;
+    let unsigned = matches!(scr_ty, Type::U32);
+    let push_literal = |dst: u16, lit: IntMatchLiteral, out: &mut Vec<IrInstr>| match lit {
+        IntMatchLiteral::I32(val) => out.push(IrInstr::LoadI32 { dst, val }),
+        IntMatchLiteral::U32(val) => out.push(IrInstr::LoadU32 { dst, val }),
+    };
+    let lo_reg = alloc(next)?;
+    push_literal(lo_reg, lo, out);
+    let lo_ok = alloc(next)?;
+    out.push(if unsigned {
+        IrInstr::CmpU32Le {
+            dst: lo_ok,
+            lhs: lo_reg,
+            rhs: scr_reg,
+        }
+    } else {
+        IrInstr::CmpI32Le {
+            dst: lo_ok,
+            lhs: lo_reg,
+            rhs: scr_reg,
+        }
+    });
+    let hi_reg = alloc(next)?;
+    push_literal(hi_reg, hi, out);
+    let hi_ok = alloc(next)?;
+    out.push(match (unsigned, range.inclusive) {
+        (true, true) => IrInstr::CmpU32Le {
+            dst: hi_ok,
+            lhs: scr_reg,
+            rhs: hi_reg,
+        },
+        (true, false) => IrInstr::CmpU32Lt {
+            dst: hi_ok,
+            lhs: scr_reg,
+            rhs: hi_reg,
+        },
+        (false, true) => IrInstr::CmpI32Le {
+            dst: hi_ok,
+            lhs: scr_reg,
+            rhs: hi_reg,
+        },
+        (false, false) => IrInstr::CmpI32Lt {
+            dst: hi_ok,
+            lhs: scr_reg,
+            rhs: hi_reg,
+        },
+    });
+    let both = alloc(next)?;
+    out.push(IrInstr::BoolAnd {
+        dst: both,
+        lhs: lo_ok,
+        rhs: hi_ok,
+    });
+    out.push(IrInstr::JmpIf {
+        cond: both,
+        label: target.to_string(),
+    });
+    Ok(())
+}
+
+/// SEP-W6-01 P1-A: one sum-family match arm resolved for lowering: one
+/// entry per or-alternative, `None` for a wildcard alternative. A legacy
+/// arm has exactly one `Some` alternative.
+#[derive(Debug, Clone)]
+struct LoweredSumMatchArm {
+    alternatives: Vec<Option<LoweredAdtMatchPattern>>,
+}
+
+fn resolve_sum_match_arm_for_lowering(
+    pat: &MatchPattern,
+    scrutinee_ty: &Type,
+    arena: &AstArena,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+) -> Result<LoweredSumMatchArm, FrontendError> {
+    if !matches!(pat, MatchPattern::Or(_)) {
+        return Ok(LoweredSumMatchArm {
+            alternatives: vec![Some(resolve_sum_match_pattern_for_lowering(
+                pat,
+                scrutinee_ty,
+                arena,
+                record_table,
+                adt_table,
+            )?)],
+        });
+    }
+    let mut alternatives = Vec::new();
+    for alternative in match_or_alternatives(pat) {
+        if matches!(alternative, MatchPattern::Wildcard) {
+            alternatives.push(None);
+        } else {
+            alternatives.push(Some(resolve_sum_match_pattern_for_lowering(
+                alternative,
+                scrutinee_ty,
+                arena,
+                record_table,
+                adt_table,
+            )?));
+        }
+    }
+    Ok(LoweredSumMatchArm { alternatives })
+}
+
+/// SEP-W6-01 P1-A: emits a sum-family arm's tag dispatch, the arm label,
+/// and the arm's bindings, and returns the arm's scope (already pushed on
+/// both `env` and `lowered_locals`). A legacy single-alternative arm emits
+/// exactly the pre-W6 sequence. An or-arm tests each alternative's tag in
+/// source order; the first match wins. With bindings, every alternative
+/// stores its own payload slots into the same lowered locals (bound once,
+/// in the first alternative's order), then joins the shared guard and body,
+/// so the guard and the body are emitted, and run, once.
+#[allow(clippy::too_many_arguments)]
+fn lower_sum_match_arm_entry(
+    arm: &LoweredSumMatchArm,
+    scr_reg: u16,
+    scr_tag_reg: u16,
+    arm_label: &str,
+    next_label: &str,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+    env: &ScopeEnv,
+    arena: &AstArena,
+    lowered_locals: &mut LoweredLocalEnv,
+) -> Result<ScopeEnv, FrontendError> {
+    if let [Some(single)] = arm.alternatives.as_slice() {
+        let expected_tag_reg = alloc(next)?;
+        out.push(IrInstr::LoadI32 {
+            dst: expected_tag_reg,
+            val: single.tag,
+        });
+        let cmp_reg = alloc(next)?;
+        out.push(IrInstr::CmpEq {
+            dst: cmp_reg,
+            lhs: scr_tag_reg,
+            rhs: expected_tag_reg,
+        });
+        out.push(IrInstr::JmpIf {
+            cond: cmp_reg,
+            label: arm_label.to_string(),
+        });
+        out.push(IrInstr::Jmp {
+            label: next_label.to_string(),
+        });
+        out.push(IrInstr::Label {
+            name: arm_label.to_string(),
+        });
+        let mut arm_env = env.clone();
+        arm_env.push_scope();
+        lowered_locals.push_scope();
+        lower_adt_match_bindings(
+            single,
+            scr_reg,
+            next,
+            out,
+            &mut arm_env,
+            arena,
+            lowered_locals,
+        )?;
+        return Ok(arm_env);
+    }
+
+    let binds = arm
+        .alternatives
+        .iter()
+        .any(|alt| alt.as_ref().is_some_and(|pat| !pat.bindings.is_empty()));
+    let alt_label = |k: usize| format!("{}_alt_{}", arm_label, k);
+    for (k, alternative) in arm.alternatives.iter().enumerate() {
+        match alternative {
+            None if binds => {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message:
+                        "all or-pattern alternatives must bind the same names with the same capture modes"
+                            .to_string(),
+                })
+            }
+            None => out.push(IrInstr::Jmp {
+                label: arm_label.to_string(),
+            }),
+            Some(pat) => {
+                let expected_tag_reg = alloc(next)?;
+                out.push(IrInstr::LoadI32 {
+                    dst: expected_tag_reg,
+                    val: pat.tag,
+                });
+                let cmp_reg = alloc(next)?;
+                out.push(IrInstr::CmpEq {
+                    dst: cmp_reg,
+                    lhs: scr_tag_reg,
+                    rhs: expected_tag_reg,
+                });
+                out.push(IrInstr::JmpIf {
+                    cond: cmp_reg,
+                    label: if binds {
+                        alt_label(k)
+                    } else {
+                        arm_label.to_string()
+                    },
+                });
+            }
+        }
+    }
+    out.push(IrInstr::Jmp {
+        label: next_label.to_string(),
+    });
+    let mut arm_env = env.clone();
+    arm_env.push_scope();
+    lowered_locals.push_scope();
+    if binds {
+        let first = arm.alternatives[0]
+            .as_ref()
+            .expect("binding or-pattern has no wildcard alternative");
+        let mut keys: Vec<(SymbolId, String, Type)> = Vec::new();
+        for binding in &first.bindings {
+            keys.push((
+                binding.name,
+                lowered_locals.bind(arena, binding.name)?,
+                binding.ty.clone(),
+            ));
+        }
+        for (k, alternative) in arm.alternatives.iter().enumerate() {
+            let pat = alternative
+                .as_ref()
+                .expect("binding or-pattern has no wildcard alternative");
+            if pat.bindings.len() != keys.len() {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message:
+                        "all or-pattern alternatives must bind the same names with the same capture modes"
+                            .to_string(),
+                });
+            }
+            out.push(IrInstr::Label { name: alt_label(k) });
+            for binding in &pat.bindings {
+                let Some((_, key, ty)) = keys.iter().find(|(name, _, _)| *name == binding.name)
+                else {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message:
+                            "all or-pattern alternatives must bind the same names with the same capture modes"
+                                .to_string(),
+                    });
+                };
+                if *ty != binding.ty {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "or-pattern binding '{}' must have the same type in every alternative",
+                            resolve_symbol_name(arena, binding.name)?
+                        ),
+                    });
+                }
+                let reg = alloc(next)?;
+                out.push(IrInstr::AdtGet {
+                    dst: reg,
+                    src: scr_reg,
+                    adt_name: pat.adt_name.clone(),
+                    index: binding.index,
+                });
+                out.push(IrInstr::StoreVar {
+                    name: key.clone(),
+                    src: reg,
+                    activation_site: None,
+                    write_site: None,
+                });
+            }
+            out.push(IrInstr::Jmp {
+                label: arm_label.to_string(),
+            });
+        }
+        for (name, _, ty) in keys {
+            arm_env.insert(name, ty);
+        }
+    }
+    out.push(IrInstr::Label {
+        name: arm_label.to_string(),
+    });
+    Ok(arm_env)
+}
+
 fn missing_exhaustive_sum_variants<'a>(
     scrutinee_ty: &Type,
     patterns: impl IntoIterator<Item = (&'a MatchPattern, Option<ExprId>)>,
@@ -11354,9 +11867,22 @@ fn missing_exhaustive_sum_variants<'a>(
         if guard.is_some() {
             continue;
         }
-        if let MatchPattern::Adt(adt_pat) = pat {
-            if resolve_symbol_name(arena, adt_pat.adt_name)? == family.family_name {
-                covered.insert(resolve_symbol_name(arena, adt_pat.variant_name)?.to_string());
+        // SEP-W6-01 P1-A: an unguarded or-arm covers every variant one of
+        // its alternatives covers; a wildcard alternative covers them all.
+        for alternative in match_or_alternatives(pat) {
+            match alternative {
+                MatchPattern::Adt(adt_pat) => {
+                    if resolve_symbol_name(arena, adt_pat.adt_name)? == family.family_name {
+                        covered
+                            .insert(resolve_symbol_name(arena, adt_pat.variant_name)?.to_string());
+                    }
+                }
+                MatchPattern::Wildcard if matches!(pat, MatchPattern::Or(_)) => {
+                    for variant in &family.variants {
+                        covered.insert(variant.name.clone());
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -12107,21 +12633,14 @@ fn lower_loop_expr_stmt(
                             default_label.clone()
                         };
 
-                        let lit_reg = alloc(next)?;
-                        out.push(IrInstr::LoadQ {
-                            dst: lit_reg,
-                            val: expect_quad_match_pattern(&arm.pat)?,
-                        });
-                        let cmp_reg = alloc(next)?;
-                        out.push(IrInstr::CmpEq {
-                            dst: cmp_reg,
-                            lhs: scr_reg,
-                            rhs: lit_reg,
-                        });
-                        out.push(IrInstr::JmpIf {
-                            cond: cmp_reg,
-                            label: arm_labels[i].clone(),
-                        });
+                        lower_scalar_match_test(
+                            &arm.pat,
+                            scr_reg,
+                            &scr_ty,
+                            &arm_labels[i],
+                            next,
+                            out,
+                        )?;
                         out.push(IrInstr::Jmp {
                             label: next_label.clone(),
                         });
@@ -12203,25 +12722,14 @@ fn lower_loop_expr_stmt(
                             default_label.clone()
                         };
 
-                        let lit_reg = alloc(next)?;
-                        match expect_int_match_pattern(&arm.pat, &scr_ty)? {
-                            IntMatchLiteral::I32(val) => {
-                                out.push(IrInstr::LoadI32 { dst: lit_reg, val })
-                            }
-                            IntMatchLiteral::U32(val) => {
-                                out.push(IrInstr::LoadU32 { dst: lit_reg, val })
-                            }
-                        }
-                        let cmp_reg = alloc(next)?;
-                        out.push(IrInstr::CmpEq {
-                            dst: cmp_reg,
-                            lhs: scr_reg,
-                            rhs: lit_reg,
-                        });
-                        out.push(IrInstr::JmpIf {
-                            cond: cmp_reg,
-                            label: arm_labels[i].clone(),
-                        });
+                        lower_scalar_match_test(
+                            &arm.pat,
+                            scr_reg,
+                            &scr_ty,
+                            &arm_labels[i],
+                            next,
+                            out,
+                        )?;
                         out.push(IrInstr::Jmp {
                             label: next_label.clone(),
                         });
@@ -12302,7 +12810,7 @@ fn lower_loop_expr_stmt(
                     let resolved_patterns = arms
                         .iter()
                         .map(|arm| {
-                            resolve_sum_match_pattern_for_lowering(
+                            resolve_sum_match_arm_for_lowering(
                                 &arm.pat,
                                 &scr_ty,
                                 arena,
@@ -12324,37 +12832,15 @@ fn lower_loop_expr_stmt(
                             default_label.clone()
                         };
 
-                        let expected_tag_reg = alloc(next)?;
-                        out.push(IrInstr::LoadI32 {
-                            dst: expected_tag_reg,
-                            val: resolved_patterns[i].tag,
-                        });
-                        let cmp_reg = alloc(next)?;
-                        out.push(IrInstr::CmpEq {
-                            dst: cmp_reg,
-                            lhs: scr_tag_reg,
-                            rhs: expected_tag_reg,
-                        });
-                        out.push(IrInstr::JmpIf {
-                            cond: cmp_reg,
-                            label: arm_labels[i].clone(),
-                        });
-                        out.push(IrInstr::Jmp {
-                            label: next_label.clone(),
-                        });
-
-                        out.push(IrInstr::Label {
-                            name: arm_labels[i].clone(),
-                        });
-                        let mut arm_env = env.clone();
-                        arm_env.push_scope();
-                        lowered_locals.push_scope();
-                        lower_adt_match_bindings(
+                        let mut arm_env = lower_sum_match_arm_entry(
                             &resolved_patterns[i],
                             scr_reg,
+                            scr_tag_reg,
+                            &arm_labels[i],
+                            &next_label,
                             next,
                             out,
-                            &mut arm_env,
+                            env,
                             arena,
                             lowered_locals,
                         )?;
@@ -12609,21 +13095,7 @@ fn lower_match_expr(
                     default_label.clone()
                 };
 
-                let lit_reg = alloc(next)?;
-                out.push(IrInstr::LoadQ {
-                    dst: lit_reg,
-                    val: expect_quad_match_pattern(&arm.pat)?,
-                });
-                let cmp_reg = alloc(next)?;
-                out.push(IrInstr::CmpEq {
-                    dst: cmp_reg,
-                    lhs: scr_reg,
-                    rhs: lit_reg,
-                });
-                out.push(IrInstr::JmpIf {
-                    cond: cmp_reg,
-                    label: arm_labels[i].clone(),
-                });
+                lower_scalar_match_test(&arm.pat, scr_reg, &scr_ty, &arm_labels[i], next, out)?;
                 out.push(IrInstr::Jmp {
                     label: next_label.clone(),
                 });
@@ -12724,21 +13196,7 @@ fn lower_match_expr(
                     default_label.clone()
                 };
 
-                let lit_reg = alloc(next)?;
-                match expect_int_match_pattern(&arm.pat, &scr_ty)? {
-                    IntMatchLiteral::I32(val) => out.push(IrInstr::LoadI32 { dst: lit_reg, val }),
-                    IntMatchLiteral::U32(val) => out.push(IrInstr::LoadU32 { dst: lit_reg, val }),
-                }
-                let cmp_reg = alloc(next)?;
-                out.push(IrInstr::CmpEq {
-                    dst: cmp_reg,
-                    lhs: scr_reg,
-                    rhs: lit_reg,
-                });
-                out.push(IrInstr::JmpIf {
-                    cond: cmp_reg,
-                    label: arm_labels[i].clone(),
-                });
+                lower_scalar_match_test(&arm.pat, scr_reg, &scr_ty, &arm_labels[i], next, out)?;
                 out.push(IrInstr::Jmp {
                     label: next_label.clone(),
                 });
@@ -12839,7 +13297,7 @@ fn lower_match_expr(
                 .arms
                 .iter()
                 .map(|arm| {
-                    resolve_sum_match_pattern_for_lowering(
+                    resolve_sum_match_arm_for_lowering(
                         &arm.pat,
                         &scr_ty,
                         arena,
@@ -12861,37 +13319,15 @@ fn lower_match_expr(
                     default_label.clone()
                 };
 
-                let expected_tag_reg = alloc(next)?;
-                out.push(IrInstr::LoadI32 {
-                    dst: expected_tag_reg,
-                    val: resolved_patterns[i].tag,
-                });
-                let cmp_reg = alloc(next)?;
-                out.push(IrInstr::CmpEq {
-                    dst: cmp_reg,
-                    lhs: scr_tag_reg,
-                    rhs: expected_tag_reg,
-                });
-                out.push(IrInstr::JmpIf {
-                    cond: cmp_reg,
-                    label: arm_labels[i].clone(),
-                });
-                out.push(IrInstr::Jmp {
-                    label: next_label.clone(),
-                });
-
-                out.push(IrInstr::Label {
-                    name: arm_labels[i].clone(),
-                });
-                let mut arm_env = env.clone();
-                arm_env.push_scope();
-                lowered_locals.push_scope();
-                lower_adt_match_bindings(
+                let mut arm_env = lower_sum_match_arm_entry(
                     &resolved_patterns[i],
                     scr_reg,
+                    scr_tag_reg,
+                    &arm_labels[i],
+                    &next_label,
                     next,
                     out,
-                    &mut arm_env,
+                    env,
                     arena,
                     lowered_locals,
                 )?;
@@ -14603,7 +15039,11 @@ fn append_match_pattern_borrow_events<'p>(
     // in an enclosing arm's tail or guard (`Option::Some(dir) => { match
     // dir { ... } }`) is prescanned only once that arm's bindings exist,
     // so its scrutinee resolves to the arm's own local.
-    let any_arm_borrows_adt_payload = patterns.clone().any(|pat| {
+    // SEP-W6-01 P1-A: an or-arm's `ref` captures borrow the scrutinee in
+    // every alternative; legacy patterns are their own single alternative.
+    let patterns: Vec<&sm_front::types::MatchPattern> =
+        patterns.flat_map(match_or_alternatives).collect();
+    let any_arm_borrows_adt_payload = patterns.iter().any(|pat| {
                 matches!(pat, sm_front::types::MatchPattern::Adt(adt_pat) if adt_pat.items.iter().any(|item| {
                     matches!(
                         item,
@@ -15060,8 +15500,10 @@ mod opt_tests {
     #[test]
     fn r1f_g_generic_impl_method_preflight_preempts_body_lowering() {
         // Functions are lowered before impl methods, and `f` below has a
-        // genuine, source-reachable lowering failure (an integer range match
-        // pattern the type checker admits but the IR backend rejects). Only
+        // genuine, source-reachable lowering failure (an oversized integer
+        // match literal the type checker admits but the IR backend rejects;
+        // SEP-W6-01: the former witness, a multi-value range `1..=3`, now
+        // lowers under Foundation Source 1.3). Only
         // the impl-method branch of the program-wide preflight lets the
         // generic method's E0280 win over that body. (S2043 CP04: the former
         // witness, a possible fall-through, is now rejected by the type
@@ -15075,7 +15517,7 @@ mod opt_tests {
             }
             fn f(x: i32) -> i32 {
                 match x {
-                    1..=3 => { return 1; }
+                    2147483648..=2147483648 => { return 1; }
                     _ => { return 0; }
                 }
             }
@@ -15100,9 +15542,7 @@ mod opt_tests {
             FrontendError {
                 detail: None,
                 pos: 0,
-                message:
-                    "integer range match pattern lowering is not yet implemented in the IR backend"
-                        .to_string(),
+                message: "integer match pattern literal is outside i32 range".to_string(),
             }
         );
 

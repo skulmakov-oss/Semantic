@@ -1536,6 +1536,9 @@ impl<'a> Parser<'a> {
                     });
                 }
                 let items = self.parse_tuple_pattern_items_after_lparen()?;
+                // SEP-W6-01 P1-C: a name may be bound once per destructuring
+                // let at every nesting depth, as within one tuple level.
+                self.reject_repeated_nested_tuple_binding(&items)?;
                 let ty = if self.eat(TokenKind::Colon) {
                     Some(self.parse_type()?)
                 } else {
@@ -1552,6 +1555,27 @@ impl<'a> Parser<'a> {
                         else_return,
                     }));
                 }
+                // SEP-W6-01 P1-C: a plain (no `else`) tuple destructuring
+                // bind must be irrefutable at every nesting depth; a quad
+                // literal anywhere in it, nested included, still requires
+                // let-else. (Before W6-01 a nested literal reached lowering
+                // and was rejected there with the nested-tuple message.)
+                fn tuple_pattern_has_quad_literal(items: &[TuplePatternItem]) -> bool {
+                    items.iter().any(|item| match item {
+                        TuplePatternItem::QuadLiteral(_) => true,
+                        TuplePatternItem::Nested(nested) => tuple_pattern_has_quad_literal(nested),
+                        TuplePatternItem::Bind { .. } | TuplePatternItem::Discard => false,
+                    })
+                }
+                if tuple_pattern_has_quad_literal(&items) {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: self.pos(),
+                        message:
+                            "quad literal tuple patterns currently require let-else; plain tuple destructuring bind supports only name/_/ref items"
+                                .to_string(),
+                    });
+                }
                 // M9.4 Wave 3: if any item is Nested, emit LetElseTuple (no else arm)
                 // so the typecheck path can handle recursive binding.
                 // Note: `=` and `value` are already consumed above.
@@ -1566,18 +1590,6 @@ impl<'a> Parser<'a> {
                         value,
                         else_return: None,
                     }));
-                }
-                if items
-                    .iter()
-                    .any(|item| matches!(item, TuplePatternItem::QuadLiteral(_)))
-                {
-                    return Err(FrontendError {
-                        detail: None,
-                        pos: self.pos(),
-                        message:
-                            "quad literal tuple patterns currently require let-else; plain tuple destructuring bind supports only name/_/ref items"
-                                .to_string(),
-                    });
                 }
                 self.expect(TokenKind::Semi, "expected ';'")?;
                 return Ok(self.arena.alloc_stmt(Stmt::LetTuple { items, ty, value }));
@@ -1838,6 +1850,46 @@ impl<'a> Parser<'a> {
             i += 1;
         }
         self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::Assign)
+    }
+
+    /// SEP-W6-01 P1-C: rejects a binding name repeated across nesting
+    /// levels of a destructuring let (`let ((a, b), a) = ...`), with the
+    /// same diagnostic a repeat within one level already gets; each level
+    /// is already checked while it is parsed.
+    fn reject_repeated_nested_tuple_binding(
+        &self,
+        items: &[TuplePatternItem],
+    ) -> Result<(), FrontendError> {
+        fn collect(items: &[TuplePatternItem], out: &mut Vec<SymbolId>) {
+            for item in items {
+                match item {
+                    TuplePatternItem::Bind { name, .. } => out.push(*name),
+                    TuplePatternItem::Nested(nested) => collect(nested, out),
+                    TuplePatternItem::Discard | TuplePatternItem::QuadLiteral(_) => {}
+                }
+            }
+        }
+        if !items
+            .iter()
+            .any(|item| matches!(item, TuplePatternItem::Nested(_)))
+        {
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        collect(items, &mut names);
+        for (index, name) in names.iter().enumerate() {
+            if names[..index].contains(name) {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: self.pos(),
+                    message: format!(
+                        "tuple destructuring pattern cannot repeat '{}'",
+                        self.arena.symbol_name(*name)
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn parse_tuple_pattern_items_after_lparen(
@@ -8013,6 +8065,41 @@ fn main() {
         assert!(err
             .message
             .contains("record destructuring pattern cannot repeat field 'camera'"));
+    }
+
+    #[test]
+    fn rustlike_parser_rejects_name_repeated_across_nested_tuple_levels() {
+        // SEP-W6-01 P1-C: a name repeated across nesting levels rejects with
+        // the same diagnostic as a flat repeat (phase transfer: Foundation
+        // Source 1.2 rejected this at lowering with the nested-tuple message).
+        let src = r#"
+fn main() {
+    let ((a, b), a) = ((1, 2), 3);
+    return;
+}
+        "#;
+        let err = parse_rustlike_with_profile(src, &ParserProfile::foundation_default())
+            .expect_err("nested repeated name should reject");
+        assert!(err
+            .message
+            .contains("tuple destructuring pattern cannot repeat 'a'"));
+    }
+
+    #[test]
+    fn rustlike_parser_rejects_nested_quad_literal_in_plain_tuple_let() {
+        // SEP-W6-01 P1-C: a refutable quad literal anywhere in a plain tuple
+        // let still requires let-else.
+        let src = r#"
+fn main() {
+    let ((T, b), c) = ((T, 2), 3);
+    return;
+}
+        "#;
+        let err = parse_rustlike_with_profile(src, &ParserProfile::foundation_default())
+            .expect_err("nested quad literal should reject");
+        assert!(err
+            .message
+            .contains("quad literal tuple patterns currently require let-else"));
     }
 
     #[test]

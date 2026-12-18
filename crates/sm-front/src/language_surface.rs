@@ -193,19 +193,29 @@ pub const LANGUAGE_FEATURES: &[LanguageFeature] = &[
     },
     LanguageFeature {
         id: "control.match.integer_range_pattern",
-        release_state: ReleaseState::Unsupported,
-        stages: LOWER_REJECTED,
+        // SEP-W6-01 P1-B (foundation_source_profile_v1_3.md successor
+        // candidate): nonempty i32/u32 ranges execute; `5..5` stays negative.
+        release_state: ReleaseState::CurrentMainExperimental,
+        stages: EXECUTABLE,
         probe: "fn f(x: i32) -> i32 {\n    match x {\n        1..=3 => { return 1; }\n        _ => { return 0; }\n    }\n}\nfn main() {\n    assert(f(2) == 1);\n    return;\n}\n",
-        negative_probe: None,
+        negative_probe: Some((
+            "fn f(x: i32) -> i32 {\n    match x {\n        5..5 => { return 1; }\n        _ => { return 0; }\n    }\n}\nfn main() {\n    return;\n}\n",
+            Stage::Typecheck,
+        )),
         evidence_suite: EVIDENCE,
         surface: SourceSurface::RustLike,
     },
     LanguageFeature {
         id: "control.match.or_pattern",
-        release_state: ReleaseState::Unsupported,
-        stages: TYPECHECK_REJECTED,
-        probe: "fn f(x: i32) -> i32 {\n    match x {\n        1 | 2 => { return 1; }\n        _ => { return 0; }\n    }\n}\nfn main() {\n    return;\n}\n",
-        negative_probe: None,
+        // SEP-W6-01 P1-A (foundation_source_profile_v1_3.md successor
+        // candidate): or-pattern arms execute; inconsistent bindings reject.
+        release_state: ReleaseState::CurrentMainExperimental,
+        stages: EXECUTABLE,
+        probe: "fn f(x: i32) -> i32 {\n    match x {\n        1 | 2 => { return 1; }\n        _ => { return 0; }\n    }\n}\nfn main() {\n    assert(f(2) == 1);\n    assert(f(3) == 0);\n    return;\n}\n",
+        negative_probe: Some((
+            "fn f(r: Result(i32, i32)) -> i32 {\n    let v: i32 = match r {\n        Result::Ok(a) | Result::Err(b) => { 1 }\n    };\n    return v;\n}\nfn main() {\n    return;\n}\n",
+            Stage::Typecheck,
+        )),
         evidence_suite: EVIDENCE,
         surface: SourceSurface::RustLike,
     },

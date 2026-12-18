@@ -237,7 +237,15 @@ Current message families include:
 - let-else tuple destructuring bind requires tuple value
 - let-else tuple destructuring bind arity mismatch
 - let-else tuple literal pattern requires quad element
-- nested tuple destructuring bind rejected in v0
+- nested tuple destructuring bind rejected in v0 (under the SEP-W6-01
+  successor candidate `foundation_source_profile_v1_3.md` a parsed nested
+  tuple `let` lowers; the remaining message, "nested tuple patterns are not
+  yet supported in plain let bindings; use let-else form", is reachable
+  only through a directly built AST)
+- value-producing block does not yet support nested tuple let destructuring
+  before the tail value (SEP-W6-01 candidate)
+- loop expression body currently does not allow let-else or nested tuple
+  let destructuring (SEP-W6-01 candidate)
 - tuple destructuring assignment requires tuple value
 - tuple destructuring assignment arity mismatch
 - unknown tuple assignment target

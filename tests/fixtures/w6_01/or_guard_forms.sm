@@ -1,0 +1,63 @@
+enum K { A(i32, bool), B(bool, i32), C(i32), D }
+
+fn st(k: K) -> i32 {
+    match k {
+        K::A(v, g) | K::B(g, v) if g => { return v; }
+        K::A(v, _) | K::B(_, v) | K::C(v) => { return 100 + v; }
+        K::D => { return 0 - 1; }
+    }
+    return 0 - 99;
+}
+
+fn lp(k: K) -> i32 {
+    let r: i32 = loop {
+        match k {
+            K::B(g, v) | K::A(v, g) if g => { break v; }
+            K::C(v) | K::A(v, _) => { break 200 + v; }
+            K::B(_, v) => { break 300 + v; }
+            K::D => { break 0; }
+        }
+    };
+    return r;
+}
+
+fn tick(x: bool) -> bool {
+    print("guard");
+    return x;
+}
+
+fn quad_once(q: quad) -> i32 {
+    let r: i32 = match q {
+        T | S if tick(false) => { 1 }
+        T | F => { 2 }
+        _ => { 3 }
+    };
+    return r;
+}
+
+fn int_once(x: i32) -> i32 {
+    match x {
+        1 | 2..=4 if tick(true) => { return 1; }
+        _ => { return 0; }
+    }
+}
+
+fn main() {
+    assert(st(K::A(1, true)) == 1);
+    assert(st(K::A(2, false)) == 102);
+    assert(st(K::B(true, 3)) == 3);
+    assert(st(K::B(false, 4)) == 104);
+    assert(st(K::C(5)) == 105);
+    assert(st(K::D) == 0 - 1);
+    assert(lp(K::A(1, true)) == 1);
+    assert(lp(K::A(2, false)) == 202);
+    assert(lp(K::B(true, 3)) == 3);
+    assert(lp(K::B(false, 4)) == 304);
+    assert(lp(K::C(5)) == 205);
+    assert(lp(K::D) == 0);
+    print("quad");
+    assert(quad_once(T) == 2);
+    print("int");
+    assert(int_once(3) == 1);
+    return;
+}

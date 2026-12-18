@@ -35,6 +35,15 @@ into either correct behavior or a clean deterministic rejection):
   the Included executable surface under `1.1` either; this only moves the
   rejection earlier and makes its diagnostic uniform.
 
+Successor notice (SEP-W6-01): `foundation_source_profile_v1_3.md` is an
+additive successor candidate to this profile. Its three capabilities
+(or-pattern match arms, nonempty `i32`/`u32` integer range match arms, and
+nested tuple destructuring in `let`) are implemented on branch
+`evo-w6/01-pattern-p1`. The bullets of this profile that describe those forms
+as rejected record the 1.2 behavior and are superseded there; every other
+statement here is unchanged, and the live identifier remains the one above
+until OWNER activates the successor.
+
 The evidence base commit above remains a behavioral-snapshot anchor for
 SSF-01's original gathering, not a claim that every currently-mapped test
 already existed there. What keeps this contract honest is the Qualification

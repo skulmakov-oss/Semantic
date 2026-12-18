@@ -1,0 +1,2 @@
+fn f(x: quad) -> i32 { let r: i32 = match x { T | F | N | S => { 1 } }; return r; }
+fn main() { return; }
