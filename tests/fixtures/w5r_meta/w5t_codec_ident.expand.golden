@@ -1,0 +1,261 @@
+record P {
+    a : i32 , b : bool , c : text
+}
+enum E {
+    A ( P , i32 ) , B
+}
+fn main ( ) {
+    return ;
+}
+record CodecI32 {
+    v : i32 , pos : i32
+}
+record CodecBool {
+    v : bool , pos : i32
+}
+record CodecText {
+    v : text , pos : i32
+}
+fn codec_at ( pos : i32 ) -> text {
+    return " at byte " + to_text ( pos ) ;
+}
+fn codec_byte ( s : text , pos : i32 ) -> i32 {
+    if pos < 0 {
+        return - 1 ;
+    }
+    match text_byte_at ( s , pos as u32 ) {
+        Option :: Some ( b ) => {
+            return b as i32 ;
+        }
+        Option :: None => {
+            return - 1 ;
+        }
+    }
+}
+fn codec_expect ( s : text , pos : i32 , b : i32 ) -> Result ( i32 , text ) {
+    let c = codec_byte ( s , pos ) ;
+    if c < 0 {
+        return Result :: Err ( "codec: truncated input" + codec_at ( pos ) ) ;
+    }
+    if c != b {
+        return Result :: Err ( "codec: malformed input" + codec_at ( pos ) ) ;
+    }
+    return Result :: Ok ( pos + 1 ) ;
+}
+fn codec_digits ( s : text , pos : i32 , neg : bool ) -> Result ( CodecI32 , text ) {
+    let first = codec_byte ( s , pos ) ;
+    if first < 0 {
+        return Result :: Err ( "codec: truncated input" + codec_at ( pos ) ) ;
+    }
+    if first < 48 || first > 57 {
+        return Result :: Err ( "codec: expected a digit" + codec_at ( pos ) ) ;
+    }
+    if first == 48 {
+        let next = codec_byte ( s , pos + 1 ) ;
+        if next >= 48 && next <= 57 {
+            return Result :: Err ( "codec: non-canonical leading zero" + codec_at ( pos ) ) ;
+        }
+    }
+    let mut p : i32 = pos ;
+    let mut acc : i32 = 0 ;
+    let mut c : i32 = first ;
+    while c >= 48 && c <= 57 {
+        let d = c - 48 ;
+        if acc < - 214748364 || ( acc == - 214748364 && d > 8 ) {
+            return Result :: Err ( "codec: integer out of range" + codec_at ( pos ) ) ;
+        }
+        acc = acc * 10 - d ;
+        p = p + 1 ;
+        c = codec_byte ( s , p ) ;
+    }
+    if neg {
+        if acc == 0 {
+            return Result :: Err ( "codec: non-canonical -0" + codec_at ( pos ) ) ;
+        }
+        return Result :: Ok ( CodecI32 {
+            v : acc , pos : p
+        }
+        ) ;
+    }
+    if acc == - 2147483647 - 1 {
+        return Result :: Err ( "codec: integer out of range" + codec_at ( pos ) ) ;
+    }
+    return Result :: Ok ( CodecI32 {
+        v : 0 - acc , pos : p
+    }
+    ) ;
+}
+fn codec_dec_i32 ( s : text , pos : i32 ) -> Result ( CodecI32 , text ) {
+    let p = codec_expect ( s , pos , 105 ) ? ;
+    let neg = codec_byte ( s , p ) == 45 ;
+    let mut q : i32 = p ;
+    if neg {
+        q = p + 1 ;
+    }
+    let d = codec_digits ( s , q , neg ) ? ;
+    let e = codec_expect ( s , d . pos , 59 ) ? ;
+    return Result :: Ok ( CodecI32 {
+        v : d . v , pos : e
+    }
+    ) ;
+}
+fn codec_dec_bool ( s : text , pos : i32 ) -> Result ( CodecBool , text ) {
+    let p = codec_expect ( s , pos , 98 ) ? ;
+    let c = codec_byte ( s , p ) ;
+    if c < 0 {
+        return Result :: Err ( "codec: truncated input" + codec_at ( p ) ) ;
+    }
+    if c != 48 && c != 49 {
+        return Result :: Err ( "codec: malformed bool" + codec_at ( p ) ) ;
+    }
+    let e = codec_expect ( s , p + 1 , 59 ) ? ;
+    return Result :: Ok ( CodecBool {
+        v : c == 49 , pos : e
+    }
+    ) ;
+}
+fn codec_dec_text ( s : text , pos : i32 ) -> Result ( CodecText , text ) {
+    let p = codec_expect ( s , pos , 116 ) ? ;
+    let n = codec_digits ( s , p , false ) ? ;
+    let q = codec_expect ( s , n . pos , 58 ) ? ;
+    let avail = ( text_len ( s ) as i32 ) - q ;
+    if n . v > avail {
+        return Result :: Err ( "codec: truncated text" + codec_at ( q ) ) ;
+    }
+    match text_slice ( s , q as u32 , ( q + n . v ) as u32 ) {
+        Option :: Some ( t ) => {
+            return Result :: Ok ( CodecText {
+                v : t , pos : q + n . v
+            }
+            ) ;
+        }
+        Option :: None => {
+            return Result :: Err ( "codec: text length does not end on a character boundary" + codec_at ( q ) ) ;
+        }
+    }
+}
+fn codec_header ( s : text , pos : i32 , name : text , version : i32 ) -> Result ( CodecI32 , text ) {
+    let p = codec_expect ( s , pos , 60 ) ? ;
+    let h = name + "@" ;
+    let hl = text_len ( h ) as i32 ;
+    let avail = ( text_len ( s ) as i32 ) - p ;
+    if hl > avail {
+        return Result :: Err ( "codec: truncated input" + codec_at ( p ) ) ;
+    }
+    match text_slice ( s , p as u32 , ( p + hl ) as u32 ) {
+        Option :: Some ( x ) => {
+            if x != h {
+                return Result :: Err ( "codec: expected a value of type " + name + codec_at ( p ) ) ;
+            }
+        }
+        Option :: None => {
+            return Result :: Err ( "codec: expected a value of type " + name + codec_at ( p ) ) ;
+        }
+    }
+    let v = codec_digits ( s , p + hl , false ) ? ;
+    if v . v != version {
+        return Result :: Err ( "codec: version mismatch for " + name + ": expected " + to_text ( version ) + ", found " + to_text ( v . v ) + codec_at ( p + hl ) ) ;
+    }
+    let q = codec_expect ( s , v . pos , 35 ) ? ;
+    let k = codec_digits ( s , q , false ) ? ;
+    let e = codec_expect ( s , k . pos , 58 ) ? ;
+    return Result :: Ok ( CodecI32 {
+        v : k . v , pos : e
+    }
+    ) ;
+}
+fn codec_enc_i32 ( x : i32 ) -> text {
+    return "i" + to_text ( x ) + ";" ;
+}
+fn codec_enc_bool ( b : bool ) -> text {
+    if b {
+        return "b1;" ;
+    }
+    return "b0;" ;
+}
+fn codec_enc_text ( t : text ) -> text {
+    return "t" + to_text ( text_len ( t ) ) + ":" + t ;
+}
+record P__At {
+    v : P , pos : i32
+}
+fn P_encode ( v : P ) -> text {
+    return "<P@0#0:" + codec_enc_i32 ( v . a ) + codec_enc_bool ( v . b ) + codec_enc_text ( v . c ) + ">" ;
+}
+fn P_decode_at ( s : text , pos : i32 , depth : i32 ) -> Result ( P__At , text ) {
+    if depth > 64 {
+        return Result :: Err ( "codec: nesting deeper than 64" + codec_at ( pos ) ) ;
+    }
+    let h = codec_header ( s , pos , "P" , 0 ) ? ;
+    if h . v == 0 {
+        let c0 = codec_dec_i32 ( s , h . pos ) ? ;
+        let c1 = codec_dec_bool ( s , c0 . pos ) ? ;
+        let c2 = codec_dec_text ( s , c1 . pos ) ? ;
+        let end = codec_expect ( s , c2 . pos , 62 ) ? ;
+        return Result :: Ok ( P__At {
+            v : P {
+                a : c0 . v , b : c1 . v , c : c2 . v
+            }
+            , pos : end
+        }
+        ) ;
+    }
+    return Result :: Err ( "codec: unknown tag " + to_text ( h . v ) + " for P" + codec_at ( pos ) ) ;
+}
+fn P_decode ( s : text ) -> Result ( P , text ) {
+    if text_len ( s ) > 1048576u32 {
+        return Result :: Err ( "codec: input exceeds 1048576 bytes" ) ;
+    }
+    let r = P_decode_at ( s , 0 , 0 ) ? ;
+    if r . pos != ( text_len ( s ) as i32 ) {
+        return Result :: Err ( "codec: trailing bytes" + codec_at ( r . pos ) ) ;
+    }
+    return Result :: Ok ( r . v ) ;
+}
+record E__At {
+    v : E , pos : i32
+}
+fn E_encode ( v : E ) -> text {
+    match v {
+        E :: A ( p0 , p1 ) => {
+            return "<E@0#0:" + P_encode ( p0 ) + codec_enc_i32 ( p1 ) + ">" ;
+        }
+        E :: B => {
+            return "<E@0#1:" + ">" ;
+        }
+    }
+}
+fn E_decode_at ( s : text , pos : i32 , depth : i32 ) -> Result ( E__At , text ) {
+    if depth > 64 {
+        return Result :: Err ( "codec: nesting deeper than 64" + codec_at ( pos ) ) ;
+    }
+    let h = codec_header ( s , pos , "E" , 0 ) ? ;
+    if h . v == 0 {
+        let c0 = P_decode_at ( s , h . pos , depth + 1 ) ? ;
+        let c1 = codec_dec_i32 ( s , c0 . pos ) ? ;
+        let end = codec_expect ( s , c1 . pos , 62 ) ? ;
+        return Result :: Ok ( E__At {
+            v : E :: A ( c0 . v , c1 . v ) , pos : end
+        }
+        ) ;
+    }
+    if h . v == 1 {
+        let end = codec_expect ( s , h . pos , 62 ) ? ;
+        return Result :: Ok ( E__At {
+            v : E :: B , pos : end
+        }
+        ) ;
+    }
+    return Result :: Err ( "codec: unknown tag " + to_text ( h . v ) + " for E" + codec_at ( pos ) ) ;
+}
+fn E_decode ( s : text ) -> Result ( E , text ) {
+    if text_len ( s ) > 1048576u32 {
+        return Result :: Err ( "codec: input exceeds 1048576 bytes" ) ;
+    }
+    let r = E_decode_at ( s , 0 , 0 ) ? ;
+    if r . pos != ( text_len ( s ) as i32 ) {
+        return Result :: Err ( "codec: trailing bytes" + codec_at ( r . pos ) ) ;
+    }
+    return Result :: Ok ( r . v ) ;
+}
+// expansion sha256:5dd55097f3004b74392e91414445466be300943966d646818616295caa609fa7

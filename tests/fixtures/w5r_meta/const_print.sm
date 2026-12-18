@@ -1,0 +1,6 @@
+fn noisy() -> text {
+    print("side effect");
+    return "x";
+}
+const NOISY: text = noisy();
+fn main() { print(NOISY); return; }

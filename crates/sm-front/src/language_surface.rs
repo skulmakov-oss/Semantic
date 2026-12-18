@@ -140,7 +140,6 @@ const EVIDENCE: &str =
 use StageStatus::{NotApplicable as NA, Qualified as Q, Rejected as R};
 
 const EXECUTABLE: [StageStatus; 7] = [Q, Q, Q, Q, Q, Q, Q];
-const LEX_REJECTED: [StageStatus; 7] = [R, NA, NA, NA, NA, NA, NA];
 const PARSE_REJECTED: [StageStatus; 7] = [Q, R, NA, NA, NA, NA, NA];
 const TYPECHECK_REJECTED: [StageStatus; 7] = [Q, Q, R, NA, NA, NA, NA];
 const LOWER_REJECTED: [StageStatus; 7] = [Q, Q, Q, R, NA, NA, NA];
@@ -194,28 +193,42 @@ pub const LANGUAGE_FEATURES: &[LanguageFeature] = &[
     },
     LanguageFeature {
         id: "control.match.integer_range_pattern",
-        release_state: ReleaseState::Unsupported,
-        stages: LOWER_REJECTED,
+        // SEP-W6-01 P1-B (foundation_source_profile_v1_3.md successor
+        // candidate): nonempty i32/u32 ranges execute; `5..5` stays negative.
+        release_state: ReleaseState::CurrentMainExperimental,
+        stages: EXECUTABLE,
         probe: "fn f(x: i32) -> i32 {\n    match x {\n        1..=3 => { return 1; }\n        _ => { return 0; }\n    }\n}\nfn main() {\n    assert(f(2) == 1);\n    return;\n}\n",
-        negative_probe: None,
+        negative_probe: Some((
+            "fn f(x: i32) -> i32 {\n    match x {\n        5..5 => { return 1; }\n        _ => { return 0; }\n    }\n}\nfn main() {\n    return;\n}\n",
+            Stage::Typecheck,
+        )),
         evidence_suite: EVIDENCE,
         surface: SourceSurface::RustLike,
     },
     LanguageFeature {
         id: "control.match.or_pattern",
-        release_state: ReleaseState::Unsupported,
-        stages: TYPECHECK_REJECTED,
-        probe: "fn f(x: i32) -> i32 {\n    match x {\n        1 | 2 => { return 1; }\n        _ => { return 0; }\n    }\n}\nfn main() {\n    return;\n}\n",
-        negative_probe: None,
+        // SEP-W6-01 P1-A (foundation_source_profile_v1_3.md successor
+        // candidate): or-pattern arms execute; inconsistent bindings reject.
+        release_state: ReleaseState::CurrentMainExperimental,
+        stages: EXECUTABLE,
+        probe: "fn f(x: i32) -> i32 {\n    match x {\n        1 | 2 => { return 1; }\n        _ => { return 0; }\n    }\n}\nfn main() {\n    assert(f(2) == 1);\n    assert(f(3) == 0);\n    return;\n}\n",
+        negative_probe: Some((
+            "fn f(r: Result(i32, i32)) -> i32 {\n    let v: i32 = match r {\n        Result::Ok(a) | Result::Err(b) => { 1 }\n    };\n    return v;\n}\nfn main() {\n    return;\n}\n",
+            Stage::Typecheck,
+        )),
         evidence_suite: EVIDENCE,
         surface: SourceSurface::RustLike,
     },
     LanguageFeature {
         id: "item.const.top_level",
-        release_state: ReleaseState::Unsupported,
-        stages: PARSE_REJECTED,
-        probe: "const LIMIT: i32 = 3;\nfn main() {\n    return;\n}\n",
-        negative_probe: None,
+        // SEP-W5 / GAP-09: compile-time evaluated, see metaprogramming_v1.md.
+        release_state: ReleaseState::CurrentMainExperimental,
+        stages: EXECUTABLE,
+        probe: "const LIMIT: i32 = 3 * 4;\nfn main() {\n    assert(LIMIT == 12);\n    return;\n}\n",
+        negative_probe: Some((
+            "const BAD: i32 = 1 / 0;\nfn main() {\n    return;\n}\n",
+            Stage::Parse,
+        )),
         evidence_suite: EVIDENCE,
         surface: SourceSurface::RustLike,
     },
@@ -267,7 +280,9 @@ pub const LANGUAGE_FEATURES: &[LanguageFeature] = &[
     LanguageFeature {
         id: "operator.coalesce",
         release_state: ReleaseState::Unsupported,
-        stages: LEX_REJECTED,
+        // SEP-EVO-W1-D / HOLD-1: `?` is a token now, so `??` lexes and the
+        // parser rejects it.
+        stages: PARSE_REJECTED,
         probe: "fn main() {\n    let o: Option(i32) = Option::Some(1);\n    let v: i32 = o ?? 0;\n    let _ = v;\n    return;\n}\n",
         negative_probe: None,
         evidence_suite: EVIDENCE,
@@ -275,10 +290,15 @@ pub const LANGUAGE_FEATURES: &[LanguageFeature] = &[
     },
     LanguageFeature {
         id: "operator.try",
-        release_state: ReleaseState::Unsupported,
-        stages: LEX_REJECTED,
+        // SEP-EVO-W1-D / HOLD-1: bounded `let v = e?;` on a local candidate
+        // branch, not on `main`; hence draft-only, not current-main.
+        release_state: ReleaseState::DraftOnly,
+        stages: EXECUTABLE,
         probe: "fn f() -> Result(i32, i32) {\n    let r: Result(i32, i32) = Result::Ok(1);\n    let v: i32 = r?;\n    return Result::Ok(v);\n}\nfn main() {\n    return;\n}\n",
-        negative_probe: None,
+        negative_probe: Some((
+            "fn f(o: Option(i32)) {\n    let v = o?;\n    return;\n}\nfn main() {\n    return;\n}\n",
+            Stage::Parse,
+        )),
         evidence_suite: EVIDENCE,
         surface: SourceSurface::RustLike,
     },

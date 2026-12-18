@@ -1,0 +1,20 @@
+macro_rules! twice {
+    ($e:expr) => { $e + $e };
+}
+
+derive_macro Bad = make_bad;
+derive_macro Trap = make_trap;
+
+fn make_bad(item: DeriveItem) -> text {
+    return "fn " + item.name + "_twice(x: i32) -> bool { return twice!(x); }";
+}
+
+fn make_trap(item: DeriveItem) -> text {
+    let n: i32 = 0;
+    return "x" + to_text(10 / n);
+}
+
+derive(Bad)
+record Point { x: i32, y: i32 }
+
+fn main() { return; }

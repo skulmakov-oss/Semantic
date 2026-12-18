@@ -1,0 +1,18 @@
+enum Shape { Circle(i32), Square(i32), Rect(i32, i32), Dot }
+fn area(s: Shape) -> i32 {
+    let r: i32 = match s {
+        Shape::Circle(v) | Shape::Square(v) if v > 0 => { v * 10 }
+        Shape::Rect(w, h) | Shape::Rect(h, w) => { w * h }
+        Shape::Circle(v) | Shape::Square(v) => { 0 - v }
+        Shape::Dot => { 0 }
+    };
+    return r;
+}
+fn main() {
+    assert(area(Shape::Circle(3)) == 30);
+    assert(area(Shape::Square(4)) == 40);
+    assert(area(Shape::Square(0 - 2)) == 2);
+    assert(area(Shape::Rect(2, 5)) == 10);
+    assert(area(Shape::Dot) == 0);
+    return;
+}

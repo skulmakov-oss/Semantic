@@ -122,8 +122,10 @@ fn invalid_instantiations_and_missing_operations_fail_closed() {
             "relational",
         ),
         (
-            "fn get<T>(xs: Map(T, i32), key: T) -> i32 { return map_get(xs, key, 0); } fn main() { return; }",
-            "builtin 'map_get' does not support key type",
+            // SEP-W3: a template body may use its type parameter as a Map key
+            // (each instance is re-checked); a non-key argument still fails.
+            "fn get<T>(key: T) -> i32 { let m: Map(T, i32) = map_empty(); return map_get(m, key, 0); } fn main() { let _ = get([1]); return; }",
+            "in generic instance 'get<Sequence(",
         ),
         (
             "fn same<T>(a: T, b: T) -> T { return a; } fn main() { let _ = same(1, true); return; }",

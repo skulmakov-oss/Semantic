@@ -26,6 +26,7 @@ Closure(ClosureValue),
 I32(i32),
 F64(f64),
 U32(u32),
+Int(WideInt),
 Fx(i32),
 Tuple(Vec<Value>),
 Record(RecordCarrier<Value>),
@@ -128,6 +129,22 @@ pub fn run_verified_entry_semcode_with_config( token: &VerifiedEntrySemCode<'_, 
 pub fn run_verified_entry_semcode_collecting_hello_observations_with_config( token: &VerifiedEntrySemCode<'_, '_>, config: ExecutionConfig, ) -> Result<Vec<HelloObservationEvent>, RuntimeError> {
 pub fn run_verified_function_semcode_with_args( token: &VerifiedEntrySemCode<'_, '_>, args: Vec<Value>, ) -> Result<Value, RuntimeError> {
 pub fn run_verified_function_semcode_with_args_and_config( token: &VerifiedEntrySemCode<'_, '_>, args: Vec<Value>, config: ExecutionConfig, ) -> Result<Value, RuntimeError> {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssertObservation {
+pub held: BTreeMap<(String, usize), u64>,
+pub failed: Option<(String, usize)>,
+pub steps: usize,
+pub fn run_verified_function_semcode_observing_asserts( token: &VerifiedEntrySemCode<'_, '_>, args: Vec<Value>, config: ExecutionConfig, ) -> (Result<Value, RuntimeError>, AssertObservation) {
+pub const ASSERT_ELISION_CONTRACT: &str = "semantic.assert-elision/1";
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssertElision {
+pub sites: BTreeSet<(String, usize)>,
+pub elided: u64,
+pub steps: usize,
+pub fn run_verified_function_semcode_eliding_asserts( token: &VerifiedEntrySemCode<'_, '_>, args: Vec<Value>, config: ExecutionConfig, elision: &mut AssertElision, ) -> Result<Value, RuntimeError> {
+pub fn evaluate_compile_time_function( bytes: &[u8], name: &str, config: ExecutionConfig, ) -> Result<Value, String> {
+pub fn quad_op_table(op: &str) -> Option<[[u8; 4]; 4]> {
+pub fn semcode_assert_sites(bytes: &[u8]) -> Result<Vec<(String, usize)>, RuntimeError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostMathFreeGrant {
 pub fn draft1() -> Self {
@@ -174,3 +191,9 @@ pub fn run_semcode_with_entry_and_config( bytes: &[u8], entry: &str, config: Exe
 pub fn disasm_semcode(bytes: &[u8]) -> Result<String, RuntimeError> {
 pub fn deterministic_prng_next(state: u64) -> u64 {
 pub fn deterministic_prng_step(state: &mut u64) -> u64 {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WideInt {
+pub code: u8,
+pub bits: u64,
+pub fn is_signed(self) -> bool {
+pub fn value(self) -> i128 {

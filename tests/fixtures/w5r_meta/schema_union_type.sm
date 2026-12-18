@@ -1,0 +1,3 @@
+schema Event { Click { x: i32 }, Key { code: i32 } }
+fn f(e: Event) -> i32 { return 0; }
+fn main() { return; }

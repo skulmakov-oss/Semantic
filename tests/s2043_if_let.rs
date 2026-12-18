@@ -162,25 +162,17 @@ fn wildcard_if_let_runs_over_any_scrutinee_type_once() {
 }
 
 #[test]
-fn integer_range_if_let_is_rejected_at_lowering_like_match() {
-    // Same documented boundary as an integer range `match` arm
-    // (foundation_source_profile_v1.md): typecheck-only, rejected
-    // deterministically by the IR backend. Pinned so the language catalog
-    // can never claim it executable by accident.
+fn integer_range_if_let_runs_like_match_under_1_3() {
+    // SEP-W6-01 successor of `integer_range_if_let_is_rejected_at_lowering_like_match`:
+    // Foundation Source 1.3 lowers nonempty multi-value integer ranges, and
+    // `if let` keeps lowering exactly like the equivalent `match`, so the
+    // same range now runs, with both bounds inclusive and values outside
+    // taking the else branch.
     let dir = mk_temp_dir("s2043_cp05_range");
-    let path = write(
+    run_everywhere(
         &dir,
         "range",
-        "fn main() {\n    let n: i32 = 4;\n    let v: i32 = if let 1..=5 = n { 1 } else { 0 };\n    let _ = v;\n    return;\n}\n",
-    );
-    let (code, _, _) = smc(&["check", &path, "--format", "json"]);
-    assert_eq!(code, 0);
-    let out = dir.join("range.smc");
-    let (code, _, stderr) = smc(&["compile", &path, "-o", out.to_str().unwrap()]);
-    assert_eq!(code, 1);
-    assert!(
-        stderr.contains("integer range match pattern lowering is not yet implemented"),
-        "{stderr}"
+        "fn pick(n: i32) -> i32 {\n    let v: i32 = if let 1..=5 = n { 1 } else { 0 };\n    return v;\n}\nfn main() {\n    assert(pick(0) == 0);\n    assert(pick(1) == 1);\n    assert(pick(4) == 1);\n    assert(pick(5) == 1);\n    assert(pick(6) == 0);\n    return;\n}\n",
     );
 }
 

@@ -353,7 +353,56 @@ fn reject_leading_unknown_flag(input: &str) -> Result<(), String> {
     }
 }
 
+/// SEP-W5R / GAP-09: the VM-backed compile-time evaluator for staged consts
+/// and user derives. Installed here, above both layers, so the construction
+/// crates (`sm-ir`) never link the VM.
+fn evaluate_at_compile_time(bytes: &[u8], fn_name: &str) -> Result<sm_ir::StagedValue, String> {
+    let config = sm_runtime_core::ExecutionConfig::for_context(
+        sm_runtime_core::ExecutionContext::VerifiedLocal,
+    );
+    let value = sm_vm::evaluate_compile_time_function(bytes, fn_name, config)?;
+    Ok(const_value(&value))
+}
+
+fn const_value(v: &sm_vm::Value) -> sm_ir::StagedValue {
+    use sm_ir::StagedValue as C;
+    use sm_vm::Value as V;
+    let all = |items: &[V]| items.iter().map(const_value).collect();
+    match v {
+        V::Bool(b) => C::Bool(*b),
+        V::I32(x) => C::I32(*x),
+        V::U32(x) => C::U32(*x),
+        V::F64(x) => C::F64(*x),
+        V::Fx(x) => C::Fx(*x),
+        V::Quad(q) => C::Quad(match q {
+            sm_vm::QuadVal::N => sm_front::types::QuadVal::N,
+            sm_vm::QuadVal::F => sm_front::types::QuadVal::F,
+            sm_vm::QuadVal::T => sm_front::types::QuadVal::T,
+            sm_vm::QuadVal::S => sm_front::types::QuadVal::S,
+        }),
+        V::Text(s) => C::Text(s.clone()),
+        V::Sequence(items) => C::Sequence(all(items)),
+        V::Tuple(items) => C::Tuple(all(items)),
+        V::Record(r) => C::Record {
+            type_name: r.type_name.clone(),
+            slots: all(&r.slots),
+        },
+        V::Adt(a) => C::Adt {
+            type_name: a.type_name.clone(),
+            variant_name: a.variant_name.clone(),
+            tag: a.tag,
+            payload: all(&a.payload),
+        },
+        V::Unit => C::Other("unit"),
+        V::Int(_) => C::Other("wide integer inside an aggregate"),
+        V::Bytes(_) => C::Other("bytes"),
+        V::Map(_) => C::Other("map"),
+        V::Closure(_) => C::Other("closure"),
+    }
+}
+
 pub fn main_entry() -> ExitCode {
+    sm_ir::register_compile_time_evaluator(evaluate_at_compile_time);
     match run(env::args().skip(1).collect()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -417,6 +466,11 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "explain" => cmd_explain(&args[1..]),
         "repl" => cmd_repl(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
+        "contracts" => cmd_contracts(&args[1..]),
+        "contracts-verify" => cmd_contracts_verify(&args[1..]),
+        "contracts-run" => cmd_contracts_run(&args[1..]),
+        "opt-validate" => cmd_opt_validate(&args[1..]),
+        "expand" => cmd_expand(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "package" => cmd_package(&args[1..]),
         "run" => cmd_run(&args[1..]),
@@ -583,6 +637,512 @@ fn cmd_work_prove(subject: &str, _profile: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// SEP-W5 / GAP-07: the source a static contract analysis sees (bundled
+/// imports included), type-checked first; the prover assumes a typed program.
+/// SEP-W5R / GAP-07: `smc contracts --calculus scp-2`.
+fn cmd_contracts_scp2(
+    input: &str,
+    json: bool,
+    cert: Option<&str>,
+    deny: bool,
+    opt: OptLevel,
+    config: ExecutionConfig,
+) -> Result<(), String> {
+    use crate::contract_proof::{analyze, certificate_body, Limits, Verdict};
+    let (source, program) = contracts_program(input)?;
+    let a = analyze(&source, &program, opt, Limits::default(), config)?;
+    let count = |v| a.findings.iter().filter(|f| f.verdict == v).count();
+    let (proved, refuted, unknown) = (
+        count(Verdict::Proved),
+        count(Verdict::Refuted),
+        count(Verdict::Unknown),
+    );
+    let artifact = sm_format::sha256::sha256_prefixed_hex(&a.artifact);
+    if json {
+        let items: Vec<serde_json::Value> = a
+            .findings
+            .iter()
+            .map(|f| {
+                let s = &a.sites[f.site];
+                let pos = s.anchor.map(|x| line_col(&source, x));
+                serde_json::json!({
+                    "scope": f.scope, "function": s.function, "pc": s.pc, "kind": s.kind(),
+                    "clause": s.origin.and_then(sm_ir::AssertOrigin::clause),
+                    "verdict": f.verdict.as_str(), "method": f.method, "witness": f.witness,
+                    "line": pos.map(|p| p.0), "column": pos.map(|p| p.1), "detail": f.detail,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": "semantic.contracts.v2", "calculus": crate::contract_proof::CALCULUS,
+                "input": input, "artifact": artifact, "sites": a.sites.len(),
+                "summary": {"proved": proved, "refuted": refuted, "unknown": unknown},
+                "runtime_checks": "unchanged", "findings": items,
+            })
+        );
+    } else {
+        for f in &a.findings {
+            let s = &a.sites[f.site];
+            let at = match s.anchor.map(|x| line_col(&source, x)) {
+                Some((l, c)) => format!("{input}:{l}:{c}"),
+                None => input.to_string(),
+            };
+            let clause = s
+                .origin
+                .and_then(sm_ir::AssertOrigin::clause)
+                .map_or(String::new(), |c| format!("#{c}"));
+            println!(
+                "{at}: {} {}{clause} {}@{} [{}] ({}): {}",
+                f.verdict.as_str(),
+                s.kind(),
+                s.function,
+                s.pc,
+                f.scope,
+                f.method,
+                f.detail
+            );
+        }
+        println!(
+            "contracts (scp-2, artifact {artifact}): {} sites, {} findings: {proved} proved, {refuted} refuted, {unknown} unknown (run-time checks unchanged)",
+            a.sites.len(),
+            a.findings.len()
+        );
+    }
+    if let Some(path) = cert {
+        let body = certificate_body(&a);
+        let digest = sm_format::sha256::sha256_prefixed_hex(body.as_bytes());
+        std::fs::write(
+            format!("{path}.rup"),
+            crate::contract_proof::proof_stream(&a),
+        )
+        .map_err(|e| format!("cannot write proof file '{path}.rup': {e}"))?;
+        std::fs::write(path, format!("{body}digest {digest}\n"))
+            .map_err(|e| format!("cannot write certificate '{path}': {e}"))?;
+    }
+    if deny && refuted > 0 {
+        return Err(format!("{refuted} contract obligation(s) refuted"));
+    }
+    Ok(())
+}
+
+fn contracts_program(input: &str) -> Result<(String, sm_front::types::Program), String> {
+    reject_leading_unknown_flag(input)?;
+    let root = work_subject_path(input)?;
+    let parser_profile = cli_profile();
+    let (raw_source, prepared) = prepare_source(&root)?;
+    let effective = match prepared {
+        PreparedSource::RustLikeOwned(Ok(program)) => {
+            compose_executable_bundle(&root, &raw_source, &program, &parser_profile, &DiskSources)?
+        }
+        PreparedSource::RustLikeOwned(Err(e)) => return Err(e.to_string()),
+        _ => return Err("smc contracts: input is not Rust-like Semantic source".to_string()),
+    };
+    let program = sm_front::parse_program(&effective).map_err(|e| e.message)?;
+    sm_front::type_check_program(&program).map_err(|e| e.message)?;
+    Ok((effective, program))
+}
+
+const CONTRACT_CERT_HEADER: &str = "SEMANTIC-CONTRACT-PROOF/1";
+
+fn contract_certificate_body(
+    source: &str,
+    obligations: &[sm_front::contract_static::Obligation],
+    limits: sm_front::contract_static::ProverLimits,
+) -> String {
+    let mut body = format!(
+        "{CONTRACT_CERT_HEADER}\nsource {}\nlimits fuel={} depth={} domain={}\n",
+        sm_format::sha256::sha256_prefixed_hex(source.as_bytes()),
+        limits.fuel,
+        limits.max_call_depth,
+        limits.max_domain
+    );
+    for o in obligations {
+        body.push_str("o\t");
+        body.push_str(&sm_front::contract_static::obligation_line(o));
+        body.push('\n');
+    }
+    body
+}
+
+fn line_col(source: &str, offset: usize) -> (usize, usize) {
+    let before = &source[..offset.min(source.len())];
+    let line = before.matches('\n').count() + 1;
+    let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    (line, col)
+}
+
+/// `smc contracts <input> [--json] [--cert <out>] [--deny refuted]`: report-only static
+/// contract verification. Run-time checks are never removed; `--deny refuted`
+/// fails the command (not compilation) when a reachable-or-not site is refuted.
+fn cmd_contracts(args: &[String]) -> Result<(), String> {
+    use sm_front::contract_static::{analyze_contracts, ContractVerdict, ProverLimits};
+    let usage = "usage: smc contracts <input.sm|project-root> [--json] [--cert <out.proof>] [--deny refuted] [--calculus scp-1|scp-2] [--opt-level O0|O1] [--max-steps N]";
+    let input = args.first().ok_or_else(|| usage.to_string())?;
+    let (mut json, mut cert, mut deny) = (false, None, false);
+    let (mut calculus, mut opt, mut max_steps) = ("scp-1".to_string(), None, None);
+    let mut cost_model = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--calculus" => {
+                i += 1;
+                calculus = args.get(i).ok_or_else(|| usage.to_string())?.clone();
+                if calculus != "scp-1" && calculus != crate::contract_proof::CALCULUS {
+                    return Err(format!("unknown calculus '{calculus}'\n{usage}"));
+                }
+            }
+            "--opt-level" => {
+                i += 1;
+                opt = Some(parse_opt_level(
+                    args.get(i).ok_or_else(|| usage.to_string())?,
+                )?);
+            }
+            "--max-steps" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| usage.to_string())?;
+                max_steps = Some(
+                    v.parse::<usize>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| format!("invalid --max-steps '{v}'"))?,
+                );
+            }
+            "--cost-model" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| usage.to_string())?;
+                if cost_model.is_some() {
+                    return Err("duplicate option '--cost-model'".to_string());
+                }
+                cost_model = Some(
+                    sm_runtime_core::CostModel::parse(v)
+                        .ok_or_else(|| format!("unknown cost model '{v}'"))?,
+                );
+            }
+            "--cert" => {
+                i += 1;
+                cert = Some(args.get(i).ok_or_else(|| usage.to_string())?.clone());
+            }
+            "--deny" => {
+                i += 1;
+                if args.get(i).map(String::as_str) != Some("refuted") {
+                    return Err(usage.to_string());
+                }
+                deny = true;
+            }
+            other => return Err(format!("unknown flag '{other}'\n{usage}")),
+        }
+        i += 1;
+    }
+    if calculus == crate::contract_proof::CALCULUS {
+        let config = crate::contract_proof::exec_config(
+            max_steps,
+            cost_model.unwrap_or(sm_runtime_core::CostModel::LegacyV1),
+        );
+        return cmd_contracts_scp2(
+            input,
+            json,
+            cert.as_deref(),
+            deny,
+            opt.unwrap_or(OptLevel::O0),
+            config,
+        );
+    }
+    if opt.is_some() || max_steps.is_some() || cost_model.is_some() {
+        return Err(
+            "--opt-level, --max-steps and --cost-model require --calculus scp-2".to_string(),
+        );
+    }
+    let (source, program) = contracts_program(input)?;
+    let limits = ProverLimits::default();
+    let obligations = analyze_contracts(&program, limits);
+    let count = |v| obligations.iter().filter(|o| o.verdict == v).count();
+    let (proved, refuted, unknown) = (
+        count(ContractVerdict::Proved),
+        count(ContractVerdict::Refuted),
+        count(ContractVerdict::Unknown),
+    );
+    if json {
+        let items: Vec<serde_json::Value> = obligations
+            .iter()
+            .map(|o| {
+                let pos = o.anchor.map(|a| line_col(&source, a));
+                serde_json::json!({
+                    "kind": o.kind.as_str(), "caller": o.caller, "callee": o.callee,
+                    "clause": o.clause, "site": o.site, "verdict": o.verdict.as_str(),
+                    "line": pos.map(|p| p.0), "column": pos.map(|p| p.1), "detail": o.detail,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": "semantic.contracts.v1", "input": input,
+                "summary": {"proved": proved, "refuted": refuted, "unknown": unknown},
+                "runtime_checks": "unchanged", "obligations": items,
+            })
+        );
+    } else {
+        for o in &obligations {
+            let at = match o.anchor.map(|a| line_col(&source, a)) {
+                Some((l, c)) => format!("{input}:{l}:{c}"),
+                None => input.to_string(),
+            };
+            let site = match &o.caller {
+                Some(c) => format!("{c} -> {}", o.callee),
+                None => o.callee.clone(),
+            };
+            println!(
+                "{at}: {} {} {site} #{}: {}",
+                o.verdict.as_str(),
+                o.kind.as_str(),
+                o.clause,
+                o.detail
+            );
+        }
+        println!("contracts: {proved} proved, {refuted} refuted, {unknown} unknown (run-time checks unchanged)");
+    }
+    if let Some(path) = cert {
+        let body = contract_certificate_body(&source, &obligations, limits);
+        let digest = sm_format::sha256::sha256_prefixed_hex(body.as_bytes());
+        std::fs::write(&path, format!("{body}digest {digest}\n"))
+            .map_err(|e| format!("cannot write certificate '{path}': {e}"))?;
+    }
+    if deny && refuted > 0 {
+        return Err(format!("{refuted} contract obligation(s) refuted"));
+    }
+    Ok(())
+}
+
+/// `smc contracts-verify <input> <cert>`: accepts a certificate only if its
+/// digest is intact, it names this exact source, and re-running the prover
+/// with the recorded limits reproduces every obligation line.
+/// `smc contracts-run <input> <cert>`: runs `main` in the certified context
+/// (certified artifact and Step quota, no host, `print` discarded) with the
+/// `ASSERT`s that the re-checked certificate proves elided, under
+/// `sm_vm::ASSERT_ELISION_CONTRACT`. `--check-equivalence` also runs it
+/// unelided and fails unless result, trap and Steps are identical.
+fn cmd_contracts_run(args: &[String]) -> Result<(), String> {
+    const USAGE: &str =
+        "usage: smc contracts-run <input.sm|project-root> <cert.proof> [--check-equivalence]";
+    let (input, cert_path, check) = match args {
+        [i, c] => (i, c, false),
+        [i, c, flag] if flag == "--check-equivalence" => (i, c, true),
+        _ => return Err(USAGE.to_string()),
+    };
+    let cert = std::fs::read_to_string(cert_path)
+        .map_err(|e| format!("cannot read certificate '{cert_path}': {e}"))?;
+    if !cert.starts_with(crate::contract_proof::CERT_HEADER) {
+        return Err("contracts-run needs an scp-2 certificate".to_string());
+    }
+    let (source, program) = contracts_program(input)?;
+    let proofs = std::fs::read_to_string(format!("{cert_path}.rup")).unwrap_or_default();
+    let r = crate::contract_proof::check_certificate(&cert, &source, &program, &proofs)?;
+    let token = sm_verify::verify_semcode_token_with_quotas(&r.artifact, r.config.quotas)
+        .map_err(|e| format!("artifact not admitted: {e:?}"))?;
+    let entry = token
+        .require_entry("main")
+        .map_err(|e| format!("no admissible 'main': {e:?}"))?;
+    let mut elision = sm_vm::AssertElision {
+        sites: r.authorized.clone(),
+        ..Default::default()
+    };
+    let result = sm_vm::run_verified_function_semcode_eliding_asserts(
+        &entry,
+        Vec::new(),
+        r.config,
+        &mut elision,
+    );
+    println!(
+        "{}: {} of {} sites authorized, {} executions elided; steps {}; {}",
+        sm_vm::ASSERT_ELISION_CONTRACT,
+        r.authorized.len(),
+        r.sites,
+        elision.elided,
+        elision.steps,
+        match &result {
+            Ok(v) => format!("returned {v:?}"),
+            Err(e) => format!("stopped: {e:?}"),
+        }
+    );
+    if check {
+        let (plain, seen) =
+            sm_vm::run_verified_function_semcode_observing_asserts(&entry, Vec::new(), r.config);
+        if format!("{plain:?}") != format!("{result:?}") || seen.steps != elision.steps {
+            return Err(format!(
+                "equivalence FAILED: unelided run {plain:?} in {} steps",
+                seen.steps
+            ));
+        }
+        println!(
+            "equivalence checked: identical result and {} steps unelided",
+            seen.steps
+        );
+    }
+    result
+        .map(|_| ())
+        .map_err(|e| format!("run stopped: {e:?}"))
+}
+
+/// SEP-W5T / G4-3: checked translation validation of the O1 pipeline for one
+/// program (`crate::tv`): every function's O1 IR must simulate its O0 IR.
+fn cmd_opt_validate(args: &[String]) -> Result<(), String> {
+    let [input] = args else {
+        return Err("usage: smc opt-validate <input.sm|project-root>".to_string());
+    };
+    let (source, _) = contracts_program(input)?;
+    // The very IR that is emitted into the artifact at each level (after
+    // derive expansion and staged consts), not a re-lowering of the source.
+    let build = |opt| {
+        sm_ir::compile_program_to_semcode_and_ir(&source, CompileProfile::RustLike, opt)
+            .map_err(|e| format!("{e:?}"))
+    };
+    let ((bytes0, o0), (bytes1, o1)) = (build(OptLevel::O0)?, build(OptLevel::O1)?);
+    let (mut ok, mut total, mut evals) = (0, 0, 0);
+    let mut rejected = Vec::new();
+    for (level, bytes, funcs) in [("O0", &bytes0, &o0), ("O1", &bytes1, &o1)] {
+        if let Err(e) = crate::tv::emitted_matches(funcs, bytes) {
+            println!("emitter {level}: REJECTED: {e}");
+            rejected.push(format!("emitter {level}"));
+        }
+    }
+    for (name, r) in crate::tv::validate(&o0, &o1) {
+        match (name.as_str(), r) {
+            ("<vm-evaluations>", Ok(r)) => evals = r.events,
+            (_, Ok(r)) => {
+                total += 1;
+                ok += 1;
+                println!(
+                    "fn {name}: validated ({} blocks, {} events, {} -> {} instructions)",
+                    r.blocks, r.events, r.steps_o0, r.steps_o1
+                );
+            }
+            (_, Err(e)) => {
+                total += 1;
+                println!("fn {name}: REJECTED: {e}");
+                rejected.push(name);
+            }
+        }
+    }
+    println!(
+        "validated {ok} of {total} functions ({evals} constant folds re-evaluated in the VM; emitted code matches the validated IR instruction for instruction: {})",
+        if rejected.iter().any(|r| r.starts_with("emitter")) { "no" } else { "yes" }
+    );
+    if rejected.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "O1 translation not validated for: {}",
+            rejected.join(", ")
+        ))
+    }
+}
+
+fn cmd_contracts_verify(args: &[String]) -> Result<(), String> {
+    use sm_front::contract_static::{analyze_contracts, ProverLimits};
+    let [input, cert_path] = args else {
+        return Err("usage: smc contracts-verify <input.sm|project-root> <cert.proof>".to_string());
+    };
+    let cert = std::fs::read_to_string(cert_path)
+        .map_err(|e| format!("cannot read certificate '{cert_path}': {e}"))?
+        .replace("\r\n", "\n");
+    if cert.starts_with(crate::contract_proof::CERT_HEADER) {
+        let (source, program) = contracts_program(input)?;
+        let proofs = std::fs::read_to_string(format!("{cert_path}.rup")).unwrap_or_default();
+        let r = crate::contract_proof::check_certificate(&cert, &source, &program, &proofs)?;
+        println!(
+            "certificate VALID (scp-2): {} sites; {} proved and {} refuted claims re-checked in the VM, {} unknown",
+            r.sites, r.proved, r.refuted, r.unknown
+        );
+        return Ok(());
+    }
+    let (body, digest_line) = cert
+        .trim_end_matches('\n')
+        .rsplit_once('\n')
+        .ok_or("certificate REJECTED: truncated")?;
+    let body = format!("{body}\n");
+    let expected = format!(
+        "digest {}",
+        sm_format::sha256::sha256_prefixed_hex(body.as_bytes())
+    );
+    if digest_line != expected {
+        return Err("certificate REJECTED: digest mismatch (tampered or truncated)".to_string());
+    }
+    let mut lines = body.lines();
+    if lines.next() != Some(CONTRACT_CERT_HEADER) {
+        return Err("certificate REJECTED: unknown format".to_string());
+    }
+    let (source, program) = contracts_program(input)?;
+    let source_line = format!(
+        "source {}",
+        sm_format::sha256::sha256_prefixed_hex(source.as_bytes())
+    );
+    if lines.next() != Some(source_line.as_str()) {
+        return Err("certificate REJECTED: it was issued for a different source".to_string());
+    }
+    let limits_line = lines.next().unwrap_or("");
+    let mut limits = ProverLimits::default();
+    for part in limits_line.strip_prefix("limits ").unwrap_or("").split(' ') {
+        let parse = |v: &str| {
+            v.parse::<u64>()
+                .map_err(|_| "certificate REJECTED: bad limits".to_string())
+        };
+        match part.split_once('=') {
+            Some(("fuel", v)) => limits.fuel = parse(v)?,
+            Some(("depth", v)) => limits.max_call_depth = parse(v)? as u32,
+            Some(("domain", v)) => limits.max_domain = parse(v)?,
+            _ => return Err("certificate REJECTED: bad limits".to_string()),
+        }
+    }
+    let recomputed =
+        contract_certificate_body(&source, &analyze_contracts(&program, limits), limits);
+    if recomputed != body {
+        let first = recomputed
+            .lines()
+            .zip(body.lines())
+            .find(|(a, b)| a != b)
+            .map(|(a, b)| format!("\n  certificate: {b}\n  recomputed:  {a}"))
+            .unwrap_or_else(|| "\n  obligation count differs".to_string());
+        return Err(format!(
+            "certificate REJECTED: obligations do not reproduce{first}"
+        ));
+    }
+    let n = body.lines().filter(|l| l.starts_with("o\t")).count();
+    println!("certificate VALID: {n} obligation(s) reproduced for {input}");
+    Ok(())
+}
+
+/// `smc expand <input.sm>`: the deterministic derive/macro expansion of one
+/// source file, followed by its sha256 (reproducibility witness).
+fn cmd_expand(args: &[String]) -> Result<(), String> {
+    // SEP-W5S / RO-09-2: canonical reparsable source by default; --debug
+    // keeps hygiene marks visible.
+    let (input, debug) = match args {
+        [input] => (input, false),
+        [input, flag] if flag == "--debug" => (input, true),
+        _ => return Err("usage: smc expand <input.sm> [--debug]".to_string()),
+    };
+    let source =
+        std::fs::read_to_string(input).map_err(|e| format!("cannot read '{input}': {e}"))?;
+    let source = sm_ir::expand_user_derives(&source)
+        .map_err(|e| e.message)?
+        .unwrap_or(source);
+    let out = if debug {
+        sm_front::meta::render_expanded_debug(&source)
+    } else {
+        sm_front::meta::render_expanded(&source)
+    }
+    .map_err(|e| e.message)?;
+    print!("{out}");
+    println!(
+        "// expansion {}",
+        sm_format::sha256::sha256_prefixed_hex(out.as_bytes())
+    );
+    Ok(())
+}
+
 fn cmd_work_wake(subject: &str) -> Result<(), String> {
     if work_is_semcode_artifact(subject) {
         cmd_run_smc(&[subject.to_string()])
@@ -626,7 +1186,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let mut out: Option<&str> = None;
     let mut metrics = false;
     let mut profile = CompileProfile::Auto;
-    let mut opt = OptLevel::O0;
+    let mut opt_flag: Option<OptLevel> = None;
     let mut debug_symbols = false;
     let mut i = 1usize;
     while i < args.len() {
@@ -647,10 +1207,10 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
                 let v = args
                     .get(i)
                     .ok_or_else(|| "missing value for --opt-level".to_string())?;
-                opt = parse_opt_level(v)?;
+                opt_flag = Some(parse_opt_level(v)?);
             }
             "--opt" => {
-                opt = OptLevel::O1;
+                opt_flag = Some(OptLevel::O1);
             }
             "--debug-symbols" => {
                 debug_symbols = true;
@@ -664,7 +1224,20 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     }
     let out = out.ok_or_else(|| "missing -o <out.smc>".to_string())?;
     let output = Path::new(out);
-    compile_and_publish(input, out, profile, opt, debug_symbols, metrics).map_err(|error| {
+    // SEP-W5 M2: CLI > semantic.toml [profile] > default (O0).
+    let manifest_profile = crate::package_manifest::manifest_profile_for_input(Path::new(input));
+    let (opt, _, package_profile) =
+        resolve_package_profile(opt_flag, None, manifest_profile.as_ref());
+    compile_and_publish(
+        input,
+        out,
+        profile,
+        opt,
+        package_profile,
+        debug_symbols,
+        metrics,
+    )
+    .map_err(|error| {
         if output.is_file() {
             format!(
                 "{error}\nno artifact was written by this build; existing output '{}' was retained",
@@ -676,11 +1249,92 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     })
 }
 
+/// SEP-W5 M2: effective opt level and cost model, by precedence CLI >
+/// `semantic.toml` `[profile]` > default (`O0` + `legacy-v1`). The
+/// provenance identity exists only when the package has a `[profile]` table.
+fn resolve_package_profile(
+    opt_flag: Option<OptLevel>,
+    cost_flag: Option<sm_runtime_core::CostModel>,
+    manifest: Option<&crate::package_manifest::ManifestProfile>,
+) -> (
+    OptLevel,
+    sm_runtime_core::CostModel,
+    Option<crate::artifact_identity::ProvenanceProfileIdentity>,
+) {
+    let (opt, opt_source) = match (opt_flag, manifest.and_then(|m| m.opt_o1)) {
+        (Some(opt), _) => (opt, "cli"),
+        (None, Some(true)) => (OptLevel::O1, "manifest"),
+        (None, Some(false)) => (OptLevel::O0, "manifest"),
+        (None, None) => (OptLevel::O0, "default"),
+    };
+    let (cost, cost_source) = match (cost_flag, manifest.and_then(|m| m.cost_model)) {
+        (Some(cost), _) => (cost, "cli"),
+        (None, Some(cost)) => (cost, "manifest"),
+        (None, None) => (sm_runtime_core::CostModel::default(), "default"),
+    };
+    let opt_name = if matches!(opt, OptLevel::O1) {
+        "O1"
+    } else {
+        "O0"
+    };
+    let identity = manifest.map(|_| crate::artifact_identity::ProvenanceProfileIdentity {
+        id: format!("{opt_name}+{}", cost.name()),
+        opt: opt_name.to_string(),
+        cost_model: cost.name().to_string(),
+        opt_source: opt_source.to_string(),
+        cost_model_source: cost_source.to_string(),
+    });
+    (opt, cost, identity)
+}
+
+/// SEP-W5 M2: the cost model a stored artifact was compiled for, from its
+/// companion provenance. Honoured only when that provenance is bound to the
+/// declared artifact identity; a profile recorded for other bytes is refused,
+/// not ignored. Provenance without a profile keeps the pre-M2 behaviour.
+fn recorded_artifact_profile(
+    input: &str,
+    expected: Option<&str>,
+) -> Result<Option<sm_runtime_core::CostModel>, String> {
+    let Some(path) = crate::artifact_identity::find_companion_provenance_path(Path::new(input))
+    else {
+        return Ok(None);
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+    let Ok(prov) = serde_json::from_str::<crate::artifact_identity::ArtifactProvenance>(&text)
+    else {
+        return Ok(None);
+    };
+    let Some(profile) = prov.profile else {
+        return Ok(None);
+    };
+    if Some(prov.artifact_hash.as_str()) != expected {
+        return Err(format!(
+            "artifact/profile mismatch: '{}' records profile {} for {}, not for the declared artifact {}",
+            path.display(),
+            profile.id,
+            prov.artifact_hash,
+            expected.unwrap_or("<none>")
+        ));
+    }
+    sm_runtime_core::CostModel::parse(&profile.cost_model)
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "'{}' records unknown cost model '{}'",
+                path.display(),
+                profile.cost_model
+            )
+        })
+}
+
 fn compile_and_publish(
     input: &str,
     out: &str,
     profile: CompileProfile,
     opt: OptLevel,
+    package_profile: Option<crate::artifact_identity::ProvenanceProfileIdentity>,
     debug_symbols: bool,
     metrics: bool,
 ) -> Result<(), String> {
@@ -718,6 +1372,7 @@ fn compile_and_publish(
         .to_string(),
         effective_source_hash: sm_format::sha256::sha256_prefixed_hex(src.as_bytes()),
     });
+    provenance.profile = package_profile;
     crate::artifact_identity::save_artifact_and_companion_provenance_atomic(
         output,
         &bytes,
@@ -1548,10 +2203,11 @@ fn cmd_fmt(args: &[String]) -> Result<(), String> {
 
 fn cmd_lint(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err("usage: smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never]".to_string());
+        return Err("usage: smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never] [--quad-families]".to_string());
     }
     let input = args[0].as_str();
     let mut no_cache = false;
+    let mut quad_families = false;
     let mut trace_cache_enabled = false;
     let mut color = ColorMode::Auto;
     let mut deny = DenyPolicy::default();
@@ -1560,6 +2216,12 @@ fn cmd_lint(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--no-cache" => no_cache = true,
             "--trace-cache" => trace_cache_enabled = true,
+            // SEP-EVO-W1-C / GAP-03: opt-in W0260; the result cache never
+            // holds this lint, so it always runs a fresh check.
+            "--quad-families" => {
+                quad_families = true;
+                no_cache = true;
+            }
             "--color" => {
                 i += 1;
                 let v = args
@@ -1660,6 +2322,7 @@ fn cmd_lint(args: &[String]) -> Result<(), String> {
         );
     }
 
+    let rustlike_root = matches!(prepared, PreparedSource::RustLikeOwned(Ok(_)));
     let provider = CliFsModuleProvider;
     // #1933: always routes through the same authority-respecting seam
     // `cmd_check` uses, regardless of `--no-cache` - `no_cache` only
@@ -1680,7 +2343,20 @@ fn cmd_lint(args: &[String]) -> Result<(), String> {
     for w in &report.warnings {
         print_diag_colored(color_enabled, &w.rendered);
     }
-    let denied = collect_denied_warning_lines(&report, &deny);
+    let mut denied = collect_denied_warning_lines(&report, &deny);
+    if quad_families {
+        match quad_family_lint_lines(&src, rustlike_root, &parser_profile) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                    if deny.deny_all_warnings || deny.deny_codes.contains(QUAD_FAMILY_LINT_CODE) {
+                        denied.push(line);
+                    }
+                }
+            }
+            Err(note) => println!("{note}"),
+        }
+    }
     if denied.is_empty() {
         println!("lint passed: no warnings");
         Ok(())
@@ -2271,6 +2947,58 @@ fn parse_deny_value(v: &str, policy: &mut DenyPolicy) {
     } else {
         policy.deny_codes.insert(v.to_ascii_uppercase());
     }
+}
+
+/// SEP-EVO-W1-C / GAP-03: the quad-family lint code. Only
+/// `smc lint --quad-families` emits it; `smc check` and plain `smc lint`
+/// never do.
+pub const QUAD_FAMILY_LINT_CODE: &str = "W0260";
+
+/// One W0260 warning per `&&`/`||` the type checker resolved on `quad`
+/// operands (knowledge-lattice meet/join), in source order. `Err` is an
+/// informational note for a root this lint does not cover yet.
+fn quad_family_lint_lines(
+    src: &str,
+    rustlike_root: bool,
+    parser_profile: &ParserProfile,
+) -> Result<Vec<String>, String> {
+    let skipped =
+        |why: &str| format!("note: {QUAD_FAMILY_LINT_CODE} quad-family lint skipped: {why}");
+    if !rustlike_root {
+        return Err(skipped("the root is not a Rust-like module"));
+    }
+    let program = parse_program_with_profile(src, parser_profile)
+        .map_err(|_| skipped("the root does not parse"))?;
+    if !program.imports.is_empty() {
+        // ponytail: root-only; lint the composed bundle with origin mapping
+        // when imported modules need it.
+        return Err(skipped("modules with imports are not linted yet"));
+    }
+    let sites = sm_front::quad_lattice_operator_sites(&program)
+        .map_err(|_| skipped("the root does not type-check"))?;
+    Ok(sites
+        .into_iter()
+        .map(|pos| {
+            let (line, column) = crate::canonical_check::line_column(src, pos);
+            let rest = &src[pos..];
+            if rest.starts_with("->") || rest.starts_with("qtruth_impl") {
+                // SEP-EVO-W1-G: '->' and qtruth_impl compute !a || b with the
+                // knowledge join, so T -> T == S and F -> F == S.
+                let op = if rest.starts_with("->") { "'->'" } else { "qtruth_impl" };
+                return format!(
+                    "Warning [{QUAD_FAMILY_LINT_CODE}]: quad {op} is !a || b over the knowledge join (T -> T == S), not material implication; call qtruth_or(qtruth_not(a), b) (fl_quad_truth_material_impl) for T -> T == T at line {line}:{column}"
+                );
+            }
+            let (op, meaning, truth) = if rest.starts_with("&&") {
+                ("&&", "knowledge-lattice meet (T && F == N)", "qtruth_and")
+            } else {
+                ("||", "knowledge-lattice join (T || F == S)", "qtruth_or")
+            };
+            format!(
+                "Warning [{QUAD_FAMILY_LINT_CODE}]: quad '{op}' is the {meaning}, not the truth-table {truth}; call {truth}(a, b) for the truth map or a named knowledge helper to state the intended family at line {line}:{column}"
+            )
+        })
+        .collect())
 }
 
 fn collect_denied_warning_lines(
@@ -5037,7 +5765,16 @@ fn run_application(
             };
             let parser_profile = cli_profile();
             let src = effective_rustlike_source(&root, &parser_profile)?;
-            compile_program_to_semcode(&src).map_err(|e| e.to_string())?
+            if options.opt_o1 {
+                sm_ir::compile_program_to_semcode_with_options(
+                    &src,
+                    sm_ir::CompileProfile::RustLike,
+                    OptLevel::O1,
+                )
+            } else {
+                compile_program_to_semcode(&src)
+            }
+            .map_err(|e| e.to_string())?
         }
     };
     // #1762 / SHF-R: the same ExecutionConfig governs admission, execution
@@ -5142,6 +5879,7 @@ fn classify_runtime_error(error: &RuntimeError) -> RuntimeErrorClass {
 
 struct RunMetricsRecorder {
     envelope: RunEnvelope,
+    cost_model: sm_runtime_core::CostModel,
     quotas: sm_runtime_core::RuntimeQuotas,
     phase: RunPhase,
     counters: Option<sm_vm::ExecutionCounters>,
@@ -5181,6 +5919,7 @@ struct RunMetricsNondeterministic {
 struct RunMetrics {
     schema: &'static str,
     envelope: &'static str,
+    cost_model: &'static str,
     effective_quotas: RunMetricsQuotas,
     phase_reached: &'static str,
     execution_started: bool,
@@ -5208,6 +5947,7 @@ impl RunMetricsRecorder {
     fn new(options: &ApplicationRunOptions) -> Self {
         Self {
             envelope: options.envelope,
+            cost_model: options.execution_config.cost_model,
             quotas: options.execution_config.quotas,
             phase: if options.expected_sha256.is_some() {
                 RunPhase::Read
@@ -5242,6 +5982,7 @@ impl RunMetricsRecorder {
         let metrics = RunMetrics {
             schema: "semantic.run.metrics/0.1",
             envelope: self.envelope.name(),
+            cost_model: self.cost_model.name(),
             effective_quotas: RunMetricsQuotas {
                 max_steps: q.max_steps as u64,
                 max_calls: q.max_calls as u64,
@@ -5271,6 +6012,19 @@ impl RunMetricsRecorder {
 fn cmd_run_controlled_observation(input: &str) -> Result<(), String> {
     reject_leading_unknown_flag(input)?;
     let input_path = Path::new(input);
+    // SEP-W5T / G4-8: the observation run always uses the defaults (O0 +
+    // legacy-v1); a package whose [profile] selects anything else is refused
+    // rather than silently observed under a profile it did not declare.
+    if let Some(m) = crate::package_manifest::manifest_profile_for_input(input_path) {
+        let model = m.cost_model.unwrap_or_default();
+        if m.opt_o1 == Some(true) || model != sm_runtime_core::CostModel::LegacyV1 {
+            return Err(format!(
+                "semantic.toml [profile] selects {}+{}; the controlled observation run uses only the defaults (O0+legacy-v1) and would ignore it. Run it in application mode: smc run {input} --profile <profile> (calibrated models also need --envelope trusted-compiler)",
+                if m.opt_o1 == Some(true) { "O1" } else { "O0" },
+                model.name()
+            ));
+        }
+    }
     let root = if input_path.is_dir() {
         resolve_project_root_check_entry(input_path)?
     } else {
@@ -5310,6 +6064,8 @@ struct ApplicationRunOptions {
     duration_millis: Option<u32>,
     application_args: Vec<String>,
     envelope: RunEnvelope,
+    /// SEP-W5 M2: `smc run` of a project whose [profile] selects O1.
+    opt_o1: bool,
     /// The one effective configuration for admission, execution and metrics.
     execution_config: ExecutionConfig,
     metrics_json: bool,
@@ -5365,6 +6121,7 @@ fn parse_application_run_options(
     let mut max_calls: Option<Option<u64>> = None;
     let mut metrics_json = None;
     let mut expected_sha256 = None;
+    let mut cost_model = None;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
@@ -5412,6 +6169,18 @@ fn parse_application_run_options(
                     ));
                 }
                 metrics_json = Some(true);
+            }
+            "--cost-model" => {
+                if cost_model.is_some() {
+                    return Err("duplicate run option '--cost-model'".to_string());
+                }
+                index += 1;
+                let value = args.get(index).ok_or_else(application_run_usage)?;
+                cost_model = Some(sm_runtime_core::CostModel::parse(value).ok_or_else(|| {
+                    format!(
+                        "unknown cost model '{value}'; expected legacy-v1, calibrated-v2, calibrated-v3 or calibrated-v4-effects"
+                    )
+                })?);
             }
             "--expect-sha256" if stored => {
                 if expected_sha256.is_some() {
@@ -5492,7 +6261,45 @@ fn parse_application_run_options(
         Some(_) => return Err(quota_range_error("--max-calls")),
         None => None,
     };
+    // SEP-W5 M2: without --cost-model, a project-root `smc run` takes the cost
+    // model from semantic.toml [profile] and `smc run-smc` the one recorded in
+    // the artifact's provenance. Neither can select an envelope, so the
+    // trusted-compiler gate below applies to the effective model.
+    let mut opt_o1 = false;
+    let mut cost_source = None;
+    if stored {
+        if let Some(recorded) = recorded_artifact_profile(&input, expected_sha256.as_deref())? {
+            match cost_model {
+                Some(flag) if flag != recorded => {
+                    return Err(format!(
+                        "artifact/profile mismatch: the artifact was compiled for cost model '{}', not '{}'",
+                        recorded.name(),
+                        flag.name()
+                    ))
+                }
+                Some(_) => {}
+                None => {
+                    cost_model = Some(recorded);
+                    cost_source = Some("the artifact's recorded profile");
+                }
+            }
+        }
+    } else if let Some(m) = crate::package_manifest::manifest_profile_for_input(Path::new(&input)) {
+        opt_o1 = m.opt_o1.unwrap_or(false);
+        if cost_model.is_none() && m.cost_model.is_some() {
+            cost_model = m.cost_model;
+            cost_source = Some("semantic.toml [profile]");
+        }
+    }
     if envelope != RunEnvelope::TrustedCompiler {
+        if let (Some(source), Some(model)) = (cost_source, cost_model) {
+            if model != sm_runtime_core::CostModel::LegacyV1 {
+                return Err(format!(
+                    "cost model '{}' selected by {source} requires --envelope trusted-compiler; a profile cannot select an execution envelope",
+                    model.name()
+                ));
+            }
+        }
         if max_steps.is_some() {
             return Err("--max-steps requires --envelope trusted-compiler".to_string());
         }
@@ -5501,6 +6308,12 @@ fn parse_application_run_options(
         }
         if max_calls.is_some() {
             return Err("--max-calls requires --envelope trusted-compiler".to_string());
+        }
+        if let Some(model) = cost_model.filter(|m| *m != sm_runtime_core::CostModel::LegacyV1) {
+            return Err(format!(
+                "--cost-model {} requires --envelope trusted-compiler",
+                model.name()
+            ));
         }
     }
     let quotas = match envelope {
@@ -5538,7 +6351,9 @@ fn parse_application_run_options(
         duration_millis,
         application_args,
         envelope,
-        execution_config: ExecutionConfig::new(ExecutionContext::VerifiedLocal, quotas),
+        opt_o1,
+        execution_config: ExecutionConfig::new(ExecutionContext::VerifiedLocal, quotas)
+            .with_cost_model(cost_model.unwrap_or_default()),
         metrics_json: metrics_json.unwrap_or(false),
         expected_sha256: if stored {
             Some(expected_sha256.ok_or_else(application_run_usage)?)
@@ -5549,11 +6364,11 @@ fn parse_application_run_options(
 }
 
 fn stored_run_usage() -> String {
-    "usage: smc run-smc <input.smc>\n       smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--metrics json] [-- <application-args...>]".to_string()
+    "usage: smc run-smc <input.smc>\n       smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2|calibrated-v3|calibrated-v4-effects>] [--metrics json] [-- <application-args...>]".to_string()
 }
 
 fn application_run_usage() -> String {
-    "usage: smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--metrics json] [-- <application-args...>]".to_string()
+    "usage: smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2|calibrated-v3|calibrated-v4-effects>] [--metrics json] [-- <application-args...>]".to_string()
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), String> {
@@ -5971,6 +6786,10 @@ fn cmd_artifact(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_migrate(args: &[String]) -> Result<(), String> {
+    // SEP-W5T / G4-8: per-package profile migration (M3 default flip closed).
+    if args.first().map(String::as_str) == Some("profile") {
+        return crate::profile_migration::cmd_migrate_profile(&args[1..]);
+    }
     if args.is_empty() {
         return Err("usage: smc migrate <check|preview> <path> [--json] [--dry-run]".to_string());
     }
@@ -6052,7 +6871,11 @@ fn usage() -> String {
         "  smc compile <input.sm|project-root> -o <out.smc> [--profile auto|rust] [--opt-level O0|O1] [--debug-symbols] [--metrics]",
         "  smc check <input.sm|project-root> [--no-cache] [--trace-cache] [--metrics] [--deny warnings|<CODE>] [--color auto|always|never]",
         "  smc check <input.sm|project-root> --format human|json",
-        "  smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never]",
+        "  smc contracts <input.sm|project-root> [--json] [--cert <out.proof>] [--deny refuted]",
+        "  smc contracts-verify <input.sm|project-root> <cert.proof>",
+        "  smc contracts-run <input.sm|project-root> <cert.proof> [--check-equivalence]",
+        "  smc expand <input.sm> [--debug]",
+        "  smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never] [--quad-families]",
         "  smc watch <input.sm> [--metrics] [--color auto|always|never]",
         "  smc fmt [--check] <path>",
         "  smc lsp [--stdio]",
@@ -6072,9 +6895,9 @@ fn usage() -> String {
         "  smc test <project-root>",
         "  smc package inspect <project-root>",
         "  smc run <input.sm|project-root>",
-        "  smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--metrics json] [-- <application-args...>]",
+        "  smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2|calibrated-v3|calibrated-v4-effects>] [--metrics json] [-- <application-args...>]",
         "  smc run-smc <input.smc>",
-        "  smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--metrics json] [-- <application-args...>]",
+        "  smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2|calibrated-v3|calibrated-v4-effects>] [--metrics json] [-- <application-args...>]",
         "  smc disasm <input.smc>",
         "  smc 7hell <input.sm> [--json]",
         "  smc look ui frame --from <snapshot> [--frame <n>] [--format text|draw-json] [--out <path>]",

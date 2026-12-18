@@ -1,0 +1,9 @@
+fn imp(q: quad, k: i32) -> i32
+    requires(k >= 0 && k < 3)
+    ensures(result >= k)
+{
+    if q == T { return k; }
+    if q == S { return k - 1; }
+    return k + 1;
+}
+fn main() { assert(imp(T, 1) == 1); return; }

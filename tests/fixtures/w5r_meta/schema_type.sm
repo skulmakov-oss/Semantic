@@ -1,0 +1,13 @@
+wire schema WireMsg version(2) { id: i32, tag: text }
+schema Pair { a: i32, b: i32 }
+
+fn handle(m: WireMsg) -> i32 { return m.id; }
+fn sum(p: Pair) -> i32 { return p.a + p.b; }
+
+fn main() {
+    let m = WireMsg { id: 7, tag: "x" };
+    assert(handle(m) == 7);
+    assert(sum(Pair { a: 2, b: 3 }) == 5);
+    print(m.tag);
+    return;
+}

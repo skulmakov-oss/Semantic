@@ -1,0 +1,6 @@
+fn main() {
+    let z = 0;
+    let q = 10 / z;
+    assert(q == 1);
+    return;
+}

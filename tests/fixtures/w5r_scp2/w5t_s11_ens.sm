@@ -1,0 +1,114 @@
+// SEP-W5 S11 / RO-07-1: helper ensures reuse (method sym-ens).
+// Each caller calls a 13-path helper four times (28561 paths > 4096), so
+// inlining stops and the sym-sum type summary loses the helper's range.
+
+// A proved contract without requires.
+fn bucket(x: i32) -> i32
+    ensures(result >= 0 && result <= 12)
+{
+    if x < -100 { return 0; }
+    if x < -50 { return 1; }
+    if x < -20 { return 2; }
+    if x < -10 { return 3; }
+    if x < -5 { return 4; }
+    if x < 0 { return 5; }
+    if x < 5 { return 6; }
+    if x < 10 { return 7; }
+    if x < 20 { return 8; }
+    if x < 50 { return 9; }
+    if x < 100 { return 10; }
+    if x < 1000 { return 11; }
+    return 12;
+}
+
+fn total(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let s: i32 = bucket(a) + bucket(b) + bucket(c) + bucket(d);
+    assert(s <= 48);
+    return s;
+}
+
+// A proved contract with requires: a call that violates it traps in half,
+// so the caller's assert is never reached with such an argument.
+fn half(x: i32) -> i32
+    requires(x >= 0 && x <= 200)
+    ensures(result >= 0 && result <= 100)
+{
+    if x < 16 { return 1; }
+    if x < 32 { return 2; }
+    if x < 48 { return 3; }
+    if x < 64 { return 4; }
+    if x < 80 { return 5; }
+    if x < 96 { return 6; }
+    if x < 112 { return 7; }
+    if x < 128 { return 8; }
+    if x < 144 { return 9; }
+    if x < 160 { return 10; }
+    if x < 176 { return 11; }
+    if x < 192 { return 12; }
+    return x / 2;
+}
+
+fn pre_trap(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let s: i32 = half(a) + half(b) + half(c) + half(d);
+    assert(s >= 0 && s <= 400);
+    return s;
+}
+
+// Adversarial: the assert needs more than the contract says (half(0) = 1,
+// half(200) = 100: s >= 5 fails for a = b = c = d = 0).
+fn bad_weak(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let s: i32 = half(a) + half(b) + half(c) + half(d);
+    assert(s >= 5);
+    return s;
+}
+
+// Adversarial: a false contract (refuted in its own scope) is never reused.
+fn liar(x: i32) -> i32
+    ensures(result >= 0)
+{
+    if x == 7 { return -1; }
+    if x < -100 { return 0; }
+    if x < -50 { return 1; }
+    if x < -20 { return 2; }
+    if x < -10 { return 3; }
+    if x < -5 { return 4; }
+    if x < 0 { return 5; }
+    if x < 5 { return 6; }
+    if x < 10 { return 7; }
+    if x < 20 { return 8; }
+    if x < 50 { return 9; }
+    if x < 100 { return 10; }
+    if x < 1000 { return 11; }
+    return 12;
+}
+
+fn bad_false(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let s: i32 = liar(a) + liar(b) + liar(c) + liar(d);
+    assert(s >= 0);
+    return s;
+}
+
+// Adversarial substitution: the clause reads the reassigned parameter, so
+// result == x does not relate the result to the argument (frame rule).
+fn shift(x: i32) -> i32
+    ensures(result == x)
+{
+    x = x + 1;
+    return x;
+}
+
+fn bad_subst(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let s: i32 = bucket(a) + bucket(b) + bucket(c) + bucket(d);
+    let r: i32 = shift(s);
+    assert(r == s);
+    return r;
+}
+
+fn main() {
+    let t: i32 = total(1, 2, 3, 4);
+    let p: i32 = pre_trap(1, 2, 3, 4);
+    let w: i32 = bad_weak(10, 20, 30, 40);
+    let f: i32 = bad_false(1, 2, 3, 4);
+    assert(t >= 0 && p >= 0 && w >= 0 && f >= 0);
+    return;
+}

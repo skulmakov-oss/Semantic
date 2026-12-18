@@ -161,46 +161,6 @@ fn match_surface_negative_fixtures_reject_deterministically() {
             "examples/qualification/match_surface/negative_i32_negative_bound_range_pattern_rejected/src/main.sm",
             "expected match pattern",
         ),
-        // or-patterns: SSF-07 rejects `A | B` match arms deterministically at
-        // typecheck, before lowering, with one unified diagnostic regardless
-        // of scrutinee family or wildcard presence. See
-        // build_and_apply_match_plan in crates/sm-front/src/typecheck.rs.
-        (
-            "examples/qualification/match_surface/negative_quad_or_pattern_lowering_rejected/src/main.sm",
-            "or-pattern match arms ('A | B') are not supported",
-        ),
-        (
-            "examples/qualification/match_surface/negative_i32_or_pattern_lowering_rejected/src/main.sm",
-            "or-pattern match arms ('A | B') are not supported",
-        ),
-        (
-            "examples/qualification/match_surface/negative_u32_or_pattern_lowering_rejected/src/main.sm",
-            "or-pattern match arms ('A | B') are not supported",
-        ),
-        (
-            "examples/qualification/match_surface/negative_enum_or_pattern_no_wildcard_lowering_rejected/src/main.sm",
-            "or-pattern match arms ('A | B') are not supported",
-        ),
-        (
-            "examples/qualification/match_surface/negative_enum_or_pattern_with_wildcard_lowering_rejected/src/main.sm",
-            "or-pattern match arms ('A | B') are not supported",
-        ),
-        (
-            "examples/qualification/match_surface/negative_option_or_pattern_no_wildcard_lowering_rejected/src/main.sm",
-            "or-pattern match arms ('A | B') are not supported",
-        ),
-        (
-            "examples/qualification/match_surface/negative_option_or_pattern_with_wildcard_lowering_rejected/src/main.sm",
-            "or-pattern match arms ('A | B') are not supported",
-        ),
-        (
-            "examples/qualification/match_surface/negative_result_or_pattern_no_wildcard_lowering_rejected/src/main.sm",
-            "or-pattern match arms ('A | B') are not supported",
-        ),
-        (
-            "examples/qualification/match_surface/negative_result_or_pattern_with_wildcard_lowering_rejected/src/main.sm",
-            "or-pattern match arms ('A | B') are not supported",
-        ),
         // FA-02-005 / FA-02-006 (#1637 / #1638): a second default '_' arm
         // must reject deterministically at parse time in both the
         // expression-producing and statement forms of match, rather than
@@ -224,28 +184,8 @@ fn match_surface_negative_fixtures_reject_deterministically() {
 fn match_surface_range_lowering_rejection_fixtures_reject_at_compile_phase() {
     let compile_reject_cases = [
         (
-            "examples/qualification/match_surface/negative_i32_multivalue_range_lowering_rejected/src/main.sm",
-            "integer range match pattern lowering is not yet implemented in the IR backend",
-        ),
-        (
-            "examples/qualification/match_surface/negative_i32_exclusive_multivalue_range_lowering_rejected/src/main.sm",
-            "integer range match pattern lowering is not yet implemented in the IR backend",
-        ),
-        (
-            "examples/qualification/match_surface/negative_i32_exclusive_singleton_range_lowering_rejected/src/main.sm",
-            "integer range match pattern lowering is not yet implemented in the IR backend",
-        ),
-        (
             "examples/qualification/match_surface/negative_i32_oversized_singleton_range_lowering_rejected/src/main.sm",
             "integer match pattern literal is outside i32 range",
-        ),
-        (
-            "examples/qualification/match_surface/negative_u32_multivalue_range_lowering_rejected/src/main.sm",
-            "integer range match pattern lowering is not yet implemented in the IR backend",
-        ),
-        (
-            "examples/qualification/match_surface/negative_u32_exclusive_singleton_range_lowering_rejected/src/main.sm",
-            "integer range match pattern lowering is not yet implemented in the IR backend",
         ),
         (
             "examples/qualification/match_surface/negative_u32_oversized_singleton_range_lowering_rejected/src/main.sm",
@@ -255,5 +195,61 @@ fn match_surface_range_lowering_rejection_fixtures_reject_at_compile_phase() {
 
     for (rel, needle) in compile_reject_cases {
         assert_compile_rejects(rel, needle);
+    }
+}
+
+// SEP-W6-01 (Foundation Source 1.3, SSF-07 successor transitions): the
+// historical fixtures below keep their original bytes and directory names
+// (which record their SSF-07 classification). Under 1.3 the or-pattern and
+// nonempty multi-value range fixtures are admitted and run end to end; the
+// exclusive equal-bound range fixtures stay negative, but are now rejected
+// by the type checker (formerly at lowering).
+#[test]
+fn match_surface_ssf07_or_pattern_fixtures_run_end_to_end_under_1_3() {
+    let successor_positive_cases = [
+        "examples/qualification/match_surface/negative_quad_or_pattern_lowering_rejected/src/main.sm",
+        "examples/qualification/match_surface/negative_i32_or_pattern_lowering_rejected/src/main.sm",
+        "examples/qualification/match_surface/negative_u32_or_pattern_lowering_rejected/src/main.sm",
+        "examples/qualification/match_surface/negative_enum_or_pattern_no_wildcard_lowering_rejected/src/main.sm",
+        "examples/qualification/match_surface/negative_enum_or_pattern_with_wildcard_lowering_rejected/src/main.sm",
+        "examples/qualification/match_surface/negative_option_or_pattern_no_wildcard_lowering_rejected/src/main.sm",
+        "examples/qualification/match_surface/negative_option_or_pattern_with_wildcard_lowering_rejected/src/main.sm",
+        "examples/qualification/match_surface/negative_result_or_pattern_no_wildcard_lowering_rejected/src/main.sm",
+        "examples/qualification/match_surface/negative_result_or_pattern_with_wildcard_lowering_rejected/src/main.sm",
+    ];
+
+    for rel in successor_positive_cases {
+        run_full_pipeline(rel);
+    }
+}
+
+#[test]
+fn match_surface_ssf07_multivalue_range_fixtures_run_end_to_end_under_1_3() {
+    let successor_positive_cases = [
+        "examples/qualification/match_surface/negative_i32_multivalue_range_lowering_rejected/src/main.sm",
+        "examples/qualification/match_surface/negative_i32_exclusive_multivalue_range_lowering_rejected/src/main.sm",
+        "examples/qualification/match_surface/negative_u32_multivalue_range_lowering_rejected/src/main.sm",
+    ];
+
+    for rel in successor_positive_cases {
+        run_full_pipeline(rel);
+    }
+}
+
+#[test]
+fn match_surface_ssf07_exclusive_singleton_ranges_stay_negative_at_typecheck_under_1_3() {
+    let check_reject_cases = [
+        (
+            "examples/qualification/match_surface/negative_i32_exclusive_singleton_range_lowering_rejected/src/main.sm",
+            "integer range match pattern 5..5 is empty",
+        ),
+        (
+            "examples/qualification/match_surface/negative_u32_exclusive_singleton_range_lowering_rejected/src/main.sm",
+            "integer range match pattern 5..5 is empty",
+        ),
+    ];
+
+    for (rel, needle) in check_reject_cases {
+        assert_check_rejects(rel, needle);
     }
 }

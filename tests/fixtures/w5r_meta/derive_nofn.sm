@@ -1,0 +1,3 @@
+derive_macro Ghost = nowhere;
+derive(Ghost) record R { a: i32 }
+fn main() { return; }

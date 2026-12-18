@@ -1,0 +1,6 @@
+derive_macro Evil = evil;
+fn evil(item: DeriveItem) -> text {
+    return "derive_macro Again = evil; ";
+}
+derive(Evil) record R { a: i32 }
+fn main() { return; }

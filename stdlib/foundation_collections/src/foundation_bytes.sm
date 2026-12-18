@@ -1,0 +1,15 @@
+// SEP-EVO-W1-G / GAP-08 (E3): Bytes identity as a pure function, per
+// docs/spec/compiler_bytes_v0.md §8 (equal length and equal octets at every
+// index). Not an == overload and no builtin: source-level Bytes ==/!= stays
+// deferred. Cost: one bytes_get pair per octet up to the first difference.
+
+fn fl_bytes_equal(a: Bytes, b: Bytes) -> bool {
+    let n = bytes_len(a);
+    if n != bytes_len(b) { return false; }
+    let mut i: u32 = 0u32;
+    while i < n {
+        if bytes_get(a, i) != bytes_get(b, i) { return false; }
+        i = i + 1u32;
+    }
+    return true;
+}

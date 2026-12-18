@@ -1,0 +1,16 @@
+macro_rules! add_t {
+    ($x:expr) => { let t = 100; $x + t };
+}
+
+fn main() {
+    // The user already owns every name the first-choice renames would take.
+    let t__h0 = 1;
+    let t__h1 = 2;
+    let t__h1_1 = 3;
+    let t__h2 = 4;
+    let t = t__h0 + t__h1 + t__h1_1 + t__h2;
+    assert(add_t!(t) == 110);
+    assert(add_t!(add_t!(t__h1)) == 202);
+    print(to_text(add_t!(t__h2)));
+    return;
+}

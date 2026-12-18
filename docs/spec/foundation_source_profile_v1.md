@@ -35,6 +35,15 @@ into either correct behavior or a clean deterministic rejection):
   the Included executable surface under `1.1` either; this only moves the
   rejection earlier and makes its diagnostic uniform.
 
+Successor notice (SEP-W6-01): `foundation_source_profile_v1_3.md` is an
+additive successor candidate to this profile. Its three capabilities
+(or-pattern match arms, nonempty `i32`/`u32` integer range match arms, and
+nested tuple destructuring in `let`) are implemented on branch
+`evo-w6/01-pattern-p1`. The bullets of this profile that describe those forms
+as rejected record the 1.2 behavior and are superseded there; every other
+statement here is unchanged, and the live identifier remains the one above
+until OWNER activates the successor.
+
 The evidence base commit above remains a behavioral-snapshot anchor for
 SSF-01's original gathering, not a claim that every currently-mapped test
 already existed there. What keeps this contract honest is the Qualification
@@ -339,9 +348,16 @@ directly or nested, exactly like an unknown nominal type. `TraitTable`
 success therefore means both canonical identity is proven *and* the current
 executable/admitted type surface is proven — never identity alone.
 
-First-wave generic-capable *function* definitions admit at most one type
-parameter per definition site; zero is non-generic and one is the
-contracted generic surface. The parser has no arity limit of its own
+First-wave generic-capable *function* definitions admitted at most one type
+parameter per definition site. SEP-EVO-W1-E2 (OWNER GO E2-W2A, 2026-12-12)
+widens top-level functions to at most two type parameters, specialized by the
+same bounded whole-program monomorphization (64 instances, 65 536
+instructions per instance, unchanged); two-parameter instance names append the
+second argument after a top-level `,` (`__generic::f::i32,text`), so
+one-parameter names are unchanged. A trait bound stays admitted only on a
+single-parameter function, a repeated parameter name is rejected, impl
+methods keep at most one, and generic records/enums, traits as dispatch and
+dynamic dispatch stay outside the contract. The parser has no arity limit of its own
 (`parse_type_params_with_bounds` may represent `<T, U, ...>` and mixed
 bound combinations like `<T: Bound, U>` as raw AST, since `Function` has a
 `trait_bounds: Vec<TraitBound>` field to faithfully retain them); admission

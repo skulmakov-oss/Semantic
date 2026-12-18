@@ -18,6 +18,8 @@ pub enum Type {
     Closure(ClosureType),
     I32,
     U32,
+    /// SEP-W4: the additional fixed-width integer families (rev32).
+    Int(IntKind),
     Fx,
     F64,
     Measured(Box<Type>, SymbolId),
@@ -91,6 +93,8 @@ pub enum UnaryOp {
     Not,
     Pos,
     Neg,
+    /// SEP-W2: `~x` on i32/u32.
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,12 +113,24 @@ pub enum BinaryOp {
     Mul,
     Div,
     Mod,
+    /// SEP-W2 integer bit operations on same-family i32/u32 operands.
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NumericLiteral {
     I32(i32),
     U32(u32),
+    /// SEP-W4: suffixed literal (`7i64`); the magnitude is range-checked by
+    /// the checker so `-128i8` is admitted.
+    Int(IntKind, i128),
+    /// SEP-W4: unsuffixed literal outside the i32 range; it needs an expected
+    /// integer type.
+    Unsuffixed(i128),
     F64(f64),
     Fx(f64),
 }
@@ -656,8 +672,9 @@ pub struct TraitMethodSig {
 /// First-wave shape: named trait with a list of abstract method signatures.
 /// No default bodies, no associated types, no higher-ranked bounds.
 ///
-/// Admitted at the owner layer (Wave 1). Parser admission is deferred to
-/// Wave 2. Impl resolution and static dispatch are deferred to Wave 3.
+/// Admitted at the owner layer (Wave 1); parsed (Wave 2). SEP-W2: static
+/// dispatch `method(receiver, ..)` via `resolve_trait_method` (concrete
+/// receivers) and bounded type parameters (monomorphized).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraitDecl {
     pub name: SymbolId,
@@ -672,8 +689,9 @@ pub struct TraitDecl {
 /// First-wave shape: one impl per (trait, type) pair; type_params on impl
 /// blocks are empty in first-wave canonical form.
 ///
-/// Admitted at the owner layer (Wave 1). Parser admission is deferred to
-/// Wave 2. Impl resolution and static dispatch are deferred to Wave 3.
+/// Admitted at the owner layer (Wave 1); parsed (Wave 2). SEP-W2: static
+/// dispatch `method(receiver, ..)` via `resolve_trait_method` (concrete
+/// receivers) and bounded type parameters (monomorphized).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplDecl {
     /// The trait being implemented.
@@ -889,6 +907,90 @@ pub struct FrontendErrorItem {
 
 /// The structured errors behind one [`FrontendError`]; more than one when
 /// the parser recovered past several malformed declarations.
+/// SEP-W5S / RO-09-6: a unit of measure as base-unit exponents (canonical:
+/// sorted by name, no zero exponents; empty = dimensionless).
+pub type UnitExponents = BTreeMap<String, i32>;
+
+/// Parses a unit expression: `m`, `m/s`, `kg*m/s^2`, `1/s`, `s^-1`.
+/// Factors are joined by `*` or `/` (a `/` divides by the next factor
+/// only, so `m/s/s` = `m/s^2`); `^k` is an integer exponent.
+pub fn parse_unit(text: &str) -> Result<UnitExponents, String> {
+    let mut out = UnitExponents::new();
+    let (mut rest, mut sign, mut first) = (text, 1i32, true);
+    loop {
+        let end = rest.find(['*', '/']).unwrap_or(rest.len());
+        let factor = &rest[..end];
+        let (name, exp) = match factor.split_once('^') {
+            Some((n, e)) => (
+                n,
+                e.parse::<i32>()
+                    .map_err(|_| format!("malformed exponent in unit '{text}'"))?,
+            ),
+            None => (factor, 1),
+        };
+        if !(first && name == "1" && exp == 1) {
+            let ok = name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+            if !ok {
+                return Err(format!("malformed unit '{text}'"));
+            }
+            if exp == i32::MIN {
+                return Err(format!("unit exponent overflow in '{text}'"));
+            }
+            let signed = sign
+                .checked_mul(exp)
+                .ok_or_else(|| format!("unit exponent overflow in '{text}'"))?;
+            let e = out.entry(name.to_string()).or_insert(0);
+            let next = e
+                .checked_add(signed)
+                .ok_or_else(|| format!("unit exponent overflow in '{text}'"))?;
+            if next == i32::MIN {
+                return Err(format!("unit exponent overflow in '{text}'"));
+            }
+            *e = next;
+        }
+        first = false;
+        if end == rest.len() {
+            break;
+        }
+        sign = if rest.as_bytes()[end] == b'/' { -1 } else { 1 };
+        rest = &rest[end + 1..];
+    }
+    out.retain(|_, e| *e != 0);
+    Ok(out)
+}
+
+/// The canonical text of a unit (`kg*m/s^2`); `parse_unit` inverts it.
+pub fn render_unit(u: &UnitExponents) -> String {
+    let part = |n: &String, mag: u32| {
+        if mag == 1 {
+            n.clone()
+        } else {
+            format!("{n}^{mag}")
+        }
+    };
+    let pos: Vec<String> = u
+        .iter()
+        .filter(|(_, e)| **e > 0)
+        .map(|(n, e)| part(n, e.unsigned_abs()))
+        .collect();
+    let neg: Vec<String> = u
+        .iter()
+        .filter(|(_, e)| **e < 0)
+        .map(|(n, e)| part(n, e.unsigned_abs()))
+        .collect();
+    let num = if pos.is_empty() {
+        "1".to_string()
+    } else {
+        pos.join("*")
+    };
+    if neg.is_empty() {
+        num
+    } else {
+        format!("{num}/{}", neg.join("/"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrontendErrorDetail {
     pub items: Vec<FrontendErrorItem>,
@@ -1131,6 +1233,12 @@ pub enum TokenKind {
     String,
     AndAnd,
     OrOr,
+    /// SEP-W2: bitwise operators `&`, `^`, `~`, `<<`, `>>` (`|` is `Pipe`).
+    Amp,
+    Caret,
+    Tilde,
+    Shl,
+    Shr,
     PipeForward,
     /// `|` — bare pipe used as or-pattern separator. M9.4 Wave 2.
     Pipe,
@@ -1146,6 +1254,10 @@ pub enum TokenKind {
     Star,
     Slash,
     Percent,
+    /// SEP-EVO-W1-D / HOLD-1: `?` in `let v = e?;`.
+    Question,
+    /// SEP-W5R / GAP-09: `$` — only meaningful inside `macro_rules!`.
+    Dollar,
     Bang,
     Arrow,
     Implies,
@@ -1337,6 +1449,52 @@ pub struct AstArena {
     sigtable: SigTable,
     pub(crate) symbol_to_id: BTreeMap<String, SymbolId>,
     anchors: SourceAnchors,
+    /// SEP-W4: applied nominal types (boxed: most programs have none).
+    nominal: Box<NominalRegistry>,
+}
+
+#[derive(Clone, Default)]
+struct NominalRegistry {
+    /// Every applied nominal type `Name<Args>`, keyed by its interned
+    /// instance symbol (see [`NominalApp`]).
+    apps: BTreeMap<SymbolId, NominalApp>,
+    /// Concrete instances a substitution needed but that were not
+    /// materialized yet; drained by the instantiation driver.
+    missing: core::cell::RefCell<Vec<(SymbolId, Vec<Type>)>>,
+}
+
+/// SEP-W4 generic nominal types. `Pair<i32, text>` is the ordinary nominal
+/// type `Type::Record(sym)` of a synthesized symbol named `Pair<i32,text>`,
+/// whose record/enum declaration is the template with its parameters
+/// substituted. `Type` itself is unchanged, so an instance is a distinct
+/// nominal type with a monomorphized layout everywhere downstream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NominalApp {
+    pub base: SymbolId,
+    pub args: Vec<Type>,
+    /// Set by materialization: whether the template is an enum.
+    pub is_enum: Option<bool>,
+}
+
+impl NominalApp {
+    /// An application that mentions a type variable (`Pair<?A>`); it only
+    /// occurs inside generic templates.
+    pub fn is_symbolic(&self) -> bool {
+        self.args.iter().any(type_mentions_type_var)
+    }
+}
+
+pub fn type_mentions_type_var(ty: &Type) -> bool {
+    match ty {
+        Type::TypeVar(_) => true,
+        Type::Tuple(items) => items.iter().any(type_mentions_type_var),
+        Type::Sequence(s) => type_mentions_type_var(&s.item),
+        Type::Map(m) => type_mentions_type_var(&m.key) || type_mentions_type_var(&m.val),
+        Type::Closure(c) => type_mentions_type_var(&c.param) || type_mentions_type_var(&c.ret),
+        Type::Measured(b, _) | Type::Option(b) => type_mentions_type_var(b),
+        Type::Result(a, b) => type_mentions_type_var(a) || type_mentions_type_var(b),
+        _ => false,
+    }
 }
 
 /// S2043 CP02: source byte offsets the parser recorded for selected nodes,
@@ -1349,6 +1507,9 @@ struct SourceAnchors {
     exprs: BTreeMap<u32, usize>,
     stmts: BTreeMap<u32, usize>,
     functions: BTreeMap<SymbolId, usize>,
+    /// SEP-EVO-W1-C / GAP-03: operator token offsets of quad-capable binary
+    /// `&&`/`||` expressions, read only by the opt-in W0260 lint.
+    operators: BTreeMap<u32, usize>,
 }
 
 impl PartialEq for AstArena {
@@ -1357,6 +1518,7 @@ impl PartialEq for AstArena {
             && self.stmts == other.stmts
             && self.sigtable == other.sigtable
             && self.symbol_to_id == other.symbol_to_id
+            && self.nominal.apps == other.nominal.apps
     }
 }
 
@@ -1382,6 +1544,16 @@ impl AstArena {
         self.anchors.stmts.insert(id.0, offset);
     }
 
+    /// SEP-W5T / RO-09-1: the start offset of an expression or statement,
+    /// kept only when no more specific anchor was recorded for it.
+    pub(crate) fn anchor_expr_start(&mut self, id: ExprId, offset: usize) {
+        self.anchors.exprs.entry(id.0).or_insert(offset);
+    }
+
+    pub(crate) fn anchor_stmt_start(&mut self, id: StmtId, offset: usize) {
+        self.anchors.stmts.entry(id.0).or_insert(offset);
+    }
+
     /// Records the source byte offset of the name token for top-level function `name`.
     pub(crate) fn set_function_anchor(&mut self, name: SymbolId, offset: usize) {
         self.anchors.functions.entry(name).or_insert(offset);
@@ -1402,10 +1574,26 @@ impl AstArena {
         self.anchors.functions.get(&name).copied()
     }
 
+    /// Records the operator token offset of binary expression `id`.
+    pub(crate) fn set_operator_anchor(&mut self, id: ExprId, offset: usize) {
+        self.anchors.operators.insert(id.0, offset);
+    }
+
+    /// The parser-recorded operator token offset of binary expression `id`.
+    pub(crate) fn operator_anchor(&self, id: ExprId) -> Option<usize> {
+        self.anchors.operators.get(&id.0).copied()
+    }
+
     pub fn alloc_expr(&mut self, expr: Expr) -> ExprId {
         let id = ExprId(self.exprs.len() as u32);
         self.exprs.push(expr);
         id
+    }
+
+    /// SEP-W5R / GAP-09: overwrite an expression node in place (const
+    /// substitution in contract clauses).
+    pub(crate) fn replace_expr(&mut self, id: ExprId, expr: Expr) {
+        self.exprs[id.0 as usize] = expr;
     }
 
     pub fn alloc_stmt(&mut self, stmt: Stmt) -> StmtId {
@@ -1449,6 +1637,119 @@ impl AstArena {
 
     pub fn try_symbol_name(&self, id: SymbolId) -> Option<&str> {
         self.sigtable.resolve(id)
+    }
+
+    /// SEP-W4: interns the instance symbol of `base<args>` and registers it.
+    pub fn register_nominal_app(&mut self, base: SymbolId, args: Vec<Type>) -> SymbolId {
+        let name = self.nominal_app_name(base, &args);
+        let id = self.intern_symbol(&name);
+        self.nominal.apps.entry(id).or_insert(NominalApp {
+            base,
+            args,
+            is_enum: None,
+        });
+        id
+    }
+
+    /// The registered instance symbol of `base<args>`, if any.
+    pub fn lookup_nominal_app(&self, base: SymbolId, args: &[Type]) -> Option<SymbolId> {
+        let id = *self.symbol_to_id.get(&self.nominal_app_name(base, args))?;
+        self.nominal.apps.contains_key(&id).then_some(id)
+    }
+
+    pub fn nominal_app(&self, id: SymbolId) -> Option<&NominalApp> {
+        self.nominal.apps.get(&id)
+    }
+
+    pub fn nominal_apps(&self) -> impl Iterator<Item = (SymbolId, &NominalApp)> {
+        self.nominal.apps.iter().map(|(id, app)| (*id, app))
+    }
+
+    pub(crate) fn set_nominal_app_kind(&mut self, id: SymbolId, is_enum: bool) {
+        if let Some(app) = self.nominal.apps.get_mut(&id) {
+            app.is_enum = Some(is_enum);
+        }
+    }
+
+    /// Records a concrete instance that a substitution needed but could not find.
+    pub fn note_missing_nominal(&self, base: SymbolId, args: Vec<Type>) {
+        let mut missing = self.nominal.missing.borrow_mut();
+        if !missing.iter().any(|(b, a)| *b == base && *a == args) {
+            missing.push((base, args));
+        }
+    }
+
+    pub fn take_missing_nominals(&self) -> Vec<(SymbolId, Vec<Type>)> {
+        core::mem::take(&mut *self.nominal.missing.borrow_mut())
+    }
+
+    /// Deterministic instance name: `Pair<i32,text>`; a type variable is
+    /// written `?T` so a symbolic instance never collides with a concrete
+    /// one naming a record called `T`.
+    pub fn nominal_app_name(&self, base: SymbolId, args: &[Type]) -> String {
+        let mut out = String::from(self.symbol_name(base));
+        out.push('<');
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            self.encode_type_name(arg, &mut out);
+        }
+        out.push('>');
+        out
+    }
+
+    fn encode_type_name(&self, ty: &Type, out: &mut String) {
+        let list = |s: &Self, open: &str, items: &[&Type], out: &mut String| {
+            out.push_str(open);
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                s.encode_type_name(item, out);
+            }
+            out.push(')');
+        };
+        match ty {
+            Type::Quad => out.push_str("quad"),
+            Type::QVec(n) => out.push_str(&format!("qvec[{n}]")),
+            Type::Bool => out.push_str("bool"),
+            Type::Text => out.push_str("text"),
+            Type::Bytes => out.push_str("Bytes"),
+            Type::I32 => out.push_str("i32"),
+            Type::U32 => out.push_str("u32"),
+            Type::Int(kind) => out.push_str(kind.name()),
+            Type::Fx => out.push_str("fx"),
+            Type::F64 => out.push_str("f64"),
+            Type::RangeI32 => out.push_str("RangeI32"),
+            Type::Unit => out.push_str("()"),
+            Type::Record(id) | Type::Adt(id) => out.push_str(self.symbol_name(*id)),
+            Type::TypeVar(id) => {
+                out.push('?');
+                out.push_str(self.symbol_name(*id));
+            }
+            Type::Measured(base, unit) => {
+                self.encode_type_name(base, out);
+                out.push('[');
+                out.push_str(self.symbol_name(*unit));
+                out.push(']');
+            }
+            Type::Tuple(items) => list(self, "(", &items.iter().collect::<Vec<_>>(), out),
+            Type::Option(item) => list(self, "Option(", &[item.as_ref()], out),
+            Type::Result(a, b) => list(self, "Result(", &[a.as_ref(), b.as_ref()], out),
+            Type::Sequence(s) => {
+                out.push_str(&format!("{:?}", s.family));
+                list(self, "(", &[s.item.as_ref()], out)
+            }
+            Type::Map(m) => list(self, "Map(", &[m.key.as_ref(), m.val.as_ref()], out),
+            Type::Closure(c) => {
+                out.push_str("Closure(");
+                self.encode_type_name(&c.param, out);
+                out.push_str("->");
+                self.encode_type_name(&c.ret, out);
+                out.push(')');
+            }
+        }
     }
 }
 
@@ -2225,5 +2526,132 @@ mod tests {
             ),
             SurfaceAuthority::Ambiguous { .. }
         ));
+    }
+}
+
+/// SEP-W4 (`semantic.compiler.int_widths/0.1`): integer families beyond
+/// the original i32/u32. Values are exact; arithmetic traps on overflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum IntKind {
+    I8,
+    I16,
+    I64,
+    U8,
+    U16,
+    U64,
+}
+
+impl IntKind {
+    pub const ALL: [IntKind; 6] = [
+        IntKind::I8,
+        IntKind::I16,
+        IntKind::I64,
+        IntKind::U8,
+        IntKind::U16,
+        IntKind::U64,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            IntKind::I8 => "i8",
+            IntKind::I16 => "i16",
+            IntKind::I64 => "i64",
+            IntKind::U8 => "u8",
+            IntKind::U16 => "u16",
+            IntKind::U64 => "u64",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<IntKind> {
+        IntKind::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
+    /// The portable width code shared with SemCode `$int_*` calls
+    /// (1 i8, 2 i16, 3 i32, 4 i64, 5 u8, 6 u16, 7 u32, 8 u64).
+    pub fn code(self) -> u32 {
+        match self {
+            IntKind::I8 => 1,
+            IntKind::I16 => 2,
+            IntKind::I64 => 4,
+            IntKind::U8 => 5,
+            IntKind::U16 => 6,
+            IntKind::U64 => 8,
+        }
+    }
+
+    pub fn range(self) -> (i128, i128) {
+        match self {
+            IntKind::I8 => (i8::MIN as i128, i8::MAX as i128),
+            IntKind::I16 => (i16::MIN as i128, i16::MAX as i128),
+            IntKind::I64 => (i64::MIN as i128, i64::MAX as i128),
+            IntKind::U8 => (0, u8::MAX as i128),
+            IntKind::U16 => (0, u16::MAX as i128),
+            IntKind::U64 => (0, u64::MAX as i128),
+        }
+    }
+
+    pub fn is_signed(self) -> bool {
+        matches!(self, IntKind::I8 | IntKind::I16 | IntKind::I64)
+    }
+
+    pub fn contains(self, value: i128) -> bool {
+        let (lo, hi) = self.range();
+        (lo..=hi).contains(&value)
+    }
+}
+
+/// SEP-W4: the integer value of a literal-like expression (`5`, `-5`,
+/// `300u16`, `-128i8`) and its suffix family, if any. `None` for every
+/// other expression, including i32/u32-suffixed literals.
+pub fn int_literal_value(expr_id: ExprId, arena: &AstArena) -> Option<(Option<IntKind>, i128)> {
+    match arena.expr(expr_id) {
+        Expr::NumericLiteral(NumericLiteral::I32(n)) => Some((None, i128::from(*n))),
+        Expr::NumericLiteral(NumericLiteral::Unsuffixed(n)) => Some((None, *n)),
+        Expr::NumericLiteral(NumericLiteral::Int(kind, n)) => Some((Some(*kind), *n)),
+        Expr::Unary(UnaryOp::Neg, inner) => {
+            int_literal_value(*inner, arena).map(|(kind, n)| (kind, -n))
+        }
+        Expr::Unary(UnaryOp::Pos, inner) => int_literal_value(*inner, arena),
+        _ => None,
+    }
+}
+
+/// SEP-W4: `$as_T` / `$try_as_T` → (checked, target).
+pub fn int_cast_target(name: &str) -> Option<(bool, Type)> {
+    let (checked, target) = match name.strip_prefix("$try_as_") {
+        Some(target) => (true, target),
+        None => (false, name.strip_prefix("$as_")?),
+    };
+    let ty = match target {
+        "i32" => Type::I32,
+        "u32" => Type::U32,
+        other => Type::Int(IntKind::from_name(other)?),
+    };
+    Some((checked, ty))
+}
+
+#[cfg(test)]
+mod unit_exponent_tests {
+    use super::*;
+    use alloc::string::ToString;
+
+    #[test]
+    fn parse_unit_rejects_exponent_overflow_and_i32_min() {
+        assert!(parse_unit("m^-2147483648").is_err());
+        assert!(parse_unit("1/m^-2147483648").is_err());
+        assert!(parse_unit("m*m^-2147483648").is_err());
+        assert!(parse_unit("m^-2147483648*m").is_err());
+        assert!(parse_unit("m^2000000000*m^2000000000").is_err());
+        assert!(parse_unit("m^-2000000000/m^2000000000").is_err());
+        let ok = parse_unit("kg*m/s^2").unwrap();
+        assert_eq!(render_unit(&ok), "kg*m/s^2");
+        assert_eq!(parse_unit(&render_unit(&ok)).unwrap(), ok);
+    }
+
+    #[test]
+    fn render_unit_never_panics_on_i32_min() {
+        let mut u = UnitExponents::new();
+        u.insert("m".to_string(), i32::MIN);
+        assert_eq!(render_unit(&u), "1/m^2147483648");
     }
 }

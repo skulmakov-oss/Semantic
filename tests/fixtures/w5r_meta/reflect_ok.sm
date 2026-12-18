@@ -1,0 +1,29 @@
+derive(Show, Reflect) record Pt { x: i32, y: i32 }
+derive(Reflect) enum Shape { Dot, Seg(Pt, Pt), Named(text) }
+
+fn describe(r: Reflected) -> text {
+    let mut s = r.type_name + "/" + r.kind + "/" + r.variant + ":";
+    let mut i = 0;
+    while i < len(r.names) {
+        s = s + " " + r.names[i] + "=" + r.values[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+fn main() {
+    let p = Pt { x: 1, y: 2 };
+    print(describe(Pt_reflect(p)));
+    let shapes = [Shape::Dot, Shape::Seg(p, Pt { x: 3, y: 4 }), Shape::Named("n")];
+    for s in shapes { print(describe(Shape_reflect(s))); }
+    let key = "y";
+    match Pt_field(p, key) {
+        Option::Some(v) => { print("field y = " + v); }
+        Option::None => { print("no field"); }
+    }
+    match Pt_field(p, "z") {
+        Option::Some(v) => { print(v); }
+        Option::None => { print("no field z"); }
+    }
+    return;
+}

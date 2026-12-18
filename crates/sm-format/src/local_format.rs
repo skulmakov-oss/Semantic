@@ -30,6 +30,13 @@ pub const MAGIC26: [u8; 8] = *b"SEMCOD26";
 pub const MAGIC27: [u8; 8] = *b"SEMCOD27";
 /// #2119: executable nominal record Map keys.
 pub const MAGIC28: [u8; 8] = *b"SEMCOD28";
+/// SEP-W2 (OWNER language expansion GO 2026-12-13): native Map removal and
+/// structural Map/Bytes equality.
+pub const MAGIC29: [u8; 8] = *b"SEMCOD29";
+/// SEP-W2: integer bit operations and f64/fx ordering.
+pub const MAGIC30: [u8; 8] = *b"SEMCOD30";
+/// SEP-W4: i8/i16/i64/u8/u16/u64 values and checked integer conversions.
+pub const MAGIC31: [u8; 8] = *b"SEMCOD31";
 
 /// Deterministic 64-bit capability bitmask for SemCode header admission.
 ///
@@ -209,6 +216,19 @@ pub const CAP_BYTES_ENDIAN: u64 = 1u64 << 29;
 pub const CAP_MAP_OBSERVATION: u64 = 1u64 << 30;
 /// #2119: versioned admission for fixed nominal record Map keys.
 pub const CAP_STRUCTURAL_MAP_KEYS: u64 = 1u64 << 31;
+/// SEP-W2: first capability above the frozen `u32` registry. Admits the
+/// native persistent-tree removal calls `map_remove` / `$map_record_remove`.
+pub const CAP_MAP_REMOVE: u64 = 1u64 << 32;
+/// SEP-W2: admits `$structural_eq`, the deep equality of Map and Bytes values
+/// behind source `==` / `!=` (charged per visited value, see vm.md).
+pub const CAP_STRUCTURAL_EQUALITY: u64 = 1u64 << 33;
+/// SEP-W2: `$bit_and/or/xor/not/shl/shr` on i32/u32 (`semantic.compiler.bits/0.1`).
+pub const CAP_INTEGER_BITS: u64 = 1u64 << 34;
+/// SEP-W2: `$real_lt` / `$real_le` on same-family f64 (IEEE) or fx operands.
+pub const CAP_REAL_ORDERING: u64 = 1u64 << 35;
+/// SEP-W4: `$int_*` calls on the i8/i16/i64/u8/u16/u64 families
+/// (`semantic.compiler.int_widths/0.1`).
+pub const CAP_INTEGER_WIDTHS: u64 = 1u64 << 36;
 
 pub const SIGNATURE_SECTION_TAG: [u8; 4] = *b"SIG0";
 
@@ -589,7 +609,68 @@ pub const HEADER_V28: SemcodeHeaderSpec = SemcodeHeaderSpec {
     capabilities: HEADER_V27.capabilities | CAP_STRUCTURAL_MAP_KEYS,
 };
 
+/// SEP-W2: rev28's layout unchanged; adds the first two post-`u32` capabilities.
+pub const HEADER_V29: SemcodeHeaderSpec = SemcodeHeaderSpec {
+    magic: MAGIC29,
+    epoch: 0,
+    rev: 30,
+    capabilities: HEADER_V28.capabilities | CAP_MAP_REMOVE | CAP_STRUCTURAL_EQUALITY,
+};
+
+/// SEP-W2: rev30's layout unchanged; adds bit operations and real ordering.
+pub const HEADER_V30: SemcodeHeaderSpec = SemcodeHeaderSpec {
+    magic: MAGIC30,
+    epoch: 0,
+    rev: 31,
+    capabilities: HEADER_V29.capabilities | CAP_INTEGER_BITS | CAP_REAL_ORDERING,
+};
+
+/// SEP-W4: rev31's layout unchanged; adds the wider integer families.
+pub const HEADER_V31: SemcodeHeaderSpec = SemcodeHeaderSpec {
+    magic: MAGIC31,
+    epoch: 0,
+    rev: 32,
+    capabilities: HEADER_V30.capabilities | CAP_INTEGER_WIDTHS,
+};
+
 /// The executable arity of compiler-internal structural Map calls.
+/// SEP-W2: rev30 native calls: `(arity, required capability bits)`.
+pub fn rev30_builtin(name: &str) -> Option<(usize, u64)> {
+    match name {
+        "map_remove" => Some((2, CAP_MAP_VALUES | CAP_MAP_REMOVE)),
+        "$map_record_remove" => {
+            Some((2, CAP_MAP_VALUES | CAP_STRUCTURAL_MAP_KEYS | CAP_MAP_REMOVE))
+        }
+        "$structural_eq" => Some((2, CAP_STRUCTURAL_EQUALITY)),
+        _ => None,
+    }
+}
+
+/// SEP-W2: rev31 native calls: `(arity, required capability bits)`.
+pub fn rev31_builtin(name: &str) -> Option<(usize, u64)> {
+    match name {
+        "$bit_not" => Some((1, CAP_INTEGER_BITS)),
+        "$bit_and" | "$bit_or" | "$bit_xor" | "$bit_shl" | "$bit_shr" => {
+            Some((2, CAP_INTEGER_BITS))
+        }
+        "$real_lt" | "$real_le" => Some((2, CAP_REAL_ORDERING)),
+        _ => None,
+    }
+}
+
+/// SEP-W4: rev32 native calls: `(arity, required capability bits)`.
+/// Width codes: 1 i8, 2 i16, 3 i32, 4 i64, 5 u8, 6 u16, 7 u32, 8 u64.
+pub fn rev32_builtin(name: &str) -> Option<(usize, u64)> {
+    match name {
+        "$int_neg" | "$int_not" => Some((1, CAP_INTEGER_WIDTHS)),
+        "$int_add" | "$int_sub" | "$int_mul" | "$int_div" | "$int_mod" | "$int_lt" | "$int_le"
+        | "$int_and" | "$int_or" | "$int_xor" | "$int_shl" | "$int_shr" | "$int_cast"
+        | "$int_try_cast" => Some((2, CAP_INTEGER_WIDTHS)),
+        "$int_const" => Some((3, CAP_INTEGER_WIDTHS)),
+        _ => None,
+    }
+}
+
 pub fn structural_map_builtin_arity(name: &str) -> Option<usize> {
     match name {
         "$map_record_len" | "$map_record_keys" => Some(1),
@@ -605,6 +686,7 @@ pub fn supported_headers() -> &'static [SemcodeHeaderSpec] {
         HEADER_V8, HEADER_V9, HEADER_V10, HEADER_V11, HEADER_V12, HEADER_V13, HEADER_V14,
         HEADER_V15, HEADER_V16, HEADER_V17, HEADER_V18, HEADER_V19, HEADER_V20, HEADER_V21,
         HEADER_V22, HEADER_V23, HEADER_V24, HEADER_V25, HEADER_V26, HEADER_V27, HEADER_V28,
+        HEADER_V29, HEADER_V30, HEADER_V31,
     ]
 }
 
@@ -972,6 +1054,9 @@ pub enum CallableValueFamily {
     Adt = 13,
     Unit = 14,
     Bytes = 15,
+    /// SEP-W4 (rev32): any i8/i16/i64/u8/u16/u64 value; the exact width is
+    /// checked statically and by every `$int_*` operation.
+    Int = 16,
 }
 
 impl CallableValueFamily {
@@ -996,6 +1081,7 @@ impl CallableValueFamily {
             x if x == Self::Adt as u8 => Ok(Self::Adt),
             x if x == Self::Unit as u8 => Ok(Self::Unit),
             x if x == Self::Bytes as u8 => Ok(Self::Bytes),
+            x if x == Self::Int as u8 => Ok(Self::Int),
             _ => Err(SemcodeFormatError::UnknownOpcode(v)),
         }
     }

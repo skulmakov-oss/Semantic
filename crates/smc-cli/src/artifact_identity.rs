@@ -128,6 +128,23 @@ pub struct ArtifactProvenance {
     pub producer: ProducerToolchainIdentity,
     pub source: ProvenanceSourceIdentity,
     pub contract: ProvenanceContractIdentity,
+    /// Package profile selected through `semantic.toml` `[profile]` (SEP-W5
+    /// M2). Absent when the package has no `[profile]` table, so such
+    /// packages keep byte-identical provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProvenanceProfileIdentity>,
+}
+
+/// Effective package profile and where each part came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenanceProfileIdentity {
+    /// `<opt>+<cost_model>`, for example `O1+calibrated-v3`.
+    pub id: String,
+    pub opt: String,
+    pub cost_model: String,
+    /// `cli`, `manifest` or `default`.
+    pub opt_source: String,
+    pub cost_model_source: String,
 }
 
 /// Status of provenance resolution for an artifact.
@@ -1003,6 +1020,7 @@ pub fn generate_companion_provenance(
         producer: ProducerToolchainIdentity::default(),
         source: capture_source_identity(source_path, package_name, package_version)?,
         contract: ProvenanceContractIdentity::default(),
+        profile: None,
     })
 }
 

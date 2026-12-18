@@ -2,9 +2,7 @@ use crate::package_manifest::{
     admit_package_entry_module, resolve_package_import_path, PACKAGE_IMPORT_SEPARATOR,
 };
 use crate::source_access::SourceAccess;
-use sm_front::types::{
-    AstArena, ExecutableImport, Expr, ExprId, Function, Stmt, StmtId, SymbolId, TokenKind, Type,
-};
+use sm_front::types::{AstArena, ExecutableImport, Function, SymbolId, TokenKind, Type};
 use sm_front::{
     admit_logos_program_with_profile, admit_program_with_profile, lex, parse_program_with_profile,
     resolve_surface_authority, FrontendError, LogosProgram, ParserProfile, Program,
@@ -32,8 +30,15 @@ pub(crate) fn read_raw_source(path: &Path) -> Result<String, String> {
     let canonical = path
         .canonicalize()
         .map_err(|e| format!("failed to resolve '{}': {}", path.display(), e))?;
-    std::fs::read_to_string(&canonical)
-        .map_err(|e| format!("failed to read '{}': {}", canonical.display(), e))
+    let source = std::fs::read_to_string(&canonical)
+        .map_err(|e| format!("failed to read '{}': {}", canonical.display(), e))?;
+    // SEP-W5R / GAP-09: user derives expand here so every consumer sees the
+    // same text (idempotent: the expansion contains no `derive_macro`).
+    match sm_ir::expand_user_derives(&source) {
+        Ok(Some(expanded)) => Ok(expanded),
+        Ok(None) => Ok(source),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// #1933: raw-root surface authority, frozen once and carried through
@@ -97,6 +102,13 @@ pub(crate) fn prepare_source(path: &Path) -> Result<(String, PreparedSource), Pr
 pub(crate) fn prepare_source_text(
     source: String,
 ) -> Result<(String, PreparedSource), PrepareSourceError> {
+    // SEP-W5R / GAP-09: user derives are expanded before classification; the
+    // expansion preserves every byte offset of the original text.
+    let source = match sm_ir::expand_user_derives(&source) {
+        Ok(Some(expanded)) => expanded,
+        Ok(None) => source,
+        Err(error) => return Err(PrepareSourceError::Lex { source, error }),
+    };
     let parser_profile = ParserProfile::foundation_default();
     let tokens = lex(&source).map_err(|error| PrepareSourceError::Lex {
         source: source.clone(),
@@ -468,9 +480,17 @@ fn collect_executable_bundle_plan(
     // the canonical check, disk otherwise).
     let source = access.read_source(&canonical)?;
     let program = parse_program_with_profile(&source, parser_profile).map_err(|e| {
+        // SEP-EVO-W1-B / GAP-02: name the helper line and column (Unicode
+        // scalar columns over the UTF-8 source) in the E0009 text. The
+        // diagnostic itself stays unlocated (`source`/`range` null).
+        let location = source
+            .is_char_boundary(e.pos)
+            .then(|| crate::canonical_check::line_column(&source, e.pos))
+            .map(|(line, column)| format!(" (at {}:{}:{})", display, line, column))
+            .unwrap_or_default();
         format!(
-            "executable helper module '{}' must parse on the Rust-like source path: {}",
-            display, e
+            "executable helper module '{}' must parse on the Rust-like source path: {}{}",
+            display, e, location
         )
     })?;
     visiting.push(canonical.clone());
@@ -865,7 +885,7 @@ fn render_type_params_with_bounds(
     format!("<{}>", rendered.join(", "))
 }
 
-fn render_type(arena: &AstArena, ty: &Type) -> String {
+pub(crate) fn render_type(arena: &AstArena, ty: &Type) -> String {
     match ty {
         Type::Quad => "quad".to_string(),
         Type::QVec(width) => format!("qvec{}", width),
@@ -885,6 +905,7 @@ fn render_type(arena: &AstArena, ty: &Type) -> String {
         ),
         Type::I32 => "i32".to_string(),
         Type::U32 => "u32".to_string(),
+        Type::Int(kind) => kind.name().to_string(),
         Type::Fx => "fx".to_string(),
         Type::F64 => "f64".to_string(),
         Type::Measured(base, unit) => {
@@ -927,7 +948,8 @@ fn collect_required_local_functions(
             continue;
         };
         let mut deps = BTreeSet::<String>::new();
-        collect_local_calls_from_function(arena, func, functions_by_name, &mut deps);
+        sm_front::calls::called_names(arena, func, &mut deps);
+        deps.retain(|dep| functions_by_name.contains_key(dep));
         for dep in deps {
             if !required.contains(&dep) {
                 queue.push(dep);
@@ -935,249 +957,6 @@ fn collect_required_local_functions(
         }
     }
     required
-}
-
-fn collect_local_calls_from_function(
-    arena: &AstArena,
-    func: &Function,
-    functions_by_name: &BTreeMap<String, &Function>,
-    out: &mut BTreeSet<String>,
-) {
-    for expr in func.param_defaults.iter().flatten() {
-        collect_local_calls_from_expr(arena, *expr, functions_by_name, out);
-    }
-    for expr in &func.requires {
-        collect_local_calls_from_expr(arena, *expr, functions_by_name, out);
-    }
-    for expr in &func.ensures {
-        collect_local_calls_from_expr(arena, *expr, functions_by_name, out);
-    }
-    for expr in &func.invariants {
-        collect_local_calls_from_expr(arena, *expr, functions_by_name, out);
-    }
-    for stmt in &func.body {
-        collect_local_calls_from_stmt(arena, *stmt, functions_by_name, out);
-    }
-}
-
-fn collect_local_calls_from_stmt(
-    arena: &AstArena,
-    stmt_id: StmtId,
-    functions_by_name: &BTreeMap<String, &Function>,
-    out: &mut BTreeSet<String>,
-) {
-    match arena.stmt(stmt_id) {
-        Stmt::Const { value, .. }
-        | Stmt::Let { value, .. }
-        | Stmt::Discard { value, .. }
-        | Stmt::Assign { value, .. }
-        | Stmt::AssignTuple { value, .. } => {
-            collect_local_calls_from_expr(arena, *value, functions_by_name, out)
-        }
-        Stmt::Break(Some(value)) => {
-            collect_local_calls_from_expr(arena, *value, functions_by_name, out)
-        }
-        Stmt::Break(None) | Stmt::Continue => {}
-        Stmt::LetTuple { value, .. } | Stmt::LetRecord { value, .. } => {
-            collect_local_calls_from_expr(arena, *value, functions_by_name, out);
-        }
-        Stmt::LetElseRecord {
-            value, else_return, ..
-        }
-        | Stmt::LetElseTuple {
-            value, else_return, ..
-        } => {
-            collect_local_calls_from_expr(arena, *value, functions_by_name, out);
-            if let Some(expr) = else_return {
-                collect_local_calls_from_expr(arena, *expr, functions_by_name, out);
-            }
-        }
-        Stmt::ForEach { iterable, body, .. } => {
-            collect_local_calls_from_expr(arena, *iterable, functions_by_name, out);
-            for stmt in body {
-                collect_local_calls_from_stmt(arena, *stmt, functions_by_name, out);
-            }
-        }
-        Stmt::ForRange { range, body, .. } => {
-            collect_local_calls_from_expr(arena, *range, functions_by_name, out);
-            for stmt in body {
-                collect_local_calls_from_stmt(arena, *stmt, functions_by_name, out);
-            }
-        }
-        Stmt::While { condition, body } => {
-            collect_local_calls_from_expr(arena, *condition, functions_by_name, out);
-            for stmt in body {
-                collect_local_calls_from_stmt(arena, *stmt, functions_by_name, out);
-            }
-        }
-        Stmt::Loop { body } => {
-            for stmt in body {
-                collect_local_calls_from_stmt(arena, *stmt, functions_by_name, out);
-            }
-        }
-        Stmt::Guard {
-            condition,
-            else_return,
-        } => {
-            collect_local_calls_from_expr(arena, *condition, functions_by_name, out);
-            if let Some(expr) = else_return {
-                collect_local_calls_from_expr(arena, *expr, functions_by_name, out);
-            }
-        }
-        Stmt::If {
-            condition,
-            then_block,
-            else_block,
-        } => {
-            collect_local_calls_from_expr(arena, *condition, functions_by_name, out);
-            for stmt in then_block {
-                collect_local_calls_from_stmt(arena, *stmt, functions_by_name, out);
-            }
-            for stmt in else_block {
-                collect_local_calls_from_stmt(arena, *stmt, functions_by_name, out);
-            }
-        }
-        Stmt::Match {
-            scrutinee,
-            arms,
-            default,
-        } => {
-            collect_local_calls_from_expr(arena, *scrutinee, functions_by_name, out);
-            for arm in arms {
-                if let Some(guard) = arm.guard {
-                    collect_local_calls_from_expr(arena, guard, functions_by_name, out);
-                }
-                for stmt in &arm.block {
-                    collect_local_calls_from_stmt(arena, *stmt, functions_by_name, out);
-                }
-            }
-            for stmt in default.iter().flatten() {
-                collect_local_calls_from_stmt(arena, *stmt, functions_by_name, out);
-            }
-        }
-        Stmt::Return(expr) => {
-            if let Some(expr) = expr {
-                collect_local_calls_from_expr(arena, *expr, functions_by_name, out);
-            }
-        }
-        Stmt::Expr(expr) => collect_local_calls_from_expr(arena, *expr, functions_by_name, out),
-    }
-}
-
-fn collect_local_calls_from_expr(
-    arena: &AstArena,
-    expr_id: ExprId,
-    functions_by_name: &BTreeMap<String, &Function>,
-    out: &mut BTreeSet<String>,
-) {
-    match arena.expr(expr_id) {
-        Expr::SequenceLiteral(sequence) => {
-            for item in &sequence.items {
-                collect_local_calls_from_expr(arena, *item, functions_by_name, out);
-            }
-        }
-        Expr::Tuple(items) => {
-            for item in items {
-                collect_local_calls_from_expr(arena, *item, functions_by_name, out);
-            }
-        }
-        Expr::RecordLiteral(record) => {
-            for field in &record.fields {
-                collect_local_calls_from_expr(arena, field.value, functions_by_name, out);
-            }
-        }
-        Expr::RecordField(record) => {
-            collect_local_calls_from_expr(arena, record.base, functions_by_name, out);
-        }
-        Expr::SequenceIndex(index) => {
-            collect_local_calls_from_expr(arena, index.base, functions_by_name, out);
-            collect_local_calls_from_expr(arena, index.index, functions_by_name, out);
-        }
-        Expr::Closure(closure) => {
-            collect_local_calls_from_expr(arena, closure.body, functions_by_name, out);
-        }
-        Expr::RecordUpdate(update) => {
-            collect_local_calls_from_expr(arena, update.base, functions_by_name, out);
-            for field in &update.fields {
-                collect_local_calls_from_expr(arena, field.value, functions_by_name, out);
-            }
-        }
-        Expr::AdtCtor(ctor) => {
-            for payload in &ctor.payload {
-                collect_local_calls_from_expr(arena, *payload, functions_by_name, out);
-            }
-        }
-        Expr::Call(callee, args) => {
-            let callee_name = arena.symbol_name(*callee).to_string();
-            if functions_by_name.contains_key(&callee_name) {
-                out.insert(callee_name);
-            }
-            for arg in args {
-                collect_local_calls_from_expr(arena, arg.value, functions_by_name, out);
-            }
-        }
-        Expr::Unary(_, inner) => {
-            collect_local_calls_from_expr(arena, *inner, functions_by_name, out)
-        }
-        Expr::Binary(left, _, right) => {
-            collect_local_calls_from_expr(arena, *left, functions_by_name, out);
-            collect_local_calls_from_expr(arena, *right, functions_by_name, out);
-        }
-        Expr::Range(range) => {
-            collect_local_calls_from_expr(arena, range.start, functions_by_name, out);
-            collect_local_calls_from_expr(arena, range.end, functions_by_name, out);
-        }
-        Expr::Block(block) => {
-            for stmt in &block.statements {
-                collect_local_calls_from_stmt(arena, *stmt, functions_by_name, out);
-            }
-            collect_local_calls_from_expr(arena, block.tail, functions_by_name, out);
-        }
-        Expr::If(expr) => {
-            collect_local_calls_from_expr(arena, expr.condition, functions_by_name, out);
-            collect_local_calls_from_block(arena, &expr.then_block, functions_by_name, out);
-            collect_local_calls_from_block(arena, &expr.else_block, functions_by_name, out);
-        }
-        Expr::IfLet(expr) => {
-            collect_local_calls_from_expr(arena, expr.value, functions_by_name, out);
-            collect_local_calls_from_block(arena, &expr.then_block, functions_by_name, out);
-            collect_local_calls_from_block(arena, &expr.else_block, functions_by_name, out);
-        }
-        Expr::Match(expr) => {
-            collect_local_calls_from_expr(arena, expr.scrutinee, functions_by_name, out);
-            for arm in &expr.arms {
-                if let Some(guard) = arm.guard {
-                    collect_local_calls_from_expr(arena, guard, functions_by_name, out);
-                }
-                collect_local_calls_from_block(arena, &arm.block, functions_by_name, out);
-            }
-            if let Some(default) = &expr.default {
-                collect_local_calls_from_block(arena, default, functions_by_name, out);
-            }
-        }
-        Expr::Loop(loop_expr) => {
-            for stmt in &loop_expr.body {
-                collect_local_calls_from_stmt(arena, *stmt, functions_by_name, out);
-            }
-        }
-        Expr::QuadLiteral(_)
-        | Expr::BoolLiteral(_)
-        | Expr::TextLiteral(_)
-        | Expr::NumericLiteral(_)
-        | Expr::Var(_) => {}
-    }
-}
-
-fn collect_local_calls_from_block(
-    arena: &AstArena,
-    block: &sm_front::types::BlockExpr,
-    functions_by_name: &BTreeMap<String, &Function>,
-    out: &mut BTreeSet<String>,
-) {
-    for stmt in &block.statements {
-        collect_local_calls_from_stmt(arena, *stmt, functions_by_name, out);
-    }
-    collect_local_calls_from_expr(arena, block.tail, functions_by_name, out);
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {

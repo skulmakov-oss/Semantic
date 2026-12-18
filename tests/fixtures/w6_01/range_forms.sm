@@ -1,0 +1,43 @@
+fn stmt_i32(x: i32) -> i32 {
+    match x {
+        2147483646..2147483647 => { return 1; }
+        0..1 => { return 2; }
+        7..8 | 20..=22 | 30 => { return 4; }
+        _ => { return 0; }
+    }
+}
+
+fn loop_u32(x: u32) -> i32 {
+    let r: i32 = loop {
+        match x {
+            4294967294..4294967295 => { break 1; }
+            4294967295..=4294967295 => { break 2; }
+            0..1 => { break 3; }
+            2147483647..=2147483648 => { break 4; }
+            _ => { break 0; }
+        }
+    };
+    return r;
+}
+
+fn main() {
+    assert(stmt_i32(2147483646) == 1);
+    assert(stmt_i32(2147483647) == 0);
+    assert(stmt_i32(0) == 2);
+    assert(stmt_i32(1) == 0);
+    assert(stmt_i32(0 - 1) == 0);
+    assert(stmt_i32(7) == 4);
+    assert(stmt_i32(8) == 0);
+    assert(stmt_i32(20) == 4);
+    assert(stmt_i32(22) == 4);
+    assert(stmt_i32(23) == 0);
+    assert(stmt_i32(30) == 4);
+    assert(loop_u32(4294967294u32) == 1);
+    assert(loop_u32(4294967295u32) == 2);
+    assert(loop_u32(0u32) == 3);
+    assert(loop_u32(1u32) == 0);
+    assert(loop_u32(2147483647u32) == 4);
+    assert(loop_u32(2147483648u32) == 4);
+    assert(loop_u32(2147483649u32) == 0);
+    return;
+}

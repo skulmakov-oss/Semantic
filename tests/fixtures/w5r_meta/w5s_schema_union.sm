@@ -1,0 +1,25 @@
+derive(Show, Eq, Schema, Reflect)
+wire schema Event version(2) { Click { x: i32, y: i32 }, Key { code: i32 }, Quit {} }
+
+fn weight(e: Event) -> i32 {
+    match e {
+        Event::Click(x, y) => { return x + y; }
+        Event::Key(c) => { return c * 10; }
+        Event::Quit => { return 0; }
+    }
+}
+
+fn main() {
+    let es = [Event::Click(1, 2), Event::Key(4), Event::Quit];
+    let mut s: i32 = 0;
+    for e in es {
+        s = s + weight(e);
+        print(Event_show(e) + " tag=" + to_text(Event_tag(e)));
+    }
+    print(to_text(s));
+    print(Event_schema());
+    assert(Event_eq(Event::Key(4), Event::Key(4)));
+    assert(!Event_eq(Event::Key(4), Event::Quit));
+    print(reflected_text(Event_reflect(Event::Click(5, 6))));
+    return;
+}

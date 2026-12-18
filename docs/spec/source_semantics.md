@@ -92,6 +92,23 @@ Current v0 record declaration semantics:
 - explicit record `let-else` uses `let RecordName { field: target, ... } = value else return ...;`
 - record `let-else` currently treats only explicit `quad` literal field targets as refutable checks
 - record equality is allowed only when every field type already supports stable equality
+- a non-generic, non-recursive enum supports stable equality when every variant
+  payload type does (SEP-EVO-W1-D); two values are equal iff they are the same
+  variant with equal payloads; enums with a Map, closure or Bytes payload stay
+  outside `==`/`!=`
+- the right operand of `==`/`!=` may be `Option::None`, `[]` or `map_empty()`,
+  typed by the left operand; `map_get`'s default and `map_set`'s value take the
+  map value type as context (SEP-EVO-W1-D)
+- parameter and call-argument lists admit one trailing comma (SEP-EVO-W1-D)
+- bounded `?` (SEP-EVO-W1-D / HOLD-1): `let [mut] v [: T] = e?;` is admitted only
+  as a direct statement of a statement block of a function returning
+  `Option(_)` or `Result(_, E)`. It means `match e { Option::Some(p) => { let v
+  = p; <rest of the block> } Option::None => { return Option::None; } }`
+  (respectively `Result::Ok(p)` / `Result::Err(e) => { return Result::Err(e); }`):
+  the operand must be of the function's family and, for `Result`, carry an
+  identical error type. `?` in any other position (expressions, value blocks,
+  closures, unit functions) is rejected, as is `?` after an operator
+  expression (`a + o?`); there is no implicit conversion and no new instruction
 
 Current v0 schema declaration semantics:
 
@@ -324,25 +341,86 @@ Current first-wave units-of-measure semantics:
   `Result(T, E)` when those positions contain supported numeric families
 - lowering erases units after semantic validation and reuses the existing
   numeric lowering path
-- `fx` should be read as a stable value-transport and equality family inside the
-  current line; binary arithmetic on `fx` remains outside the current contract
-- unary `+` / unary `-` for `fx` remain limited to literal formation, not
-  general `fx` expression rewriting; on a measured `fx` value this surfaces
-  as the same explicit narrow-slice-gap rejection as measured `fx` binary
-  `+`/`-`
-- binary and unary `+`/`-` are admitted only for measured `f64`; measured
-  `i32`/`u32` binary and unary `+`/`-` are rejected as unsupported operators
-  (see "Operator Meaning" below for the full per-family breakdown and test
-  evidence)
+- measured arithmetic on every carrier follows the dimension algebra below
+  (SEP-W5T / RO-09-6); each operation keeps its plain carrier's own numeric
+  contract (see "Operator Meaning" below)
 
 Current v0 limits:
 
 - unit annotations are compile-time-only source contracts, not VM value tags
-- implicit conversion between unit symbols is not part of the stable contract
-- compound unit algebra, conversion tables, and inference from untyped numeric
-  literals are not part of the first-wave surface
-- `*`, `/`, and `%` on unit-carrying values are rejected in the first-wave
-  contract
+- implicit conversion between unit symbols is not part of the contract;
+  conversions are explicit (a `units` block, below, or a typed factor)
+- units are not inferred for untyped numeric literals: a literal is either a
+  dimensionless factor or takes a unit from a typed position
+- `%` on unit-carrying values is rejected (a remainder has no defined unit)
+
+SEP-W5S / RO-09-6 compound units (minimal dimension algebra, measured `f64`):
+
+- a unit annotation is a unit expression: `f64[m/s]`, `f64[kg*m/s^2]`,
+  `f64[s^-1]`. Factors are joined by `*`/`/` (a `/` divides by the next
+  factor only), `^k` is an integer exponent, and `1` may lead (`f64[1/s]`).
+  It is interned in canonical form (base units sorted, positive exponents
+  first, then `/` factors), so `f64[m*s^-1]` and `f64[m/s]` are the same
+  type. A dimensionless annotation (`f64[m/m]`) is rejected.
+- measured `f64` `*` and `/` add or subtract exponents. A plain `f64` operand
+  (including a literal) is a dimensionless scale factor. A dimensionless
+  result is plain `f64`.
+- (superseded by SEP-W5T below) a result unit no longer needs to be named
+  anywhere in the program; it is inferred.
+- conversions are explicit factors (`d_km * k` with `k: f64[m/km]`); there is
+  no implicit conversion. `+`/`-` still require identical units.
+- (superseded by SEP-W5T below) measured `i32`/`u32`/`fx` now share the
+  algebra.
+
+SEP-W5T / RO-09-6 coherent unit algebra (every measured carrier):
+
+- carriers: measured `f64`, `i32`, `u32` and `fx` all support `*` and `/`
+  (exponents add/subtract as above) and same-unit `+`/`-`; unary `-`/`+` is
+  admitted wherever the plain carrier has it (`f64`, `fx`, `i32`; not
+  `u32`). Both operands must share the carrier (no cross-family arithmetic);
+  a plain operand of the same carrier is a dimensionless scale factor, and a
+  dimensionless result is the plain carrier.
+- overflow and rounding are the carrier's own, unchanged by units: `i32`
+  wraps, `u32` traps on overflow/underflow, `fx` (scale 0.001) truncates
+  `*`/`/` toward zero and traps on overflow, `f64` is IEEE binary64.
+  Integer `/` truncates and traps on division by zero.
+- inferred result units: a product or quotient may have a unit no annotation
+  names (`let v = d / t;` is `f64[m/s]`). The parser runs a bounded
+  fixpoint (at most 256 derived units per program) that interns each derived
+  unit the checker requests; past the bound the diagnostic "the derived unit
+  'U' could not be inferred within the unit-inference bound" stands. Programs
+  without unit annotations do not run it.
+- versioned unit definitions: at most one top-level block
+  `units version(V) { u = p b; w = p/q b; }` defines each unit `u` as the
+  exact positive rational `p/q` (integers `1..=1e9`, reduced) times a base or
+  earlier-defined unit `b`. Transitive chains within the same base dimension
+  compose via exact rational arithmetic (cycles are rejected; composed factors
+  must stay within `[1e-9, 1e9]` and numerator/denominator `<= 2^53`). It
+  expands to `units_version() -> i32`, `units_table() -> text` (the canonical
+  table, so a program can pin the definitions it was built against) and typed
+  conversion functions for every pair connected by a chain (unless overridden
+  by a user-defined `convert_u_to_v` function), so converting an incompatible
+  unit is a type error:
+  - `convert_u_to_b` / `convert_b_to_u` (`f64`): the composed rational factor
+    is rounded once to nearest-even binary64 and applied by one multiplication
+    (at most one further rounding).
+  - only for integer factors (`q == 1`): `convert_u_to_b_i32` /
+    `convert_u_to_b_u32` scale up and refuse overflow (`i32`: an exact
+    back-division check fails the assertion; `u32`: the checked multiply
+    traps), and `convert_b_to_u_exact_i32` / `convert_b_to_u_exact_u32` return
+    `Option`, `None` unless the value is an exact multiple.
+  - only when both factors are exact at 0.001 and fit `fx`:
+    `convert_u_to_b_fx` / `convert_b_to_u_fx` (truncating, trapping `fx`
+    multiplication).
+  A conversion a definition cannot provide exactly is not generated: calling
+  it is an unknown-function error, not a silent approximation.
+- unit exponent arithmetic (`*`, `/`, `^k`) is checked: exponent overflow
+  (including `i32::MIN`, which has no symmetric `i32` negation) is a compile
+  error rather than silent saturation.
+- `%` on measured values stays rejected. Same-carrier, same-unit ordering
+  comparisons (`<`, `<=`, `>`, `>=`) are admitted on measured `i32`, `u32`,
+  `f64` (IEEE semantics, NaN comparisons false), and `fx`; cross-unit or
+  cross-carrier ordering stays rejected.
 
 ## Range Literal
 
@@ -469,10 +547,16 @@ Return completeness (S2043):
   last statement must be `return expr;`, an `if` whose both branches end in
   such a statement, or a statement `match` whose every arm and explicit `_`
   default do
-- loops, `guard`, and a `match` without `_` never count as returning (the
-  implicit default of an exhaustive `match` traps and then reaches the code
-  after the `match`); a `return` followed by further statements does not make
+- loops, `guard`, and a guarded or non-exhaustive `match` without `_` never
+  count as returning; a `return` followed by further statements does not make
   the block return; no implicit or artificial return value is ever produced
+- SEP-EVO-W1-D (S2043 amendment, OWNER GO 2026-12-12): a statement `match`
+  without `_` whose arms are all unguarded and statically exhaustive over an
+  enum, `Option(T)` or `Result(T, E)` scrutinee counts as returning when every
+  arm must return. Its implicit default remains a terminal trap: in a non-unit
+  function it no longer reaches a join (the trap block closes with a jump to
+  itself, unreachable once the trap fires), so no value is fabricated. In a
+  `unit` function and inside loop expressions the lowering is unchanged
 - violations are rejected by `smc check` and `smc compile` alike with
   `E0201` `function '<name>' may exit without returning <type>`; the rule is
   exactly the one the IR lowering can prove, so both commands accept and
@@ -630,6 +714,10 @@ Current v0 limit:
   lists
 - tuple destructuring assignment does not introduce new bindings; every named
   item must already resolve to an existing non-const local
+- SEP-W6-01 successor candidate (`foundation_source_profile_v1_3.md`): plain
+  tuple `let` and tuple `let-else` also accept nested tuple items, bound
+  through typed temporaries with the right-hand side evaluated once; the
+  remaining items of this list are unchanged
 - nested tuple patterns, tuple field access, and general tuple pattern matching
   are not yet part of the stable source contract
 - plain `let name = expr else ...` is not yet part of the stable source
@@ -674,7 +762,10 @@ expression with exactly the meaning of
 - `PATTERN` admits exactly the `match` arm patterns, with the same
   boundaries: or-patterns are rejected by the type checker, and integer
   range patterns are type-checked but rejected deterministically by the IR
-  backend, as for `match`
+  backend, as for `match` (Foundation Source 1.2; under the SEP-W6-01
+  successor candidate `foundation_source_profile_v1_3.md`, or-patterns with
+  consistent bindings and nonempty `i32`/`u32` ranges are accepted here
+  exactly as in `match`)
 - it compiles through the verifier-first path at every optimization level
   with no instruction, SemCode revision or VM behavior of its own
 - a `match` or `if let` expression with a `ref` capture, nested in `THEN`
@@ -894,6 +985,12 @@ Current short-lambda semantics:
   contextual `Closure(T -> U)` positions
 - admitted standalone closure literals record immutable capture inventory in
   declaration order of first use
+- a name used inside a closure literal only as the callee of a direct closure
+  call (`x => f(g(x))`) is part of that immutable capture inventory when it
+  resolves to an enclosing `Closure` binding; such callee captures follow the
+  value captures, in first-use order. A callee that names a top-level function
+  or a builtin is never captured, so `smc check` and `smc compile` accept and
+  reject the same closure bodies (SEP-EVO-W1-A, GAP-01)
 - current `main` now materializes admitted first-class closures through one
   canonical runtime closure carrier
 - current `main` now admits direct invocation of admitted closure values
@@ -956,16 +1053,14 @@ in `quad_logic_frame_v1.md`). With `N = (t 0, f 0)`, `F = (0, 1)`,
 
 Current first-wave units operator rules:
 
-- binary and unary `+`/`-` preserve a unit annotation only for measured `f64`
-  operands when both operands have the same measured type; measured `fx`
-  binary and unary `+`/`-` report an explicit narrow-slice gap, and measured
-  `i32`/`u32` binary and unary `+`/`-` are rejected as unsupported operators;
-  SSF-07 selected this as the current boundary rather than leaving it
-  undecided, and any future widening to measured `i32`/`u32` arithmetic is a
-  later decision
+- binary `+`/`-` preserve the unit for every measured carrier when both
+  operands have the same measured type; unary `+`/`-` follows the plain
+  carrier (not `u32`). SSF-07 froze measured `i32`/`u32`/`fx` arithmetic as
+  excluded pending "a later decision"; SEP-W5T / RO-09-6 is that decision
 - `==` and `!=` are valid on unit-carrying values of any base type only when
   both sides have the same measured type
-- `*`, `/`, and `%` on unit-carrying values are rejected in the first-wave surface
+- `*` and `/` follow the dimension algebra ("Units Of Measure"); `%` on
+  unit-carrying values is rejected
 - after unit validation, lowering reuses the existing numeric execution opcodes
   rather than widening the runtime operator family
 

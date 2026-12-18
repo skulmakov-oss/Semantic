@@ -1,0 +1,2 @@
+fn f(x: Option(i32)) -> i32 { let r: i32 = match x { Option::Some(v) | Option::None => { 1 } }; return r; }
+fn main() { return; }

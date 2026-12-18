@@ -216,12 +216,15 @@ fn synthesized_selected_import_error_is_reported_without_location() {
 }
 
 #[test]
-fn unanchored_error_inside_a_bundle_stays_unlocated() {
+fn statement_error_inside_a_bundle_is_located_in_its_module() {
+    // SEP-W5T / RO-09-1: the parser anchors every statement, so a checker
+    // error without its own anchor takes its statement's, in the helper's
+    // own text (never the importer's).
     let dir = project(&[
         ("main.sm", MAIN_CALLS_HELPER),
         ("helper.sm", "fn helper() -> i32 {\n    return true;\n}\n"),
     ]);
-    assert_unlocated(&dir);
+    assert_attributed(&dir, "helper.sm", "return");
 }
 
 #[test]

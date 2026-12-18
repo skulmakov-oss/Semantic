@@ -1,0 +1,22 @@
+fn speed(d: f64[m], t: f64[s]) -> f64[m/s] { return d / t; }
+fn accel(v: f64[m/s], t: f64[s]) -> f64[m/s^2] { return v / t; }
+fn force(m: f64[kg], a: f64[m/s^2]) -> f64[kg*m/s^2] { return m * a; }
+fn to_m(d: f64[km]) -> f64[m] {
+    let k: f64[m/km] = 1000.0;
+    return d * k;
+}
+fn ratio(a: f64[m], b: f64[m]) -> f64 { return a / b; }
+
+fn main() {
+    let d: f64[km] = 1.5;
+    let t: f64[s] = 10.0;
+    let v = speed(to_m(d), t);
+    let f = force(2.0, accel(v, t));
+    let twice: f64[m/s] = v * 2.0;
+    let same: f64[m*s^-1] = twice / 2.0;
+    let newton: f64[kg*m/s^2] = 1.0;
+    print(to_text(f / newton));
+    print(to_text(ratio(to_m(d), 500.0)));
+    assert(same == v);
+    return;
+}

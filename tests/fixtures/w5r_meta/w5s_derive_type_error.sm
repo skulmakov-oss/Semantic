@@ -1,0 +1,10 @@
+derive_macro Getter = make_getter;
+
+fn make_getter(item: DeriveItem) -> text {
+    return "fn " + item.name + "_bad() -> i32 { return true; }";
+}
+
+derive(Getter)
+record Point { x: i32, y: i32 }
+
+fn main() { return; }

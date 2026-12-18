@@ -51,9 +51,13 @@ Current accepted usage forms are:
 
 - `smc compile <input.sm|project-root> -o|--out <out.smc> [--profile auto|rust] [--opt-level O0|O1|--opt] [--debug-symbols] [--metrics]`
 - `smc check <input.sm|project-root> [--no-cache] [--trace-cache] [--metrics] [--deny warnings|<CODE>] [--color auto|always|never]`
-- `smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never]`
+- `smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never] [--quad-families]`
+  (`--quad-families` opts into `W0260`; see `docs/spec/diagnostics.md`)
 - `smc watch <input.sm> [--metrics] [--color auto|always|never]`
 - `smc check <input.sm|project-root> --format human|json` (SSF-09 canonical path; see `diagnostics_machine_schema_v1.md`)
+- `smc contracts <input.sm|project-root> [--json] [--cert <out.proof>] [--deny refuted]` (SEP-W5 GAP-07; see `static_contracts_v1.md`)
+- `smc contracts-verify <input.sm|project-root> <cert.proof>` (SEP-W5 GAP-07; see `static_contracts_v1.md`)
+- `smc expand <input.sm>` (SEP-W5 GAP-09; see `metaprogramming_v1.md`)
 - `smc fmt [--check] <path>`
 - `smc lsp [--stdio]` (diagnostics-first language server; see `editor_lsp_baseline.md`)
 - `smc dump-ast <input.sm|project-root>`
@@ -70,9 +74,9 @@ Current accepted usage forms are:
 - `smc verify <input.smc|project-root>`
 - `smc test <project-root>`
 - `smc run <input.sm|project-root>`
-- `smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--metrics json] [-- <application-args...>]`
+- `smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2>] [--metrics json] [-- <application-args...>]`
 - `smc run-smc <input.smc>`
-- `smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--metrics json] [-- <application-args...>]`
+- `smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2>] [--metrics json] [-- <application-args...>]`
 - `smc artifact hash <path.smc> [--json]`
 - `smc artifact inspect <path.smc> [--json] [--expect-source <input.sm|project-root>]`
 - `smc disasm <input.smc>`

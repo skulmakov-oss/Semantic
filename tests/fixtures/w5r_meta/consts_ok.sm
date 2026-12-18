@@ -1,0 +1,28 @@
+record Pt { x: i32, y: i32 }
+
+fn shout(s: text) -> text {
+    return s;
+}
+
+const GREETING: text = shout("hello");
+const ORIGIN: Pt = Pt { x: 0, y: 0 };
+const PRIMES: Sequence(i32) = [2, 3, 5, 7];
+const COUNT: i32 = len(PRIMES);
+const PAIR: (i32, text) = (COUNT, GREETING);
+const LIMIT: i32 = 10;
+
+fn bounded(x: i32) -> i32
+    requires(x < LIMIT && x >= ORIGIN.x)
+    ensures(result < LIMIT)
+{
+    return x;
+}
+
+fn main() {
+    let (n, g) = PAIR;
+    assert(n == 4);
+    assert(COUNT == 4);
+    assert(bounded(3) == 3);
+    print(g);
+    return;
+}

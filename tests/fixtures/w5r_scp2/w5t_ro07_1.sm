@@ -1,0 +1,78 @@
+// SEP-W5T / RO-07-1: helper summaries (sym-sum) and counterexample synthesis.
+
+enum Shape {
+    Dot(i32),
+    Poly(Sequence(i32)),
+}
+
+// A recursive helper: inlining it under the abstraction exceeds the depth limit.
+fn count(xs: Sequence(i32), i: i32) -> i32 {
+    if i >= len(xs) {
+        return 0;
+    }
+    return 1 + count(xs, i + 1);
+}
+
+// False law: count([], 0) is 0. A summary must never prove it.
+fn bad_positive_count(xs: Sequence(i32)) -> i32
+    ensures(result > 0)
+{
+    return count(xs, 0);
+}
+
+// A recursive helper returning an Option.
+fn find_pos(xs: Sequence(i32), i: i32) -> Option(i32) {
+    if i >= len(xs) {
+        return Option::None;
+    }
+    if xs[i] > 0 {
+        return Option::Some(i);
+    }
+    return find_pos(xs, i + 1);
+}
+
+// The match is exhaustive whatever find_pos returns: proved with the summary.
+fn classify(xs: Sequence(i32)) -> i32 {
+    match find_pos(xs, 0) {
+        Option::Some(i) => { return i; }
+        Option::None => { return -1; }
+    }
+}
+
+// A stateful helper (PRNG) is never summarized.
+fn noisy(xs: Sequence(i32), i: i32) -> i32 {
+    if i >= len(xs) {
+        return random_next_i32(0, 9);
+    }
+    return noisy(xs, i + 1);
+}
+
+fn noisy_caller(xs: Sequence(i32)) -> i32
+    ensures(result >= 0)
+{
+    return noisy(xs, 0);
+}
+
+// Refutable only by a concrete collection: Poly([]) has no vertex.
+fn vertices(s: Shape) -> i32 {
+    match s {
+        Shape::Dot(_) => { return 1; }
+        Shape::Poly(ps) => {
+            assert(len(ps) > 0);
+            return len(ps);
+        }
+    }
+}
+
+// The havoc abstraction admits a failure that no input produces: the
+// synthesized candidate does not fail in the VM, so it stays unknown.
+fn spurious(xs: Sequence(i32)) -> i32 {
+    let mut n = 0;
+    for x in xs {
+        n = n + 1;
+    }
+    assert(n == len(xs));
+    return n;
+}
+
+fn main() { return; }

@@ -348,6 +348,8 @@ fn numeric_literal_type(lit: &NumericLiteral) -> SemanticType {
         NumericLiteral::U32(_) => SemanticType::U32,
         NumericLiteral::F64(_) => SemanticType::F64,
         NumericLiteral::Fx(_) => SemanticType::Fx,
+        // SEP-W4: the wider integer families have no Logos semantic type.
+        NumericLiteral::Int(..) | NumericLiteral::Unsuffixed(_) => SemanticType::Unknown,
     }
 }
 
@@ -501,6 +503,9 @@ pub fn diagnostic_help_core(code: &str) -> Option<&'static str> {
         "W0251" => Some("Split large laws into smaller focused laws."),
         "W0252" => Some("Remove unused fields or reference them from at least one law."),
         "W0253" => Some("Replace literal with a named constant for maintainability."),
+        "W0260" => Some(
+            "Call qtruth_and/qtruth_or for the truth map, or fl_quad_know_meet/fl_quad_know_join for the knowledge lattice.",
+        ),
         _ => None,
     }
 }

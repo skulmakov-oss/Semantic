@@ -1,0 +1,7 @@
+derive_macro Loud = loud;
+fn loud(item: DeriveItem) -> text {
+    print("compile-time effect");
+    return "";
+}
+derive(Loud) record R { a: i32 }
+fn main() { return; }

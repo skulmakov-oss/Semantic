@@ -1,0 +1,39 @@
+Import "A05_engine.sm"
+
+fn base_rules() -> Sequence(RuleDef) {
+    // R1: edge(?x, ?y) -> reach(?x, ?y)
+    let r1 = RuleDef {
+        id: "R1_base",
+        priority: 10,
+        head: AtomPat { pred: "reach", v1: "?x", v2: "?y" },
+        body: [AtomPat { pred: "edge", v1: "?x", v2: "?y" }],
+    };
+    // R2: reach(?x, ?y), edge(?y, ?z) -> reach(?x, ?z)
+    let r2 = RuleDef {
+        id: "R2_trans",
+        priority: 5,
+        head: AtomPat { pred: "reach", v1: "?x", v2: "?z" },
+        body: [
+            AtomPat { pred: "reach", v1: "?x", v2: "?y" },
+            AtomPat { pred: "edge", v1: "?y", v2: "?z" },
+        ],
+    };
+    return [r1, r2];
+}
+
+// Independent user extension without editing A05_engine.sm!
+fn extended_rules() -> Sequence(RuleDef) {
+    let mut rs = base_rules();
+    // R3: reach(?x, ?y), reach(?y, ?x) -> scc(?x, ?y)
+    let r3 = RuleDef {
+        id: "R3_scc",
+        priority: 1,
+        head: AtomPat { pred: "scc", v1: "?x", v2: "?y" },
+        body: [
+            AtomPat { pred: "reach", v1: "?x", v2: "?y" },
+            AtomPat { pred: "reach", v1: "?y", v2: "?x" },
+        ],
+    };
+    rs = push(rs, r3);
+    return rs;
+}

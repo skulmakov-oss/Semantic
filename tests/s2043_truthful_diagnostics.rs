@@ -205,18 +205,35 @@ fn proven_anchors_agree_across_legacy_human_and_json() {
 #[test]
 fn unlocated_diagnostics_never_render_a_fabricated_position() {
     let dir = mk_temp_dir("s2043_cp02_unknown");
-    let cases = [
+    // SEP-W5T / RO-09-1: unknown functions and assignment targets are now
+    // located at their statement/expression (pinned below); what stays
+    // unlocated is a whole-program property with no single position.
+    for (name, src, token) in [
         (
-            "unknown_function",
+            "unknown_function_located",
             "fn main() {\n    let x: i32 = missing_fn(1);\n    let _ = x;\n    return;\n}\n",
-            "unknown function",
+            "missing_fn",
         ),
         (
-            "unknown_assignment_target",
+            "unknown_assignment_target_located",
             "fn main() {\n    missing += 1;\n    return;\n}\n",
             "missing",
         ),
-    ];
+    ] {
+        let path = write(&dir, name, src);
+        let report = json_report(&path);
+        let start = src.find(token).unwrap() as u64;
+        assert_eq!(
+            report["diagnostics"][0]["range"]["start"]["offset"].as_u64(),
+            Some(start),
+            "{name}: {report}"
+        );
+    }
+    let cases = [(
+        "no_main",
+        "fn helper() {\n    return;\n}\n",
+        "program must define fn main()",
+    )];
     for (name, src, fragment) in cases {
         let path = write(&dir, name, src);
         let report = json_report(&path);

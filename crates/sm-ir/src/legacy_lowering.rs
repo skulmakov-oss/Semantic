@@ -2,17 +2,20 @@ use super::*;
 use crate::generics::{plan_instances, GenericContext, MAX_INSTANCE_INSTRUCTIONS};
 use crate::semcode_decode::{MAX_FUNCTIONS, MAX_SIGNATURE_PARAMETERS_PER_FUNCTION};
 use crate::semcode_format::{
-    header_spec_from_magic, structural_map_builtin_arity, write_f64_le, write_i32_le, write_u16_le,
-    write_u32_le, AdtDescriptorTable, CallableValueFamily, Opcode, ACTIVATION_MODE_FRAME_ENTRY,
+    header_spec_from_magic, rev30_builtin, rev31_builtin, rev32_builtin,
+    structural_map_builtin_arity, write_f64_le, write_i32_le, write_u16_le, write_u32_le,
+    AdtDescriptorTable, CallableValueFamily, Opcode, ACTIVATION_MODE_FRAME_ENTRY,
     ACTIVATION_MODE_STORE_VAR_SITE, MAGIC0, MAGIC1, MAGIC10, MAGIC11, MAGIC12, MAGIC13, MAGIC14,
     MAGIC15, MAGIC16, MAGIC17, MAGIC18, MAGIC2, MAGIC20, MAGIC21, MAGIC22, MAGIC23, MAGIC24,
-    MAGIC25, MAGIC27, MAGIC28, MAGIC3, MAGIC4, MAGIC5, MAGIC6, MAGIC7, MAGIC8, MAGIC9,
-    OWNERSHIP_EVENT_KIND_BORROW, OWNERSHIP_EVENT_KIND_WRITE, OWNERSHIP_PATH_COMPONENT_FIELD_SYMBOL,
-    OWNERSHIP_PATH_COMPONENT_SEQUENCE_INDEX, OWNERSHIP_PATH_COMPONENT_TUPLE_INDEX,
-    OWNERSHIP_SECTION_TAG, SEMCODE_ADT_DESCRIPTOR_MIN_REVISION,
-    SEMCODE_OWNERSHIP_ANCHOR_MIN_REVISION, SEMCODE_SIGNATURE_MIN_REVISION, SIGNATURE_SECTION_TAG,
-    WRITE_EXECUTION_MODE_MAKE_RECORD_SITE, WRITE_EXECUTION_MODE_STORE_VAR_SITE,
+    MAGIC25, MAGIC27, MAGIC28, MAGIC29, MAGIC3, MAGIC30, MAGIC31, MAGIC4, MAGIC5, MAGIC6, MAGIC7,
+    MAGIC8, MAGIC9, OWNERSHIP_EVENT_KIND_BORROW, OWNERSHIP_EVENT_KIND_WRITE,
+    OWNERSHIP_PATH_COMPONENT_FIELD_SYMBOL, OWNERSHIP_PATH_COMPONENT_SEQUENCE_INDEX,
+    OWNERSHIP_PATH_COMPONENT_TUPLE_INDEX, OWNERSHIP_SECTION_TAG,
+    SEMCODE_ADT_DESCRIPTOR_MIN_REVISION, SEMCODE_OWNERSHIP_ANCHOR_MIN_REVISION,
+    SEMCODE_SIGNATURE_MIN_REVISION, SIGNATURE_SECTION_TAG, WRITE_EXECUTION_MODE_MAKE_RECORD_SITE,
+    WRITE_EXECUTION_MODE_STORE_VAR_SITE,
 };
+use sm_front::types::{int_cast_target, int_literal_value, IntKind};
 use sm_front::types::{
     AdtCtorExpr, ClosureCapturePolicy, ClosureLiteral, ClosureType, ClosureValueFamily, IfLetExpr,
     MatchExprArm, MatchPattern, NumericLiteral, RecordPatternItem, RecordPatternTarget,
@@ -23,6 +26,56 @@ use sm_front::{
     TuplePatternItem,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+/// SEP-W5R / GAP-07: the source construct an `IrInstr::Assert` checks.
+///
+/// Every run-time check the compiler emits is an `Assert`; the origin names
+/// which one. Clause indices count the function's clauses of that kind in
+/// source order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AssertOrigin {
+    /// `assert(cond)` in source.
+    Assert,
+    /// The function's `requires` clause with this index.
+    Requires(u16),
+    /// The function's `ensures` clause with this index.
+    Ensures(u16),
+    /// The function's `invariant` clause with this index, at entry or exit.
+    Invariant { clause: u16, exit: bool },
+    /// `panic(..)`: always fails when reached.
+    Panic,
+    /// Payload extraction of an ADT variant checks the variant tag.
+    AdtPayload,
+    /// A `match` without a catch-all that fell through every arm.
+    MatchFallthrough,
+    /// Hand-written IR (tests, tools) without a source construct.
+    Synthetic,
+}
+
+impl AssertOrigin {
+    /// Stable kind name used in reports and proof certificates.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Assert => "assert",
+            Self::Requires(_) => "requires",
+            Self::Ensures(_) => "ensures",
+            Self::Invariant { exit: false, .. } => "invariant-entry",
+            Self::Invariant { exit: true, .. } => "invariant-exit",
+            Self::Panic => "panic",
+            Self::AdtPayload => "adt-payload",
+            Self::MatchFallthrough => "match-fallthrough",
+            Self::Synthetic => "synthetic",
+        }
+    }
+
+    /// The clause index for contract clauses.
+    pub fn clause(self) -> Option<u16> {
+        match self {
+            Self::Requires(i) | Self::Ensures(i) | Self::Invariant { clause: i, .. } => Some(i),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum IrInstr {
@@ -382,6 +435,10 @@ pub enum IrInstr {
     },
     Assert {
         cond: u16,
+        /// SEP-W5R / GAP-07: why lowering emitted this check. Not encoded in
+        /// SemCode; carried through passes so obligation sites in an artifact
+        /// can be attributed (see `compile_program_to_semcode_with_assert_origins`).
+        origin: AssertOrigin,
     },
     Call {
         dst: Option<u16>,
@@ -657,6 +714,7 @@ fn callable_family_for_type(ty: &Type) -> Result<CallableValueFamily, CompilePip
         Type::Closure(_) => Ok(CallableValueFamily::Closure),
         Type::I32 => Ok(CallableValueFamily::I32),
         Type::U32 => Ok(CallableValueFamily::U32),
+        Type::Int(_) => Ok(CallableValueFamily::Int),
         Type::Fx => Ok(CallableValueFamily::Fx),
         Type::F64 => Ok(CallableValueFamily::F64),
         // #1773: a unit annotation is compile-time-only (parser restricts it
@@ -766,6 +824,7 @@ fn try_encode_fx_literal_expr(
                         .to_string(),
                 })
                 .map(Some),
+            NumericLiteral::Int(..) | NumericLiteral::Unsuffixed(_) => Ok(None),
             NumericLiteral::U32(value) => {
                 let value = i32::try_from(*value).map_err(|_| FrontendError {
                     detail: None,
@@ -843,6 +902,7 @@ pub fn lower_expr_to_ir(
         lifted_funcs: Vec::new(),
         reclaim_literal_aggregate_registers: false,
         reclaim_lifted: BTreeSet::new(),
+        impls: Vec::new(),
     };
     let empty_records = RecordTable::new();
     let empty_adts = AdtTable::new();
@@ -909,14 +969,27 @@ fn ensure_function_is_ir_concrete(func: &Function, arena: &AstArena) -> Result<(
 /// the value's `expected` type and the binding's type. Typecheck does the same
 /// (`canonicalize_declared_type` before inference), so lowering never compares
 /// a raw `Record(name)` spelling against a canonical `Adt(name)`.
+///
+/// SEP-W3: inside a generic instance the annotation may name the template's
+/// type parameters (`let out: Sequence(B) = []`); the instance substitution is
+/// applied first, so the canonical type is always concrete.
 fn canonical_annotation(
     ty: Option<&Type>,
     record_table: &RecordTable,
     adt_table: &AdtTable,
     arena: &AstArena,
+    substitution: Option<&BTreeMap<SymbolId, Type>>,
 ) -> Result<Option<Type>, FrontendError> {
-    ty.map(|ann| canonicalize_declared_type(ann, record_table, adt_table, arena))
-        .transpose()
+    ty.map(|ann| match substitution {
+        Some(subst) => canonicalize_declared_type(
+            &substitute_type_variables(ann, subst),
+            record_table,
+            adt_table,
+            arena,
+        ),
+        None => canonicalize_declared_type(ann, record_table, adt_table, arena),
+    })
+    .transpose()
 }
 
 /// P1A0-R1P-D1: record field types are declared types. Typecheck canonicalizes
@@ -929,7 +1002,8 @@ fn canonicalize_record_field_types(
     arena: &AstArena,
 ) -> Result<RecordTable, FrontendError> {
     let mut canonical = record_table.clone();
-    for record in canonical.values_mut() {
+    // SEP-W4: templates and symbolic instances are never lowered.
+    for record in canonical.values_mut().filter(|r| r.type_params.is_empty()) {
         for field in &mut record.fields {
             field.ty = canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?;
         }
@@ -1044,7 +1118,7 @@ fn lower_function_to_ir_with_tables_mode(
             write_site: None,
         });
     }
-    for condition in &func.requires {
+    for (clause, condition) in func.requires.iter().enumerate() {
         let (cond_reg, cond_ty) = lower_expr(
             *condition,
             arena,
@@ -1070,7 +1144,10 @@ fn lower_function_to_ir_with_tables_mode(
                 ),
             }));
         }
-        ctx.instrs.push(IrInstr::Assert { cond: cond_reg });
+        ctx.instrs.push(IrInstr::Assert {
+            cond: cond_reg,
+            origin: AssertOrigin::Requires(clause_index(clause)?),
+        });
     }
     lower_invariant_clauses(
         &ctx.invariants,
@@ -1460,14 +1537,51 @@ fn no_surface_claim_error() -> FrontendError {
 /// Re-parsing it via `parse_program_with_profile` would throw away
 /// authoritative work Decision F already did and risks re-deriving a
 /// subtly different result on a second, independent parse.
+/// SEP-W4: the expected type of a value a record pattern destructures; none
+/// for a generic template (the value's own type names the instance).
+fn pattern_expected_record(
+    name: SymbolId,
+    record_table: &RecordTable,
+    arena: &AstArena,
+) -> Option<Type> {
+    let generic = record_table.get(&name).is_some_and(|record| {
+        sm_front::nominal_generics::is_nominal_template(arena, name, &record.type_params)
+    });
+    (!generic).then_some(Type::Record(name))
+}
+
+/// SEP-W4: materializes every generic nominal instance the program needs
+/// (including those only inference reveals) and returns the checked generic
+/// facts lowering consumes.
+fn expand_generic_nominals(
+    program: &mut Program,
+) -> Result<
+    (
+        BTreeMap<ExprId, sm_front::InferredGenericCall>,
+        BTreeMap<ExprId, Type>,
+    ),
+    FrontendError,
+> {
+    if !sm_front::nominal_generics::program_has_generic_nominals(program) {
+        return Ok((
+            type_check_program_with_generic_calls(program)?,
+            BTreeMap::new(),
+        ));
+    }
+    sm_front::nominal_generics::instantiate_program(
+        program,
+        sm_front::type_check_program_generic_facts,
+    )
+}
+
 fn lower_rustlike_program_to_ir(
     mut program: Program,
     opt: OptLevel,
 ) -> Result<Vec<IrFunction>, CompilePipelineError> {
+    let (calls, nominals) = expand_generic_nominals(&mut program)?;
     let fn_table = build_fn_table(&program)?;
     let record_table = build_record_table(&program)?;
     let adt_table = build_adt_table(&program)?;
-    let calls = type_check_program_with_generic_calls(&program)?;
     let record_table = canonicalize_record_field_types(&record_table, &adt_table, &program.arena)?;
     // The impl dispatch route has no executable method specialization.
     for imp in &program.impls.clone() {
@@ -1484,6 +1598,7 @@ fn lower_rustlike_program_to_ir(
     let generics = GenericContext {
         calls: Some(&calls),
         substitution: None,
+        nominals: Some(&nominals),
     };
     let mut out = Vec::new();
     for f in program
@@ -1765,6 +1880,288 @@ pub fn compile_program_to_semcode_with_options_debug(
     opt: OptLevel,
     debug_symbols: bool,
 ) -> Result<Vec<u8>, CompilePipelineError> {
+    compile_semcode_with_ir(input, profile, opt, debug_symbols).map(|(bytes, _)| bytes)
+}
+
+/// The run-time checks of one emitted function, in bytecode order.
+pub type FunctionAssertOrigins = (String, Vec<AssertOrigin>);
+
+/// SEP-W5R / GAP-07: compiles exactly as
+/// [`compile_program_to_semcode_with_options`] (same bytes) and also returns,
+/// per emitted function, the origin of each `Assert` in bytecode order. The
+/// origins are read from the very IR that was emitted, so the k-th `ASSERT`
+/// opcode of a function in the artifact is the k-th origin of that function.
+pub fn compile_program_to_semcode_with_assert_origins(
+    input: &str,
+    profile: CompileProfile,
+    opt: OptLevel,
+) -> Result<(Vec<u8>, Vec<FunctionAssertOrigins>), CompilePipelineError> {
+    let (bytes, ir) = compile_semcode_with_ir(input, profile, opt, false)?;
+    let origins = ir
+        .functions()
+        .iter()
+        .map(|f| {
+            let list = f
+                .instrs
+                .iter()
+                .filter_map(|instr| match instr {
+                    IrInstr::Assert { origin, .. } => Some(*origin),
+                    _ => None,
+                })
+                .collect();
+            (f.name.clone(), list)
+        })
+        .collect();
+    Ok((bytes, origins))
+}
+
+/// SEP-W5R / GAP-07: the bytes of [`compile_program_to_semcode_with_options`]
+/// together with the exact IR they were emitted from.
+pub fn compile_program_to_semcode_and_ir(
+    input: &str,
+    profile: CompileProfile,
+    opt: OptLevel,
+) -> Result<(Vec<u8>, Vec<IrFunction>), CompilePipelineError> {
+    let (bytes, ir) = compile_semcode_with_ir(input, profile, opt, false)?;
+    Ok((bytes, ir.functions().to_vec()))
+}
+
+fn clause_index(index: usize) -> Result<u16, FrontendError> {
+    u16::try_from(index).map_err(|_| FrontendError {
+        detail: None,
+        pos: 0,
+        message: "too many contract clauses on one function".to_string(),
+    })
+}
+
+fn compile_semcode_with_ir(
+    input: &str,
+    profile: CompileProfile,
+    opt: OptLevel,
+    debug_symbols: bool,
+) -> Result<(Vec<u8>, ImmutableIrProgram), CompilePipelineError> {
+    let expanded = expand_user_derives(input).map_err(CompilePipelineError::Frontend)?;
+    let input = expanded.as_deref().unwrap_or(input);
+    compile_semcode_with_ir_values(input, profile, opt, debug_symbols, true)
+        .map(|(b, ir, _)| (b, ir))
+}
+
+/// The value of each staged const, by const name.
+type StagedValues = BTreeMap<String, StagedValue>;
+
+/// SEP-W5R / GAP-09: a value computed at compile time, as the registered
+/// [`CompileTimeEvaluator`] returns it. `Other` names a kind that has no
+/// constant form (unit, bytes, map, closure, a wide integer in an aggregate).
+#[derive(Debug, Clone, PartialEq)]
+pub enum StagedValue {
+    Bool(bool),
+    I32(i32),
+    U32(u32),
+    F64(f64),
+    Fx(i32),
+    Quad(QuadVal),
+    Text(String),
+    Sequence(Vec<StagedValue>),
+    Tuple(Vec<StagedValue>),
+    Record {
+        type_name: String,
+        slots: Vec<StagedValue>,
+    },
+    Adt {
+        type_name: String,
+        variant_name: String,
+        tag: u16,
+        payload: Vec<StagedValue>,
+    },
+    Other(&'static str),
+}
+
+/// Runs the nullary function `fn_name` of a verified SemCode artifact at
+/// compile time (pure, no host, quota-bounded) and returns its value.
+pub type CompileTimeEvaluator = fn(&[u8], &str) -> Result<StagedValue, String>;
+
+static COMPILE_TIME_EVALUATOR: std::sync::OnceLock<CompileTimeEvaluator> =
+    std::sync::OnceLock::new();
+
+/// Installs the compile-time evaluator used for staged consts and user
+/// derives. The construction layers do not depend on the VM: the toolchain
+/// (`smc-cli`) installs the VM-backed evaluator. The first installation wins.
+pub fn register_compile_time_evaluator(evaluator: CompileTimeEvaluator) {
+    let _ = COMPILE_TIME_EVALUATOR.set(evaluator);
+}
+
+/// SEP-W5R / GAP-09 R9.1/R9.2: expands user derives (`derive_macro`). Each
+/// transformer runs at compile time as a staged const of a meta program (pure,
+/// no host, quota-bounded); its text is appended to the input (whose byte
+/// offsets are preserved) and then parsed and type-checked like user code.
+/// `Ok(None)` for programs without `derive_macro`.
+pub fn expand_user_derives(input: &str) -> Result<Option<String>, FrontendError> {
+    let Some(plan) = sm_front::meta::plan_user_derives(input)? else {
+        return Ok(None);
+    };
+    // SEP-W5S / RO-09-1: every derive diagnostic names the invocation (its
+    // source position), the item and the expansion stack.
+    let stack = |o: &sm_front::meta::UserDeriveOutput| {
+        let (line, col) = line_col(input, o.pos);
+        format!(
+            "expansion: derive({}) at {line}:{col} -> transformer '{}'(DeriveItem '{}')",
+            o.derive, o.transformer, o.item
+        )
+    };
+    let at = |o: &sm_front::meta::UserDeriveOutput, why: String| FrontendError {
+        pos: o.pos,
+        message: format!(
+            "derive({}) for '{}': {why}\n  {}",
+            o.derive,
+            o.item,
+            stack(o)
+        ),
+        detail: None,
+    };
+    if plan.outputs.is_empty() {
+        let mut out = plan.stripped;
+        out.push('\n');
+        out.push_str(sm_front::meta::DERIVE_PRELUDE);
+        return Ok(Some(out));
+    }
+    let values = match compile_semcode_with_ir_values(
+        &plan.meta,
+        CompileProfile::RustLike,
+        OptLevel::O0,
+        false,
+        false,
+    ) {
+        Ok((_, _, values)) => values,
+        Err(e) => {
+            let msg = match e {
+                CompilePipelineError::Frontend(fe) => fe.message,
+                other => other.to_string(),
+            };
+            let Some(o) = plan
+                .outputs
+                .iter()
+                .find(|o| msg.contains(&format!("'{}'", o.const_name)))
+                .or_else(|| plan.outputs.first())
+            else {
+                return Err(FrontendError {
+                    pos: 0,
+                    message: msg,
+                    detail: None,
+                });
+            };
+            let why = msg.replace(
+                &format!("const '{}' is", o.const_name),
+                "the transformer is",
+            );
+            return Err(at(o, why));
+        }
+    };
+    let mut out = plan.stripped.clone();
+    out.push('\n');
+    out.push_str(sm_front::meta::DERIVE_PRELUDE);
+    let mut total = 0usize;
+    // (start, end) of each use's generated text in `out`.
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    for o in &plan.outputs {
+        let Some(StagedValue::Text(text)) = values.get(&o.const_name) else {
+            return Err(at(o, "the transformer did not produce text".to_string()));
+        };
+        total += text.len();
+        if total > sm_front::meta::MAX_DERIVED_BYTES {
+            return Err(at(o, "generated code exceeds the 1 MiB bound".to_string()));
+        }
+        if text.contains("derive_macro") {
+            return Err(at(
+                o,
+                "generated code may not declare derive_macro".to_string(),
+            ));
+        }
+        out.push_str(&format!(
+            "// generated by derive({}) for {}\n",
+            o.derive, o.item
+        ));
+        segments.push((out.len(), out.len() + text.len()));
+        out.push_str(text);
+        out.push('\n');
+    }
+    // Validate the generated code once, here: an error located in a generated
+    // segment is reported at the derive invocation with the exact generated
+    // line/column and the expansion stack (not at the expanded text). Errors
+    // in user code keep their offsets (`stripped` preserves them) and are
+    // reported by the caller's own compilation.
+    if let Err(CompilePipelineError::Frontend(fe)) =
+        compile_semcode_with_ir_values(&out, CompileProfile::RustLike, OptLevel::O0, false, true)
+    {
+        let pos = fe
+            .detail
+            .as_ref()
+            .and_then(|d| d.items.first())
+            .map_or(fe.pos, |i| i.pos);
+        if let Some(k) = segments.iter().position(|(a, b)| (*a..=*b).contains(&pos)) {
+            let o = &plan.outputs[k];
+            let text = &out[segments[k].0..segments[k].1];
+            let (gl, gc) = line_col(text, pos - segments[k].0);
+            let line = text.lines().nth(gl - 1).unwrap_or("");
+            let bare = fe
+                .detail
+                .as_ref()
+                .and_then(|d| d.items.first())
+                .map_or(fe.message.clone(), |i| i.message.clone());
+            return Err(at(
+                o,
+                format!(
+                    "error in generated code: {bare}\n  generated line {gl}, column {gc}: {}",
+                    line.trim()
+                ),
+            ));
+        } else if pos == 0 {
+            // The checker located no position: bisect over the generated
+            // segments. The first prefix that fails names the derive; the
+            // generated position is reported as unavailable, not invented.
+            let base = segments.first().map_or(out.len(), |s| {
+                out[..s.0].rfind("// generated by derive(").unwrap_or(s.0)
+            });
+            let fails = |end: usize| {
+                compile_semcode_with_ir_values(
+                    &out[..end],
+                    CompileProfile::RustLike,
+                    OptLevel::O0,
+                    false,
+                    true,
+                )
+                .is_err()
+            };
+            if !fails(base) {
+                if let Some(k) = (0..segments.len()).find(|&k| fails(segments[k].1)) {
+                    return Err(at(
+                        &plan.outputs[k],
+                        format!(
+                            "error in generated code: {} (generated position unavailable: the checker reports no location)",
+                            fe.message
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// 1-based line and column of byte offset `pos` in `text`.
+fn line_col(text: &str, pos: usize) -> (usize, usize) {
+    let before = &text[..pos.min(text.len())];
+    let line = before.matches('\n').count() + 1;
+    let col = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
+    (line, col)
+}
+
+fn compile_semcode_with_ir_values(
+    input: &str,
+    profile: CompileProfile,
+    opt: OptLevel,
+    debug_symbols: bool,
+    reemit_staged: bool,
+) -> Result<(Vec<u8>, ImmutableIrProgram, StagedValues), CompilePipelineError> {
     if debug_symbols && !cfg!(feature = "debug-symbols") {
         return Err(CompilePipelineError::Configuration(ConfigurationError {
             message: "debug symbols are disabled at compile time (enable feature 'debug-symbols')"
@@ -1779,7 +2176,10 @@ pub fn compile_program_to_semcode_with_options_debug(
         profile,
         opt,
         &ParserProfile::foundation_default(),
-        |program, opt| {
+        |mut program, opt| {
+            // SEP-W4: descriptors must cover enum instances that only
+            // type-checking reveals; type errors surface from lowering below.
+            let _ = expand_generic_nominals(&mut program);
             let adt_descriptors = adt_descriptor_table(&program);
             let funcs = lower_rustlike_program_to_ir(program, opt)?;
             Ok((funcs, adt_descriptors?))
@@ -1789,11 +2189,135 @@ pub fn compile_program_to_semcode_with_options_debug(
     for f in ir.functions() {
         validate_ir(f)?;
     }
-    Ok(emit_semcode(
-        ir.functions(),
+    let bytes = emit_semcode(ir.functions(), &adt_descriptors, debug_symbols)?;
+    evaluate_staged_consts(
+        input,
+        ir,
+        bytes,
         &adt_descriptors,
         debug_symbols,
-    )?)
+        reemit_staged,
+    )
+}
+
+/// SEP-W5R / GAP-09: compile-time evaluation of staged consts
+/// (`sm_front::meta::STAGED_CONST_PREFIX`). Each is run once in the VM on the
+/// artifact (no host, no observable effect, verified-local quotas), and its
+/// body becomes the literal materialization of the value; the program is then
+/// re-emitted (skipped when `reemit_staged == false`, e.g. user-derive meta
+/// programs whose evaluated text outputs are consumed directly). Any failure
+/// is a compile error at the const. Programs without staged consts are
+/// returned unchanged.
+fn evaluate_staged_consts(
+    input: &str,
+    ir: ImmutableIrProgram,
+    bytes: Vec<u8>,
+    adt_descriptors: &AdtDescriptorTable,
+    debug_symbols: bool,
+    reemit_staged: bool,
+) -> Result<(Vec<u8>, ImmutableIrProgram, StagedValues), CompilePipelineError> {
+    let prefix = sm_front::meta::STAGED_CONST_PREFIX;
+    let mut values = StagedValues::new();
+    if !ir.functions().iter().any(|f| f.name.starts_with(prefix)) {
+        return Ok((bytes, ir, values));
+    }
+    let mut funcs = ir.functions().to_vec();
+    for f in funcs.iter_mut().filter(|f| f.name.starts_with(prefix)) {
+        let name = f.name[prefix.len()..].to_string();
+        let fail = |why: String| {
+            CompilePipelineError::Frontend(FrontendError {
+                pos: input.find(&format!("const {name}")).unwrap_or(0),
+                message: format!("const '{name}' is not evaluable at compile time: {why}"),
+                detail: None,
+            })
+        };
+        let evaluate = COMPILE_TIME_EVALUATOR.get().ok_or_else(|| {
+            fail("no compile-time evaluator is installed in this build".to_string())
+        })?;
+        let value = evaluate(&bytes, &f.name).map_err(fail)?;
+        if reemit_staged {
+            let mut instrs = Vec::new();
+            let mut next = 0u16;
+            let r = materialize_value(&value, &mut next, &mut instrs).map_err(fail)?;
+            instrs.push(IrInstr::Ret { src: Some(r) });
+            f.instrs = instrs;
+            f.ownership_events = Vec::new();
+        }
+        values.insert(name, value);
+    }
+    if !reemit_staged {
+        return Ok((bytes, ir, values));
+    }
+    let ir = ImmutableIrProgram::from_vec(funcs);
+    for f in ir.functions() {
+        validate_ir(f)?;
+    }
+    let bytes = emit_semcode(ir.functions(), adt_descriptors, debug_symbols)?;
+    Ok((bytes, ir, values))
+}
+
+/// The instructions that rebuild `v` (children first); returns its register.
+fn materialize_value(
+    v: &StagedValue,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+) -> Result<u16, String> {
+    use StagedValue as V;
+    let dst = *next;
+    *next = next
+        .checked_add(1)
+        .ok_or("the value needs more than 65535 registers")?;
+    let all = |items: &[V], next: &mut u16, out: &mut Vec<IrInstr>| {
+        items
+            .iter()
+            .map(|i| materialize_value(i, next, out))
+            .collect::<Result<Vec<u16>, String>>()
+    };
+    let instr = match v {
+        V::Bool(b) => IrInstr::LoadBool { dst, val: *b },
+        V::I32(x) => IrInstr::LoadI32 { dst, val: *x },
+        V::U32(x) => IrInstr::LoadU32 { dst, val: *x },
+        V::F64(x) => IrInstr::LoadF64 { dst, val: *x },
+        V::Fx(x) => IrInstr::LoadFx { dst, val: *x },
+        V::Quad(q) => IrInstr::LoadQ { dst, val: *q },
+        V::Text(s) => IrInstr::LoadText {
+            dst,
+            val: s.clone(),
+        },
+        V::Sequence(items) => IrInstr::MakeSequence {
+            dst,
+            items: all(items, next, out)?,
+        },
+        V::Tuple(items) => IrInstr::MakeTuple {
+            dst,
+            items: all(items, next, out)?,
+        },
+        V::Record { type_name, slots } => IrInstr::MakeRecord {
+            dst,
+            name: type_name.clone(),
+            items: all(slots, next, out)?,
+            write_site: None,
+        },
+        V::Adt {
+            type_name,
+            variant_name,
+            tag,
+            payload,
+        } => IrInstr::MakeAdt {
+            dst,
+            adt_name: type_name.clone(),
+            variant_name: variant_name.clone(),
+            tag: *tag,
+            items: all(payload, next, out)?,
+        },
+        V::Other(kind) => {
+            return Err(format!(
+                "a value of this kind cannot be materialized as a constant: {kind}"
+            ))
+        }
+    };
+    out.push(instr);
+    Ok(dst)
 }
 
 /// Emits IR as SemCode. IR carries no enum declarations, so the only ADT
@@ -1930,7 +2454,20 @@ fn emit_semcode(
     // requirements at once.
     // Endian calls need their own admission authority; core Bytes programs
     // retain V24 and every other program retains its previous header floor.
-    if has_external_call(funcs, |name| structural_map_builtin_arity(name).is_some()) {
+    if has_external_call(funcs, |name| rev32_builtin(name).is_some())
+        || funcs
+            .iter()
+            .any(|f| f.params.contains(&CallableValueFamily::Int))
+    {
+        opcode_driven_magic = MAGIC31;
+        opcode_driven_require_ownership_section = true;
+    } else if has_external_call(funcs, |name| rev31_builtin(name).is_some()) {
+        opcode_driven_magic = MAGIC30;
+        opcode_driven_require_ownership_section = true;
+    } else if has_external_call(funcs, |name| rev30_builtin(name).is_some()) {
+        opcode_driven_magic = MAGIC29;
+        opcode_driven_require_ownership_section = true;
+    } else if has_external_call(funcs, |name| structural_map_builtin_arity(name).is_some()) {
         opcode_driven_magic = MAGIC28;
         opcode_driven_require_ownership_section = true;
     } else if has_external_call(funcs, |name| matches!(name, "map_len" | "map_keys")) {
@@ -2853,7 +3390,7 @@ fn emit_instr(
             })?;
             write_u32_le(out, addr);
         }
-        IrInstr::Assert { cond } => {
+        IrInstr::Assert { cond, .. } => {
             out.push(Opcode::Assert.byte());
             write_u16_le(out, *cond);
         }
@@ -3606,10 +4143,21 @@ fn lower_closure_literal_expr(
         });
     }
 
+    // SEP-EVO-W1-A / GAP-01: declared captures first (parser order), then the
+    // implicit callee captures; this one list fixes the lifted register layout,
+    // the helper signature and the MakeClosure capture operands alike.
+    let all_captures: Vec<SymbolId> = closure
+        .captures
+        .iter()
+        .copied()
+        .chain(implicit_closure_callee_captures(
+            closure, arena, env, fn_table,
+        )?)
+        .collect();
     let helper_name = next_closure_function_name(closure_state);
     let mut lifted_env = ScopeEnv::new();
     let mut lifted_instrs = Vec::new();
-    let mut local_next = u16::try_from(closure.captures.len() + 1).map_err(|_| FrontendError {
+    let mut local_next = u16::try_from(all_captures.len() + 1).map_err(|_| FrontendError {
         detail: None,
         pos: 0,
         message: "closure parameter/capture count exceeds register space".to_string(),
@@ -3636,9 +4184,9 @@ fn lower_closure_literal_expr(
     // `expected_closure.param` this function already uses to bind those
     // registers below, so the signature can never drift from the actual
     // register layout.
-    let mut lifted_signature_param_types = Vec::with_capacity(closure.captures.len() + 1);
+    let mut lifted_signature_param_types = Vec::with_capacity(all_captures.len() + 1);
 
-    for (index, capture) in closure.captures.iter().enumerate() {
+    for (index, capture) in all_captures.iter().enumerate() {
         let capture_ty = env.get(*capture).ok_or(FrontendError {
             detail: None,
             pos: 0,
@@ -3665,7 +4213,7 @@ fn lower_closure_literal_expr(
         });
     }
 
-    let param_reg = u16::try_from(closure.captures.len()).map_err(|_| FrontendError {
+    let param_reg = u16::try_from(all_captures.len()).map_err(|_| FrontendError {
         detail: None,
         pos: 0,
         message: "closure parameter index exceeds v0 limit".to_string(),
@@ -3740,8 +4288,8 @@ fn lower_closure_literal_expr(
         param_types: lifted_signature_param_types,
     });
 
-    let mut capture_regs = Vec::with_capacity(closure.captures.len());
-    for capture in &closure.captures {
+    let mut capture_regs = Vec::with_capacity(all_captures.len());
+    for capture in &all_captures {
         let capture_reg = alloc(next)?;
         out.push(IrInstr::LoadVar {
             dst: capture_reg,
@@ -3756,6 +4304,217 @@ fn lower_closure_literal_expr(
         captures: capture_regs,
     });
     Ok((dst, Type::Closure(expected_closure.clone())))
+}
+
+/// SEP-EVO-W1-A / GAP-01: names the closure-literal lowering intercepts as
+/// intrinsics before it consults the environment (see the `Expr::Call` arm of
+/// `lower_expr_with_expected`). A callee with one of these names never
+/// resolves to a captured closure, so it is never captured implicitly.
+const CLOSURE_CALLEE_INTRINSIC_NAMES: &[&str] = &[
+    "len",
+    "is_empty",
+    "push",
+    "prepend",
+    "contains",
+    "pop",
+    "map_len",
+    "map_keys",
+    "map_remove",
+    "map_empty",
+    "map_contains",
+    "map_get",
+    "map_set",
+    "print",
+    "to_text",
+    "qtruth_and",
+    "qtruth_or",
+    "qtruth_not",
+    "qtruth_impl",
+    "random_seed",
+    "random_next_i32",
+];
+
+/// SEP-EVO-W1-A / GAP-01: the parser's capture collector records free
+/// `Expr::Var` names only, so a closure literal whose body *calls* an outer
+/// closure binding (`x => f(g(x))`) carried no capture for `f`/`g`. Type
+/// checking resolves such callees against the enclosing scope and admits the
+/// program, while the lifted helper could not resolve them ("unknown function").
+///
+/// This returns the additional, implicit captures for exactly the callees that
+/// the call lowering would otherwise reject: free in the closure body, not a
+/// top-level function, not a builtin signature or lowering intrinsic, and bound
+/// in the enclosing scope to a `Closure` value. Programs that already lower are
+/// therefore unaffected (no extra capture, identical SemCode). Order is the
+/// first-occurrence order of the callee in a deterministic pre-order walk.
+/// Names bound anywhere inside the body (let/const/tuple bindings and the
+/// closure parameter) are conservatively never captured.
+fn implicit_closure_callee_captures(
+    closure: &ClosureLiteral,
+    arena: &AstArena,
+    env: &ScopeEnv,
+    fn_table: &FnTable,
+) -> Result<Vec<SymbolId>, FrontendError> {
+    let mut bound = vec![closure.param];
+    let mut callees = Vec::new();
+    collect_closure_body_callees(closure.body, arena, &mut bound, &mut callees);
+    let mut implicit = Vec::new();
+    for name in callees {
+        if closure.captures.contains(&name) || bound.contains(&name) || implicit.contains(&name) {
+            continue;
+        }
+        if fn_table.contains_key(&name) {
+            continue;
+        }
+        let text = resolve_symbol_name(arena, name)?;
+        if CLOSURE_CALLEE_INTRINSIC_NAMES.contains(&text) || builtin_sig(text).is_some() {
+            continue;
+        }
+        if matches!(env.get(name), Some(Type::Closure(_))) {
+            implicit.push(name);
+        }
+    }
+    Ok(implicit)
+}
+
+fn collect_closure_body_callees(
+    expr_id: ExprId,
+    arena: &AstArena,
+    bound: &mut Vec<SymbolId>,
+    callees: &mut Vec<SymbolId>,
+) {
+    match arena.expr(expr_id) {
+        Expr::QuadLiteral(_)
+        | Expr::BoolLiteral(_)
+        | Expr::TextLiteral(_)
+        | Expr::NumericLiteral(_)
+        | Expr::Var(_)
+        // Nested closure literals, if-let and loop expressions are rejected in
+        // closure bodies by the parser; they contribute no callee here.
+        | Expr::Closure(_)
+        | Expr::IfLet(_)
+        | Expr::Loop(_) => {}
+        Expr::Range(range_expr) => {
+            collect_closure_body_callees(range_expr.start, arena, bound, callees);
+            collect_closure_body_callees(range_expr.end, arena, bound, callees);
+        }
+        Expr::Tuple(items) => {
+            for item in items {
+                collect_closure_body_callees(*item, arena, bound, callees);
+            }
+        }
+        Expr::SequenceLiteral(sequence) => {
+            for item in &sequence.items {
+                collect_closure_body_callees(*item, arena, bound, callees);
+            }
+        }
+        Expr::RecordLiteral(record) => {
+            for field in &record.fields {
+                collect_closure_body_callees(field.value, arena, bound, callees);
+            }
+        }
+        Expr::AdtCtor(ctor) => {
+            for item in &ctor.payload {
+                collect_closure_body_callees(*item, arena, bound, callees);
+            }
+        }
+        Expr::RecordField(field_expr) => {
+            collect_closure_body_callees(field_expr.base, arena, bound, callees);
+        }
+        Expr::SequenceIndex(index_expr) => {
+            collect_closure_body_callees(index_expr.base, arena, bound, callees);
+            collect_closure_body_callees(index_expr.index, arena, bound, callees);
+        }
+        Expr::RecordUpdate(update_expr) => {
+            collect_closure_body_callees(update_expr.base, arena, bound, callees);
+            for field in &update_expr.fields {
+                collect_closure_body_callees(field.value, arena, bound, callees);
+            }
+        }
+        Expr::Call(name, args) => {
+            if !callees.contains(name) {
+                callees.push(*name);
+            }
+            for arg in args {
+                collect_closure_body_callees(arg.value, arena, bound, callees);
+            }
+        }
+        Expr::Unary(_, inner) => collect_closure_body_callees(*inner, arena, bound, callees),
+        Expr::Binary(lhs, _, rhs) => {
+            collect_closure_body_callees(*lhs, arena, bound, callees);
+            collect_closure_body_callees(*rhs, arena, bound, callees);
+        }
+        Expr::Block(block) => collect_closure_block_callees(block, arena, bound, callees),
+        Expr::If(if_expr) => {
+            collect_closure_body_callees(if_expr.condition, arena, bound, callees);
+            collect_closure_block_callees(&if_expr.then_block, arena, bound, callees);
+            collect_closure_block_callees(&if_expr.else_block, arena, bound, callees);
+        }
+        Expr::Match(match_expr) => {
+            collect_closure_body_callees(match_expr.scrutinee, arena, bound, callees);
+            for arm in &match_expr.arms {
+                if let Some(guard) = arm.guard {
+                    collect_closure_body_callees(guard, arena, bound, callees);
+                }
+                collect_closure_block_callees(&arm.block, arena, bound, callees);
+            }
+            if let Some(default) = &match_expr.default {
+                collect_closure_block_callees(default, arena, bound, callees);
+            }
+        }
+    }
+}
+
+fn collect_closure_block_callees(
+    block: &BlockExpr,
+    arena: &AstArena,
+    bound: &mut Vec<SymbolId>,
+    callees: &mut Vec<SymbolId>,
+) {
+    for stmt_id in &block.statements {
+        match arena.stmt(*stmt_id) {
+            Stmt::Const { name, value, .. } | Stmt::Let { name, value, .. } => {
+                collect_closure_body_callees(*value, arena, bound, callees);
+                bound.push(*name);
+            }
+            Stmt::LetTuple { items, value, .. } => {
+                collect_closure_body_callees(*value, arena, bound, callees);
+                bound.extend(items.iter().filter_map(|item| match item {
+                    TuplePatternItem::Bind { name, .. } => Some(*name),
+                    _ => None,
+                }));
+            }
+            Stmt::Discard { value, .. } => {
+                collect_closure_body_callees(*value, arena, bound, callees)
+            }
+            Stmt::Expr(expr_id) => collect_closure_body_callees(*expr_id, arena, bound, callees),
+            // Other statement forms are rejected in closure bodies by the parser.
+            _ => {}
+        }
+    }
+    collect_closure_body_callees(block.tail, arena, bound, callees);
+}
+
+/// SEP-EVO-W1-D / GAP-06: same classification as the checker's
+/// `is_contextual_equality_operand`.
+fn is_contextual_equality_operand(
+    expr_id: ExprId,
+    arena: &AstArena,
+) -> Result<bool, FrontendError> {
+    Ok(match arena.expr(expr_id) {
+        Expr::SequenceLiteral(sequence) => sequence.items.is_empty(),
+        Expr::AdtCtor(ctor) => {
+            // Bound first, then compared: the builtin-registry scanner treats a
+            // quoted literal compared directly against a resolved name as a
+            // dispatched builtin call name.
+            let family = resolve_symbol_name(arena, ctor.adt_name)?;
+            let variant = resolve_symbol_name(arena, ctor.variant_name)?;
+            ctor.payload.is_empty() && family == "Option" && variant == "None"
+        }
+        Expr::Call(name, args) => {
+            args.is_empty() && resolve_symbol_name(arena, *name)? == "map_empty"
+        }
+        _ => false,
+    })
 }
 
 fn lower_direct_closure_call_expr(
@@ -3786,12 +4545,16 @@ fn lower_direct_closure_call_expr(
                     .to_string(),
         });
     }
-    if args.len() != 1 || args.iter().any(|arg| arg.name.is_some()) {
+    let arity = match closure_ty.param.as_ref() {
+        Type::Tuple(items) if args.len() > 1 => items.len(),
+        _ => 1,
+    };
+    if args.len() != arity || args.iter().any(|arg| arg.name.is_some()) {
         return Err(FrontendError {
             detail: None,
             pos: 0,
             message:
-                "direct invocation of first-class closure values currently requires exactly one positional argument in M8.4 Wave 3"
+                "direct invocation of first-class closure values requires one positional argument per closure parameter"
                     .to_string(),
         });
     }
@@ -3811,8 +4574,9 @@ fn lower_direct_closure_call_expr(
         dst: closure_reg,
         name: lowered_locals.resolve(arena, name)?,
     });
-    let (arg_reg, arg_ty) = lower_expr_with_expected(
-        args[0].value,
+    let (arg_reg, arg_ty) = lower_closure_argument(
+        args,
+        closure_ty,
         arena,
         next,
         out,
@@ -3821,7 +4585,6 @@ fn lower_direct_closure_call_expr(
         fn_table,
         record_table,
         adt_table,
-        Some(closure_ty.param.as_ref().clone()),
         ret_ty,
         closure_state,
         ownership_events,
@@ -3846,6 +4609,59 @@ fn lower_direct_closure_call_expr(
         arg: arg_reg,
     });
     Ok((dst, closure_ty.ret.as_ref().clone()))
+}
+
+/// SEP-W2: one argument is the closure parameter itself; several arguments of
+/// a multi-parameter closure are packed into its tuple parameter (MAKE_TUPLE).
+#[allow(clippy::too_many_arguments)]
+fn lower_closure_argument(
+    args: &[CallArg],
+    closure_ty: &ClosureType,
+    arena: &AstArena,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+    env: &ScopeEnv,
+    loop_stack: &mut Vec<LoopLoweringFrame>,
+    fn_table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    ret_ty: Type,
+    closure_state: &mut ClosureLoweringState,
+    ownership_events: &mut Vec<OwnershipPathEvent>,
+    lowered_locals: &mut LoweredLocalEnv,
+) -> Result<(u16, Type), FrontendError> {
+    let expected: Vec<Type> = match closure_ty.param.as_ref() {
+        Type::Tuple(items) if args.len() > 1 => items.clone(),
+        param => vec![param.clone()],
+    };
+    let mut regs = Vec::with_capacity(args.len());
+    let mut types = Vec::with_capacity(args.len());
+    for (arg, item) in args.iter().zip(&expected) {
+        let (reg, ty) = lower_expr_with_expected(
+            arg.value,
+            arena,
+            next,
+            out,
+            env,
+            loop_stack,
+            fn_table,
+            record_table,
+            adt_table,
+            Some(item.clone()),
+            ret_ty.clone(),
+            closure_state,
+            ownership_events,
+            lowered_locals,
+        )?;
+        regs.push(reg);
+        types.push(ty);
+    }
+    if regs.len() == 1 {
+        return Ok((regs[0], types.pop().expect("one argument")));
+    }
+    let dst = alloc(next)?;
+    out.push(IrInstr::MakeTuple { dst, items: regs });
+    Ok((dst, Type::Tuple(types)))
 }
 
 fn lower_direct_closure_call_stmt(
@@ -3876,12 +4692,16 @@ fn lower_direct_closure_call_stmt(
                     .to_string(),
         });
     }
-    if args.len() != 1 || args.iter().any(|arg| arg.name.is_some()) {
+    let arity = match closure_ty.param.as_ref() {
+        Type::Tuple(items) if args.len() > 1 => items.len(),
+        _ => 1,
+    };
+    if args.len() != arity || args.iter().any(|arg| arg.name.is_some()) {
         return Err(FrontendError {
             detail: None,
             pos: 0,
             message:
-                "direct invocation of first-class closure values currently requires exactly one positional argument in M8.4 Wave 3"
+                "direct invocation of first-class closure values requires one positional argument per closure parameter"
                     .to_string(),
         });
     }
@@ -3890,8 +4710,9 @@ fn lower_direct_closure_call_stmt(
         dst: closure_reg,
         name: lowered_locals.resolve(arena, name)?,
     });
-    let (arg_reg, arg_ty) = lower_expr_with_expected(
-        args[0].value,
+    let (arg_reg, arg_ty) = lower_closure_argument(
+        args,
+        closure_ty,
         arena,
         next,
         out,
@@ -3900,7 +4721,6 @@ fn lower_direct_closure_call_stmt(
         fn_table,
         record_table,
         adt_table,
-        Some(closure_ty.param.as_ref().clone()),
         ret_ty,
         closure_state,
         ownership_events,
@@ -3980,6 +4800,18 @@ fn lower_expr_with_expected(
     ownership_events: &mut Vec<OwnershipPathEvent>,
     lowered_locals: &mut LoweredLocalEnv,
 ) -> Result<(u16, Type), FrontendError> {
+    // SEP-W4: suffixed wide literals, and unsuffixed ones the checker typed
+    // from an expected integer family, load through `$int_const`.
+    if let Some((suffix, value)) = int_literal_value(expr_id, arena) {
+        let kind = match (suffix, expected.as_ref()) {
+            (Some(kind), _) => Some(kind),
+            (None, Some(Type::Int(kind))) => Some(*kind),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            return emit_int_const(kind, value, next, out);
+        }
+    }
     match arena.expr(expr_id) {
         Expr::QuadLiteral(v) => {
             let r = alloc(next)?;
@@ -4213,16 +5045,20 @@ fn lower_expr_with_expected(
             Ok((dst, Type::Tuple(tys)))
         }
         Expr::RecordLiteral(record_literal) => {
-            let record = record_table
-                .get(&record_literal.name)
-                .ok_or(FrontendError {
-                    detail: None,
-                    pos: 0,
-                    message: format!(
-                        "unknown record type '{}' in record literal lowering",
-                        resolve_symbol_name(arena, record_literal.name)?
-                    ),
-                })?;
+            // SEP-W4: a literal of a generic template builds the instance
+            // the checker resolved for it.
+            let literal_name = match closure_state.generics.nominal_type(expr_id) {
+                Some(Type::Record(instance)) => instance,
+                _ => record_literal.name,
+            };
+            let record = record_table.get(&literal_name).ok_or(FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!(
+                    "unknown record type '{}' in record literal lowering",
+                    resolve_symbol_name(arena, literal_name)?
+                ),
+            })?;
             // #2120: same reservation and reclamation as the literal-only
             // `SequenceLiteral` arm above.
             let reserved_dst = if closure_state.reclaim_literal_aggregate_registers
@@ -4292,14 +5128,14 @@ fn lower_expr_with_expected(
             };
             out.push(IrInstr::MakeRecord {
                 dst,
-                name: resolve_symbol_name(arena, record_literal.name)?.to_string(),
+                name: resolve_symbol_name(arena, literal_name)?.to_string(),
                 items: ordered_regs,
                 write_site: None,
             });
             if reserved_dst.is_some() {
                 *next = reclaim_from;
             }
-            Ok((dst, Type::Record(record_literal.name)))
+            Ok((dst, Type::Record(literal_name)))
         }
         Expr::RecordField(field_expr) => {
             let (src, base_ty) = lower_expr(
@@ -4567,6 +5403,7 @@ fn lower_expr_with_expected(
             Ok((dst, Type::Record(record_name)))
         }
         Expr::AdtCtor(ctor_expr) => lower_adt_ctor_expr(
+            expr_id,
             ctor_expr,
             arena,
             next,
@@ -4582,6 +5419,15 @@ fn lower_expr_with_expected(
             ownership_events,
             lowered_locals,
         ),
+        // SEP-W4: suffixed wide literals returned above; an unsuffixed one
+        // outside i32 without an expected integer family is rejected.
+        Expr::NumericLiteral(NumericLiteral::Int(..) | NumericLiteral::Unsuffixed(_)) => {
+            Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: "integer literal does not fit i32 and has no integer type".to_string(),
+            })
+        }
         Expr::NumericLiteral(NumericLiteral::I32(n)) => {
             let r = alloc(next)?;
             let expected_erased = erased_expected(expected.as_ref());
@@ -4842,6 +5688,142 @@ fn lower_expr_with_expected(
                         "assert builtin is statement-only and cannot be used as expression value"
                             .to_string(),
                 });
+            }
+            // SEP-W4: `x as T` / `x as? T` -> `$int_cast` / `$int_try_cast`.
+            if let Some((checked, target)) = int_cast_target(resolve_symbol_name(arena, *name)?) {
+                let operand = args.first().map(|arg| arg.value).ok_or(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: "integer conversion takes exactly one operand".to_string(),
+                })?;
+                let operand_expected = match int_literal_value(operand, arena) {
+                    Some((None, _)) if matches!(target, Type::Int(_)) => Some(target.clone()),
+                    _ => None,
+                };
+                let (src, _) = lower_expr_with_expected(
+                    operand,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    operand_expected,
+                    ret_ty,
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                let code = alloc(next)?;
+                out.push(IrInstr::LoadU32 {
+                    dst: code,
+                    val: int_family_code(&target),
+                });
+                let dst = alloc(next)?;
+                out.push(IrInstr::Call {
+                    dst: Some(dst),
+                    name: if checked {
+                        "$int_try_cast"
+                    } else {
+                        "$int_cast"
+                    }
+                    .to_string(),
+                    args: vec![src, code],
+                });
+                let ty = if checked {
+                    Type::Option(Box::new(target))
+                } else {
+                    target
+                };
+                return Ok((dst, ty));
+            }
+            // SEP-W4: unwrap/expect/panic lower to ADT_TAG + ASSERT + ADT_GET
+            // (no new opcodes); a failed check traps AssertionFailed.
+            let builtin_name = resolve_symbol_name(arena, *name)?;
+            if matches!(builtin_name, "unwrap" | "expect" | "panic") && !fn_table.contains_key(name)
+            {
+                let mut regs = Vec::with_capacity(args.len());
+                for arg in args {
+                    regs.push(lower_expr_with_expected(
+                        arg.value,
+                        arena,
+                        next,
+                        out,
+                        env,
+                        loop_stack,
+                        fn_table,
+                        record_table,
+                        adt_table,
+                        None,
+                        ret_ty.clone(),
+                        closure_state,
+                        ownership_events,
+                        lowered_locals,
+                    )?);
+                }
+                if builtin_name == "panic" {
+                    let cond = alloc(next)?;
+                    out.push(IrInstr::LoadBool {
+                        dst: cond,
+                        val: false,
+                    });
+                    out.push(IrInstr::Assert {
+                        cond,
+                        origin: AssertOrigin::Panic,
+                    });
+                    let dst = alloc(next)?;
+                    out.push(IrInstr::LoadBool { dst, val: false });
+                    return Ok((dst, Type::Unit));
+                }
+                let (src, ty) = regs.first().cloned().ok_or(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!("builtin '{builtin_name}' requires a value"),
+                })?;
+                let (adt_name, ok_tag, payload_ty) = match ty {
+                    Type::Option(inner) => ("Option", 1, *inner),
+                    Type::Result(inner, _) => ("Result", 0, *inner),
+                    other => {
+                        return Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!(
+                                "builtin '{builtin_name}' requires Option(T) or Result(T, E), got {other:?}"
+                            ),
+                        })
+                    }
+                };
+                let tag = alloc(next)?;
+                let expected_tag = alloc(next)?;
+                let ok = alloc(next)?;
+                let dst = alloc(next)?;
+                out.push(IrInstr::AdtTag {
+                    dst: tag,
+                    src,
+                    adt_name: adt_name.to_string(),
+                });
+                out.push(IrInstr::LoadI32 {
+                    dst: expected_tag,
+                    val: ok_tag,
+                });
+                out.push(IrInstr::CmpEq {
+                    dst: ok,
+                    lhs: tag,
+                    rhs: expected_tag,
+                });
+                out.push(IrInstr::Assert {
+                    cond: ok,
+                    origin: AssertOrigin::AdtPayload,
+                });
+                out.push(IrInstr::AdtGet {
+                    dst,
+                    src,
+                    adt_name: adt_name.to_string(),
+                    index: 0,
+                });
+                return Ok((dst, payload_ty));
             }
             // builtin len(sequence) -> i32
             if resolve_symbol_name(arena, *name)? == "len" {
@@ -5165,6 +6147,71 @@ fn lower_expr_with_expected(
                     })
                 };
                 return Ok((dst, result));
+            }
+            // SEP-W2: builtin map_remove(Map(K, V), K) -> Map(K, V) (rev30).
+            if call_name == "map_remove" && !fn_table.contains_key(name) {
+                if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: "builtin 'map_remove' takes exactly two positional arguments"
+                            .to_string(),
+                    });
+                }
+                let (map_reg, map_ty) = lower_expr_with_expected(
+                    args[0].value,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    None,
+                    ret_ty.clone(),
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                let Type::Map(ref map_type) = map_ty else {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "builtin 'map_remove' first argument must be Map, got {map_ty:?}"
+                        ),
+                    });
+                };
+                let key_ty = map_type.key.as_ref().clone();
+                let target = if matches!(key_ty, Type::Record(_)) {
+                    "$map_record_remove"
+                } else {
+                    "map_remove"
+                };
+                let (key_reg, _) = lower_expr_with_expected(
+                    args[1].value,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    Some(key_ty),
+                    ret_ty,
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                let dst = alloc(next)?;
+                out.push(IrInstr::Call {
+                    dst: Some(dst),
+                    name: target.to_string(),
+                    args: vec![map_reg, key_reg],
+                });
+                return Ok((dst, map_ty));
             }
             // builtin map_empty() — contextual type required
             if resolve_symbol_name(arena, *name)? == "map_empty" {
@@ -5677,6 +6724,74 @@ fn lower_expr_with_expected(
                     ownership_events,
                     lowered_locals,
                 );
+            } else if !args.is_empty()
+                && closure_state
+                    .impls
+                    .iter()
+                    .any(|imp| imp.methods.iter().any(|m| m.name == *name))
+            {
+                // SEP-W2: static trait dispatch, mirrored from the checker.
+                let impls = closure_state.impls.clone();
+                let (receiver_reg, receiver_ty) = lower_expr_with_expected(
+                    args[0].value,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    None,
+                    ret_ty.clone(),
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                let (imp, method) =
+                    sm_front::resolve_trait_method(arena, &impls, *name, &receiver_ty)?
+                        .expect("an impl defines the method");
+                let mut regs = vec![receiver_reg];
+                for (arg, (_, declared)) in args.iter().zip(&method.params).skip(1) {
+                    let declared = sm_front::canonicalize_declared_type_generic(
+                        declared,
+                        record_table,
+                        adt_table,
+                        arena,
+                        &[],
+                    )?;
+                    let (reg, _) = lower_expr_with_expected(
+                        arg.value,
+                        arena,
+                        next,
+                        out,
+                        env,
+                        loop_stack,
+                        fn_table,
+                        record_table,
+                        adt_table,
+                        Some(declared),
+                        ret_ty.clone(),
+                        closure_state,
+                        ownership_events,
+                        lowered_locals,
+                    )?;
+                    regs.push(reg);
+                }
+                let result_ty = sm_front::canonicalize_declared_type_generic(
+                    &method.ret,
+                    record_table,
+                    adt_table,
+                    arena,
+                    &[],
+                )?;
+                let dst = alloc(next)?;
+                out.push(IrInstr::Call {
+                    dst: Some(dst),
+                    name: impl_method_function_name(arena, imp, method)?,
+                    args: regs,
+                });
+                return Ok((dst, result_ty));
             } else {
                 return Err(FrontendError {
                     detail: None,
@@ -5769,6 +6884,24 @@ fn lower_expr_with_expected(
                 ownership_events,
                 lowered_locals,
             )?;
+            // SEP-W4: wide-integer negation and complement (rev32).
+            if matches!(ty, Type::Int(_)) && !matches!(op, UnaryOp::Not) {
+                if matches!(op, UnaryOp::Pos) {
+                    return Ok((src, ty));
+                }
+                let dst = alloc(next)?;
+                let name = if matches!(op, UnaryOp::Neg) {
+                    "$int_neg"
+                } else {
+                    "$int_not"
+                };
+                out.push(IrInstr::Call {
+                    dst: Some(dst),
+                    name: name.to_string(),
+                    args: vec![src],
+                });
+                return Ok((dst, ty));
+            }
             match op {
                 UnaryOp::Not => {
                     let dst = alloc(next)?;
@@ -5785,6 +6918,22 @@ fn lower_expr_with_expected(
                     }
                     Ok((dst, ty))
                 }
+                UnaryOp::BitNot => {
+                    if !matches!(ty, Type::I32 | Type::U32) {
+                        return Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!("operator ~ requires i32 or u32, got {ty:?}"),
+                        });
+                    }
+                    let dst = alloc(next)?;
+                    out.push(IrInstr::Call {
+                        dst: Some(dst),
+                        name: "$bit_not".to_string(),
+                        args: vec![src],
+                    });
+                    Ok((dst, ty))
+                }
                 UnaryOp::Pos => {
                     if ty == Type::F64 {
                         Ok((src, Type::F64))
@@ -5792,7 +6941,9 @@ fn lower_expr_with_expected(
                         Ok((src, Type::I32))
                     } else if ty == Type::Fx {
                         Ok((src, Type::Fx))
-                    } else if matches!(ty.measured_parts(), Some((base, _)) if *base == Type::F64) {
+                    } else if matches!(ty.measured_parts(), Some((base, _)) if matches!(*base, Type::F64 | Type::I32 | Type::Fx))
+                    {
+                        // SEP-W5T / RO-09-6: unary + wherever the carrier has it.
                         Ok((src, ty))
                     } else {
                         Err(FrontendError {
@@ -5803,21 +6954,18 @@ fn lower_expr_with_expected(
                     }
                 }
                 UnaryOp::Neg => {
-                    let result_ty = if ty == Type::I32 {
-                        Type::I32
-                    } else if ty == Type::Fx {
-                        Type::Fx
-                    } else if ty == Type::F64 {
-                        Type::F64
-                    } else if matches!(ty.measured_parts(), Some((base, _)) if *base == Type::F64) {
-                        ty.clone()
-                    } else {
+                    // SEP-W5T / RO-09-6: decided on the carrier, so a measured
+                    // i32/fx/f64 negates like its plain carrier and keeps its unit.
+                    let base = ty.erase_units();
+                    if !matches!(base, Type::I32 | Type::Fx | Type::F64) {
                         return Err(FrontendError {
                             detail: None,
                             pos: 0,
                             message: format!("operator - unsupported for {:?}", ty),
                         });
-                    };
+                    }
+                    let result_ty = ty.clone();
+                    let ty = base;
                     let zero = alloc(next)?;
                     if ty == Type::I32 {
                         out.push(IrInstr::LoadI32 { dst: zero, val: 0 });
@@ -5854,38 +7002,151 @@ fn lower_expr_with_expected(
             }
         }
         Expr::Binary(left, op, right) => {
-            let (lr, lt) = lower_expr_with_expected(
-                *left,
-                arena,
-                next,
-                out,
-                env,
-                loop_stack,
-                fn_table,
-                record_table,
-                adt_table,
-                expected.clone(),
-                ret_ty.clone(),
-                closure_state,
-                ownership_events,
-                lowered_locals,
-            )?;
-            let (rr, rt) = lower_expr_with_expected(
-                *right,
-                arena,
-                next,
-                out,
-                env,
-                loop_stack,
-                fn_table,
-                record_table,
-                adt_table,
-                expected,
-                ret_ty,
-                closure_state,
-                ownership_events,
-                lowered_locals,
-            )?;
+            // SEP-W5S / RO-09-6: as in the checker, an operand of `*`/`/` is not
+            // typed by the result's unit (a literal factor is dimensionless).
+            let expected = if matches!(op, BinaryOp::Mul | BinaryOp::Div) {
+                expected.map(|t| t.erase_units())
+            } else {
+                expected
+            };
+            // SEP-W4: mirrors the checker - an unsuffixed integer literal
+            // operand adopts the other operand's wide integer family. A literal
+            // left operand is loaded after its peer (literal loads are pure).
+            let left_untyped = matches!(int_literal_value(*left, arena), Some((None, _)));
+            let right_untyped = matches!(int_literal_value(*right, arena), Some((None, _)));
+            let (lr, lt, rr, rt) = if left_untyped && !right_untyped {
+                let (rr, rt) = lower_expr_with_expected(
+                    *right,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    expected.clone(),
+                    ret_ty.clone(),
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                let left_expected = if matches!(rt, Type::Int(_)) {
+                    Some(rt.clone())
+                } else {
+                    expected
+                };
+                let (lr, lt) = lower_expr_with_expected(
+                    *left,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    left_expected,
+                    ret_ty,
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                (lr, lt, rr, rt)
+            } else {
+                let (lr, lt) = lower_expr_with_expected(
+                    *left,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    expected.clone(),
+                    ret_ty.clone(),
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                // SEP-EVO-W1-D / GAP-06: mirrors the checker - a contextual right
+                // operand of `==`/`!=` (`Option::None`, `[]`, `map_empty()`) is
+                // lowered against the left operand's type.
+                let right_expected = if (right_untyped && matches!(lt, Type::Int(_)))
+                    || (matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                        && is_contextual_equality_operand(*right, arena)?)
+                {
+                    Some(lt.clone())
+                } else {
+                    expected
+                };
+                let (rr, rt) = lower_expr_with_expected(
+                    *right,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    right_expected,
+                    ret_ty,
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                (lr, lt, rr, rt)
+            };
+            // SEP-W5S/W5T / RO-09-6: measured arithmetic follows the checker's
+            // dimension algebra on every carrier. Units are erased, the
+            // carrier's own opcode (and overflow policy) applies, and the result
+            // type is the checker's exact unit.
+            if matches!(
+                op,
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+            ) && (lt.measured_parts().is_some() || rt.measured_parts().is_some())
+            {
+                let ty = match op {
+                    BinaryOp::Mul | BinaryOp::Div => {
+                        sm_front::measured_product(&lt, &rt, *op == BinaryOp::Div, arena)?
+                    }
+                    _ if lt == rt => Some(lt.clone()),
+                    _ => None,
+                };
+                if let Some(ty) = ty {
+                    let dst = alloc(next)?;
+                    let (lhs, rhs) = (lr, rr);
+                    let instr = match (lt.erase_units(), op) {
+                        (Type::F64, BinaryOp::Add) => IrInstr::AddF64 { dst, lhs, rhs },
+                        (Type::F64, BinaryOp::Sub) => IrInstr::SubF64 { dst, lhs, rhs },
+                        (Type::F64, BinaryOp::Mul) => IrInstr::MulF64 { dst, lhs, rhs },
+                        (Type::F64, BinaryOp::Div) => IrInstr::DivF64 { dst, lhs, rhs },
+                        (Type::I32, BinaryOp::Add) => IrInstr::AddI32 { dst, lhs, rhs },
+                        (Type::I32, BinaryOp::Sub) => IrInstr::SubI32 { dst, lhs, rhs },
+                        (Type::I32, BinaryOp::Mul) => IrInstr::MulI32 { dst, lhs, rhs },
+                        (Type::I32, BinaryOp::Div) => IrInstr::DivI32 { dst, lhs, rhs },
+                        (Type::U32, BinaryOp::Add) => IrInstr::AddU32 { dst, lhs, rhs },
+                        (Type::U32, BinaryOp::Sub) => IrInstr::SubU32 { dst, lhs, rhs },
+                        (Type::U32, BinaryOp::Mul) => IrInstr::MulU32 { dst, lhs, rhs },
+                        (Type::U32, BinaryOp::Div) => IrInstr::DivU32 { dst, lhs, rhs },
+                        (Type::Fx, BinaryOp::Add) => IrInstr::AddFx { dst, lhs, rhs },
+                        (Type::Fx, BinaryOp::Sub) => IrInstr::SubFx { dst, lhs, rhs },
+                        (Type::Fx, BinaryOp::Mul) => IrInstr::MulFx { dst, lhs, rhs },
+                        (Type::Fx, BinaryOp::Div) => IrInstr::DivFx { dst, lhs, rhs },
+                        (other, _) => {
+                            return Err(FrontendError {
+                                detail: None,
+                                pos: 0,
+                                message: format!("measured arithmetic unsupported for {other:?}"),
+                            })
+                        }
+                    };
+                    out.push(instr);
+                    return Ok((dst, ty));
+                }
+            }
             if lt != rt {
                 return Err(FrontendError {
                     detail: None,
@@ -5895,6 +7156,35 @@ fn lower_expr_with_expected(
             }
             let dst = alloc(next)?;
             let erased_lt = lt.erase_units();
+            // SEP-W4 (rev32): wide-integer arithmetic, bits and ordering are
+            // checked native calls; `==`/`!=` stay CMP_EQ/CMP_NE.
+            if matches!(lt, Type::Int(_)) {
+                let call = match op {
+                    BinaryOp::Add => Some(("$int_add", lr, rr, lt.clone())),
+                    BinaryOp::Sub => Some(("$int_sub", lr, rr, lt.clone())),
+                    BinaryOp::Mul => Some(("$int_mul", lr, rr, lt.clone())),
+                    BinaryOp::Div => Some(("$int_div", lr, rr, lt.clone())),
+                    BinaryOp::Mod => Some(("$int_mod", lr, rr, lt.clone())),
+                    BinaryOp::BitAnd => Some(("$int_and", lr, rr, lt.clone())),
+                    BinaryOp::BitOr => Some(("$int_or", lr, rr, lt.clone())),
+                    BinaryOp::BitXor => Some(("$int_xor", lr, rr, lt.clone())),
+                    BinaryOp::Shl => Some(("$int_shl", lr, rr, lt.clone())),
+                    BinaryOp::Shr => Some(("$int_shr", lr, rr, lt.clone())),
+                    BinaryOp::Lt => Some(("$int_lt", lr, rr, Type::Bool)),
+                    BinaryOp::Le => Some(("$int_le", lr, rr, Type::Bool)),
+                    BinaryOp::Gt => Some(("$int_lt", rr, lr, Type::Bool)),
+                    BinaryOp::Ge => Some(("$int_le", rr, lr, Type::Bool)),
+                    _ => None,
+                };
+                if let Some((name, lhs, rhs, ty)) = call {
+                    out.push(IrInstr::Call {
+                        dst: Some(dst),
+                        name: name.to_string(),
+                        args: vec![lhs, rhs],
+                    });
+                    return Ok((dst, ty));
+                }
+            }
             match op {
                 BinaryOp::AndAnd => match lt {
                     Type::Quad => out.push(IrInstr::QAnd {
@@ -5949,6 +7239,21 @@ fn lower_expr_with_expected(
                     });
                     return Ok((dst, Type::Quad));
                 }
+                // SEP-W2: Map and Bytes compare structurally through the rev30
+                // `$structural_eq` call; every other family keeps CMP_EQ/CMP_NE.
+                BinaryOp::Eq | BinaryOp::Ne if matches!(erased_lt, Type::Bytes | Type::Map(_)) => {
+                    let negate = matches!(op, BinaryOp::Ne);
+                    let eq = if negate { alloc(next)? } else { dst };
+                    out.push(IrInstr::Call {
+                        dst: Some(eq),
+                        name: "$structural_eq".to_string(),
+                        args: vec![lr, rr],
+                    });
+                    if negate {
+                        out.push(IrInstr::BoolNot { dst, src: eq });
+                    }
+                    return Ok((dst, Type::Bool));
+                }
                 BinaryOp::Eq => {
                     out.push(IrInstr::CmpEq {
                         dst,
@@ -5965,8 +7270,54 @@ fn lower_expr_with_expected(
                     });
                     return Ok((dst, Type::Bool));
                 }
+                // SEP-W2 (rev31): bit operations and real-number ordering go
+                // through the versioned native call table (`rev31_builtin`).
+                BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::Shl
+                | BinaryOp::Shr => {
+                    if !matches!(lt, Type::I32 | Type::U32) {
+                        return Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!("bit operators require i32 or u32, got {lt:?}"),
+                        });
+                    }
+                    let name = match op {
+                        BinaryOp::BitAnd => "$bit_and",
+                        BinaryOp::BitOr => "$bit_or",
+                        BinaryOp::BitXor => "$bit_xor",
+                        BinaryOp::Shl => "$bit_shl",
+                        _ => "$bit_shr",
+                    };
+                    out.push(IrInstr::Call {
+                        dst: Some(dst),
+                        name: name.to_string(),
+                        args: vec![lr, rr],
+                    });
+                    return Ok((dst, lt));
+                }
+                // Measured operands (same unit, checked by the typechecker)
+                // order by their carrier: compare on the unit-erased type.
                 BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-                    if lt == Type::U32 && rt == Type::U32 =>
+                    if matches!(erased_lt, Type::F64 | Type::Fx) =>
+                {
+                    let (name, lhs, rhs) = match op {
+                        BinaryOp::Lt => ("$real_lt", lr, rr),
+                        BinaryOp::Le => ("$real_le", lr, rr),
+                        BinaryOp::Gt => ("$real_lt", rr, lr),
+                        _ => ("$real_le", rr, lr),
+                    };
+                    out.push(IrInstr::Call {
+                        dst: Some(dst),
+                        name: name.to_string(),
+                        args: vec![lhs, rhs],
+                    });
+                    return Ok((dst, Type::Bool));
+                }
+                BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+                    if erased_lt == Type::U32 && rt.erase_units() == Type::U32 =>
                 {
                     // SHF-3A2: unsigned ordering; `>`/`>=` swap operands onto
                     // Lt/Le exactly like the i32 lowering below.
@@ -5996,7 +7347,7 @@ fn lower_expr_with_expected(
                     return Ok((dst, Type::Bool));
                 }
                 BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                    if lt != Type::I32 || rt != Type::I32 {
+                    if erased_lt != Type::I32 || rt.erase_units() != Type::I32 {
                         return Err(FrontendError {
                             detail: None,
                             pos: 0,
@@ -6461,6 +7812,15 @@ fn bind_record_items(
     record_table: &RecordTable,
     _adt_table: &AdtTable,
 ) -> Result<(), FrontendError> {
+    // SEP-W4: a pattern names the template; the value is its instance.
+    let record_name = match record_ty {
+        Type::Record(value)
+            if sm_front::nominal_generics::nominal_base(arena, *value) == record_name =>
+        {
+            *value
+        }
+        _ => record_name,
+    };
     if *record_ty != Type::Record(record_name) {
         return Err(FrontendError {
             detail: None,
@@ -6575,6 +7935,15 @@ fn bind_let_else_record_items(
     ret_ty: Type,
     closure_state: &mut ClosureLoweringState,
 ) -> Result<(), FrontendError> {
+    // SEP-W4: a pattern names the template; the value is its instance.
+    let record_name = match record_ty {
+        Type::Record(value)
+            if sm_front::nominal_generics::nominal_base(arena, *value) == record_name =>
+        {
+            *value
+        }
+        _ => record_name,
+    };
     if *record_ty != Type::Record(record_name) {
         return Err(FrontendError {
             detail: None,
@@ -6818,9 +8187,15 @@ fn assign_tuple_items(
     Ok(())
 }
 
+/// SEP-W3 (GAP-04 loop cost): `static_inclusive` is `Some` when the range
+/// operand is a literal `a..b` / `a..=b`; the loop then tests only the one
+/// bound that applies instead of branching on the runtime inclusive flag every
+/// iteration (5 fewer instructions per exclusive iteration, 3 per inclusive).
+/// Same iteration sequence and the same overflow-free stop rule.
 fn lower_for_range_stmt_from_reg(
     name: SymbolId,
     range_reg: u16,
+    static_inclusive: Option<bool>,
     body: &[StmtId],
     arena: &AstArena,
     ctx: &mut LoweringCtx,
@@ -6850,11 +8225,13 @@ fn lower_for_range_stmt_from_reg(
         src: range_reg,
         index: 1,
     });
-    ctx.instrs.push(IrInstr::TupleGet {
-        dst: inclusive_reg,
-        src: range_reg,
-        index: 2,
-    });
+    if static_inclusive.is_none() {
+        ctx.instrs.push(IrInstr::TupleGet {
+            dst: inclusive_reg,
+            src: range_reg,
+            index: 2,
+        });
+    }
     ctx.instrs.push(IrInstr::LoadI32 {
         dst: one_reg,
         val: 1,
@@ -6880,45 +8257,71 @@ fn lower_for_range_stmt_from_reg(
         dst: current_reg,
         name: current_name.clone(),
     });
-    ctx.instrs.push(IrInstr::JmpIf {
-        cond: inclusive_reg,
-        label: inclusive_label.clone(),
-    });
-    ctx.instrs.push(IrInstr::Jmp {
-        label: exclusive_label.clone(),
-    });
+    match static_inclusive {
+        Some(inclusive) => {
+            ctx.instrs.push(if inclusive {
+                IrInstr::CmpI32Le {
+                    dst: cmp_reg,
+                    lhs: current_reg,
+                    rhs: end_reg,
+                }
+            } else {
+                IrInstr::CmpI32Lt {
+                    dst: cmp_reg,
+                    lhs: current_reg,
+                    rhs: end_reg,
+                }
+            });
+            ctx.instrs.push(IrInstr::JmpIf {
+                cond: cmp_reg,
+                label: body_label.clone(),
+            });
+            ctx.instrs.push(IrInstr::Jmp {
+                label: end_label.clone(),
+            });
+        }
+        None => {
+            ctx.instrs.push(IrInstr::JmpIf {
+                cond: inclusive_reg,
+                label: inclusive_label.clone(),
+            });
+            ctx.instrs.push(IrInstr::Jmp {
+                label: exclusive_label.clone(),
+            });
 
-    ctx.instrs.push(IrInstr::Label {
-        name: inclusive_label,
-    });
-    ctx.instrs.push(IrInstr::CmpI32Le {
-        dst: cmp_reg,
-        lhs: current_reg,
-        rhs: end_reg,
-    });
-    ctx.instrs.push(IrInstr::JmpIf {
-        cond: cmp_reg,
-        label: body_label.clone(),
-    });
-    ctx.instrs.push(IrInstr::Jmp {
-        label: end_label.clone(),
-    });
+            ctx.instrs.push(IrInstr::Label {
+                name: inclusive_label,
+            });
+            ctx.instrs.push(IrInstr::CmpI32Le {
+                dst: cmp_reg,
+                lhs: current_reg,
+                rhs: end_reg,
+            });
+            ctx.instrs.push(IrInstr::JmpIf {
+                cond: cmp_reg,
+                label: body_label.clone(),
+            });
+            ctx.instrs.push(IrInstr::Jmp {
+                label: end_label.clone(),
+            });
 
-    ctx.instrs.push(IrInstr::Label {
-        name: exclusive_label,
-    });
-    ctx.instrs.push(IrInstr::CmpI32Lt {
-        dst: cmp_reg,
-        lhs: current_reg,
-        rhs: end_reg,
-    });
-    ctx.instrs.push(IrInstr::JmpIf {
-        cond: cmp_reg,
-        label: body_label.clone(),
-    });
-    ctx.instrs.push(IrInstr::Jmp {
-        label: end_label.clone(),
-    });
+            ctx.instrs.push(IrInstr::Label {
+                name: exclusive_label,
+            });
+            ctx.instrs.push(IrInstr::CmpI32Lt {
+                dst: cmp_reg,
+                lhs: current_reg,
+                rhs: end_reg,
+            });
+            ctx.instrs.push(IrInstr::JmpIf {
+                cond: cmp_reg,
+                label: body_label.clone(),
+            });
+            ctx.instrs.push(IrInstr::Jmp {
+                label: end_label.clone(),
+            });
+        }
+    }
 
     ctx.instrs.push(IrInstr::Label { name: body_label });
     let mut body_env = env.clone();
@@ -6953,20 +8356,38 @@ fn lower_for_range_stmt_from_reg(
         dst: reload_reg,
         name: current_name.clone(),
     });
-    ctx.instrs.push(IrInstr::CmpEq {
-        dst: stop_cmp_reg,
-        lhs: reload_reg,
-        rhs: end_reg,
-    });
-    ctx.instrs.push(IrInstr::BoolAnd {
-        dst: stop_reg,
-        lhs: stop_cmp_reg,
-        rhs: inclusive_reg,
-    });
-    ctx.instrs.push(IrInstr::JmpIf {
-        cond: stop_reg,
-        label: end_label.clone(),
-    });
+    match static_inclusive {
+        // Exclusive: `current < end` held at the test, so `current + 1`
+        // cannot overflow and the next test stops the loop.
+        Some(false) => {}
+        Some(true) => {
+            ctx.instrs.push(IrInstr::CmpEq {
+                dst: stop_cmp_reg,
+                lhs: reload_reg,
+                rhs: end_reg,
+            });
+            ctx.instrs.push(IrInstr::JmpIf {
+                cond: stop_cmp_reg,
+                label: end_label.clone(),
+            });
+        }
+        None => {
+            ctx.instrs.push(IrInstr::CmpEq {
+                dst: stop_cmp_reg,
+                lhs: reload_reg,
+                rhs: end_reg,
+            });
+            ctx.instrs.push(IrInstr::BoolAnd {
+                dst: stop_reg,
+                lhs: stop_cmp_reg,
+                rhs: inclusive_reg,
+            });
+            ctx.instrs.push(IrInstr::JmpIf {
+                cond: stop_reg,
+                label: end_label.clone(),
+            });
+        }
+    }
     ctx.instrs.push(IrInstr::AddI32 {
         dst: next_reg,
         lhs: reload_reg,
@@ -7018,9 +8439,14 @@ fn lower_for_range_stmt(
             message: "for-range currently requires i32 range expression".to_string(),
         });
     }
+    let static_inclusive = match arena.expr(range) {
+        Expr::Range(range_expr) => Some(range_expr.inclusive),
+        _ => None,
+    };
     lower_for_range_stmt_from_reg(
         name,
         range_reg,
+        static_inclusive,
         body,
         arena,
         ctx,
@@ -7197,9 +8623,14 @@ fn lower_for_each_stmt(
         &mut ctx.lowered_locals,
     )?;
     if iterable_ty == Type::RangeI32 {
+        let static_inclusive = match arena.expr(iterable) {
+            Expr::Range(range_expr) => Some(range_expr.inclusive),
+            _ => None,
+        };
         return lower_for_range_stmt_from_reg(
             name,
             iterable_reg,
+            static_inclusive,
             body,
             arena,
             ctx,
@@ -7501,6 +8932,212 @@ fn lower_for_explicit_iterable_stmt_from_reg(
     Ok(())
 }
 
+/// SEP-W6-01 P1-C: one tuple level of a let-else (or desugared plain
+/// nested) tuple pattern. Emits element extraction and literal checks in
+/// source order and defers every binding, with the ownership path of the
+/// sub-tuple that holds it, to the caller.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn lower_let_else_tuple_level(
+    items: &[TuplePatternItem],
+    tuple_reg: u16,
+    item_tys: &[Type],
+    level_path: Option<SequenceOwnershipPath>,
+    prefix: &str,
+    pattern_id: u16,
+    else_return: Option<ExprId>,
+    contract_ensures: &[ExprId],
+    contract_result_symbol: Option<SymbolId>,
+    contract_invariants: &[ExprId],
+    contract_invariant_result_symbol: Option<SymbolId>,
+    arena: &AstArena,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+    ownership_events: &mut Vec<OwnershipPathEvent>,
+    lowered_locals: &mut LoweredLocalEnv,
+    env: &mut ScopeEnv,
+    loop_stack: &mut Vec<LoopLoweringFrame>,
+    fn_table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    ret_ty: &Type,
+    closure_state: &mut ClosureLoweringState,
+    deferred_binds: &mut Vec<(
+        SymbolId,
+        sm_front::types::CaptureMode,
+        u16,
+        Type,
+        Option<SequenceOwnershipPath>,
+        u16,
+        Option<ActivationSiteId>,
+    )>,
+    emitted_dynamic_root: &mut bool,
+) -> Result<(), FrontendError> {
+    let tuple_path = level_path.as_ref();
+    for (index, (item, item_ty)) in items.iter().zip(item_tys.iter()).enumerate() {
+        let reg = alloc(next)?;
+        let index = u16::try_from(index).map_err(|_| FrontendError {
+            detail: None,
+            pos: 0,
+            message: "let-else tuple destructuring bind index exceeds v0 limit".to_string(),
+        })?;
+        out.push(IrInstr::TupleGet {
+            dst: reg,
+            src: tuple_reg,
+            index,
+        });
+        match item {
+            TuplePatternItem::Bind { name, capture } => {
+                let activation_site = if *capture == sm_front::types::CaptureMode::Borrow
+                    && tuple_path.is_some()
+                    && (!tuple_path.is_some_and(SequenceOwnershipPath::is_dynamic_fallback)
+                        || !*emitted_dynamic_root)
+                {
+                    Some(lowered_locals.fresh_activation_site()?)
+                } else {
+                    None
+                };
+                if activation_site.is_some()
+                    && tuple_path.is_some_and(SequenceOwnershipPath::is_dynamic_fallback)
+                {
+                    *emitted_dynamic_root = true;
+                }
+                deferred_binds.push((
+                    *name,
+                    *capture,
+                    reg,
+                    item_ty.clone(),
+                    level_path.clone(),
+                    index,
+                    activation_site,
+                ))
+            }
+            TuplePatternItem::Discard => {}
+            TuplePatternItem::QuadLiteral(pat) => {
+                if *item_ty != Type::Quad {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "let-else tuple literal pattern requires quad element, got {:?}",
+                            item_ty
+                        ),
+                    });
+                }
+                let lit_reg = alloc(next)?;
+                out.push(IrInstr::LoadQ {
+                    dst: lit_reg,
+                    val: *pat,
+                });
+                let cmp_reg = alloc(next)?;
+                out.push(IrInstr::CmpEq {
+                    dst: cmp_reg,
+                    lhs: reg,
+                    rhs: lit_reg,
+                });
+                let continue_label = if prefix.is_empty() {
+                    format!("let_else_tuple_{}_item_{}_ok", pattern_id, index)
+                } else {
+                    format!("let_else_tuple_{}_item_{}_{}_ok", pattern_id, prefix, index)
+                };
+                out.push(IrInstr::JmpIf {
+                    cond: cmp_reg,
+                    label: continue_label.clone(),
+                });
+                lower_return_payload(
+                    else_return,
+                    contract_ensures,
+                    contract_result_symbol,
+                    contract_invariants,
+                    contract_invariant_result_symbol,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                out.push(IrInstr::Label {
+                    name: continue_label,
+                });
+            }
+            // SEP-W6-01 P1-C: a nested tuple item destructures the typed
+            // temporary `reg` holding this element; the RHS itself is never
+            // re-evaluated, literal checks keep left-to-right order, and
+            // every binding is still deferred until all checks pass.
+            TuplePatternItem::Nested(nested) => {
+                let Type::Tuple(nested_tys) = item_ty else {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: "let-else tuple destructuring bind requires tuple value"
+                            .to_string(),
+                    });
+                };
+                if nested_tys.len() != nested.len() {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "let-else tuple destructuring bind arity mismatch: expected {}, got {}",
+                            nested.len(),
+                            nested_tys.len()
+                        ),
+                    });
+                }
+                let nested_path = match &level_path {
+                    Some(SequenceOwnershipPath::Exact(path)) => {
+                        Some(SequenceOwnershipPath::Exact(path.tuple_index(index)))
+                    }
+                    Some(SequenceOwnershipPath::DynamicFallback(path)) => {
+                        Some(SequenceOwnershipPath::DynamicFallback(path.clone()))
+                    }
+                    None => None,
+                };
+                let nested_prefix = if prefix.is_empty() {
+                    index.to_string()
+                } else {
+                    format!("{}_{}", prefix, index)
+                };
+                lower_let_else_tuple_level(
+                    nested,
+                    reg,
+                    nested_tys,
+                    nested_path,
+                    &nested_prefix,
+                    pattern_id,
+                    else_return,
+                    contract_ensures,
+                    contract_result_symbol,
+                    contract_invariants,
+                    contract_invariant_result_symbol,
+                    arena,
+                    next,
+                    out,
+                    ownership_events,
+                    lowered_locals,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    ret_ty,
+                    closure_state,
+                    deferred_binds,
+                    emitted_dynamic_root,
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn bind_let_else_tuple_items(
     items: &[TuplePatternItem],
     tuple_reg: u16,
@@ -7546,107 +9183,37 @@ fn bind_let_else_tuple_items(
     let pattern_id = alloc_loop_expr_id(next);
     let mut deferred_binds = Vec::new();
     let mut emitted_dynamic_root = false;
-    for (index, (item, item_ty)) in items.iter().zip(item_tys.iter()).enumerate() {
-        let reg = alloc(next)?;
-        let index = u16::try_from(index).map_err(|_| FrontendError {
-            detail: None,
-            pos: 0,
-            message: "let-else tuple destructuring bind index exceeds v0 limit".to_string(),
-        })?;
-        out.push(IrInstr::TupleGet {
-            dst: reg,
-            src: tuple_reg,
-            index,
-        });
-        match item {
-            TuplePatternItem::Bind { name, capture } => {
-                let activation_site = if *capture == sm_front::types::CaptureMode::Borrow
-                    && tuple_path.is_some()
-                    && (!tuple_path.is_some_and(SequenceOwnershipPath::is_dynamic_fallback)
-                        || !emitted_dynamic_root)
-                {
-                    Some(lowered_locals.fresh_activation_site()?)
-                } else {
-                    None
-                };
-                if activation_site.is_some()
-                    && tuple_path.is_some_and(SequenceOwnershipPath::is_dynamic_fallback)
-                {
-                    emitted_dynamic_root = true;
-                }
-                deferred_binds.push((
-                    *name,
-                    *capture,
-                    reg,
-                    item_ty.clone(),
-                    index,
-                    activation_site,
-                ))
-            }
-            TuplePatternItem::Discard => {}
-            TuplePatternItem::QuadLiteral(pat) => {
-                if *item_ty != Type::Quad {
-                    return Err(FrontendError {
-                        detail: None,
-                        pos: 0,
-                        message: format!(
-                            "let-else tuple literal pattern requires quad element, got {:?}",
-                            item_ty
-                        ),
-                    });
-                }
-                let lit_reg = alloc(next)?;
-                out.push(IrInstr::LoadQ {
-                    dst: lit_reg,
-                    val: *pat,
-                });
-                let cmp_reg = alloc(next)?;
-                out.push(IrInstr::CmpEq {
-                    dst: cmp_reg,
-                    lhs: reg,
-                    rhs: lit_reg,
-                });
-                let continue_label = format!("let_else_tuple_{}_item_{}_ok", pattern_id, index);
-                out.push(IrInstr::JmpIf {
-                    cond: cmp_reg,
-                    label: continue_label.clone(),
-                });
-                lower_return_payload(
-                    else_return,
-                    contract_ensures,
-                    contract_result_symbol,
-                    contract_invariants,
-                    contract_invariant_result_symbol,
-                    arena,
-                    next,
-                    out,
-                    env,
-                    loop_stack,
-                    fn_table,
-                    record_table,
-                    adt_table,
-                    ret_ty.clone(),
-                    closure_state,
-                    ownership_events,
-                    lowered_locals,
-                )?;
-                out.push(IrInstr::Label {
-                    name: continue_label,
-                });
-            }
-            // M9.4 Wave 1: nested tuple lowering is deferred.
-            TuplePatternItem::Nested(_) => {
-                return Err(FrontendError {
-                    detail: None,
-                    pos: 0,
-                    message: "nested tuple lowering is not yet implemented in the IR backend"
-                        .to_string(),
-                })
-            }
-        }
-    }
+    lower_let_else_tuple_level(
+        items,
+        tuple_reg,
+        item_tys,
+        tuple_path.cloned(),
+        "",
+        pattern_id,
+        else_return,
+        contract_ensures,
+        contract_result_symbol,
+        contract_invariants,
+        contract_invariant_result_symbol,
+        arena,
+        next,
+        out,
+        ownership_events,
+        lowered_locals,
+        env,
+        loop_stack,
+        fn_table,
+        record_table,
+        adt_table,
+        &ret_ty,
+        closure_state,
+        &mut deferred_binds,
+        &mut emitted_dynamic_root,
+    )?;
 
-    for (name, capture, reg, item_ty, index, activation_site) in deferred_binds {
+    for (name, capture, reg, item_ty, level_path, index, activation_site) in deferred_binds {
+        // SEP-W6-01 P1-C: a nested item borrows through its own sub-tuple path.
+        let tuple_path = level_path.as_ref();
         env.insert(name, item_ty);
         out.push(IrInstr::StoreVar {
             name: lowered_locals.bind(arena, name)?,
@@ -7698,7 +9265,13 @@ fn lower_stmt(
                 &mut ctx.ownership_events,
                 &ctx.lowered_locals,
             )?;
-            let declared_ty = canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+            let declared_ty = canonical_annotation(
+                ty.as_ref(),
+                record_table,
+                adt_table,
+                arena,
+                ctx.closure_state.generics.substitution,
+            )?;
             let (reg, vty) = lower_expr_with_expected(
                 *value,
                 arena,
@@ -7737,7 +9310,13 @@ fn lower_stmt(
                 &mut ctx.ownership_events,
                 &ctx.lowered_locals,
             )?;
-            let declared_ty = canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+            let declared_ty = canonical_annotation(
+                ty.as_ref(),
+                record_table,
+                adt_table,
+                arena,
+                ctx.closure_state.generics.substitution,
+            )?;
             let (reg, vty) = lower_expr_with_expected(
                 *value,
                 arena,
@@ -7776,7 +9355,13 @@ fn lower_stmt(
                 &ctx.lowered_locals,
             )?;
             let sequence_path = sequence_access_path_from_expr(*value, arena, &ctx.lowered_locals)?;
-            let declared_ty = canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+            let declared_ty = canonical_annotation(
+                ty.as_ref(),
+                record_table,
+                adt_table,
+                arena,
+                ctx.closure_state.generics.substitution,
+            )?;
             let (tuple_reg, vty) = lower_expr_with_expected(
                 *value,
                 arena,
@@ -7830,7 +9415,7 @@ fn lower_stmt(
                 fn_table,
                 record_table,
                 adt_table,
-                Some(Type::Record(*record_name)),
+                pattern_expected_record(*record_name, record_table, arena),
                 ret_ty.clone(),
                 &mut ctx.closure_state,
                 &mut ctx.ownership_events,
@@ -7876,7 +9461,7 @@ fn lower_stmt(
                 fn_table,
                 record_table,
                 adt_table,
-                Some(Type::Record(*record_name)),
+                pattern_expected_record(*record_name, record_table, arena),
                 ret_ty.clone(),
                 &mut ctx.closure_state,
                 &mut ctx.ownership_events,
@@ -7920,7 +9505,13 @@ fn lower_stmt(
                 &ctx.lowered_locals,
             )?;
             let sequence_path = sequence_access_path_from_expr(*value, arena, &ctx.lowered_locals)?;
-            let declared_ty = canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+            let declared_ty = canonical_annotation(
+                ty.as_ref(),
+                record_table,
+                adt_table,
+                arena,
+                ctx.closure_state.generics.substitution,
+            )?;
             let (tuple_reg, vty) = lower_expr_with_expected(
                 *value,
                 arena,
@@ -7969,7 +9560,13 @@ fn lower_stmt(
                 &mut ctx.ownership_events,
                 &ctx.lowered_locals,
             )?;
-            let declared_ty = canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+            let declared_ty = canonical_annotation(
+                ty.as_ref(),
+                record_table,
+                adt_table,
+                arena,
+                ctx.closure_state.generics.substitution,
+            )?;
             let _ = lower_expr_with_expected(
                 *value,
                 arena,
@@ -8536,21 +10133,14 @@ fn lower_stmt(
             match scr_ty {
                 Type::Quad if arms.iter().all(|arm| arm.guard.is_none()) => {
                     for (i, arm) in arms.iter().enumerate() {
-                        let lit_reg = alloc(&mut ctx.next_reg)?;
-                        ctx.instrs.push(IrInstr::LoadQ {
-                            dst: lit_reg,
-                            val: expect_quad_match_pattern(&arm.pat)?,
-                        });
-                        let cmp_reg = alloc(&mut ctx.next_reg)?;
-                        ctx.instrs.push(IrInstr::CmpEq {
-                            dst: cmp_reg,
-                            lhs: scr_reg,
-                            rhs: lit_reg,
-                        });
-                        ctx.instrs.push(IrInstr::JmpIf {
-                            cond: cmp_reg,
-                            label: arm_labels[i].clone(),
-                        });
+                        lower_scalar_match_test(
+                            &arm.pat,
+                            scr_reg,
+                            &scr_ty,
+                            &arm_labels[i],
+                            &mut ctx.next_reg,
+                            &mut ctx.instrs,
+                        )?;
                     }
                     ctx.instrs.push(IrInstr::Jmp {
                         label: default_label.clone(),
@@ -8593,21 +10183,14 @@ fn lower_stmt(
                             default_label.clone()
                         };
 
-                        let lit_reg = alloc(&mut ctx.next_reg)?;
-                        ctx.instrs.push(IrInstr::LoadQ {
-                            dst: lit_reg,
-                            val: expect_quad_match_pattern(&arm.pat)?,
-                        });
-                        let cmp_reg = alloc(&mut ctx.next_reg)?;
-                        ctx.instrs.push(IrInstr::CmpEq {
-                            dst: cmp_reg,
-                            lhs: scr_reg,
-                            rhs: lit_reg,
-                        });
-                        ctx.instrs.push(IrInstr::JmpIf {
-                            cond: cmp_reg,
-                            label: arm_labels[i].clone(),
-                        });
+                        lower_scalar_match_test(
+                            &arm.pat,
+                            scr_reg,
+                            &scr_ty,
+                            &arm_labels[i],
+                            &mut ctx.next_reg,
+                            &mut ctx.instrs,
+                        )?;
                         ctx.instrs.push(IrInstr::Jmp {
                             label: next_label.clone(),
                         });
@@ -8682,25 +10265,14 @@ fn lower_stmt(
                             default_label.clone()
                         };
 
-                        let lit_reg = alloc(&mut ctx.next_reg)?;
-                        match expect_int_match_pattern(&arm.pat, &scr_ty)? {
-                            IntMatchLiteral::I32(val) => {
-                                ctx.instrs.push(IrInstr::LoadI32 { dst: lit_reg, val })
-                            }
-                            IntMatchLiteral::U32(val) => {
-                                ctx.instrs.push(IrInstr::LoadU32 { dst: lit_reg, val })
-                            }
-                        }
-                        let cmp_reg = alloc(&mut ctx.next_reg)?;
-                        ctx.instrs.push(IrInstr::CmpEq {
-                            dst: cmp_reg,
-                            lhs: scr_reg,
-                            rhs: lit_reg,
-                        });
-                        ctx.instrs.push(IrInstr::JmpIf {
-                            cond: cmp_reg,
-                            label: arm_labels[i].clone(),
-                        });
+                        lower_scalar_match_test(
+                            &arm.pat,
+                            scr_reg,
+                            &scr_ty,
+                            &arm_labels[i],
+                            &mut ctx.next_reg,
+                            &mut ctx.instrs,
+                        )?;
                         ctx.instrs.push(IrInstr::Jmp {
                             label: next_label.clone(),
                         });
@@ -8769,12 +10341,12 @@ fn lower_stmt(
                     ctx.instrs.push(IrInstr::AdtTag {
                         dst: scr_tag_reg,
                         src: scr_reg,
-                        adt_name: family.family_name.clone(),
+                        adt_name: family.adt_name.clone(),
                     });
                     let resolved_patterns = arms
                         .iter()
                         .map(|arm| {
-                            resolve_sum_match_pattern_for_lowering(
+                            resolve_sum_match_arm_for_lowering(
                                 &arm.pat,
                                 &scr_ty,
                                 arena,
@@ -8795,37 +10367,15 @@ fn lower_stmt(
                         } else {
                             default_label.clone()
                         };
-                        let expected_tag_reg = alloc(&mut ctx.next_reg)?;
-                        ctx.instrs.push(IrInstr::LoadI32 {
-                            dst: expected_tag_reg,
-                            val: resolved_patterns[i].tag,
-                        });
-                        let cmp_reg = alloc(&mut ctx.next_reg)?;
-                        ctx.instrs.push(IrInstr::CmpEq {
-                            dst: cmp_reg,
-                            lhs: scr_tag_reg,
-                            rhs: expected_tag_reg,
-                        });
-                        ctx.instrs.push(IrInstr::JmpIf {
-                            cond: cmp_reg,
-                            label: arm_labels[i].clone(),
-                        });
-                        ctx.instrs.push(IrInstr::Jmp {
-                            label: next_label.clone(),
-                        });
-
-                        ctx.instrs.push(IrInstr::Label {
-                            name: arm_labels[i].clone(),
-                        });
-                        let mut arm_env = env.clone();
-                        arm_env.push_scope();
-                        ctx.lowered_locals.push_scope();
-                        lower_adt_match_bindings(
+                        let mut arm_env = lower_sum_match_arm_entry(
                             &resolved_patterns[i],
                             scr_reg,
+                            scr_tag_reg,
+                            &arm_labels[i],
+                            &next_label,
                             &mut ctx.next_reg,
                             &mut ctx.instrs,
-                            &mut arm_env,
+                            env,
                             arena,
                             &mut ctx.lowered_locals,
                         )?;
@@ -8883,16 +10433,44 @@ fn lower_stmt(
                 _ => unreachable!("non-matchable scrutinee handled above"),
             }
 
+            // SEP-EVO-W1-D / GAP-06 (S2043 amendment): in a non-unit function,
+            // a statically exhaustive unguarded match whose every arm returned
+            // keeps its implicit default as a terminal trap and never reaches
+            // a join: the trap block closes with a jump to itself, which the
+            // trap makes unreachable, so the match counts as returning.
+            let terminal_trap = exhaustive_without_default
+                && !join_reached
+                && ret_ty != Type::Unit
+                && arms.iter().all(|arm| arm.guard.is_none());
             ctx.instrs.push(IrInstr::Label {
-                name: default_label,
+                name: default_label.clone(),
             });
+            if terminal_trap {
+                let cond = alloc(&mut ctx.next_reg)?;
+                ctx.instrs.push(IrInstr::LoadBool {
+                    dst: cond,
+                    val: false,
+                });
+                ctx.instrs.push(IrInstr::Assert {
+                    cond,
+                    origin: AssertOrigin::MatchFallthrough,
+                });
+                ctx.instrs.push(IrInstr::Jmp {
+                    label: default_label.clone(),
+                });
+                ctx.terminal_trap_labels.insert(default_label);
+                return Ok(());
+            }
             if exhaustive_without_default {
                 let cond = alloc(&mut ctx.next_reg)?;
                 ctx.instrs.push(IrInstr::LoadBool {
                     dst: cond,
                     val: false,
                 });
-                ctx.instrs.push(IrInstr::Assert { cond });
+                ctx.instrs.push(IrInstr::Assert {
+                    cond,
+                    origin: AssertOrigin::MatchFallthrough,
+                });
             } else {
                 let default = default
                     .as_ref()
@@ -8960,8 +10538,13 @@ fn lower_value_block_expr(
                     ownership_events,
                     lowered_locals,
                 )?;
-                let declared_ty =
-                    canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+                let declared_ty = canonical_annotation(
+                    ty.as_ref(),
+                    record_table,
+                    adt_table,
+                    arena,
+                    closure_state.generics.substitution,
+                )?;
                 let (reg, vty) = lower_expr_with_expected(
                     *value,
                     arena,
@@ -8999,8 +10582,13 @@ fn lower_value_block_expr(
                     ownership_events,
                     lowered_locals,
                 )?;
-                let declared_ty =
-                    canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+                let declared_ty = canonical_annotation(
+                    ty.as_ref(),
+                    record_table,
+                    adt_table,
+                    arena,
+                    closure_state.generics.substitution,
+                )?;
                 let (reg, vty) = lower_expr_with_expected(
                     *value,
                     arena,
@@ -9043,8 +10631,13 @@ fn lower_value_block_expr(
                 // emit a Borrow event for this call site regardless of the
                 // sink, since it only pushes when a path is present.
                 let sequence_path = sequence_access_path_from_expr(*value, arena, lowered_locals)?;
-                let declared_ty =
-                    canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+                let declared_ty = canonical_annotation(
+                    ty.as_ref(),
+                    record_table,
+                    adt_table,
+                    arena,
+                    closure_state.generics.substitution,
+                )?;
                 let (tuple_reg, vty) = lower_expr_with_expected(
                     *value,
                     arena,
@@ -9098,7 +10691,7 @@ fn lower_value_block_expr(
                     fn_table,
                     record_table,
                     adt_table,
-                    Some(Type::Record(*record_name)),
+                    pattern_expected_record(*record_name, record_table, arena),
                     ret_ty.clone(),
                     closure_state,
                     ownership_events,
@@ -9139,8 +10732,13 @@ fn lower_value_block_expr(
                     ownership_events,
                     lowered_locals,
                 )?;
-                let declared_ty =
-                    canonical_annotation(ty.as_ref(), record_table, adt_table, arena)?;
+                let declared_ty = canonical_annotation(
+                    ty.as_ref(),
+                    record_table,
+                    adt_table,
+                    arena,
+                    closure_state.generics.substitution,
+                )?;
                 let _ = lower_expr_with_expected(
                     *value,
                     arena,
@@ -9222,6 +10820,7 @@ fn lower_value_block_expr(
 }
 
 fn lower_adt_ctor_expr(
+    expr_id: ExprId,
     ctor_expr: &AdtCtorExpr,
     arena: &AstArena,
     next: &mut u16,
@@ -9255,12 +10854,17 @@ fn lower_adt_ctor_expr(
     )? {
         return Ok(lowered);
     }
-    let adt = adt_table.get(&ctor_expr.adt_name).ok_or(FrontendError {
+    // SEP-W4: a constructor of a generic template builds the resolved instance.
+    let adt_name = match closure_state.generics.nominal_type(expr_id) {
+        Some(Type::Adt(instance)) => instance,
+        _ => ctor_expr.adt_name,
+    };
+    let adt = adt_table.get(&adt_name).ok_or(FrontendError {
         detail: None,
         pos: 0,
         message: format!(
             "unknown enum type '{}' in constructor lowering",
-            resolve_symbol_name(arena, ctor_expr.adt_name)?
+            resolve_symbol_name(arena, adt_name)?
         ),
     })?;
     let (tag, variant) = adt
@@ -9273,7 +10877,7 @@ fn lower_adt_ctor_expr(
             pos: 0,
             message: format!(
                 "enum '{}' has no variant named '{}' in constructor lowering",
-                resolve_symbol_name(arena, ctor_expr.adt_name)?,
+                resolve_symbol_name(arena, adt_name)?,
                 resolve_symbol_name(arena, ctor_expr.variant_name)?
             ),
         })?;
@@ -9283,7 +10887,7 @@ fn lower_adt_ctor_expr(
             pos: 0,
             message: format!(
                 "enum constructor '{}::{}' expects {} payload items in lowering, got {}",
-                resolve_symbol_name(arena, ctor_expr.adt_name)?,
+                resolve_symbol_name(arena, adt_name)?,
                 resolve_symbol_name(arena, ctor_expr.variant_name)?,
                 variant.payload.len(),
                 ctor_expr.payload.len()
@@ -9317,7 +10921,7 @@ fn lower_adt_ctor_expr(
                 pos: 0,
                 message: format!(
                     "enum constructor '{}::{}' payload type mismatch in lowering: expected {:?}, got {:?}",
-                    resolve_symbol_name(arena, ctor_expr.adt_name)?,
+                    resolve_symbol_name(arena, adt_name)?,
                     resolve_symbol_name(arena, ctor_expr.variant_name)?,
                     expected_ty,
                     actual_ty
@@ -9330,7 +10934,7 @@ fn lower_adt_ctor_expr(
     let dst = alloc(next)?;
     out.push(IrInstr::MakeAdt {
         dst,
-        adt_name: resolve_symbol_name(arena, ctor_expr.adt_name)?.to_string(),
+        adt_name: resolve_symbol_name(arena, adt_name)?.to_string(),
         variant_name: resolve_symbol_name(arena, ctor_expr.variant_name)?.to_string(),
         tag: u16::try_from(tag).map_err(|_| FrontendError {
             detail: None,
@@ -9339,7 +10943,7 @@ fn lower_adt_ctor_expr(
         })?,
         items: regs,
     });
-    Ok((dst, Type::Adt(ctor_expr.adt_name)))
+    Ok((dst, Type::Adt(adt_name)))
 }
 
 fn lower_std_form_ctor_expr(
@@ -9548,6 +11152,9 @@ struct LoweredMatchFamilyVariant {
 #[derive(Debug, Clone)]
 struct LoweredMatchFamily {
     family_name: String,
+    /// SEP-W4: the emitted ADT type: the instance (`Opt<i32>`) whose family
+    /// name is its template (`Opt`); equal to `family_name` otherwise.
+    adt_name: String,
     display_label: String,
     variants: Vec<LoweredMatchFamilyVariant>,
 }
@@ -9642,7 +11249,12 @@ fn resolve_match_family_for_lowering(
                     resolve_symbol_name(arena, *adt_name)?,
                 ),
             })?;
-            let family_name = resolve_symbol_name(arena, *adt_name)?.to_string();
+            // SEP-W4: patterns name the template; see the checker.
+            let family_name = resolve_symbol_name(
+                arena,
+                sm_front::nominal_generics::nominal_base(arena, *adt_name),
+            )?
+            .to_string();
             let mut variants = Vec::new();
             for (tag, variant) in adt.variants.iter().enumerate() {
                 variants.push(LoweredMatchFamilyVariant {
@@ -9658,11 +11270,13 @@ fn resolve_match_family_for_lowering(
             Ok(Some(LoweredMatchFamily {
                 display_label: format!("enum '{}'", family_name),
                 family_name,
+                adt_name: resolve_symbol_name(arena, *adt_name)?.to_string(),
                 variants,
             }))
         }
         Type::Option(item_ty) => Ok(Some(LoweredMatchFamily {
             family_name: "Option".to_string(),
+            adt_name: "Option".to_string(),
             display_label: "Option(T)".to_string(),
             variants: vec![
                 LoweredMatchFamilyVariant {
@@ -9679,6 +11293,7 @@ fn resolve_match_family_for_lowering(
         })),
         Type::Result(ok_ty, err_ty) => Ok(Some(LoweredMatchFamily {
             family_name: "Result".to_string(),
+            adt_name: "Result".to_string(),
             display_label: "Result(T, E)".to_string(),
             variants: vec![
                 LoweredMatchFamilyVariant {
@@ -9779,7 +11394,7 @@ fn resolve_sum_match_pattern_for_lowering(
     }
 
     Ok(LoweredAdtMatchPattern {
-        adt_name: family.family_name,
+        adt_name: family.adt_name,
         tag: variant.tag,
         bindings,
     })
@@ -9813,6 +11428,430 @@ fn lower_adt_match_bindings(
     Ok(())
 }
 
+/// SEP-W6-01 P1-A: the alternatives of a match pattern, with nested
+/// or-patterns flattened left to right. A pattern that is not an
+/// or-pattern is its own single alternative, so callers that iterate this
+/// for legacy patterns see exactly the pattern they saw before.
+fn match_or_alternatives(pat: &MatchPattern) -> Vec<&MatchPattern> {
+    match pat {
+        MatchPattern::Or(alternatives) => alternatives
+            .iter()
+            .flat_map(match_or_alternatives)
+            .collect(),
+        other => vec![other],
+    }
+}
+
+/// SEP-W6-01 P1-A/P1-B: emits the dispatch test of one quad or integer
+/// match pattern. Control jumps to `target` when the scrutinee matches and
+/// falls through otherwise; the scrutinee register is only read, never
+/// re-evaluated. A legacy single-literal pattern emits exactly the pre-W6
+/// sequence (allocate literal, load it, allocate compare, `CmpEq`,
+/// `JmpIf`), so artifacts of legacy programs stay byte-identical. An
+/// or-pattern emits one such test per alternative, in source order, all
+/// targeting the same arm; a nonempty multi-value integer range emits two
+/// signed or unsigned bound compares joined by `BoolAnd`, never computing
+/// `hi + 1`.
+fn lower_scalar_match_test(
+    pat: &MatchPattern,
+    scr_reg: u16,
+    scr_ty: &Type,
+    target: &str,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+) -> Result<(), FrontendError> {
+    if let MatchPattern::Or(_) = pat {
+        for alternative in match_or_alternatives(pat) {
+            if matches!(alternative, MatchPattern::Wildcard) {
+                out.push(IrInstr::Jmp {
+                    label: target.to_string(),
+                });
+            } else {
+                lower_scalar_match_test(alternative, scr_reg, scr_ty, target, next, out)?;
+            }
+        }
+        return Ok(());
+    }
+    if matches!(scr_ty, Type::Quad) {
+        let lit_reg = alloc(next)?;
+        out.push(IrInstr::LoadQ {
+            dst: lit_reg,
+            val: expect_quad_match_pattern(pat)?,
+        });
+        let cmp_reg = alloc(next)?;
+        out.push(IrInstr::CmpEq {
+            dst: cmp_reg,
+            lhs: scr_reg,
+            rhs: lit_reg,
+        });
+        out.push(IrInstr::JmpIf {
+            cond: cmp_reg,
+            label: target.to_string(),
+        });
+        return Ok(());
+    }
+    if let MatchPattern::IntRange(range) = pat {
+        if !(range.start == range.end && range.inclusive) && matches!(scr_ty, Type::I32 | Type::U32)
+        {
+            return lower_int_range_match_test(range, scr_reg, scr_ty, target, next, out);
+        }
+    }
+    let lit_reg = alloc(next)?;
+    match expect_int_match_pattern(pat, scr_ty)? {
+        IntMatchLiteral::I32(val) => out.push(IrInstr::LoadI32 { dst: lit_reg, val }),
+        IntMatchLiteral::U32(val) => out.push(IrInstr::LoadU32 { dst: lit_reg, val }),
+    }
+    let cmp_reg = alloc(next)?;
+    out.push(IrInstr::CmpEq {
+        dst: cmp_reg,
+        lhs: scr_reg,
+        rhs: lit_reg,
+    });
+    out.push(IrInstr::JmpIf {
+        cond: cmp_reg,
+        label: target.to_string(),
+    });
+    Ok(())
+}
+
+/// SEP-W6-01 P1-B: one integer bound of a multi-value range, checked
+/// against the scrutinee's own runtime type with the same diagnostics the
+/// singleton literal path uses for an oversized value.
+fn int_range_bound_literal(value: i64, scr_ty: &Type) -> Result<IntMatchLiteral, FrontendError> {
+    if matches!(scr_ty, Type::U32) {
+        u32::try_from(value)
+            .map(IntMatchLiteral::U32)
+            .map_err(|_| FrontendError {
+                detail: None,
+                pos: 0,
+                message: "integer match pattern literal is outside u32 range".to_string(),
+            })
+    } else {
+        i32::try_from(value)
+            .map(IntMatchLiteral::I32)
+            .map_err(|_| FrontendError {
+                detail: None,
+                pos: 0,
+                message: "integer match pattern literal is outside i32 range".to_string(),
+            })
+    }
+}
+
+/// SEP-W6-01 P1-B: `lo..=hi` matches `lo <= x && x <= hi`; `lo..hi`
+/// matches `lo <= x && x < hi`. Both bounds must fit the scrutinee type
+/// and the range must be nonempty; the type checker rejects empty ranges
+/// first, and this check keeps lowering fail-closed for any AST that
+/// bypasses it.
+fn lower_int_range_match_test(
+    range: &sm_front::types::IntRangePattern,
+    scr_reg: u16,
+    scr_ty: &Type,
+    target: &str,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+) -> Result<(), FrontendError> {
+    let nonempty = if range.inclusive {
+        range.start <= range.end
+    } else {
+        range.start < range.end
+    };
+    if !nonempty {
+        return Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!(
+                "integer range match pattern {}{}{} is empty",
+                range.start,
+                if range.inclusive { "..=" } else { ".." },
+                range.end
+            ),
+        });
+    }
+    let lo = int_range_bound_literal(range.start, scr_ty)?;
+    let hi = int_range_bound_literal(range.end, scr_ty)?;
+    let unsigned = matches!(scr_ty, Type::U32);
+    let push_literal = |dst: u16, lit: IntMatchLiteral, out: &mut Vec<IrInstr>| match lit {
+        IntMatchLiteral::I32(val) => out.push(IrInstr::LoadI32 { dst, val }),
+        IntMatchLiteral::U32(val) => out.push(IrInstr::LoadU32 { dst, val }),
+    };
+    let lo_reg = alloc(next)?;
+    push_literal(lo_reg, lo, out);
+    let lo_ok = alloc(next)?;
+    out.push(if unsigned {
+        IrInstr::CmpU32Le {
+            dst: lo_ok,
+            lhs: lo_reg,
+            rhs: scr_reg,
+        }
+    } else {
+        IrInstr::CmpI32Le {
+            dst: lo_ok,
+            lhs: lo_reg,
+            rhs: scr_reg,
+        }
+    });
+    let hi_reg = alloc(next)?;
+    push_literal(hi_reg, hi, out);
+    let hi_ok = alloc(next)?;
+    out.push(match (unsigned, range.inclusive) {
+        (true, true) => IrInstr::CmpU32Le {
+            dst: hi_ok,
+            lhs: scr_reg,
+            rhs: hi_reg,
+        },
+        (true, false) => IrInstr::CmpU32Lt {
+            dst: hi_ok,
+            lhs: scr_reg,
+            rhs: hi_reg,
+        },
+        (false, true) => IrInstr::CmpI32Le {
+            dst: hi_ok,
+            lhs: scr_reg,
+            rhs: hi_reg,
+        },
+        (false, false) => IrInstr::CmpI32Lt {
+            dst: hi_ok,
+            lhs: scr_reg,
+            rhs: hi_reg,
+        },
+    });
+    let both = alloc(next)?;
+    out.push(IrInstr::BoolAnd {
+        dst: both,
+        lhs: lo_ok,
+        rhs: hi_ok,
+    });
+    out.push(IrInstr::JmpIf {
+        cond: both,
+        label: target.to_string(),
+    });
+    Ok(())
+}
+
+/// SEP-W6-01 P1-A: one sum-family match arm resolved for lowering: one
+/// entry per or-alternative, `None` for a wildcard alternative. A legacy
+/// arm has exactly one `Some` alternative.
+#[derive(Debug, Clone)]
+struct LoweredSumMatchArm {
+    alternatives: Vec<Option<LoweredAdtMatchPattern>>,
+}
+
+fn resolve_sum_match_arm_for_lowering(
+    pat: &MatchPattern,
+    scrutinee_ty: &Type,
+    arena: &AstArena,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+) -> Result<LoweredSumMatchArm, FrontendError> {
+    if !matches!(pat, MatchPattern::Or(_)) {
+        return Ok(LoweredSumMatchArm {
+            alternatives: vec![Some(resolve_sum_match_pattern_for_lowering(
+                pat,
+                scrutinee_ty,
+                arena,
+                record_table,
+                adt_table,
+            )?)],
+        });
+    }
+    let mut alternatives = Vec::new();
+    for alternative in match_or_alternatives(pat) {
+        if matches!(alternative, MatchPattern::Wildcard) {
+            alternatives.push(None);
+        } else {
+            alternatives.push(Some(resolve_sum_match_pattern_for_lowering(
+                alternative,
+                scrutinee_ty,
+                arena,
+                record_table,
+                adt_table,
+            )?));
+        }
+    }
+    Ok(LoweredSumMatchArm { alternatives })
+}
+
+/// SEP-W6-01 P1-A: emits a sum-family arm's tag dispatch, the arm label,
+/// and the arm's bindings, and returns the arm's scope (already pushed on
+/// both `env` and `lowered_locals`). A legacy single-alternative arm emits
+/// exactly the pre-W6 sequence. An or-arm tests each alternative's tag in
+/// source order; the first match wins. With bindings, every alternative
+/// stores its own payload slots into the same lowered locals (bound once,
+/// in the first alternative's order), then joins the shared guard and body,
+/// so the guard and the body are emitted, and run, once.
+#[allow(clippy::too_many_arguments)]
+fn lower_sum_match_arm_entry(
+    arm: &LoweredSumMatchArm,
+    scr_reg: u16,
+    scr_tag_reg: u16,
+    arm_label: &str,
+    next_label: &str,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+    env: &ScopeEnv,
+    arena: &AstArena,
+    lowered_locals: &mut LoweredLocalEnv,
+) -> Result<ScopeEnv, FrontendError> {
+    if let [Some(single)] = arm.alternatives.as_slice() {
+        let expected_tag_reg = alloc(next)?;
+        out.push(IrInstr::LoadI32 {
+            dst: expected_tag_reg,
+            val: single.tag,
+        });
+        let cmp_reg = alloc(next)?;
+        out.push(IrInstr::CmpEq {
+            dst: cmp_reg,
+            lhs: scr_tag_reg,
+            rhs: expected_tag_reg,
+        });
+        out.push(IrInstr::JmpIf {
+            cond: cmp_reg,
+            label: arm_label.to_string(),
+        });
+        out.push(IrInstr::Jmp {
+            label: next_label.to_string(),
+        });
+        out.push(IrInstr::Label {
+            name: arm_label.to_string(),
+        });
+        let mut arm_env = env.clone();
+        arm_env.push_scope();
+        lowered_locals.push_scope();
+        lower_adt_match_bindings(
+            single,
+            scr_reg,
+            next,
+            out,
+            &mut arm_env,
+            arena,
+            lowered_locals,
+        )?;
+        return Ok(arm_env);
+    }
+
+    let binds = arm
+        .alternatives
+        .iter()
+        .any(|alt| alt.as_ref().is_some_and(|pat| !pat.bindings.is_empty()));
+    let alt_label = |k: usize| format!("{}_alt_{}", arm_label, k);
+    for (k, alternative) in arm.alternatives.iter().enumerate() {
+        match alternative {
+            None if binds => {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message:
+                        "all or-pattern alternatives must bind the same names with the same capture modes"
+                            .to_string(),
+                })
+            }
+            None => out.push(IrInstr::Jmp {
+                label: arm_label.to_string(),
+            }),
+            Some(pat) => {
+                let expected_tag_reg = alloc(next)?;
+                out.push(IrInstr::LoadI32 {
+                    dst: expected_tag_reg,
+                    val: pat.tag,
+                });
+                let cmp_reg = alloc(next)?;
+                out.push(IrInstr::CmpEq {
+                    dst: cmp_reg,
+                    lhs: scr_tag_reg,
+                    rhs: expected_tag_reg,
+                });
+                out.push(IrInstr::JmpIf {
+                    cond: cmp_reg,
+                    label: if binds {
+                        alt_label(k)
+                    } else {
+                        arm_label.to_string()
+                    },
+                });
+            }
+        }
+    }
+    out.push(IrInstr::Jmp {
+        label: next_label.to_string(),
+    });
+    let mut arm_env = env.clone();
+    arm_env.push_scope();
+    lowered_locals.push_scope();
+    if binds {
+        let first = arm.alternatives[0]
+            .as_ref()
+            .expect("binding or-pattern has no wildcard alternative");
+        let mut keys: Vec<(SymbolId, String, Type)> = Vec::new();
+        for binding in &first.bindings {
+            keys.push((
+                binding.name,
+                lowered_locals.bind(arena, binding.name)?,
+                binding.ty.clone(),
+            ));
+        }
+        for (k, alternative) in arm.alternatives.iter().enumerate() {
+            let pat = alternative
+                .as_ref()
+                .expect("binding or-pattern has no wildcard alternative");
+            if pat.bindings.len() != keys.len() {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message:
+                        "all or-pattern alternatives must bind the same names with the same capture modes"
+                            .to_string(),
+                });
+            }
+            out.push(IrInstr::Label { name: alt_label(k) });
+            for binding in &pat.bindings {
+                let Some((_, key, ty)) = keys.iter().find(|(name, _, _)| *name == binding.name)
+                else {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message:
+                            "all or-pattern alternatives must bind the same names with the same capture modes"
+                                .to_string(),
+                    });
+                };
+                if *ty != binding.ty {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "or-pattern binding '{}' must have the same type in every alternative",
+                            resolve_symbol_name(arena, binding.name)?
+                        ),
+                    });
+                }
+                let reg = alloc(next)?;
+                out.push(IrInstr::AdtGet {
+                    dst: reg,
+                    src: scr_reg,
+                    adt_name: pat.adt_name.clone(),
+                    index: binding.index,
+                });
+                out.push(IrInstr::StoreVar {
+                    name: key.clone(),
+                    src: reg,
+                    activation_site: None,
+                    write_site: None,
+                });
+            }
+            out.push(IrInstr::Jmp {
+                label: arm_label.to_string(),
+            });
+        }
+        for (name, _, ty) in keys {
+            arm_env.insert(name, ty);
+        }
+    }
+    out.push(IrInstr::Label {
+        name: arm_label.to_string(),
+    });
+    Ok(arm_env)
+}
+
 fn missing_exhaustive_sum_variants<'a>(
     scrutinee_ty: &Type,
     patterns: impl IntoIterator<Item = (&'a MatchPattern, Option<ExprId>)>,
@@ -9828,9 +11867,22 @@ fn missing_exhaustive_sum_variants<'a>(
         if guard.is_some() {
             continue;
         }
-        if let MatchPattern::Adt(adt_pat) = pat {
-            if resolve_symbol_name(arena, adt_pat.adt_name)? == family.family_name {
-                covered.insert(resolve_symbol_name(arena, adt_pat.variant_name)?.to_string());
+        // SEP-W6-01 P1-A: an unguarded or-arm covers every variant one of
+        // its alternatives covers; a wildcard alternative covers them all.
+        for alternative in match_or_alternatives(pat) {
+            match alternative {
+                MatchPattern::Adt(adt_pat) => {
+                    if resolve_symbol_name(arena, adt_pat.adt_name)? == family.family_name {
+                        covered
+                            .insert(resolve_symbol_name(arena, adt_pat.variant_name)?.to_string());
+                    }
+                }
+                MatchPattern::Wildcard if matches!(pat, MatchPattern::Or(_)) => {
+                    for variant in &family.variants {
+                        covered.insert(variant.name.clone());
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -9874,7 +11926,10 @@ fn lower_impossible_match_trap(
         dst: cond,
         val: false,
     });
-    out.push(IrInstr::Assert { cond });
+    out.push(IrInstr::Assert {
+        cond,
+        origin: AssertOrigin::MatchFallthrough,
+    });
     Ok(())
 }
 
@@ -9965,7 +12020,7 @@ fn lower_ensures_clauses(
         });
     }
 
-    for condition in contract_ensures {
+    for (clause, condition) in contract_ensures.iter().enumerate() {
         let (cond_reg, cond_ty) = lower_expr(
             *condition,
             arena,
@@ -9991,7 +12046,10 @@ fn lower_ensures_clauses(
                 ),
             });
         }
-        out.push(IrInstr::Assert { cond: cond_reg });
+        out.push(IrInstr::Assert {
+            cond: cond_reg,
+            origin: AssertOrigin::Ensures(clause_index(clause)?),
+        });
     }
 
     Ok(())
@@ -10041,7 +12099,7 @@ fn lower_invariant_clauses(
         }
     }
 
-    for condition in contract_invariants {
+    for (clause, condition) in contract_invariants.iter().enumerate() {
         let references_result = contract_clause_references_result(*condition, arena)?;
         if references_result && phase == ContractInvariantPhase::Entry {
             continue;
@@ -10079,7 +12137,13 @@ fn lower_invariant_clauses(
                 ),
             });
         }
-        out.push(IrInstr::Assert { cond: cond_reg });
+        out.push(IrInstr::Assert {
+            cond: cond_reg,
+            origin: AssertOrigin::Invariant {
+                clause: clause_index(clause)?,
+                exit: phase == ContractInvariantPhase::Exit,
+            },
+        });
     }
 
     Ok(())
@@ -10569,21 +12633,14 @@ fn lower_loop_expr_stmt(
                             default_label.clone()
                         };
 
-                        let lit_reg = alloc(next)?;
-                        out.push(IrInstr::LoadQ {
-                            dst: lit_reg,
-                            val: expect_quad_match_pattern(&arm.pat)?,
-                        });
-                        let cmp_reg = alloc(next)?;
-                        out.push(IrInstr::CmpEq {
-                            dst: cmp_reg,
-                            lhs: scr_reg,
-                            rhs: lit_reg,
-                        });
-                        out.push(IrInstr::JmpIf {
-                            cond: cmp_reg,
-                            label: arm_labels[i].clone(),
-                        });
+                        lower_scalar_match_test(
+                            &arm.pat,
+                            scr_reg,
+                            &scr_ty,
+                            &arm_labels[i],
+                            next,
+                            out,
+                        )?;
                         out.push(IrInstr::Jmp {
                             label: next_label.clone(),
                         });
@@ -10665,25 +12722,14 @@ fn lower_loop_expr_stmt(
                             default_label.clone()
                         };
 
-                        let lit_reg = alloc(next)?;
-                        match expect_int_match_pattern(&arm.pat, &scr_ty)? {
-                            IntMatchLiteral::I32(val) => {
-                                out.push(IrInstr::LoadI32 { dst: lit_reg, val })
-                            }
-                            IntMatchLiteral::U32(val) => {
-                                out.push(IrInstr::LoadU32 { dst: lit_reg, val })
-                            }
-                        }
-                        let cmp_reg = alloc(next)?;
-                        out.push(IrInstr::CmpEq {
-                            dst: cmp_reg,
-                            lhs: scr_reg,
-                            rhs: lit_reg,
-                        });
-                        out.push(IrInstr::JmpIf {
-                            cond: cmp_reg,
-                            label: arm_labels[i].clone(),
-                        });
+                        lower_scalar_match_test(
+                            &arm.pat,
+                            scr_reg,
+                            &scr_ty,
+                            &arm_labels[i],
+                            next,
+                            out,
+                        )?;
                         out.push(IrInstr::Jmp {
                             label: next_label.clone(),
                         });
@@ -10759,12 +12805,12 @@ fn lower_loop_expr_stmt(
                     out.push(IrInstr::AdtTag {
                         dst: scr_tag_reg,
                         src: scr_reg,
-                        adt_name: family.family_name.clone(),
+                        adt_name: family.adt_name.clone(),
                     });
                     let resolved_patterns = arms
                         .iter()
                         .map(|arm| {
-                            resolve_sum_match_pattern_for_lowering(
+                            resolve_sum_match_arm_for_lowering(
                                 &arm.pat,
                                 &scr_ty,
                                 arena,
@@ -10786,37 +12832,15 @@ fn lower_loop_expr_stmt(
                             default_label.clone()
                         };
 
-                        let expected_tag_reg = alloc(next)?;
-                        out.push(IrInstr::LoadI32 {
-                            dst: expected_tag_reg,
-                            val: resolved_patterns[i].tag,
-                        });
-                        let cmp_reg = alloc(next)?;
-                        out.push(IrInstr::CmpEq {
-                            dst: cmp_reg,
-                            lhs: scr_tag_reg,
-                            rhs: expected_tag_reg,
-                        });
-                        out.push(IrInstr::JmpIf {
-                            cond: cmp_reg,
-                            label: arm_labels[i].clone(),
-                        });
-                        out.push(IrInstr::Jmp {
-                            label: next_label.clone(),
-                        });
-
-                        out.push(IrInstr::Label {
-                            name: arm_labels[i].clone(),
-                        });
-                        let mut arm_env = env.clone();
-                        arm_env.push_scope();
-                        lowered_locals.push_scope();
-                        lower_adt_match_bindings(
+                        let mut arm_env = lower_sum_match_arm_entry(
                             &resolved_patterns[i],
                             scr_reg,
+                            scr_tag_reg,
+                            &arm_labels[i],
+                            &next_label,
                             next,
                             out,
-                            &mut arm_env,
+                            env,
                             arena,
                             lowered_locals,
                         )?;
@@ -10890,7 +12914,10 @@ fn lower_loop_expr_stmt(
                     dst: cond,
                     val: false,
                 });
-                out.push(IrInstr::Assert { cond });
+                out.push(IrInstr::Assert {
+                    cond,
+                    origin: AssertOrigin::MatchFallthrough,
+                });
             } else {
                 let default = default
                     .as_ref()
@@ -10936,6 +12963,7 @@ fn lower_loop_expr_stmt(
             let mut ctx = LoweringCtx {
                 next_reg: *next,
                 next_label_id: out.len() as u32,
+                terminal_trap_labels: BTreeSet::new(),
                 loop_stack: loop_stack.clone(),
                 closure_state: core::mem::take(closure_state),
                 ensures: Vec::new(),
@@ -11067,21 +13095,7 @@ fn lower_match_expr(
                     default_label.clone()
                 };
 
-                let lit_reg = alloc(next)?;
-                out.push(IrInstr::LoadQ {
-                    dst: lit_reg,
-                    val: expect_quad_match_pattern(&arm.pat)?,
-                });
-                let cmp_reg = alloc(next)?;
-                out.push(IrInstr::CmpEq {
-                    dst: cmp_reg,
-                    lhs: scr_reg,
-                    rhs: lit_reg,
-                });
-                out.push(IrInstr::JmpIf {
-                    cond: cmp_reg,
-                    label: arm_labels[i].clone(),
-                });
+                lower_scalar_match_test(&arm.pat, scr_reg, &scr_ty, &arm_labels[i], next, out)?;
                 out.push(IrInstr::Jmp {
                     label: next_label.clone(),
                 });
@@ -11182,21 +13196,7 @@ fn lower_match_expr(
                     default_label.clone()
                 };
 
-                let lit_reg = alloc(next)?;
-                match expect_int_match_pattern(&arm.pat, &scr_ty)? {
-                    IntMatchLiteral::I32(val) => out.push(IrInstr::LoadI32 { dst: lit_reg, val }),
-                    IntMatchLiteral::U32(val) => out.push(IrInstr::LoadU32 { dst: lit_reg, val }),
-                }
-                let cmp_reg = alloc(next)?;
-                out.push(IrInstr::CmpEq {
-                    dst: cmp_reg,
-                    lhs: scr_reg,
-                    rhs: lit_reg,
-                });
-                out.push(IrInstr::JmpIf {
-                    cond: cmp_reg,
-                    label: arm_labels[i].clone(),
-                });
+                lower_scalar_match_test(&arm.pat, scr_reg, &scr_ty, &arm_labels[i], next, out)?;
                 out.push(IrInstr::Jmp {
                     label: next_label.clone(),
                 });
@@ -11291,13 +13291,13 @@ fn lower_match_expr(
             out.push(IrInstr::AdtTag {
                 dst: scr_tag_reg,
                 src: scr_reg,
-                adt_name: family.family_name.clone(),
+                adt_name: family.adt_name.clone(),
             });
             let resolved_patterns = match_expr
                 .arms
                 .iter()
                 .map(|arm| {
-                    resolve_sum_match_pattern_for_lowering(
+                    resolve_sum_match_arm_for_lowering(
                         &arm.pat,
                         &scr_ty,
                         arena,
@@ -11319,37 +13319,15 @@ fn lower_match_expr(
                     default_label.clone()
                 };
 
-                let expected_tag_reg = alloc(next)?;
-                out.push(IrInstr::LoadI32 {
-                    dst: expected_tag_reg,
-                    val: resolved_patterns[i].tag,
-                });
-                let cmp_reg = alloc(next)?;
-                out.push(IrInstr::CmpEq {
-                    dst: cmp_reg,
-                    lhs: scr_tag_reg,
-                    rhs: expected_tag_reg,
-                });
-                out.push(IrInstr::JmpIf {
-                    cond: cmp_reg,
-                    label: arm_labels[i].clone(),
-                });
-                out.push(IrInstr::Jmp {
-                    label: next_label.clone(),
-                });
-
-                out.push(IrInstr::Label {
-                    name: arm_labels[i].clone(),
-                });
-                let mut arm_env = env.clone();
-                arm_env.push_scope();
-                lowered_locals.push_scope();
-                lower_adt_match_bindings(
+                let mut arm_env = lower_sum_match_arm_entry(
                     &resolved_patterns[i],
                     scr_reg,
+                    scr_tag_reg,
+                    &arm_labels[i],
+                    &next_label,
                     next,
                     out,
-                    &mut arm_env,
+                    env,
                     arena,
                     lowered_locals,
                 )?;
@@ -11580,6 +13558,31 @@ fn lower_expr_stmt_with_parts(
 ) -> Result<(), FrontendError> {
     let expr = arena.expr(expr_id);
     if let Expr::Call(name, args) = expr {
+        // SEP-W4: statement `panic(..)` / `unwrap(..)` / `expect(..)` share the
+        // expression lowering (the value, if any, is discarded).
+        if matches!(
+            resolve_symbol_name(arena, *name)?,
+            "unwrap" | "expect" | "panic"
+        ) && !fn_table.contains_key(name)
+        {
+            lower_expr_with_expected(
+                expr_id,
+                arena,
+                next,
+                out,
+                env,
+                loop_stack,
+                fn_table,
+                record_table,
+                adt_table,
+                None,
+                ret_ty,
+                closure_state,
+                ownership_events,
+                lowered_locals,
+            )?;
+            return Ok(());
+        }
         if is_builtin_assert_name(*name, arena, fn_table)? {
             if args.iter().any(|a| a.name.is_some()) {
                 return Err(FrontendError {
@@ -11618,7 +13621,10 @@ fn lower_expr_stmt_with_parts(
                     message: format!("assert builtin requires bool condition, got {:?}", cond_ty),
                 });
             }
-            out.push(IrInstr::Assert { cond });
+            out.push(IrInstr::Assert {
+                cond,
+                origin: AssertOrigin::Assert,
+            });
             return Ok(());
         }
         // builtin len(sequence) — allowed as statement (result discarded)
@@ -12593,12 +14599,17 @@ struct ClosureLoweringState<'a> {
     /// call (and moved, never recreated, by the nested statement path).
     reclaim_literal_aggregate_registers: bool,
     reclaim_lifted: BTreeSet<String>,
+    /// SEP-W2: impls for static trait-method dispatch at call sites.
+    impls: Vec<sm_front::ImplDecl>,
 }
 
 #[derive(Debug, Default)]
 struct LoweringCtx<'a> {
     next_reg: u16,
     next_label_id: u32,
+    /// SEP-EVO-W1-D: labels of terminal implicit-default trap blocks whose
+    /// closing self-jump counts as returning (see `ends_with_ret`).
+    terminal_trap_labels: BTreeSet<String>,
     loop_stack: Vec<LoopLoweringFrame>,
     closure_state: ClosureLoweringState<'a>,
     ensures: Vec<ExprId>,
@@ -12639,6 +14650,7 @@ impl<'a> LoweringCtx<'a> {
         Self {
             next_reg: 0,
             next_label_id: 0,
+            terminal_trap_labels: BTreeSet::new(),
             loop_stack: Vec::new(),
             closure_state: ClosureLoweringState {
                 generics: GenericContext::default(),
@@ -12647,6 +14659,7 @@ impl<'a> LoweringCtx<'a> {
                 lifted_funcs: Vec::new(),
                 reclaim_literal_aggregate_registers: false,
                 reclaim_lifted: BTreeSet::new(),
+                impls: impl_list.to_vec(),
             },
             ensures,
             ensures_result_symbol,
@@ -12666,7 +14679,13 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn ends_with_ret(&self) -> bool {
-        matches!(self.instrs.last(), Some(IrInstr::Ret { .. }))
+        match self.instrs.last() {
+            Some(IrInstr::Ret { .. }) => true,
+            // SEP-EVO-W1-D: the self-jump closing a terminal implicit-default
+            // trap; control never leaves that block.
+            Some(IrInstr::Jmp { label }) => self.terminal_trap_labels.contains(label),
+            _ => false,
+        }
     }
 
     /// S2043 CP04: closes a branch of a statement `if`/`match`. A branch
@@ -13020,7 +15039,11 @@ fn append_match_pattern_borrow_events<'p>(
     // in an enclosing arm's tail or guard (`Option::Some(dir) => { match
     // dir { ... } }`) is prescanned only once that arm's bindings exist,
     // so its scrutinee resolves to the arm's own local.
-    let any_arm_borrows_adt_payload = patterns.clone().any(|pat| {
+    // SEP-W6-01 P1-A: an or-arm's `ref` captures borrow the scrutinee in
+    // every alternative; legacy patterns are their own single alternative.
+    let patterns: Vec<&sm_front::types::MatchPattern> =
+        patterns.flat_map(match_or_alternatives).collect();
+    let any_arm_borrows_adt_payload = patterns.iter().any(|pat| {
                 matches!(pat, sm_front::types::MatchPattern::Adt(adt_pat) if adt_pat.items.iter().any(|item| {
                     matches!(
                         item,
@@ -13477,8 +15500,10 @@ mod opt_tests {
     #[test]
     fn r1f_g_generic_impl_method_preflight_preempts_body_lowering() {
         // Functions are lowered before impl methods, and `f` below has a
-        // genuine, source-reachable lowering failure (an integer range match
-        // pattern the type checker admits but the IR backend rejects). Only
+        // genuine, source-reachable lowering failure (an oversized integer
+        // match literal the type checker admits but the IR backend rejects;
+        // SEP-W6-01: the former witness, a multi-value range `1..=3`, now
+        // lowers under Foundation Source 1.3). Only
         // the impl-method branch of the program-wide preflight lets the
         // generic method's E0280 win over that body. (S2043 CP04: the former
         // witness, a possible fall-through, is now rejected by the type
@@ -13492,7 +15517,7 @@ mod opt_tests {
             }
             fn f(x: i32) -> i32 {
                 match x {
-                    1..=3 => { return 1; }
+                    2147483648..=2147483648 => { return 1; }
                     _ => { return 0; }
                 }
             }
@@ -13517,9 +15542,7 @@ mod opt_tests {
             FrontendError {
                 detail: None,
                 pos: 0,
-                message:
-                    "integer range match pattern lowering is not yet implemented in the IR backend"
-                        .to_string(),
+                message: "integer match pattern literal is outside i32 range".to_string(),
             }
         );
 
@@ -13733,12 +15756,13 @@ mod opt_tests {
             Type::Unit,
         ] {
             assert_eq!(
-                canonical_annotation(Some(&ty), &records, &adts, &program.arena).expect("scalar"),
+                canonical_annotation(Some(&ty), &records, &adts, &program.arena, None)
+                    .expect("scalar"),
                 Some(ty)
             );
         }
         assert_eq!(
-            canonical_annotation(None, &records, &adts, &program.arena).expect("none"),
+            canonical_annotation(None, &records, &adts, &program.arena, None).expect("none"),
             None
         );
         compile_program_to_ir(
@@ -16679,10 +18703,15 @@ mod opt_tests {
             .instrs
             .iter()
             .any(|instr| matches!(instr, IrInstr::CmpI32Le { .. })));
-        assert!(main
+        // SEP-W3: a literal inclusive range tests only its own bound.
+        assert!(!main
             .instrs
             .iter()
             .any(|instr| matches!(instr, IrInstr::CmpI32Lt { .. })));
+        assert!(!main
+            .instrs
+            .iter()
+            .any(|instr| matches!(instr, IrInstr::BoolAnd { .. })));
         assert!(main
             .instrs
             .iter()
@@ -16718,6 +18747,11 @@ mod opt_tests {
             .instrs
             .iter()
             .any(|instr| matches!(instr, IrInstr::CmpI32Le { .. })));
+        // A runtime range keeps the dynamic inclusive/exclusive dispatch.
+        assert!(main
+            .instrs
+            .iter()
+            .any(|instr| matches!(instr, IrInstr::CmpI32Lt { .. })));
     }
 
     #[test]
@@ -20672,6 +22706,7 @@ mod pb05_ir_safety_tests {
                 lifted_funcs: Vec::new(),
                 reclaim_literal_aggregate_registers: false,
                 reclaim_lifted: BTreeSet::new(),
+                impls: Vec::new(),
             };
             next_closure_function_name(&mut state)
         };
@@ -20783,7 +22818,10 @@ mod pb05_ir_safety_tests {
                 key: "k".into(),
             },
             IrInstr::ClockRead { dst: 9 },
-            IrInstr::Assert { cond: 9 },
+            IrInstr::Assert {
+                cond: 9,
+                origin: AssertOrigin::Synthetic,
+            },
         ];
         for barrier in barriers {
             assert!(is_crystalfold_barrier(&barrier), "{barrier:?}");
@@ -20913,4 +22951,52 @@ mod pb05_ir_safety_tests {
             "{out:?}"
         );
     }
+}
+
+/// SEP-W4: the portable width code of an integer family (see `rev32_builtin`).
+fn int_family_code(ty: &Type) -> u32 {
+    match ty {
+        Type::I32 => 3,
+        Type::U32 => 7,
+        Type::Int(kind) => kind.code(),
+        _ => 0,
+    }
+}
+
+/// SEP-W4: `$int_const(code, hi, lo)`, the two's-complement bit pattern of
+/// `value` split into u32 halves.
+fn emit_int_const(
+    kind: IntKind,
+    value: i128,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+) -> Result<(u16, Type), FrontendError> {
+    if !kind.contains(value) {
+        return Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!(
+                "integer literal {value} is out of range for {}",
+                kind.name()
+            ),
+        });
+    }
+    let bits = if kind.is_signed() {
+        value as i64 as u64
+    } else {
+        value as u64
+    };
+    let mut args = Vec::with_capacity(3);
+    for val in [kind.code(), (bits >> 32) as u32, bits as u32] {
+        let dst = alloc(next)?;
+        out.push(IrInstr::LoadU32 { dst, val });
+        args.push(dst);
+    }
+    let dst = alloc(next)?;
+    out.push(IrInstr::Call {
+        dst: Some(dst),
+        name: "$int_const".to_string(),
+        args,
+    });
+    Ok((dst, Type::Int(kind)))
 }

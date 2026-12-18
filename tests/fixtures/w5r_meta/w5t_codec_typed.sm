@@ -1,0 +1,83 @@
+// SEP-W5T / RO-09-5: typed Codec for f64, Sequence and generic instantiations.
+derive(Codec) record M { x: f64, xs: Sequence(f64), names: Sequence(text), nest: Sequence(Sequence(i32)) }
+derive(Codec) record Box<T> { v: T }
+derive(Codec) enum Opt<T> { Nothing, Just(T) }
+derive(Codec) record Outer { b: Box<i32>, o: Opt<M>, bs: Sequence(Box<text>) }
+
+fn one(x: f64) -> M { return M { x: x, xs: [x, x], names: [], nest: [] }; }
+
+fn same(x: f64) -> bool {
+    match M_decode(M_encode(one(x))) {
+        Result::Ok(v) => { return M_encode(v) == M_encode(one(x)); }
+        Result::Err(e) => { return false; }
+    }
+}
+
+fn back(x: f64) -> f64 {
+    match M_decode(M_encode(one(x))) {
+        Result::Ok(v) => { return v.x; }
+        Result::Err(e) => { assert(false); return 0.0; }
+    }
+}
+
+fn rejects(s: text, why: text) -> bool {
+    match M_decode(s) {
+        Result::Ok(v) => { return false; }
+        Result::Err(e) => { return text_find(e, why) != Option::None; }
+    }
+}
+
+fn main() {
+    let zero: f64 = 0.0;
+    // Exact canonical spellings.
+    assert(codec_enc_f64(1.0) == "f+0000000000000p0;");
+    assert(codec_enc_f64(0.1) == "f+999999999999ap-4;");
+    assert(codec_enc_f64(zero - 2.5) == "f-4000000000000p1;");
+    assert(codec_enc_f64(zero) == "f+0;");
+    assert(codec_enc_f64(zero * (zero - 1.0)) == "f-0;");
+    assert(codec_enc_f64(1.0 / zero) == "f+inf;");
+    assert(codec_enc_f64(zero / zero) == "fnan;");
+    let mut tiny: f64 = 1.0;
+    let mut i: i32 = 0;
+    while i < 1074 { tiny = tiny / 2.0; i = i + 1; }
+    assert(codec_enc_f64(tiny) == "f+0000000000000p-1074;");
+    let mut big: f64 = 1.0;
+    let mut j: i32 = 0;
+    while j < 1023 { big = big * 2.0; j = j + 1; }
+    let max = big + (big - big / 4503599627370496.0);
+    // Round trips, value-exact, signed zero and NaN included.
+    let third = 1.0 / 3.0;
+    for x in [0.1, third, zero - 2.5, tiny, max, 1.0 / zero, (zero - 1.0) / zero] {
+        assert(same(x));
+        assert(back(x) == x);
+    }
+    assert(1.0 / back(zero * (zero - 1.0)) < zero);
+    assert(1.0 / back(zero) > zero);
+    let n = back(zero / zero);
+    assert(n != n);
+    // Non-canonical or malformed f64 spellings are rejected with a reason.
+    assert(rejects("<M@0#0:f+999999999999Ap-4;s0:s0:s0:>", "malformed f64 digit"));
+    assert(rejects("<M@0#0:f+0000000000000p04;s0:s0:s0:>", "leading zero"));
+    assert(rejects("<M@0#0:f+0000000000000p2000;s0:s0:s0:>", "exponent out of range"));
+    assert(rejects("<M@0#0:f+0000000000001p-1074;s0:s0:s0:>", "non-canonical f64"));
+    assert(rejects("<M@0#0:fNaN;s0:s0:s0:>", "malformed f64 sign"));
+    assert(rejects("<M@0#0:f+0;s99:s0:s0:>", "sequence length exceeds the input"));
+    assert(rejects("<M@0#0:f+0;s1:s0:s0:>", "malformed input"));
+    // Nested data and generic instantiations.
+    let o = Outer { b: Box { v: 5 }, o: Opt::Just(M { x: 0.5, xs: [], names: ["a;b", ""], nest: [[1, 2], [], [3]] }), bs: [Box { v: "x" }, Box { v: "<>" }] };
+    let s = Outer_encode(o);
+    assert(text_find(s, "<Box<i32>@0#0:i5;>") != Option::None);
+    match Outer_decode(s) {
+        Result::Ok(v) => { assert(Outer_encode(v) == Outer_encode(Outer { b: Box { v: 5 }, o: Opt::Just(M { x: 0.5, xs: [], names: ["a;b", ""], nest: [[1, 2], [], [3]] }), bs: [Box { v: "x" }, Box { v: "<>" }] })); }
+        Result::Err(e) => { assert(false); }
+    }
+    // Direct use of an instantiation; the type argument is part of the
+    // nominal identity on the wire.
+    assert(Box__i32_encode(Box { v: 7 }) == "<Box<i32>@0#0:i7;>");
+    match Box__text_decode("<Box<i32>@0#0:i7;>") {
+        Result::Ok(v) => { assert(false); }
+        Result::Err(e) => { assert(text_find(e, "expected a value of type Box<text>") != Option::None); }
+    }
+    print("codec typed ok");
+    return;
+}

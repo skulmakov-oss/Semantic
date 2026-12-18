@@ -1,0 +1,9 @@
+fn main() {
+    let r: Result(Sequence(i32), Sequence(i32)) = Result::Ok([5, 6]);
+    let n: i32 = match r {
+        Result::Ok(ref s) | Result::Err(ref s) => { s[1] }
+    };
+    assert(n == 6);
+    let again = r;
+    return;
+}

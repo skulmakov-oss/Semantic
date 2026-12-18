@@ -1,0 +1,9 @@
+fn pick(t: ((quad, i32), i32)) -> i32 {
+    let ((T, a), b) = t else return 0 - 1;
+    return a + b;
+}
+fn main() {
+    assert(pick(((T, 2), 3)) == 5);
+    assert(pick(((F, 2), 3)) == 0 - 1);
+    return;
+}

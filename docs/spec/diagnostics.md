@@ -237,7 +237,15 @@ Current message families include:
 - let-else tuple destructuring bind requires tuple value
 - let-else tuple destructuring bind arity mismatch
 - let-else tuple literal pattern requires quad element
-- nested tuple destructuring bind rejected in v0
+- nested tuple destructuring bind rejected in v0 (under the SEP-W6-01
+  successor candidate `foundation_source_profile_v1_3.md` a parsed nested
+  tuple `let` lowers; the remaining message, "nested tuple patterns are not
+  yet supported in plain let bindings; use let-else form", is reachable
+  only through a directly built AST)
+- value-producing block does not yet support nested tuple let destructuring
+  before the tail value (SEP-W6-01 candidate)
+- loop expression body currently does not allow let-else or nested tuple
+  let destructuring (SEP-W6-01 candidate)
 - tuple destructuring assignment requires tuple value
 - tuple destructuring assignment arity mismatch
 - unknown tuple assignment target
@@ -360,6 +368,14 @@ Current warning families include:
 - `W0252` unused entity field (only parsed, resolved `Entity.field` references count
   as use)
 - `W0253` magic-number style warning (parsed numeric literals other than `0`/`1`)
+- `W0260` opt-in quad-family lint, emitted only by `smc lint --quad-families`
+  (SEP-EVO-W1-C): each `&&`/`||` the type checker resolved on `quad` operands,
+  the knowledge-lattice meet/join, is named with its truth-table counterpart;
+  each quad `->` and `qtruth_impl` call (!a || b over the knowledge join,
+  T -> T == S) is named with material implication `qtruth_or(qtruth_not(a), b)`
+  (SEP-EVO-W1-G).
+  It never rewrites code and never changes `smc check` or plain `smc lint`;
+  roots with imports are skipped with a note
 
 Current rule:
 
@@ -396,12 +412,42 @@ none; no layer substitutes a guessed one.
   value`, `cannot move from borrowed path`, etc.) at the offending variable or
   scrutinee root identifier; the range is that token's exact extent, proven
   against the analyzed source tokens
+- SEP-W5T / RO-09-1: every other checker failure is anchored too. The parser
+  records the first token of every statement and expression (layout and
+  separator tokens excluded; finer anchors such as a call's callee are kept),
+  and a checker error raised without a position takes the innermost enclosing
+  expression's, then statement's, then function's anchor. What remains
+  unlocated has no single source position: whole-program properties
+  (`program must define fn main()`), surface-claim decisions (E0007/E0008),
+  multi-file import-graph and admission errors, and a duplicate function
+  merged from two modules (anchoring it to one module's offset could name the
+  wrong file). A diagnostic located in an imported module is published on that
+  module (its own source, and its own URI in the LSP).
 - `E0201` ownership path-availability and pattern-capture diagnostics render
   ownership-specific help guidance rather than generic type-compatibility help;
   ordinary `E0201` type mismatches keep their existing type-compatibility help
 - a range that refers to a composed executable bundle is never presented as a
   position of the root or of one helper file; it is either mapped back to the
   single original source it lies in or the diagnostic is unlocated
+- SEP-EVO-W1-B (GAP-02): call argument-type, arity and named-argument
+  failures, and direct closure-invocation failures, are anchored at the callee
+  identifier token; a failure inside an argument expression keeps its own
+  location (or inherits the enclosing expression/statement/function anchor per
+  SEP-W5T / RO-09-1 above, which also anchors unknown-function and return-type
+  failures)
+- E0201 type mismatches name nominal types (`Record(Point)`, `Adt(Color)`,
+  measured units) by their source names; other type spellings are unchanged
+- an imported helper module that fails to parse still reports `E0009` with
+  `source: null` and `range: null`; its message text ends with
+  `(at <helper>:<line>:<column>)`, the column counted in Unicode scalar values
+- SEP-EVO-W1-G (GAP-02): a non-bool (`quad`) condition of `if`, `while`,
+  a guard clause, an `if` expression or a match guard is anchored at the
+  condition when the parser recorded an anchor for it (a variable, field or
+  call); a non-exhaustive `match` statement or expression is anchored at its
+  scrutinee on the same terms. Other conditions inherit their enclosing
+  expression/statement/function anchor per SEP-W5T / RO-09-1 above
+- runtime traps such as `SEQUENCE_GET index out of bounds: <i> (length <n>)`
+  carry no source location: SemCode has no instruction-to-source map
 - `smc compile` failure text keeps the legacy `at <byte offset>: message`
   form; for anchored type-check failures the offset is the proven anchor,
   while unanchored failures still report offset `0` there (known limit)
