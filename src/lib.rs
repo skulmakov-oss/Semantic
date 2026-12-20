@@ -154,8 +154,7 @@ pub mod frontend {
         compile_program_to_immutable_ir, compile_program_to_ir, compile_program_to_ir_optimized,
         compile_program_to_ir_with_options, compile_program_to_ir_with_options_and_profile,
         compile_program_to_ir_with_profile, lower_expr_to_ir, lower_function_to_ir,
-        lower_logos_laws_to_ir, validate_ir, AssertOrigin, ImmutableIrProgram, IrFunction, IrInstr,
-        LogosIrLaw,
+        lower_logos_laws_to_ir, validate_ir, ImmutableIrProgram, IrFunction, IrInstr, LogosIrLaw,
     };
     pub use sm_profile::ParserProfile;
     pub use ton618_core::SourceMark;
