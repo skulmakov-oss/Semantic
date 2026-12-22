@@ -188,28 +188,58 @@ fn mixed_families_unary_minus_and_unsuffixed_literals_are_rejected() {
 }
 
 #[test]
-fn measured_u32_arithmetic_stays_rejected() {
-    for expr in ["a + b", "a - b", "a * b", "a / b", "a % b", "a < b"] {
+fn measured_u32_arithmetic_follows_the_unit_algebra() {
+    // SEP-W5T / RO-09-6: measured u32 +, -, *, / follow the dimension algebra
+    // with u32's own checked contract; % stays excluded.
+    for expr in ["a + b", "a - b", "a * b", "a / b", "a < b"] {
         let src = format!(
             "fn probe(a: u32[ms], b: u32[ms]) -> bool {{\n    let c = {expr};\n    return true;\n}}\nfn main() {{\n    return;\n}}\n"
         );
-        compile_err(&src);
+        compile_program_to_semcode_with_options(&src, CompileProfile::RustLike, OptLevel::O0)
+            .unwrap_or_else(|e| panic!("{expr}: {e}"));
     }
-    // The ordering diagnostic names the admitted set honestly: plain u32 is
-    // admitted, measured u32 is not.
-    let err = compile_err(
-        "fn probe(a: u32[ms], b: u32[ms]) -> bool {
-    return a < b;
-}
-fn main() {
-    return;
-}
-",
+    compile_err(
+        "fn probe(a: u32[ms], b: u32[ms]) -> bool {\n    let c = a % b;\n    return true;\n}\nfn main() {\n    return;\n}\n",
     );
-    assert!(
-        err.contains("same-family i32 or plain (unmeasured) u32 operands"),
-        "{err}"
-    );
+}
+
+/// SEP-W5T / RO-09-6: ordering of same-unit measured values is the carrier's
+/// own ordering (u32 unsigned across the whole domain, at O0 and O1); mixed
+/// units and mixed carriers stay rejected.
+#[test]
+fn measured_ordering_is_the_carriers_ordering_for_one_unit() {
+    let cases = [
+        ("4294967295u32", "1u32", "a > b", true),
+        ("2147483648u32", "2147483647u32", "a >= b", true),
+        ("0u32", "4294967295u32", "a < b", true),
+        ("7u32", "7u32", "a <= b", true),
+        ("7u32", "7u32", "a < b", false),
+        ("2147483648u32", "1u32", "a < b", false),
+    ];
+    for (a, b, cmp, expected) in cases {
+        let src = format!(
+            "fn probe() -> bool {{\n    let a: u32[ms] = {a};\n    let b: u32[ms] = {b};\n    return {cmp};\n}}\nfn main() {{\n    return;\n}}\n"
+        );
+        for opt in [OptLevel::O0, OptLevel::O1] {
+            let got = run(&compile(&src, opt)).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+            assert_eq!(
+                format!("{got:?}"),
+                format!("{:?}", Value::Bool(expected)),
+                "{a} {cmp} {b} at {opt:?}"
+            );
+        }
+    }
+    for (decl, cmp) in [
+        ("a: u32[ms], b: u32[s]", "a < b"),
+        ("a: u32[ms], b: u32", "a < b"),
+        ("a: u32[ms], b: i32[ms]", "a < b"),
+        ("a: f64[m], b: f64[m/s]", "a <= b"),
+    ] {
+        let err = compile_err(&format!(
+            "fn probe({decl}) -> bool {{\n    return {cmp};\n}}\nfn main() {{\n    return;\n}}\n"
+        ));
+        assert!(err.contains("cannot compare"), "{decl}: {err}");
+    }
 }
 
 #[test]

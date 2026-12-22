@@ -1,0 +1,15 @@
+Import "A01_core.sm"
+fn main() {
+    let nc_not: Closure(i32 -> i32) = (x => (3 - x) % 3);
+    let nc_and: Closure((i32, i32) -> i32) = (pair => { let (x, y) = pair; (x + 2 * y) % 3 });
+    let nc_or: Closure((i32, i32) -> i32) = (pair => { let (x, y) = pair; if x > y { x } else { y } });
+    let nc_des: Closure(i32 -> bool) = (x => x == 2);
+    match alg_from_closures("NC3", 3, nc_not, nc_and, nc_or, nc_des) {
+        Option::Some(nc) => {
+            let r = check_laws(nc);
+            assert(r.and_comm);
+        }
+        Option::None => { assert(false); }
+    }
+    return;
+}

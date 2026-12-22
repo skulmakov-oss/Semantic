@@ -282,7 +282,16 @@ fn test_raw_non_utf8_octets_preserved_intact() {
 
 #[test]
 fn test_source_comparison_operators_rejected_at_typecheck() {
-    let rejected_ops = ["==", "!=", "<", "<=", ">", ">="];
+    // SEP-W2 (rev30): `==`/`!=` on Bytes are structural equality now
+    // (tests/w2_language_expansion.rs); ordering stays rejected.
+    for op in ["==", "!="] {
+        let src = format!(
+            "fn probe() -> bool {{\n    let a = bytes_empty();\n    let b = bytes_empty();\n    return a {op} b;\n}}\nfn main() {{\n    return;\n}}\n"
+        );
+        compile_program_to_semcode_with_options(&src, CompileProfile::RustLike, OptLevel::O0)
+            .unwrap_or_else(|err| panic!("operator {op} on Bytes is structural in rev30: {err:?}"));
+    }
+    let rejected_ops = ["<", "<=", ">", ">="];
     for op in rejected_ops {
         let src = format!(
             "fn probe() -> bool {{\n    let a = bytes_empty();\n    let b = bytes_empty();\n    return a {op} b;\n}}\nfn main() {{\n    return;\n}}\n"

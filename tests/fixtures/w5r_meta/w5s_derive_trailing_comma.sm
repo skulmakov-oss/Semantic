@@ -1,0 +1,7 @@
+derive(Show)
+record Q { a: i32, b: i32, }
+
+fn main() {
+    print(Q_show(Q { a: 1, b: 2 }));
+    return;
+}

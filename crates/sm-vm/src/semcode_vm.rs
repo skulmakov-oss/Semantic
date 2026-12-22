@@ -9,7 +9,8 @@ use prom_abi::{
 use prom_cap::{CapabilityChecker, CapabilityDenied};
 use semantic_core_quad::{QuadState, QuadroReg32};
 use sm_format::semcode_format::{
-    structural_map_builtin_arity, CapabilityBits, CAP_MAP_OBSERVATION, CAP_STRUCTURAL_MAP_KEYS,
+    rev30_builtin, structural_map_builtin_arity, CapabilityBits, CAP_MAP_OBSERVATION,
+    CAP_MAP_REMOVE, CAP_STRUCTURAL_MAP_KEYS,
 };
 use sm_runtime_core::hello_observation_sink::{
     HelloObservationClass, HelloObservationEvent, HelloObservationSequenceIndex,
@@ -24,7 +25,7 @@ use sm_verify::{
     EntryResolutionError, HostMathAnalysis, HostMathAnalysisLimits, HostMathBuiltin,
     HostMathIndeterminate, HostMathVerdict, VerifiedEntrySemCode, HOST_MATH_FREE_DRAFT1_PROFILE,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 pub use crate::sem_map::{Iter as SemMapIter, SemMap};
@@ -74,6 +75,8 @@ pub enum Value {
     I32(i32),
     F64(f64),
     U32(u32),
+    /// SEP-W4 (rev32): an i8/i16/i64/u8/u16/u64 value.
+    Int(WideInt),
     Fx(i32),
     Tuple(Vec<Value>),
     Record(RecordCarrier<Value>),
@@ -168,6 +171,7 @@ fn clone_part(value: &Value) -> ClonePart<'_> {
         Value::I32(x) => Value::I32(*x),
         Value::F64(x) => Value::F64(*x),
         Value::U32(x) => Value::U32(*x),
+        Value::Int(x) => Value::Int(*x),
         Value::Fx(x) => Value::Fx(*x),
         Value::Unit => Value::Unit,
     };
@@ -262,6 +266,7 @@ fn retire_value(mut value: Value) {
             | Value::I32(_)
             | Value::F64(_)
             | Value::U32(_)
+            | Value::Int(_)
             | Value::Fx(_)
             | Value::Unit => None,
         };
@@ -578,6 +583,17 @@ fn vm_test_format_terminal_observable(
 }
 trait OpcodeProfileSink {
     fn record_opcode(&mut self, opcode: Opcode);
+    /// SEP-W5R / GAP-07: an `ASSERT` at `pc` of `function` evaluated its
+    /// condition. No-op except for the contract prover's observer.
+    #[inline(always)]
+    fn record_assert(&mut self, _function: &str, _pc: usize, _holds: bool) {}
+    /// SEP-W5R / GAP-07 stage C: whether the `ASSERT` at `pc` of `function`
+    /// is elided under [`ASSERT_ELISION_CONTRACT`]. Always false except for
+    /// [`AssertElision`].
+    #[inline(always)]
+    fn elides(&mut self, _function: &str, _pc: usize) -> bool {
+        false
+    }
 }
 struct NoopOpcodeProfile;
 
@@ -1439,6 +1455,212 @@ pub fn run_verified_function_semcode_with_args_and_config(
     let mut host = UnavailableVmHost;
     let mut observation = HelloObservationRuntime::discard();
     exec_loop(&mut vm, &mut host, &mut observation)
+}
+
+/// SEP-W5R / GAP-07: the `ASSERT` instructions one run executed.
+///
+/// Sites are `(function, pc)` with `pc` the offset of the `ASSERT` opcode
+/// in the function's instruction stream, as listed by [`semcode_assert_sites`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssertObservation {
+    /// Per site, how many executions found the condition true.
+    pub held: BTreeMap<(String, usize), u64>,
+    /// The site whose condition was false. The run trapped there.
+    pub failed: Option<(String, usize)>,
+    /// Steps the run charged.
+    pub steps: usize,
+}
+
+impl OpcodeProfileSink for AssertObservation {
+    fn record_opcode(&mut self, _opcode: Opcode) {}
+    fn record_assert(&mut self, function: &str, pc: usize, holds: bool) {
+        let site = (function.to_string(), pc);
+        if holds {
+            *self.held.entry(site).or_insert(0) += 1;
+        } else {
+            self.failed = Some(site);
+        }
+    }
+}
+
+/// SEP-W5R / GAP-07: [`run_verified_function_semcode_with_args_and_config`]
+/// that also reports every executed `ASSERT`. Execution, charging and the
+/// result are identical: the observer only records. The host is
+/// unavailable and `print` output is discarded, so a run that needs host input
+/// fails instead of reading it.
+pub fn run_verified_function_semcode_observing_asserts(
+    token: &VerifiedEntrySemCode<'_, '_>,
+    args: Vec<Value>,
+    config: ExecutionConfig,
+) -> (Result<Value, RuntimeError>, AssertObservation) {
+    let mut seen = AssertObservation::default();
+    let (result, steps) = run_function_with_sink(token, args, config, &mut seen);
+    seen.steps = steps;
+    (result, seen)
+}
+
+/// SEP-W5R / GAP-07 stage C: version of the assert-elision contract. Under it,
+/// a site may be elided only for a run in the context its proof was made in:
+/// the certified artifact and Step quota, no host, `print` discarded. An
+/// elided `ASSERT` is still charged its Step; it only skips the check, so the
+/// result, every trap and every resource counter equal the unelided run's
+/// whenever the proof is sound.
+pub const ASSERT_ELISION_CONTRACT: &str = "semantic.assert-elision/1";
+
+/// The sites a run elides, as `(function, pc)`, and how often it did so.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssertElision {
+    pub sites: BTreeSet<(String, usize)>,
+    pub elided: u64,
+    pub steps: usize,
+}
+
+impl OpcodeProfileSink for AssertElision {
+    fn record_opcode(&mut self, _opcode: Opcode) {}
+    fn elides(&mut self, function: &str, pc: usize) -> bool {
+        let hit = self.sites.iter().any(|(f, p)| *p == pc && f == function);
+        self.elided += u64::from(hit);
+        hit
+    }
+}
+
+/// SEP-W5R / GAP-07 stage C: [`run_verified_function_semcode_observing_asserts`]
+/// with the `ASSERT`s of `elision.sites` elided ([`ASSERT_ELISION_CONTRACT`]).
+/// The caller is responsible for the authorization (a checked proof).
+pub fn run_verified_function_semcode_eliding_asserts(
+    token: &VerifiedEntrySemCode<'_, '_>,
+    args: Vec<Value>,
+    config: ExecutionConfig,
+    elision: &mut AssertElision,
+) -> Result<Value, RuntimeError> {
+    let (result, steps) = run_function_with_sink(token, args, config, elision);
+    elision.steps = steps;
+    result
+}
+
+fn run_function_with_sink<P: OpcodeProfileSink>(
+    token: &VerifiedEntrySemCode<'_, '_>,
+    args: Vec<Value>,
+    config: ExecutionConfig,
+    sink: &mut P,
+) -> (Result<Value, RuntimeError>, usize) {
+    let program = match prepare_verified_execution(token, config.quotas) {
+        Ok(program) => program,
+        Err(e) => return (Err(e), 0),
+    };
+    let func_name = token.entry();
+    if !program.functions.contains_key(func_name) {
+        return (Err(RuntimeError::UnknownFunction(func_name.to_string())), 0);
+    }
+    let mut vm = VM {
+        functions: program.functions,
+        callstack: Vec::new(),
+        config,
+        effect_calls: 0,
+        steps: 0,
+        calls: 0,
+        symbols: program.runtime_symbols,
+        prng_state: 0,
+        peak_frames: 0,
+        arg_governor: None,
+    };
+    if let Err(e) = push_frame(&mut vm, func_name, args, None) {
+        return (Err(e), 0);
+    }
+    let mut host = UnavailableVmHost;
+    let mut observation = HelloObservationRuntime::discard();
+    let result = exec_loop_with_profile(&mut vm, &mut host, &mut observation, sink);
+    (result, vm.steps)
+}
+
+/// SEP-W5R / GAP-09: evaluates the nullary function `name` of an artifact at
+/// compile time. Admission is the verifier's; there is no host (host builtins
+/// fail), any observable effect (`print`) is an error, and `config` bounds the
+/// run. Used for staged consts; the result is a value, never a side effect.
+pub fn evaluate_compile_time_function(
+    bytes: &[u8],
+    name: &str,
+    config: ExecutionConfig,
+) -> Result<Value, String> {
+    let token = sm_verify::verify_semcode_token_with_quotas(bytes, config.quotas)
+        .map_err(|e| format!("artifact not admitted: {e:?}"))?;
+    let entry = token
+        .require_entry(name)
+        .map_err(|e| format!("no admissible function: {e:?}"))?;
+    let program =
+        prepare_verified_execution(&entry, config.quotas).map_err(|e| format!("{e:?}"))?;
+    let mut vm = VM {
+        functions: program.functions,
+        callstack: Vec::new(),
+        config,
+        effect_calls: 0,
+        steps: 0,
+        calls: 0,
+        symbols: program.runtime_symbols,
+        prng_state: 0,
+        peak_frames: 0,
+        arg_governor: None,
+    };
+    push_frame(&mut vm, name, Vec::new(), None).map_err(|e| format!("{e:?}"))?;
+    let mut host = UnavailableVmHost;
+    let mut events = Vec::new();
+    let result = {
+        let mut observation = HelloObservationRuntime::collect(&mut events);
+        exec_loop_with_profile(&mut vm, &mut host, &mut observation, &mut NoopOpcodeProfile)
+    };
+    if !events.is_empty() {
+        return Err("it performs an observable effect (print)".to_string());
+    }
+    result.map_err(|e| match e {
+        RuntimeError::Trap(t) => format!("evaluation traps: {t:?}"),
+        other => format!("{other:?}"),
+    })
+}
+
+/// SEP-W5R / GAP-07: the VM's own quad operator tables (indices 0..3 are
+/// N, F, T, S), so symbolic encoders reuse exactly the VM's semantics.
+/// `op` is one of `and`, `or`, `implies`, `truth_and`, `truth_or`,
+/// `truth_implies`, `not`, `truth_not`; unary tables ignore the second index.
+pub fn quad_op_table(op: &str) -> Option<[[u8; 4]; 4]> {
+    let all = [QuadVal::N, QuadVal::F, QuadVal::T, QuadVal::S];
+    let index = |v: QuadVal| all.iter().position(|x| *x == v).unwrap_or(0) as u8;
+    let f: fn(QuadVal, QuadVal) -> QuadVal = match op {
+        "and" => quad_and,
+        "or" => quad_or,
+        "implies" => quad_implies,
+        "truth_and" => quad_truth_and,
+        "truth_or" => quad_truth_or,
+        "truth_implies" => quad_truth_implies,
+        "not" => |a, _| quad_not(a),
+        "truth_not" => |a, _| quad_truth_not(a),
+        _ => return None,
+    };
+    let mut table = [[0u8; 4]; 4];
+    for (i, a) in all.iter().enumerate() {
+        for (j, b) in all.iter().enumerate() {
+            table[i][j] = index(f(*a, *b));
+        }
+    }
+    Some(table)
+}
+
+/// SEP-W5R / GAP-07: every `ASSERT` site of an artifact, as `(function, pc)`,
+/// functions in name order and sites in bytecode order.
+pub fn semcode_assert_sites(bytes: &[u8]) -> Result<Vec<(String, usize)>, RuntimeError> {
+    let program = parse_semcode(bytes)?;
+    let mut names: Vec<&String> = program.functions.keys().collect();
+    names.sort();
+    let mut sites = Vec::new();
+    for name in names {
+        let mut ops = Vec::new();
+        scan_function_bytecode(&program.functions[name], Some(&mut ops))?;
+        sites.extend(
+            ops.iter()
+                .filter(|op| op.opcode == Some(Opcode::Assert))
+                .map(|op| (name.clone(), op.pc)),
+        );
+    }
+    Ok(sites)
 }
 
 /// Explicit selection of the `HOST_MATH_FREE@draft1` strict profile by trusted
@@ -2592,26 +2814,81 @@ trait VmHostBridge {
     fn args_read(&mut self, _index: u32) -> Result<Value, RuntimeError> {
         Err(unavailable_host_call(HostCallId::ArgsRead))
     }
+    fn args_read_with_charge(
+        &mut self,
+        index: u32,
+        _charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.args_read(index)
+    }
     fn stdin_read_text(&mut self) -> Result<Value, RuntimeError> {
         Err(unavailable_host_call(HostCallId::StdinReadText))
+    }
+    fn stdin_read_text_with_charge(
+        &mut self,
+        _charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.stdin_read_text()
     }
     fn stdout_write(&mut self, _text: &str) -> Result<(), RuntimeError> {
         Err(unavailable_host_call(HostCallId::StdoutWrite))
     }
+    fn stdout_write_with_charge(
+        &mut self,
+        text: &str,
+        _charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.stdout_write(text)
+    }
     fn stderr_write(&mut self, _text: &str) -> Result<(), RuntimeError> {
         Err(unavailable_host_call(HostCallId::StderrWrite))
+    }
+    fn stderr_write_with_charge(
+        &mut self,
+        text: &str,
+        _charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.stderr_write(text)
     }
     fn path_inspect(&mut self, _path: &str) -> Result<Value, RuntimeError> {
         Err(unavailable_host_call(HostCallId::PathInspect))
     }
+    fn path_inspect_with_charge(
+        &mut self,
+        path: &str,
+        _charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.path_inspect(path)
+    }
     fn fs_read_text(&mut self, _path: &str) -> Result<Value, RuntimeError> {
         Err(unavailable_host_call(HostCallId::FsRead))
+    }
+    fn fs_read_text_with_charge(
+        &mut self,
+        path: &str,
+        _charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.fs_read_text(path)
     }
     fn fs_write_text(&mut self, _path: &str, _text: &str) -> Result<(), RuntimeError> {
         Err(unavailable_host_call(HostCallId::FsWrite))
     }
+    fn fs_write_text_with_charge(
+        &mut self,
+        path: &str,
+        text: &str,
+        _charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.fs_write_text(path, text)
+    }
     fn time_duration_millis(&mut self) -> Result<Value, RuntimeError> {
         Err(unavailable_host_call(HostCallId::TimeDuration))
+    }
+    fn time_duration_millis_with_charge(
+        &mut self,
+        _charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.time_duration_millis()
     }
 }
 
@@ -2769,12 +3046,33 @@ impl<'a, H: ApplicationHostAbi, C: CapabilityChecker> ApplicationVmHost<'a, H, C
     /// State/Event/Clock opcodes, but charging the identical `QuotaKind`.
     /// Both must share one arithmetic authority; this was the sibling
     /// unchecked increment discovered while repairing the other.
+    #[cfg(test)]
     fn bump_effect_calls(&mut self) -> Result<(), RuntimeError> {
         self.effect_calls = charge_counter(
             self.effect_calls,
             self.quotas.max_effect_calls,
             QuotaKind::EffectCalls,
         )?;
+        Ok(())
+    }
+
+    fn admit_app_call(
+        &mut self,
+        call: HostCallId,
+        needs_obs: bool,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.require(call)?;
+        if needs_obs {
+            self.require_observation(call)?;
+        }
+        let next_calls = charge_counter(
+            self.effect_calls,
+            self.quotas.max_effect_calls,
+            QuotaKind::EffectCalls,
+        )?;
+        charge_before()?;
+        self.effect_calls = next_calls;
         Ok(())
     }
 }
@@ -2814,38 +3112,70 @@ impl<'a, H: ApplicationHostAbi, C: CapabilityChecker> VmHostBridge for Applicati
     }
 
     fn args_read(&mut self, index: u32) -> Result<Value, RuntimeError> {
-        self.require(HostCallId::ArgsRead)?;
-        self.bump_effect_calls()?;
+        self.args_read_with_charge(index, &mut || Ok(()))
+    }
+
+    fn args_read_with_charge(
+        &mut self,
+        index: u32,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.admit_app_call(HostCallId::ArgsRead, false, charge_before)?;
         let value = self.host.args_read(index).map_err(RuntimeError::HostAbi)?;
         self.observed = true;
         Ok(Value::Text(value))
     }
 
     fn stdin_read_text(&mut self) -> Result<Value, RuntimeError> {
-        self.require(HostCallId::StdinReadText)?;
-        self.bump_effect_calls()?;
+        self.stdin_read_text_with_charge(&mut || Ok(()))
+    }
+
+    fn stdin_read_text_with_charge(
+        &mut self,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.admit_app_call(HostCallId::StdinReadText, false, charge_before)?;
         let value = self.host.stdin_read_text().map_err(RuntimeError::HostAbi)?;
         self.observed = true;
         Ok(Value::Text(value))
     }
 
     fn stdout_write(&mut self, text: &str) -> Result<(), RuntimeError> {
-        self.require(HostCallId::StdoutWrite)?;
-        self.require_observation(HostCallId::StdoutWrite)?;
-        self.bump_effect_calls()?;
+        self.stdout_write_with_charge(text, &mut || Ok(()))
+    }
+
+    fn stdout_write_with_charge(
+        &mut self,
+        text: &str,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.admit_app_call(HostCallId::StdoutWrite, true, charge_before)?;
         self.host.stdout_write(text).map_err(RuntimeError::HostAbi)
     }
 
     fn stderr_write(&mut self, text: &str) -> Result<(), RuntimeError> {
-        self.require(HostCallId::StderrWrite)?;
-        self.require_observation(HostCallId::StderrWrite)?;
-        self.bump_effect_calls()?;
+        self.stderr_write_with_charge(text, &mut || Ok(()))
+    }
+
+    fn stderr_write_with_charge(
+        &mut self,
+        text: &str,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.admit_app_call(HostCallId::StderrWrite, true, charge_before)?;
         self.host.stderr_write(text).map_err(RuntimeError::HostAbi)
     }
 
     fn path_inspect(&mut self, path: &str) -> Result<Value, RuntimeError> {
-        self.require(HostCallId::PathInspect)?;
-        self.bump_effect_calls()?;
+        self.path_inspect_with_charge(path, &mut || Ok(()))
+    }
+
+    fn path_inspect_with_charge(
+        &mut self,
+        path: &str,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.admit_app_call(HostCallId::PathInspect, false, charge_before)?;
         let value = self
             .host
             .path_inspect(path)
@@ -2855,8 +3185,15 @@ impl<'a, H: ApplicationHostAbi, C: CapabilityChecker> VmHostBridge for Applicati
     }
 
     fn fs_read_text(&mut self, path: &str) -> Result<Value, RuntimeError> {
-        self.require(HostCallId::FsRead)?;
-        self.bump_effect_calls()?;
+        self.fs_read_text_with_charge(path, &mut || Ok(()))
+    }
+
+    fn fs_read_text_with_charge(
+        &mut self,
+        path: &str,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.admit_app_call(HostCallId::FsRead, false, charge_before)?;
         let value = self
             .host
             .fs_read_text(path)
@@ -2866,17 +3203,30 @@ impl<'a, H: ApplicationHostAbi, C: CapabilityChecker> VmHostBridge for Applicati
     }
 
     fn fs_write_text(&mut self, path: &str, text: &str) -> Result<(), RuntimeError> {
-        self.require(HostCallId::FsWrite)?;
-        self.require_observation(HostCallId::FsWrite)?;
-        self.bump_effect_calls()?;
+        self.fs_write_text_with_charge(path, text, &mut || Ok(()))
+    }
+
+    fn fs_write_text_with_charge(
+        &mut self,
+        path: &str,
+        text: &str,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.admit_app_call(HostCallId::FsWrite, true, charge_before)?;
         self.host
             .fs_write_text(path, text)
             .map_err(RuntimeError::HostAbi)
     }
 
     fn time_duration_millis(&mut self) -> Result<Value, RuntimeError> {
-        self.require(HostCallId::TimeDuration)?;
-        self.bump_effect_calls()?;
+        self.time_duration_millis_with_charge(&mut || Ok(()))
+    }
+
+    fn time_duration_millis_with_charge(
+        &mut self,
+        charge_before: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        self.admit_app_call(HostCallId::TimeDuration, false, charge_before)?;
         let value = self
             .host
             .time_duration_millis()
@@ -3018,14 +3368,30 @@ where
     H: VmHostBridge,
     P: OpcodeProfileSink,
 {
+    // SEP-W5 / GAP-04: the function of the top frame is resolved once and
+    // reused while the top frame's function name is unchanged (checked by
+    // string equality every instruction), instead of cloning the name and
+    // hashing it per instruction. Charging and semantics are unchanged.
+    #[allow(clippy::type_complexity)]
+    let mut cached: Option<(&FunctionBytecode, Option<&HashMap<usize, Vec<u16>>>)> = None;
     loop {
         let Some(frame_idx) = vm.callstack.len().checked_sub(1) else {
             return Ok(Value::Unit);
         };
-        let func_name = vm.callstack[frame_idx].func.clone();
-        let f = functions
-            .get(&func_name)
-            .ok_or_else(|| RuntimeError::UnknownFunction(func_name.clone()))?;
+        let (f, dead_map) = match cached {
+            Some((f, dead_map)) if f.name == vm.callstack[frame_idx].func => (f, dead_map),
+            _ => {
+                let f = functions
+                    .get(vm.callstack[frame_idx].func.as_str())
+                    .ok_or_else(|| {
+                        RuntimeError::UnknownFunction(vm.callstack[frame_idx].func.clone())
+                    })?;
+                let dead_map = plan.dead_operands_for(&f.name);
+                cached = Some((f, dead_map));
+                (f, dead_map)
+            }
+        };
+        let func_name: &str = f.name.as_str();
         let pc = vm.callstack[frame_idx].pc;
         let instr_rel_len = f.code.len().saturating_sub(f.instr_start);
         if pc >= instr_rel_len {
@@ -3198,7 +3564,7 @@ where
             Opcode::MakeSequence => {
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let count = read_u16_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
-                let dead_ops = plan.dead_operands_at(&func_name, pc);
+                let dead_ops = plan.dead_operands_at(func_name, pc);
                 let mut srcs = Vec::with_capacity(count);
                 for _ in 0..count {
                     srcs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
@@ -3213,7 +3579,7 @@ where
                 let sid = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let count = read_u16_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
                 let function_name = lookup_str(f, sid)?.to_string();
-                let dead_ops = plan.dead_operands_at(&func_name, pc);
+                let dead_ops = plan.dead_operands_at(func_name, pc);
                 let mut srcs = Vec::with_capacity(count);
                 for _ in 0..count {
                     srcs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
@@ -3233,7 +3599,7 @@ where
             Opcode::MakeTuple => {
                 let dst = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let count = read_u16_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
-                let dead_ops = plan.dead_operands_at(&func_name, pc);
+                let dead_ops = plan.dead_operands_at(func_name, pc);
                 let mut srcs = Vec::with_capacity(count);
                 for _ in 0..count {
                     srcs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
@@ -3247,7 +3613,7 @@ where
                 let sid = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let count = read_u16_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
                 let type_name = lookup_str(f, sid)?.to_string();
-                let dead_ops = plan.dead_operands_at(&func_name, pc);
+                let dead_ops = plan.dead_operands_at(func_name, pc);
                 let mut srcs = Vec::with_capacity(count);
                 for _ in 0..count {
                     srcs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
@@ -3269,7 +3635,7 @@ where
                 let count = read_u16_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
                 let type_name = lookup_str(f, sid)?.to_string();
                 let variant_name = lookup_str(f, variant_sid)?.to_string();
-                let dead_ops = plan.dead_operands_at(&func_name, pc);
+                let dead_ops = plan.dead_operands_at(func_name, pc);
                 let mut srcs = Vec::with_capacity(count);
                 for _ in 0..count {
                     srcs.push(read_u16_le(&f.code, &mut cur).map_err(map_format_err)?);
@@ -3370,7 +3736,7 @@ where
                 // actual alias) retains its own RecordCarrier and Arc handle untouched,
                 // so Arc::make_mut still clones automatically whenever truly aliased.
                 let mut moved_item = None;
-                if let Some(site) = plan.field_move_at(&func_name, pc) {
+                if let Some(site) = plan.field_move_at(func_name, pc) {
                     if site.field_idx == index {
                         let frame = &mut vm.callstack[frame_idx];
                         let local_matches = match frame.locals.get(&site.local_symbol) {
@@ -3450,17 +3816,20 @@ where
                 };
                 let index = as_i32(get_reg(vm, frame_idx, index_reg)?)?;
                 if index < 0 {
-                    return Err(RuntimeError::TypeMismatchRuntime(
-                        "SEQUENCE_GET index must be non-negative".to_string(),
-                    ));
+                    return Err(RuntimeError::TypeMismatchRuntime(format!(
+                        "SEQUENCE_GET index must be non-negative: {} (length {})",
+                        index,
+                        items.len()
+                    )));
                 }
                 let item = items
                     .get(index as usize)
                     .map(clone_vm_value)
                     .ok_or_else(|| {
                         RuntimeError::TypeMismatchRuntime(format!(
-                            "SEQUENCE_GET index out of bounds: {}",
-                            index
+                            "SEQUENCE_GET index out of bounds: {} (length {})",
+                            index,
+                            items.len()
                         ))
                     })?;
                 set_reg(vm, frame_idx, dst, item)?;
@@ -3520,8 +3889,8 @@ where
                 // Model D (OD-03): charge 1 deterministic logical element-append work
                 // unit before consuming operands or mutating (independent of Arc refcount).
                 charge_materialization_work(vm, 1, 0)?;
-                let dead_ops = plan.dead_operands_at(&func_name, pc);
-                let sequence = if plan.site(&func_name, pc) == Some(ConsumeSite::SequenceOperand)
+                let dead_ops = plan.dead_operands_at(func_name, pc);
+                let sequence = if plan.site(func_name, pc) == Some(ConsumeSite::SequenceOperand)
                     || (seq_reg != val_reg && dead_ops.is_some_and(|ops| ops.contains(&seq_reg)))
                 {
                     take_reg(vm, frame_idx, seq_reg)?
@@ -3592,9 +3961,9 @@ where
                 // The logical Steps contract is unchanged. A proven dead operand
                 // can be moved instead of cloning its Arc; a true alias still
                 // forces COW. The accumulator plan restores the consumed local.
-                let sequence = if plan.site(&func_name, pc) == Some(ConsumeSite::SequenceOperand)
+                let sequence = if plan.site(func_name, pc) == Some(ConsumeSite::SequenceOperand)
                     || plan
-                        .dead_operands_at(&func_name, pc)
+                        .dead_operands_at(func_name, pc)
                         .is_some_and(|ops| ops.contains(&src))
                 {
                     take_reg(vm, frame_idx, src)?
@@ -3630,6 +3999,7 @@ where
                     ));
                 };
                 let key = map_key_from_value(get_reg(vm, frame_idx, key_reg)?)?;
+                charge_scalar_map_access(vm, &key, pairs.height())?;
                 let found = pairs.contains_key(&key);
                 set_reg(vm, frame_idx, dst, Value::Bool(found))?;
                 next_pc = cur - f.instr_start;
@@ -3646,6 +4016,7 @@ where
                     ));
                 };
                 let key = map_key_from_value(get_reg(vm, frame_idx, key_reg)?)?;
+                charge_scalar_map_access(vm, &key, pairs.height())?;
                 let result = match pairs.get(&key) {
                     Some(v) => clone_vm_value(v),
                     None => get_reg(vm, frame_idx, default_reg)?,
@@ -3671,6 +4042,7 @@ where
                             .to_string(),
                     ));
                 }
+                charge_scalar_map_access(vm, &key, map.height())?;
                 let val = get_reg(vm, frame_idx, val_reg)?;
                 // `map` shares its tree with the source register; `insert` copies only
                 // the still-shared nodes on one path, so the source value is unchanged.
@@ -3733,9 +4105,9 @@ where
                 // move takes the local into the register; it is restored by the paired
                 // STORE_VAR. A GM-15 liveness move takes a local that is dead on every
                 // CFG path after this load (no restore needed). Same error if absent.
-                let val = if plan.site(&func_name, pc) == Some(ConsumeSite::Local)
-                    || plan.call_local_move_at(&func_name, pc) == Some(ConsumeSite::Local)
-                    || plan.liveness_move_at(&func_name, pc)
+                let val = if plan.site(func_name, pc) == Some(ConsumeSite::Local)
+                    || plan.call_local_move_at(func_name, pc) == Some(ConsumeSite::Local)
+                    || plan.liveness_move_at(func_name, pc)
                 {
                     vm.callstack[frame_idx]
                         .locals
@@ -3755,10 +4127,10 @@ where
                 let sid = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let src = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
                 let symbol = lookup_symbol(f, sid)?;
-                let val = if plan.site(&func_name, pc) == Some(ConsumeSite::StoreSource)
-                    || plan.call_local_move_at(&func_name, pc) == Some(ConsumeSite::StoreSource)
+                let val = if plan.site(func_name, pc) == Some(ConsumeSite::StoreSource)
+                    || plan.call_local_move_at(func_name, pc) == Some(ConsumeSite::StoreSource)
                     || plan
-                        .dead_operands_at(&func_name, pc)
+                        .dead_operands_at(func_name, pc)
                         .is_some_and(|ops| ops.contains(&src))
                 {
                     take_reg(vm, frame_idx, src)?
@@ -3940,7 +4312,7 @@ where
                 let addr = read_u32_le(&f.code, &mut cur).map_err(map_format_err)? as usize;
                 if addr >= instr_rel_len {
                     return Err(RuntimeError::InvalidJumpAddress {
-                        func: func_name,
+                        func: func_name.to_string(),
                         addr,
                     });
                 }
@@ -3953,7 +4325,7 @@ where
                 if b {
                     if addr >= instr_rel_len {
                         return Err(RuntimeError::InvalidJumpAddress {
-                            func: func_name,
+                            func: func_name.to_string(),
                             addr,
                         });
                     }
@@ -4013,7 +4385,7 @@ where
                     // the call operand list BEFORE pushing the callee frame (internal calls
                     // `continue` past the post-dispatch E1 dead-operand cleanup, so clearing
                     // here drops the caller's Arc handle while the callee executes).
-                    let dead_ops = plan.dead_operands_at(&func_name, pc);
+                    let dead_ops = plan.dead_operands_at(func_name, pc);
                     let args = TemporaryValues(collect_register_values(
                         vm, frame_idx, &arg_regs, dead_ops,
                     )?);
@@ -4082,18 +4454,26 @@ where
             }
             Opcode::Assert => {
                 let cond = read_u16_le(&f.code, &mut cur).map_err(map_format_err)?;
-                match get_reg(vm, frame_idx, cond)? {
-                    Value::Bool(true) => {
-                        next_pc = cur - f.instr_start;
-                    }
-                    Value::Bool(false) => {
-                        return Err(RuntimeError::Trap(RuntimeTrap::AssertionFailed));
-                    }
-                    other => {
-                        return Err(RuntimeError::TypeMismatchRuntime(format!(
-                            "ASSERT requires bool register, got {:?}",
-                            other
-                        )));
+                // The Step for this instruction is charged before dispatch either
+                // way; an elided site only skips reading and checking `cond`.
+                if profile.elides(func_name, pc) {
+                    next_pc = cur - f.instr_start;
+                } else {
+                    match get_reg(vm, frame_idx, cond)? {
+                        Value::Bool(true) => {
+                            profile.record_assert(func_name, pc, true);
+                            next_pc = cur - f.instr_start;
+                        }
+                        Value::Bool(false) => {
+                            profile.record_assert(func_name, pc, false);
+                            return Err(RuntimeError::Trap(RuntimeTrap::AssertionFailed));
+                        }
+                        other => {
+                            return Err(RuntimeError::TypeMismatchRuntime(format!(
+                                "ASSERT requires bool register, got {:?}",
+                                other
+                            )));
+                        }
                     }
                 }
             }
@@ -4191,7 +4571,7 @@ where
         }
 
         // SHF-P2 / E1: clear operand registers that became dead after this instruction.
-        if let Some(dead_regs) = plan.dead_operands_at(&func_name, pc) {
+        if let Some(dead_regs) = dead_map.and_then(|m| m.get(&pc)) {
             if let Some(frame) = vm.callstack.get_mut(frame_idx) {
                 for &reg in dead_regs {
                     let r = reg as usize;
@@ -4231,6 +4611,10 @@ fn value_to_abi(value: Value) -> Result<AbiValue, RuntimeError> {
         Value::I32(v) => Ok(AbiValue::I32(v)),
         Value::F64(v) => Ok(AbiValue::F64(v)),
         Value::U32(v) => Ok(AbiValue::U32(v)),
+        Value::Int(_) => Err(RuntimeError::TypeMismatchRuntime(
+            "i8/i16/i64/u8/u16/u64 values are not part of the PROMETHEUS host ABI surface"
+                .to_string(),
+        )),
         Value::Fx(v) => Ok(AbiValue::Fx(v)),
         Value::Tuple(_) => Err(RuntimeError::TypeMismatchRuntime(
             "tuple values are not part of the PROMETHEUS host ABI surface".to_string(),
@@ -4282,6 +4666,7 @@ fn value_family(value: &Value) -> CallableValueFamily {
         Value::I32(_) => CallableValueFamily::I32,
         Value::F64(_) => CallableValueFamily::F64,
         Value::U32(_) => CallableValueFamily::U32,
+        Value::Int(_) => CallableValueFamily::Int,
         Value::Fx(_) => CallableValueFamily::Fx,
         Value::Tuple(_) => CallableValueFamily::Tuple,
         Value::Record(_) => CallableValueFamily::Record,
@@ -4569,8 +4954,12 @@ impl ConsumptionPlan {
         for (name, f) in functions {
             let s = plan_function(f);
             let fm = plan_record_field_consumption(f);
+            let mut s = s;
             let mut cm = plan_call_local_moves(f);
             plan_constructor_local_moves(f, &s, &fm, &mut cm);
+            let d = compute_register_liveness(f);
+            retain_dead_register_moves(f, &d, &mut s);
+            retain_dead_register_moves(f, &d, &mut cm);
             let lm = plan_liveness_local_moves(f, &s, &fm, &cm);
             if !lm.is_empty() {
                 liveness_moves.insert(name.clone(), lm);
@@ -4581,7 +4970,6 @@ impl ConsumptionPlan {
             if !cm.is_empty() {
                 call_local_moves.insert(name.clone(), cm);
             }
-            let d = compute_register_liveness(f);
             if !d.is_empty() {
                 dead_operands.insert(name.clone(), d);
             }
@@ -4625,6 +5013,16 @@ impl ConsumptionPlan {
                 .liveness_moves
                 .get(func)
                 .is_some_and(|s| s.contains(&pc))
+    }
+
+    /// SEP-W5 / GAP-04: the per-function dead-operand map, resolved once per
+    /// function switch by the dispatch loop instead of once per instruction.
+    #[inline]
+    fn dead_operands_for(&self, func: &str) -> Option<&HashMap<usize, Vec<u16>>> {
+        if self.dead_operands.is_empty() {
+            return None;
+        }
+        self.dead_operands.get(func)
     }
 
     #[inline]
@@ -6092,6 +6490,40 @@ fn plan_function_reference(f: &FunctionBytecode) -> HashMap<usize, ConsumeSite> 
     sites
 }
 
+/// SEP-W5R / GAP-04: the pattern planners assume a register they move out of
+/// (`STORE_VAR` source, `SEQUENCE_PUSH`/`SEQUENCE_POP` sequence operand) is
+/// never read again, which holds for the plain lowering but not for bytecode
+/// that reuses a register (O1 available-value elimination, or any other
+/// producer). Keep such a move only when CFG liveness proves the register dead
+/// after the instruction; otherwise the ordinary copying path runs.
+fn retain_dead_register_moves(
+    f: &FunctionBytecode,
+    dead: &HashMap<usize, Vec<u16>>,
+    sites: &mut HashMap<usize, ConsumeSite>,
+) {
+    if sites.is_empty() {
+        return;
+    }
+    let mut instrs = Vec::new();
+    if scan_function_bytecode(f, Some(&mut instrs)).is_err() {
+        sites.clear();
+        return;
+    }
+    let moved_reg: HashMap<usize, Option<u16>> = instrs
+        .iter()
+        .map(|i| (i.pc, i.u16s.get(1).copied()))
+        .collect();
+    sites.retain(|pc, site| {
+        if *site == ConsumeSite::Local {
+            return true;
+        }
+        match moved_reg.get(pc).copied().flatten() {
+            Some(r) => dead.get(pc).is_some_and(|ops| ops.contains(&r)),
+            None => false,
+        }
+    });
+}
+
 /// Moves a value out of a register, leaving it `Uninitialized` (never
 /// `Value::Unit`). Same errors, in the same order, as `get_reg`.
 fn take_reg(vm: &mut ExecState<'_>, frame_idx: usize, r: u16) -> Result<Value, RuntimeError> {
@@ -6451,6 +6883,11 @@ fn map_builtin_arity(capabilities: CapabilityBits, name: &str) -> Option<usize> 
             return Some(arity);
         }
     }
+    if capabilities.contains(CapabilityBits::from_bits(CAP_MAP_REMOVE))
+        && matches!(name, "map_remove" | "$map_record_remove")
+    {
+        return rev30_builtin(name).map(|(arity, _)| arity);
+    }
     (capabilities.contains(CapabilityBits::from_bits(CAP_MAP_OBSERVATION))
         && matches!(name, "map_len" | "map_keys"))
     .then_some(1)
@@ -6472,6 +6909,22 @@ fn eval_map_builtin(
         let record_keys = name.starts_with("$map_record_");
         return eval_map_observation(vm, &map, name.ends_with("_len"), record_keys);
     }
+    if name == "map_remove" {
+        let key = map_key_from_value(get_reg(vm, frame_idx, regs[1])?)?;
+        if map
+            .root_key()
+            .is_some_and(|root| !same_map_key_family(root, &key))
+        {
+            return Err(RuntimeError::TypeMismatchRuntime(
+                "map_remove key must match the map's scalar key family".to_string(),
+            ));
+        }
+        // One search path, as for the structural calls below.
+        charge_steps(vm, map.height() + 2)?;
+        charge_scalar_map_access(vm, &key, map.height())?;
+        map.remove(&key);
+        return Ok(Value::Map(map));
+    }
 
     let Value::Record(record) = get_reg_ref(vm, frame_idx, regs[1])? else {
         return Err(RuntimeError::TypeMismatchRuntime(
@@ -6481,7 +6934,11 @@ fn eval_map_builtin(
     let size = record_map_key_size(record)?;
     // An AVL access makes at most height comparisons. The extra units cover
     // construction and comparing the shape against the map's existing root.
-    charge_steps(vm, size * (map.height() + 2))?;
+    let charge = vm
+        .config
+        .cost_model
+        .structural_map_access(size, map.height());
+    charge_steps(vm, charge)?;
     let Value::Record(record) = get_reg_ref(vm, frame_idx, regs[1])? else {
         unreachable!("key register was unchanged while charging Steps");
     };
@@ -6515,8 +6972,40 @@ fn eval_map_builtin(
             map.insert(key, value);
             Ok(Value::Map(map))
         }
+        "$map_record_remove" => {
+            map.remove(&key);
+            Ok(Value::Map(map))
+        }
         _ => unreachable!("the versioned Map call table limits the names"),
     }
+}
+
+/// SEP-W5R / GAP-04: encoded size of a Map key, as for record keys.
+fn map_key_bytes(key: &MapKey) -> usize {
+    match key {
+        MapKey::I32(_) | MapKey::U32(_) => 5,
+        MapKey::Bool(_) | MapKey::Quad(_) => 2,
+        MapKey::Text(t) => t.len().saturating_add(5),
+        MapKey::Record(r) => r.size,
+    }
+}
+
+/// The cost-model charge of one scalar-keyed Map access; nothing (not even a
+/// quota check) under models that do not charge it, so their Steps are
+/// unchanged.
+fn charge_scalar_map_access(
+    vm: &mut ExecState<'_>,
+    key: &MapKey,
+    height: usize,
+) -> Result<(), RuntimeError> {
+    let extra = vm
+        .config
+        .cost_model
+        .scalar_map_access(map_key_bytes(key), height);
+    if extra > 0 {
+        charge_steps(vm, extra)?;
+    }
+    Ok(())
 }
 
 fn record_map_key_size(record: &RecordCarrier<Value>) -> Result<usize, RuntimeError> {
@@ -6892,6 +7381,17 @@ fn sequence_membership(items: &[Value], search: &Value) -> Result<bool, RuntimeE
 }
 
 fn compare_values(a: &Value, b: &Value, mode: EqualityMode) -> Result<bool, RuntimeError> {
+    compare_values_counted(a, b, mode, &mut 0)
+}
+
+/// `work` counts one unit per visited value pair plus one per 32 compared
+/// text/byte octets; `$structural_eq` charges it to Steps (SEP-W2).
+fn compare_values_counted(
+    a: &Value,
+    b: &Value,
+    mode: EqualityMode,
+    work: &mut usize,
+) -> Result<bool, RuntimeError> {
     // Iterative left-to-right DFS preserves the old short-circuit and error
     // order without recursive comparison stack growth. Frames retain
     // iterators rather than enqueueing every child of a wide container.
@@ -6902,11 +7402,16 @@ fn compare_values(a: &Value, b: &Value, mode: EqualityMode) -> Result<bool, Runt
         if let Some((a, b)) = pending.take() {
             #[cfg(test)]
             VM_TEST_EQUALITY_VISITS.with(|c| c.set(c.get() + 1));
+            *work = work.saturating_add(1);
             let equal = match (a, b) {
                 (Value::Quad(x), Value::Quad(y)) => x == y,
                 (Value::Bool(x), Value::Bool(y)) => x == y,
-                (Value::Text(x), Value::Text(y)) => x == y,
+                (Value::Text(x), Value::Text(y)) => {
+                    *work = work.saturating_add(x.len().min(y.len()) / 32);
+                    x == y
+                }
                 (Value::Bytes(x), Value::Bytes(y)) => {
+                    *work = work.saturating_add(x.len().min(y.len()) / 32);
                     if mode == EqualityMode::Comparable {
                         return Err(RuntimeError::TypeMismatchRuntime(
                             "Bytes values are not comparable with CmpEq/CmpNe".to_string(),
@@ -6958,6 +7463,7 @@ fn compare_values(a: &Value, b: &Value, mode: EqualityMode) -> Result<bool, Runt
                 (Value::I32(x), Value::I32(y)) => x == y,
                 (Value::F64(x), Value::F64(y)) => x == y,
                 (Value::U32(x), Value::U32(y)) => x == y,
+                (Value::Int(x), Value::Int(y)) => x == y,
                 (Value::Fx(x), Value::Fx(y)) => x == y,
                 (Value::Tuple(xs), Value::Tuple(ys)) => {
                     if xs.len() != ys.len() {
@@ -7022,6 +7528,210 @@ fn compare_values(a: &Value, b: &Value, mode: EqualityMode) -> Result<bool, Runt
     }
 }
 
+/// SEP-W4 (`semantic.compiler.int_widths/0.1`): an i8/i16/i64/u8/u16/u64
+/// value. `bits` is canonical: signed families hold the sign-extended two's
+/// complement, unsigned families the zero-extended value, so derived
+/// equality is value equality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WideInt {
+    /// Portable width code (1 i8, 2 i16, 4 i64, 5 u8, 6 u16, 8 u64).
+    pub code: u8,
+    pub bits: u64,
+}
+
+impl WideInt {
+    pub fn is_signed(self) -> bool {
+        matches!(self.code, 1 | 2 | 4)
+    }
+
+    pub fn value(self) -> i128 {
+        if self.is_signed() {
+            i128::from(self.bits as i64)
+        } else {
+            i128::from(self.bits)
+        }
+    }
+}
+
+/// `(min, max, bit width)` of a portable width code; 3 is i32, 7 is u32.
+fn int_width(code: u32) -> Option<(i128, i128, u32)> {
+    Some(match code {
+        1 => (i128::from(i8::MIN), i128::from(i8::MAX), 8),
+        2 => (i128::from(i16::MIN), i128::from(i16::MAX), 16),
+        3 => (i128::from(i32::MIN), i128::from(i32::MAX), 32),
+        4 => (i128::from(i64::MIN), i128::from(i64::MAX), 64),
+        5 => (0, i128::from(u8::MAX), 8),
+        6 => (0, i128::from(u16::MAX), 16),
+        7 => (0, i128::from(u32::MAX), 32),
+        8 => (0, i128::from(u64::MAX), 64),
+        _ => return None,
+    })
+}
+
+fn int_operand(value: &Value) -> Option<(u32, i128)> {
+    match value {
+        Value::I32(x) => Some((3, i128::from(*x))),
+        Value::U32(x) => Some((7, i128::from(*x))),
+        Value::Int(x) => Some((u32::from(x.code), x.value())),
+        _ => None,
+    }
+}
+
+/// Exact value -> carrier of `code`; out of range traps (no wrapping).
+fn make_int(code: u32, value: i128) -> Result<Value, RuntimeError> {
+    let (min, max, _) = int_width(code).ok_or_else(|| {
+        RuntimeError::TypeMismatchRuntime(format!("unknown integer width code {code}"))
+    })?;
+    if value < min || value > max {
+        return Err(RuntimeError::Trap(RuntimeTrap::ArithmeticOverflow));
+    }
+    Ok(match code {
+        3 => Value::I32(value as i32),
+        7 => Value::U32(value as u32),
+        _ => Value::Int(WideInt {
+            code: code as u8,
+            bits: value as u64,
+        }),
+    })
+}
+
+/// Truncates a bit pattern to the family width and re-canonicalizes it.
+fn int_from_bits(code: u32, bits: u64) -> Result<Value, RuntimeError> {
+    let (min, _, width) = int_width(code).ok_or_else(|| {
+        RuntimeError::TypeMismatchRuntime(format!("unknown integer width code {code}"))
+    })?;
+    let shift = 64 - width;
+    let value = if min < 0 {
+        i128::from(((bits << shift) as i64) >> shift)
+    } else {
+        i128::from((bits << shift) >> shift)
+    };
+    make_int(code, value)
+}
+
+/// SEP-W4 rev32 `$int_*` calls. Operands of binary operations share one
+/// wide family; arithmetic is exact and traps on overflow, division by zero
+/// traps, shifts trap unless `0 <= amount < width`; `>>` is arithmetic for
+/// signed and logical for unsigned families.
+fn eval_int_builtin(name: &str, args: &[Value]) -> Result<Value, RuntimeError> {
+    let (arity, _) = sm_format::semcode_format::rev32_builtin(name).unwrap_or((0, 0));
+    expect_builtin_arity(name, args, arity)?;
+    let mismatch = || {
+        RuntimeError::TypeMismatchRuntime(format!(
+            "builtin '{name}' got operands outside its integer family: {args:?}"
+        ))
+    };
+    let code_arg = |value: &Value| match value {
+        Value::U32(code) => Ok(*code),
+        _ => Err(mismatch()),
+    };
+    match name {
+        "$int_const" => {
+            let code = code_arg(&args[0])?;
+            let bits = (u64::from(code_arg(&args[1])?) << 32) | u64::from(code_arg(&args[2])?);
+            int_from_bits(code, bits)
+        }
+        "$int_cast" | "$int_try_cast" => {
+            let (_, value) = int_operand(&args[0]).ok_or_else(mismatch)?;
+            let converted = make_int(code_arg(&args[1])?, value);
+            if name == "$int_cast" {
+                return converted;
+            }
+            match converted {
+                Ok(value) => Ok(option_value(Some(value))),
+                Err(RuntimeError::Trap(RuntimeTrap::ArithmeticOverflow)) => Ok(option_value(None)),
+                Err(other) => Err(other),
+            }
+        }
+        "$int_neg" | "$int_not" => {
+            let Value::Int(x) = args[0] else {
+                return Err(mismatch());
+            };
+            let code = u32::from(x.code);
+            if name == "$int_neg" {
+                make_int(code, -x.value())
+            } else {
+                int_from_bits(code, !x.bits)
+            }
+        }
+        _ => {
+            let (Value::Int(a), Value::Int(b)) = (&args[0], &args[1]) else {
+                return Err(mismatch());
+            };
+            if a.code != b.code {
+                return Err(mismatch());
+            }
+            let code = u32::from(a.code);
+            let (x, y) = (a.value(), b.value());
+            let overflow = RuntimeError::Trap(RuntimeTrap::ArithmeticOverflow);
+            let shift_amount = || {
+                let (_, _, width) = int_width(code).ok_or_else(mismatch)?;
+                if (0..i128::from(width)).contains(&y) {
+                    Ok(y as u32)
+                } else {
+                    Err(RuntimeError::Trap(RuntimeTrap::ArithmeticOverflow))
+                }
+            };
+            match name {
+                "$int_add" => make_int(code, x + y),
+                "$int_sub" => make_int(code, x - y),
+                "$int_mul" => make_int(code, x.checked_mul(y).ok_or(overflow)?),
+                "$int_div" | "$int_mod" => {
+                    if y == 0 {
+                        return Err(RuntimeError::Trap(RuntimeTrap::DivisionByZero));
+                    }
+                    make_int(code, if name == "$int_div" { x / y } else { x % y })
+                }
+                "$int_lt" => Ok(Value::Bool(x < y)),
+                "$int_le" => Ok(Value::Bool(x <= y)),
+                "$int_and" => int_from_bits(code, a.bits & b.bits),
+                "$int_or" => int_from_bits(code, a.bits | b.bits),
+                "$int_xor" => int_from_bits(code, a.bits ^ b.bits),
+                "$int_shl" => int_from_bits(code, a.bits << shift_amount()?),
+                // Canonical bits: sign-extended (arithmetic) or zero-extended (logical).
+                _ if a.is_signed() => {
+                    int_from_bits(code, ((a.bits as i64) >> shift_amount()?) as u64)
+                }
+                _ => int_from_bits(code, a.bits >> shift_amount()?),
+            }
+        }
+    }
+}
+
+/// SEP-W2 `semantic.compiler.bits/0.1`: same-family i32/u32 bit operations.
+/// Shifts trap with `ArithmeticOverflow` unless `0 <= amount < 32` (no silent
+/// masking); i32 `>>` is arithmetic, u32 `>>` logical.
+fn eval_bit_builtin(name: &str, lhs: &Value, rhs: &Value) -> Result<Value, RuntimeError> {
+    fn amount(value: u32) -> Result<u32, RuntimeError> {
+        if value < 32 {
+            Ok(value)
+        } else {
+            Err(RuntimeError::Trap(RuntimeTrap::ArithmeticOverflow))
+        }
+    }
+    Ok(match (lhs, rhs) {
+        (Value::I32(a), Value::I32(b)) => Value::I32(match name {
+            "$bit_and" => a & b,
+            "$bit_or" => a | b,
+            "$bit_xor" => a ^ b,
+            "$bit_shl" => a << amount(u32::try_from(*b).unwrap_or(u32::MAX))?,
+            _ => a >> amount(u32::try_from(*b).unwrap_or(u32::MAX))?,
+        }),
+        (Value::U32(a), Value::U32(b)) => Value::U32(match name {
+            "$bit_and" => a & b,
+            "$bit_or" => a | b,
+            "$bit_xor" => a ^ b,
+            "$bit_shl" => a << amount(*b)?,
+            _ => a >> amount(*b)?,
+        }),
+        (a, b) => {
+            return Err(RuntimeError::TypeMismatchRuntime(format!(
+                "builtin '{name}' expects two i32 or two u32 operands, got {a:?} and {b:?}"
+            )))
+        }
+    })
+}
+
 fn try_eval_builtin_call<'a, H: VmHostBridge>(
     vm: &mut ExecState<'_>,
     host: &mut H,
@@ -7040,6 +7750,51 @@ fn try_eval_builtin_call<'a, H: VmHostBridge>(
             Value::F64(lhs.powf(rhs))
         }
         "to_text" => Value::Text(value_to_text(expect_builtin_to_text_arg(name, args)?)?),
+        "$bit_not" => {
+            expect_builtin_arity(name, args, 1)?;
+            match args[0] {
+                Value::I32(x) => Value::I32(!x),
+                Value::U32(x) => Value::U32(!x),
+                ref other => {
+                    return Err(RuntimeError::TypeMismatchRuntime(format!(
+                        "builtin '$bit_not' expects i32 or u32, got {other:?}"
+                    )))
+                }
+            }
+        }
+        "$bit_and" | "$bit_or" | "$bit_xor" | "$bit_shl" | "$bit_shr" => {
+            expect_builtin_arity(name, args, 2)?;
+            eval_bit_builtin(name, &args[0], &args[1])?
+        }
+        _ if sm_format::semcode_format::rev32_builtin(name).is_some() => {
+            eval_int_builtin(name, args)?
+        }
+        "$real_lt" | "$real_le" => {
+            expect_builtin_arity(name, args, 2)?;
+            let ordering = match (&args[0], &args[1]) {
+                (Value::F64(a), Value::F64(b)) => a.partial_cmp(b),
+                (Value::Fx(a), Value::Fx(b)) => Some(a.cmp(b)),
+                (a, b) => {
+                    return Err(RuntimeError::TypeMismatchRuntime(format!(
+                        "builtin '{name}' expects two f64 or two fx operands, got {a:?} and {b:?}"
+                    )))
+                }
+            };
+            // IEEE: NaN is unordered, so both orderings are false.
+            Value::Bool(match ordering {
+                Some(core::cmp::Ordering::Less) => true,
+                Some(core::cmp::Ordering::Equal) => name == "$real_le",
+                _ => false,
+            })
+        }
+        "$structural_eq" => {
+            expect_builtin_arity(name, args, 2)?;
+            let mut work = 0;
+            let equal =
+                compare_values_counted(&args[0], &args[1], EqualityMode::Membership, &mut work)?;
+            charge_steps(vm, work)?;
+            Value::Bool(equal)
+        }
         "text_len" | "text_byte_at" | "text_slice" | "text_starts_with" | "text_ends_with"
         | "text_find" | "text_is_empty" => eval_compiler_text_builtin(vm, name, args)?,
         "bytes_empty" | "bytes_len" | "bytes_push" | "bytes_extend" | "bytes_get"
@@ -7067,29 +7822,103 @@ fn try_eval_builtin_call<'a, H: VmHostBridge>(
         }
         "args_read" => {
             let index = expect_builtin_u32(name, args)?;
-            host.args_read(index)?
+            let extra = vm
+                .config
+                .cost_model
+                .host_effect_steps(sm_runtime_core::HostEffectClass::InMemory, 0);
+            let out = host.args_read_with_charge(index, &mut || {
+                if extra > 0 {
+                    charge_steps(vm, extra)?;
+                }
+                Ok(())
+            })?;
+            if let Value::Text(ref s) = out {
+                charge_host_effect_response(
+                    vm,
+                    sm_runtime_core::HostEffectClass::InMemory,
+                    s.len(),
+                )?;
+            }
+            out
         }
         "stdin_read_text" => {
             expect_builtin_arity(name, args, 0)?;
-            host.stdin_read_text()?
+            let extra = vm
+                .config
+                .cost_model
+                .host_effect_steps(sm_runtime_core::HostEffectClass::InMemory, 0);
+            let out = host.stdin_read_text_with_charge(&mut || {
+                if extra > 0 {
+                    charge_steps(vm, extra)?;
+                }
+                Ok(())
+            })?;
+            if let Value::Text(ref s) = out {
+                charge_host_effect_response(
+                    vm,
+                    sm_runtime_core::HostEffectClass::InMemory,
+                    s.len(),
+                )?;
+            }
+            out
         }
         "stdout_write" => {
             let text = expect_builtin_text(name, args, 1)?;
-            host.stdout_write(text)?;
+            let extra = vm
+                .config
+                .cost_model
+                .host_effect_steps(sm_runtime_core::HostEffectClass::InMemory, text.len());
+            host.stdout_write_with_charge(text, &mut || {
+                if extra > 0 {
+                    charge_steps(vm, extra)?;
+                }
+                Ok(())
+            })?;
             Value::Unit
         }
         "stderr_write" => {
             let text = expect_builtin_text(name, args, 1)?;
-            host.stderr_write(text)?;
+            let extra = vm
+                .config
+                .cost_model
+                .host_effect_steps(sm_runtime_core::HostEffectClass::Stderr, text.len());
+            host.stderr_write_with_charge(text, &mut || {
+                if extra > 0 {
+                    charge_steps(vm, extra)?;
+                }
+                Ok(())
+            })?;
             Value::Unit
         }
         "path_inspect" => {
             let path = expect_builtin_text(name, args, 1)?;
-            host.path_inspect(path)?
+            let extra = vm
+                .config
+                .cost_model
+                .host_effect_steps(sm_runtime_core::HostEffectClass::PathInspect, path.len());
+            host.path_inspect_with_charge(path, &mut || {
+                if extra > 0 {
+                    charge_steps(vm, extra)?;
+                }
+                Ok(())
+            })?
         }
         "fs_read_text" => {
             let path = expect_builtin_text(name, args, 1)?;
-            host.fs_read_text(path)?
+            let extra = vm
+                .config
+                .cost_model
+                .host_effect_steps(sm_runtime_core::HostEffectClass::FsRead, path.len());
+            let out = host.fs_read_text_with_charge(path, &mut || {
+                if extra > 0 {
+                    charge_steps(vm, extra)?;
+                }
+                Ok(())
+            })?;
+            if let Value::Text(ref s) = out {
+                charge_host_effect_response(vm, sm_runtime_core::HostEffectClass::FsRead, s.len())?;
+            }
+            out
         }
         "fs_write_text" => {
             expect_builtin_arity(name, args, 2)?;
@@ -7109,16 +7938,52 @@ fn try_eval_builtin_call<'a, H: VmHostBridge>(
                     )))
                 }
             };
-            host.fs_write_text(path, text)?;
+            let extra = vm.config.cost_model.host_effect_steps(
+                sm_runtime_core::HostEffectClass::FsWrite,
+                path.len().saturating_add(text.len()),
+            );
+            host.fs_write_text_with_charge(path, text, &mut || {
+                if extra > 0 {
+                    charge_steps(vm, extra)?;
+                }
+                Ok(())
+            })?;
             Value::Unit
         }
         "time_duration_ms" => {
             expect_builtin_arity(name, args, 0)?;
-            host.time_duration_millis()?
+            let extra = vm
+                .config
+                .cost_model
+                .host_effect_steps(sm_runtime_core::HostEffectClass::InMemory, 0);
+            host.time_duration_millis_with_charge(&mut || {
+                if extra > 0 {
+                    charge_steps(vm, extra)?;
+                }
+                Ok(())
+            })?
         }
         _ => return Ok(None),
     };
     Ok(Some(value))
+}
+
+/// SEP-W5 / S12-04: charges deterministic per-4KiB response-payload scaling
+/// Steps after a read effect returns > 4 KiB. No-op under `legacy-v1`..`v3` or
+/// for responses <= 4 KiB.
+fn charge_host_effect_response(
+    vm: &mut ExecState<'_>,
+    class: sm_runtime_core::HostEffectClass,
+    resp_bytes: usize,
+) -> Result<(), RuntimeError> {
+    let extra = vm
+        .config
+        .cost_model
+        .host_effect_payload_steps(class, resp_bytes);
+    if extra > 0 {
+        charge_steps(vm, extra)?;
+    }
+    Ok(())
 }
 
 /// SHF-1B (#2004): the seven `semantic.compiler.text/0.1` operations
@@ -7431,6 +8296,9 @@ fn value_to_text(v: Value) -> Result<String, RuntimeError> {
         Value::Bool(b) => Ok(if b { "true" } else { "false" }.to_string()),
         Value::I32(x) => Ok(x.to_string()),
         Value::U32(x) => Ok(x.to_string()),
+        Value::Int(x) => Ok(x.value().to_string()),
+        // SEP-W2: shortest round-trip decimal (Rust `Display`), deterministic.
+        Value::F64(x) => Ok(x.to_string()),
         Value::Quad(q) => Ok(match q {
             QuadVal::N => "N",
             QuadVal::T => "T",
@@ -7439,7 +8307,7 @@ fn value_to_text(v: Value) -> Result<String, RuntimeError> {
         }
         .to_string()),
         other => Err(RuntimeError::TypeMismatchRuntime(format!(
-            "builtin 'to_text' currently supports text, bool, i32, u32, and quad; got {:?}",
+            "builtin 'to_text' currently supports text, bool, i32, u32, f64, and quad; got {:?}",
             other
         ))),
     }
@@ -11902,13 +12770,19 @@ fn main() {
                 name: "main".to_string(),
                 instrs: vec![
                     IrInstr::LoadBool { dst: 0, val: true },
-                    IrInstr::Assert { cond: 0 },
+                    IrInstr::Assert {
+                        cond: 0,
+                        origin: sm_ir::AssertOrigin::Synthetic,
+                    },
                     IrInstr::Call {
                         dst: None,
                         name: "helper".to_string(),
                         args: vec![],
                     },
-                    IrInstr::Assert { cond: 0 },
+                    IrInstr::Assert {
+                        cond: 0,
+                        origin: sm_ir::AssertOrigin::Synthetic,
+                    },
                     IrInstr::Ret { src: None },
                 ],
                 ownership_events: Vec::new(),
@@ -11940,13 +12814,19 @@ fn main() {
                         name: "closure_target".to_string(),
                         captures: vec![],
                     },
-                    IrInstr::Assert { cond: 0 },
+                    IrInstr::Assert {
+                        cond: 0,
+                        origin: sm_ir::AssertOrigin::Synthetic,
+                    },
                     IrInstr::ClosureCall {
                         dst: None,
                         closure: 1,
                         arg: 3,
                     },
-                    IrInstr::Assert { cond: 0 },
+                    IrInstr::Assert {
+                        cond: 0,
+                        origin: sm_ir::AssertOrigin::Synthetic,
+                    },
                     IrInstr::Ret { src: None },
                 ],
                 ownership_events: Vec::new(),
@@ -11971,13 +12851,19 @@ fn main() {
             name: "main".to_string(),
             instrs: vec![
                 IrInstr::LoadBool { dst: 0, val: true },
-                IrInstr::Assert { cond: 0 },
+                IrInstr::Assert {
+                    cond: 0,
+                    origin: sm_ir::AssertOrigin::Synthetic,
+                },
                 IrInstr::Call {
                     dst: None,
                     name: "bytes_empty".to_string(),
                     args: vec![],
                 },
-                IrInstr::Assert { cond: 0 },
+                IrInstr::Assert {
+                    cond: 0,
+                    origin: sm_ir::AssertOrigin::Synthetic,
+                },
                 IrInstr::Ret { src: None },
             ],
             ownership_events: Vec::new(),
@@ -16046,7 +16932,10 @@ fn main() {
                     lhs: 8,
                     rhs: 9,
                 },
-                I::Assert { cond: 13 },
+                I::Assert {
+                    cond: 13,
+                    origin: sm_ir::AssertOrigin::Synthetic,
+                },
                 I::Ret { src: None },
             ];
             let bytes = ir_main(instrs).expect("emit");
@@ -16397,7 +17286,10 @@ fn main() {
                     lhs: 21,
                     rhs: 22,
                 },
-                I::Assert { cond: 23 },
+                I::Assert {
+                    cond: 23,
+                    origin: sm_ir::AssertOrigin::Synthetic,
+                },
                 I::Ret { src: None },
                 I::Label {
                     name: "update".into(),
@@ -16712,7 +17604,10 @@ mod godmode_equality_tests {
         } else {
             I::CmpNe { dst, lhs, rhs }
         });
-        instrs.push(I::Assert { cond: dst });
+        instrs.push(I::Assert {
+            cond: dst,
+            origin: sm_ir::AssertOrigin::Synthetic,
+        });
         instrs.push(I::Ret { src: None });
         emit_ir_to_semcode(
             &[IrFunction {
@@ -17018,6 +17913,7 @@ mod godmode_equality_tests {
         }
         instrs.push(I::Assert {
             cond: dst + u16::from(!present),
+            origin: sm_ir::AssertOrigin::Synthetic,
         });
         instrs.push(I::Ret { src: None });
         emit_ir_to_semcode(
@@ -17755,5 +18651,120 @@ mod godmode_equality_tests {
             .expect("spawn cleanup fixture")
             .join()
             .expect("partial collection cleanup");
+    }
+
+    #[test]
+    fn v4_effects_unavailable_host_returns_unavailable_with_zero_extra_steps() {
+        let src = "fn main() { let _ = args_read(0u32); return; }\n";
+        let bytes = sm_ir::compile_program_to_semcode(src).expect("compile");
+        let verified = sm_verify::verify_semcode_token(&bytes).expect("verify");
+        let entry = verified.require_entry("main").expect("entry");
+        let run_no_host = |model: sm_runtime_core::CostModel| {
+            let cfg = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal)
+                .with_cost_model(model);
+            let program = prepare_verified_execution(&entry, cfg.quotas).expect("prepare");
+            let mut vm = VM {
+                functions: program.functions,
+                callstack: Vec::new(),
+                config: cfg,
+                effect_calls: 0,
+                steps: 0,
+                calls: 0,
+                symbols: program.runtime_symbols,
+                prng_state: 0,
+                peak_frames: 0,
+                arg_governor: None,
+            };
+            let mut host = UnavailableVmHost;
+            let mut obs = HelloObservationRuntime::discard();
+            let res = push_frame(&mut vm, entry.entry(), Vec::new(), None)
+                .and_then(|()| exec_loop(&mut vm, &mut host, &mut obs).map(retire_value));
+            (res, vm.steps)
+        };
+        let (res_v3, steps_v3) = run_no_host(sm_runtime_core::CostModel::CalibratedV3);
+        let (res_v4, steps_v4) = run_no_host(sm_runtime_core::CostModel::CalibratedV4Effects);
+        assert!(matches!(
+            res_v4,
+            Err(RuntimeError::HostAbi(ref e)) if e.kind == AbiFailureKind::Unavailable
+        ));
+        assert_eq!(res_v3, res_v4);
+        assert_eq!(steps_v3, steps_v4);
+    }
+
+    #[test]
+    fn v4_effects_invokes_capability_checker_exactly_once_per_effect() {
+        struct CountingCap {
+            inner: prom_cap::CapabilityManifest,
+            calls: std::cell::Cell<usize>,
+        }
+        impl prom_cap::CapabilityChecker for CountingCap {
+            fn require(
+                &self,
+                capability: prom_cap::CapabilityKind,
+            ) -> Result<(), prom_cap::CapabilityDenied> {
+                self.calls.set(self.calls.get() + 1);
+                self.inner.require(capability)
+            }
+
+            fn manifest_metadata(&self) -> prom_cap::CapabilityManifestMetadata {
+                self.inner.manifest_metadata()
+            }
+        }
+        struct StubAppHost;
+        impl prom_abi::ApplicationHostAbi for StubAppHost {
+            fn args_read(&mut self, _index: u32) -> Result<String, prom_abi::AbiError> {
+                Ok("ok".to_string())
+            }
+            fn stdin_read_text(&mut self) -> Result<String, prom_abi::AbiError> {
+                Ok(String::new())
+            }
+            fn stdout_write(&mut self, _text: &str) -> Result<(), prom_abi::AbiError> {
+                Ok(())
+            }
+            fn stderr_write(&mut self, _text: &str) -> Result<(), prom_abi::AbiError> {
+                Ok(())
+            }
+            fn path_inspect(&mut self, _path: &str) -> Result<bool, prom_abi::AbiError> {
+                Ok(true)
+            }
+            fn fs_read_text(&mut self, _path: &str) -> Result<String, prom_abi::AbiError> {
+                Ok(String::new())
+            }
+            fn fs_write_text(
+                &mut self,
+                _path: &str,
+                _text: &str,
+            ) -> Result<(), prom_abi::AbiError> {
+                Ok(())
+            }
+            fn time_duration_millis(&mut self) -> Result<u32, prom_abi::AbiError> {
+                Ok(5)
+            }
+        }
+        let src = "fn main() { let _ = args_read(0u32); stdout_write(\"hi\"); return; }\n";
+        let bytes = sm_ir::compile_program_to_semcode(src).expect("compile");
+        let verified = sm_verify::verify_semcode_token(&bytes).expect("verify");
+        let entry = verified.require_entry("main").expect("entry");
+        let mut inner = prom_cap::CapabilityManifest::new();
+        inner.allow(prom_cap::CapabilityKind::ArgsRead);
+        inner.allow(prom_cap::CapabilityKind::StdoutWrite);
+        let cap = CountingCap {
+            inner,
+            calls: std::cell::Cell::new(0),
+        };
+        let mut host = StubAppHost;
+        let cfg_v4 = ExecutionConfig::for_context(ExecutionContext::VerifiedLocal)
+            .with_cost_model(sm_runtime_core::CostModel::CalibratedV4Effects);
+        let metered =
+            run_verified_entry_semcode_with_application_host_and_capabilities_and_config_metered(
+                &entry, &mut host, &cap, cfg_v4,
+            );
+        assert!(metered.result.is_ok(), "{:?}", metered.result);
+        assert_eq!(metered.counters.expect("counters").effect_calls, 2);
+        assert_eq!(
+            cap.calls.get(),
+            2,
+            "CapabilityChecker must be invoked exactly once per admitted host effect"
+        );
     }
 }

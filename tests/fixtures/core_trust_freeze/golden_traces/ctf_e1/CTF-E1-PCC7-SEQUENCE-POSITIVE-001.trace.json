@@ -8,7 +8,7 @@
   "stage": "selected",
   "expected_status": "accept",
   "source_hash": "2881ddd5433113ef",
-  "ir_hash": "d645c0d1b204f74d",
+  "ir_hash": "2c409d3694979b81",
   "semcode_hash": "a23c18e73fd2e1d1",
   "verifier_status": "accept",
   "vm_status": "ok",

@@ -1,0 +1,57 @@
+// SEP-W5S / RO-07-3: non-linear 32-bit laws. Every `law_*` holds; every
+// `bad_*` is false and must be refuted with a witness the VM replays.
+
+fn law_safe_div(a: i32, b: i32) -> i32
+    requires(b != 0 && b != -1)
+    ensures(result * b + a % b == a)
+{
+    return a / b;
+}
+
+fn law_mod_bound(a: i32, b: i32) -> i32
+    requires(a >= 0 && b > 0)
+    ensures(result >= 0 && result < b)
+{
+    return a % b;
+}
+
+fn law_mod_sign(a: i32, b: i32) -> i32
+    requires(b != 0 && b != -1)
+    ensures(result == 0 || ((result < 0) == (a < 0)))
+{
+    return a % b;
+}
+
+fn law_udiv(a: u32, b: u32) -> u32
+    requires(b != 0u32)
+    ensures(result * b + a % b == a)
+{
+    return a / b;
+}
+
+fn law_mul_comm(a: i32, b: i32) -> i32
+    ensures(result == b * a)
+{
+    return a * b;
+}
+
+fn bad_div_mul(a: i32, b: i32) -> i32
+    requires(b != 0 && b != -1)
+    ensures(result * b == a)
+{
+    return a / b;
+}
+
+fn bad_mod_pos(a: i32, b: i32) -> i32
+    requires(b != 0 && b != -1)
+    ensures(result >= 0)
+{
+    return a % b;
+}
+
+fn main() {
+    let s = law_safe_div(7, 2) + law_mod_bound(7, 2) + law_mod_sign(-7, 2) + law_mul_comm(3, 4) + bad_div_mul(8, 2) + bad_mod_pos(7, 2);
+    let u = law_udiv(7u32, 2u32);
+    assert(s == 3 + 1 - 1 + 12 + 4 + 1);
+    assert(u == 3u32);
+}

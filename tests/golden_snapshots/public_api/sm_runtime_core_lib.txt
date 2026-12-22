@@ -87,10 +87,32 @@ FramesOutOfRange { value: u64 },
 pub fn with_trusted_compiler_calls(mut self, value: u64) -> Result<Self, CallsOverrideError> {
 pub fn trusted_compiler( max_steps: Option<u64>, max_frames: Option<u64>, ) -> Result<Self, QuotaOverrideError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostEffectClass {
+InMemory,
+Stderr,
+PathInspect,
+FsRead,
+FsWrite,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CostModel {
+#[default]
+LegacyV1,
+CalibratedV2,
+CalibratedV3,
+CalibratedV4Effects,
+pub const fn name(self) -> &'static str {
+pub fn parse(name: &str) -> Option<Self> {
+pub const fn structural_map_access(self, key_bytes: usize, height: usize) -> usize {
+pub const fn scalar_map_access(self, key_bytes: usize, height: usize) -> usize {
+pub const fn host_effect_payload_steps( self, class: HostEffectClass, payload_bytes: usize, ) -> usize {
+pub const fn host_effect_steps(self, class: HostEffectClass, payload_bytes: usize) -> usize {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionConfig {
 pub context: ExecutionContext,
 pub quotas: RuntimeQuotas,
+pub cost_model: CostModel,
 pub const fn new(context: ExecutionContext, quotas: RuntimeQuotas) -> Self {
+pub const fn with_cost_model(self, cost_model: CostModel) -> Self {
 pub const fn for_context(context: ExecutionContext) -> Self {
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

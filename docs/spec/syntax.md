@@ -231,6 +231,8 @@ Current statement rules:
 - `const` initializer syntax mirrors `let` but uses a narrower compile-time-safe expression subset
 - `let _ = expr;` is the current discard-bind surface
 - tuple destructuring bind is currently flat only and accepts only names or `_`
+  (Foundation Source 1.2; the SEP-W6-01 successor candidate
+  `foundation_source_profile_v1_3.md` also accepts nested tuple items)
 - record destructuring bind is currently statement-level only
 - record destructuring bind uses `RecordName { field: target }` and now also allows field shorthand `RecordName { field }`
 - record destructuring bind currently supports only named targets or `_`
@@ -265,6 +267,9 @@ Current statement rules:
 - standard-form match patterns currently require explicit `Option::Some`,
   `Option::None`, `Result::Ok`, or `Result::Err`
 - enum match payload patterns are currently flat only and accept only names or `_`
+- or-pattern arms (`P1 | P2 => ...`) and nonempty `lo..hi` / `lo..=hi` arms
+  over `i32`/`u32` are specified by the SEP-W6-01 successor candidate
+  `foundation_source_profile_v1_3.md`
 - unit-returning calls may be used as statements
 - extended numeric literal spelling does not itself widen arithmetic support
 
@@ -518,8 +523,9 @@ Current first-wave units-of-measure syntax rules:
 - this is a narrow source-level contract only; the execution carrier remains
   the existing numeric family after semantic validation
 - unit annotations on non-numeric type families are rejected in v0
-- compound unit syntax such as `m/s` or exponent-style unit algebra is not part
-  of the stable surface
+- compound unit expressions (`m/s`, `kg*m/s^2`, `s^-1`) are admitted
+  (SEP-W5S/W5T), and a top-level `units version(V) { u = p/q b; }` block
+  declares versioned conversions (see `source_semantics.md`)
 - unannotated numeric literal spelling remains unchanged; units are acquired
   only through typed positions
 
@@ -704,6 +710,15 @@ assert(ready == true);
 Current builtins are resolved as part of the public source surface and must not
 require a separate foreign-call syntax. `assert` shares ordinary call-like
 syntax but is statement-only in the current contract.
+
+## Compile-time Constants, Derives and Declarative Macros
+
+SEP-W5, current-main experimental. Top-level `const NAME: T = expr;` is evaluated at compile
+time by a bounded, effect-free evaluator or staged VM pass (`item.const.top_level`).
+`derive(Show, Eq, Schema, Reflect, Codec)` and pure user-defined `derive_macro` generate
+functions for a following `record`/`enum`/`schema`. Hygienic `macro name(params) { ... }`
+and pattern-based `macro_rules! name { ... }` templates are invoked as `name!(args)`. The
+normative rules are in `metaprogramming_v1.md`.
 
 ## ASCII Byte Literal
 

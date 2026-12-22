@@ -1,0 +1,5 @@
+derive(Codec)
+record P { a: i32, b: bool, c: text }
+derive(Codec)
+enum E { A(P, i32), B }
+fn main() { return; }

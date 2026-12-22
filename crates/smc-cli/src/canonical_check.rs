@@ -240,8 +240,15 @@ pub fn check_canonical(request: &CheckRequest) -> Result<CanonicalCheckReport, H
             &parser_profile,
             &access,
         ),
-        Err(PrepareSourceError::Lex { source, .. }) => (
-            check_source_with_profile(&source, &parser_profile),
+        // SEP-W5S / RO-09-1: a user-derive expansion failure is reported as
+        // itself (at the derive invocation, with its expansion stack); a
+        // lexer failure re-derives the lexer's own diagnostic as before.
+        Err(PrepareSourceError::Lex { source, error }) => (
+            if sm_front::lexer::lex_tokens(&source).is_ok() {
+                Err(sm_sema::rustlike_error_report(&source, error))
+            } else {
+                check_source_with_profile(&source, &parser_profile)
+            },
             CheckAttribution::RawRoot,
         ),
         Err(PrepareSourceError::Read(message)) => return Err(HostCheckFailure::new(message)),

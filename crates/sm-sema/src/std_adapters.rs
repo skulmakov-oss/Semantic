@@ -49,6 +49,7 @@ impl From<Type> for SemanticType {
             Type::Sequence(_) => SemanticType::Unknown,
             Type::Closure(_) => SemanticType::Unknown,
             Type::U32 => SemanticType::U32,
+            Type::Int(_) => SemanticType::Unknown,
             Type::Unit => SemanticType::Unit,
             Type::Measured(base, _) => SemanticType::from((*base).clone()),
             Type::RangeI32 => SemanticType::Unknown,
@@ -367,6 +368,19 @@ pub fn check_source_with_profile(
             Err(ambiguous_surface_error(input, &logos, &rustlike))
         }
         SurfaceAuthority::NoSurfaceClaim => Err(no_surface_claim_error(input)),
+    }
+}
+
+/// SEP-W5S / RO-09-1: the canonical diagnostic of a RustLike frontend error
+/// raised before parsing (a user-derive expansion failure), anchored at the
+/// error's own offset in `input`. A lexer failure is reported as the lexer's.
+pub fn rustlike_error_report(input: &str, error: FrontendError) -> SemanticError {
+    match lex_tokens_with_authority(input) {
+        Ok(tokens) => rustlike_frontend_error(input, &tokens, error),
+        Err(_) => match check_source_with_profile(input, &ParserProfile::foundation_default()) {
+            Err(e) => e,
+            Ok(_) => rustlike_frontend_error(input, &[], error),
+        },
     }
 }
 
@@ -2597,8 +2611,8 @@ Law "Alpha" [priority 7]:
     fn numeric_literal_errors_map_to_the_numeric_token_not_line_one() {
         for (src, bad) in [
             (
-                "fn main() {\n    let q: i32 = 1;\n    let a: i32 = 99999999999;\n    return;\n}\n",
-                "99999999999",
+                "fn main() {\n    let q: i32 = 1;\n    let a: i32 = 99999999999999999999999;\n    return;\n}\n",
+                "99999999999999999999999",
             ),
             (
                 "fn main() {\n    let q: i32 = 1;\n    let a: u32 = 1.5u32;\n    return;\n}\n",
@@ -2622,9 +2636,12 @@ Law "Alpha" [priority 7]:
     #[test]
     fn numeric_error_mapping_holds_under_crlf_and_utf8_prefix() {
         let base =
-            "fn main() {\n    let q: i32 = 1;\n    let a: i32 = 99999999999;\n    return;\n}\n";
-        assert_numeric_diag_maps_to_token(&base.replace('\n', "\r\n"), "99999999999");
-        assert_numeric_diag_maps_to_token(&format!("// \u{e9}\u{4e2d}\n{base}"), "99999999999");
+            "fn main() {\n    let q: i32 = 1;\n    let a: i32 = 99999999999999999999999;\n    return;\n}\n";
+        assert_numeric_diag_maps_to_token(&base.replace('\n', "\r\n"), "99999999999999999999999");
+        assert_numeric_diag_maps_to_token(
+            &format!("// \u{e9}\u{4e2d}\n{base}"),
+            "99999999999999999999999",
+        );
     }
 
     #[test]

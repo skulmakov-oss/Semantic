@@ -1,0 +1,2 @@
+schema WireMsg { id: i32, tag: text }
+fn main() { let m = WireMsg { id: 1 }; return; }

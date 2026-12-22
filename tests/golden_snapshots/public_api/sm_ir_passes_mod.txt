@@ -1,6 +1,7 @@
 source: crates/sm-ir/src/passes/mod.rs
 pub mod cleanup;
 pub mod crystalfold;
+pub mod loadprop;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OptReport {
 pub changed: bool,

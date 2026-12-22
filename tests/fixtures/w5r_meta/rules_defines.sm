@@ -1,0 +1,3 @@
+macro_rules! mk { () => { macro_rules! inner { () => { 1 }; } }; }
+mk!();
+fn main() { return; }

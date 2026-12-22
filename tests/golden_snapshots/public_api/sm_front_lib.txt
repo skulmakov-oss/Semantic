@@ -1,8 +1,14 @@
 source: crates/sm-front/src/lib.rs
 #[cfg(any(feature = "alloc", feature = "std"))]
+pub mod calls;
+#[cfg(any(feature = "alloc", feature = "std"))]
+pub mod contract_static;
+#[cfg(any(feature = "alloc", feature = "std"))]
 pub mod hello_parser;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod hello_sema;
+#[cfg(any(feature = "alloc", feature = "std"))]
+pub mod meta;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod types;
 #[cfg(any(feature = "alloc", feature = "std"))]
@@ -15,12 +21,14 @@ pub mod diagnostic_authority;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub mod lexer;
 #[cfg(any(feature = "alloc", feature = "std"))]
+pub mod nominal_generics;
+#[cfg(any(feature = "alloc", feature = "std"))]
 pub mod parser;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub use typecheck::{ derive_validation_plan_table, type_check_function, type_check_function_with_table, type_check_program, };
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[doc(hidden)]
-pub use typecheck::{ substitute_type_variables, type_check_program_with_generic_calls, validate_generic_argument, InferredGenericCall, };
+pub use typecheck::{ measured_product, quad_lattice_operator_sites, substitute_type_variables, type_check_program_generic_facts, type_check_program_with_generic_calls, validate_generic_argument, InferredGenericCall, };
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnSig {
@@ -72,6 +80,8 @@ pub(crate) fn join_ownership_from( &mut self, successors: &[ScopeEnv], ) -> Resu
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub fn build_fn_table(program: &Program) -> Result<FnTable, FrontendError> {
 #[cfg(any(feature = "alloc", feature = "std"))]
+pub(crate) fn unknown_nominal_message( arena: &AstArena, record_table: &RecordTable, adt_table: &AdtTable, name: SymbolId, ) -> Result<alloc::string::String, FrontendError> {
+#[cfg(any(feature = "alloc", feature = "std"))]
 pub fn build_record_table(program: &Program) -> Result<RecordTable, FrontendError> {
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub fn build_adt_table(program: &Program) -> Result<AdtTable, FrontendError> {
@@ -81,6 +91,8 @@ pub fn build_trait_table(program: &Program) -> Result<TraitTable, FrontendError>
 pub fn build_schema_table(program: &Program) -> Result<SchemaTable, FrontendError> {
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub fn canonicalize_declared_type( ty: &Type, record_table: &RecordTable, adt_table: &AdtTable, arena: &AstArena, ) -> Result<Type, FrontendError> {
+#[cfg(any(feature = "alloc", feature = "std"))]
+pub fn resolve_trait_method<'a>( arena: &AstArena, impls: &'a [ImplDecl], method: SymbolId, receiver: &Type, ) -> Result<Option<(&'a ImplDecl, &'a Function)>, FrontendError> {
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub fn canonicalize_declared_type_generic( ty: &Type, record_table: &RecordTable, adt_table: &AdtTable, arena: &AstArena, type_params: &[SymbolId], ) -> Result<Type, FrontendError> {
 #[cfg(any(feature = "alloc", feature = "std"))]
@@ -94,8 +106,7 @@ pub eval_order: Vec<usize>,
 pub fn reorder_call_args( call_name: SymbolId, args: &[CallArg], sig: &FnSig, arena: &AstArena, ) -> Result<OrderedCallArgs, FrontendError> {
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub fn resolve_symbol_name<'a>( arena: &'a AstArena, id: SymbolId, ) -> Result<&'a str, FrontendError> {
-#[cfg(any(feature = "alloc", feature = "std"))]
-#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum AstBundle {
 RustLike(Program),
 Logos(LogosProgram),

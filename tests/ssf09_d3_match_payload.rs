@@ -383,7 +383,12 @@ fn d3_nominal_declaration_boundary_and_specialized_generic_match() {
         rejected(&with_main("enum O {\n    W(Zq),\n}\n", "")),
         "unknown record type 'Zq' in variant 'O::W' payload item 0"
     );
-    assert!(rejected(&with_main("enum G<X> {\n    W(X),\n}\n", "")).contains("generic enum 'G'"));
+    // SEP-W4: a generic enum is a template; only its bare use is rejected.
+    assert!(rejected(&with_main(
+        "enum G<X> {\n    W(X),\n}\nfn f(g: G) -> i32 {\n    return 0;\n}\n",
+        ""
+    ))
+    .contains("generic type 'G' requires type arguments"));
     // The same match in a generic function survives concrete specialization.
     let src = with_main(
         &format!(

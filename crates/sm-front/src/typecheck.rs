@@ -1,5 +1,10 @@
 #![allow(clippy::too_many_arguments)] // Internal typechecker helpers carry explicit semantic context
 
+use crate::nominal_generics::{
+    close_nominal_substitution, instantiate_program, is_nominal_template, nominal_base,
+    program_has_generic_nominals,
+};
+use crate::types::{int_cast_target, int_literal_value, IntKind};
 use crate::types::{
     AdtCtorExpr, AdtMatchPattern, AdtPatternItem, BindingPlan, BindingPlanItem, CaptureMode,
     MatchPattern, NumericLiteral, PathAvailability, PatternPath, RecordPatternTarget, ScrutineeUse,
@@ -45,10 +50,6 @@ fn fx_coercion_gap_message() -> &'static str {
     "fx coercion from non-literal numeric expressions is not implemented in the canonical Rust-like path yet"
 }
 
-fn fx_measured_arithmetic_gap_message() -> &'static str {
-    "unit-carrying fx arithmetic is not part of the first post-stable fx arithmetic slice yet"
-}
-
 /// Diagnostic for the final fallback of the `+ - * / %` typing arm.
 ///
 /// Every admitted pair (text, `u32`/`u32`, `i32`/`i32`, measured, `fx`/`fx`,
@@ -76,7 +77,7 @@ fn iterable_for_gap_message() -> &'static str {
 }
 
 fn first_wave_relational_gap_message() -> &'static str {
-    "relational operators are currently admitted only for same-family i32 or plain (unmeasured) u32 operands in the first application-completeness wave"
+    "relational operators are currently admitted only for same-family i32 or plain (unmeasured) u32 operands, or same-family plain f64 or fx operands (SEP-W2)"
 }
 
 fn iterable_for_impl_contract_message() -> &'static str {
@@ -110,8 +111,8 @@ fn validate_executable_imports(program: &Program) -> Result<(), FrontendError> {
 
 /// Validate first-wave generic arity limit for a function definition (FA-02-002 / #1634, FND-375).
 ///
-/// The first-wave generic contract admits at most one type parameter per
-/// definition site. The parser deliberately has no arity limit -- `parse_type_params_with_bounds`
+/// The generic contract admits at most two type parameters on a top-level
+/// function (SEP-EVO-W1-E2; first wave: one) and at most one on an impl method. The parser deliberately has no arity limit -- `parse_type_params_with_bounds`
 /// may represent `<T, U, ...>` as raw AST (see `generic_function_two_type_params_are_parsed` /
 /// `function_with_multiple_type_params_mixed_bounds_is_parsed` in `parser.rs`, which pin that
 /// parsing fidelity) -- so admission is enforced here. This applies equally to top-level free
@@ -120,14 +121,61 @@ pub(crate) fn validate_function_generic_arity(
     func: &Function,
     arena: &AstArena,
 ) -> Result<(), FrontendError> {
+    // SEP-EVO-W1-E2 (E2-W2A): top-level generic functions admit at most two
+    // type parameters, monomorphized like one; a trait bound stays admitted
+    // only on a single-parameter function.
+    validate_generic_arity_limit(func, arena, 2, "two")?;
     if func.type_params.len() > 1 {
+        let name = resolve_symbol_name(arena, func.name)?;
+        for (index, param) in func.type_params.iter().enumerate() {
+            if func.type_params[..index].contains(param) {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "function '{name}' declares type parameter '{}' more than once",
+                        resolve_symbol_name(arena, *param)?
+                    ),
+                });
+            }
+        }
+        if !func.trait_bounds.is_empty() {
+            return Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!(
+                    "function '{name}' bounds a type parameter of a multi-parameter generic \
+                     definition; trait bounds are admitted only on single-parameter generic \
+                     functions"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Impl methods keep the first-wave single-parameter limit.
+pub(crate) fn validate_method_generic_arity(
+    func: &Function,
+    arena: &AstArena,
+) -> Result<(), FrontendError> {
+    validate_generic_arity_limit(func, arena, 1, "one")
+}
+
+fn validate_generic_arity_limit(
+    func: &Function,
+    arena: &AstArena,
+    limit: usize,
+    limit_word: &str,
+) -> Result<(), FrontendError> {
+    if func.type_params.len() > limit {
         let name = resolve_symbol_name(arena, func.name)?;
         return Err(FrontendError {
             detail: None,
             pos: 0,
             message: format!(
-                "function '{name}' declares {} type parameters; first-wave generic \
-                 definitions admit at most one",
+                "function '{name}' declares {} type parameters; generic \
+                 definitions here admit at most {limit_word}",
                 func.type_params.len()
             ),
         });
@@ -318,13 +366,185 @@ pub fn type_check_program(p: &Program) -> Result<(), FrontendError> {
 pub struct InferredGenericCall {
     pub caller_template: Option<SymbolId>,
     pub callee: SymbolId,
-    pub type_argument: Type,
+    /// One concrete type per declared type parameter, in declaration order
+    /// (SEP-EVO-W1-E2: one or two).
+    pub type_arguments: Vec<Type>,
 }
 
 #[doc(hidden)]
 pub fn type_check_program_with_generic_calls(
     p: &Program,
 ) -> Result<BTreeMap<ExprId, InferredGenericCall>, FrontendError> {
+    type_check_program_context(p).map(|context| context.generic_calls)
+}
+
+/// SEP-EVO-W1-C / GAP-03 (opt-in lint `W0260`): type-checks `p` exactly as
+/// `type_check_program` does and returns the ascending source offsets of the
+/// `&&`/`||` operators it resolved on `quad` operands. Those operators are
+/// the knowledge-lattice meet/join, not the truth-table `qtruth_and`/
+/// `qtruth_or`; the lint only names the family and never rewrites code.
+#[doc(hidden)]
+pub fn quad_lattice_operator_sites(p: &Program) -> Result<Vec<usize>, FrontendError> {
+    type_check_program_context(p)
+        .map(|context| context.quad_lattice_operators.into_iter().collect())
+}
+
+/// SEP-W3: the built-in marker trait bound admitting `==`/`!=` on a type
+/// parameter (a trait name, not a callable builtin).
+const BUILTIN_EQ_BOUND: &str = "Eq";
+
+/// SEP-W3: a local annotation in a template body may name the function's own
+/// type parameters (opaque); in an instance re-check they are substituted.
+fn local_annotation_type(
+    ann: &Type,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    arena: &AstArena,
+    context: &TypeCheckContext,
+) -> Result<Type, FrontendError> {
+    if context.instance_substitution.is_empty() {
+        canonicalize_declared_type_generic(
+            ann,
+            record_table,
+            adt_table,
+            arena,
+            &context.type_params,
+        )
+    } else {
+        canonicalize_declared_type(
+            &substitute_type_variables(ann, &context.instance_substitution),
+            record_table,
+            adt_table,
+            arena,
+        )
+    }
+}
+
+/// SEP-W3 sound substitution: the template body of a generic function is
+/// checked once with opaque type parameters, which admits operations whose
+/// validity depends on the argument (Map keys, equality, trait calls, storage).
+/// Every instance reachable from concrete code is therefore re-checked with its
+/// substituted signature and local annotations; generic calls recorded while
+/// re-checking an instance are concrete and extend the worklist. A failing
+/// instance is a compile error naming it. Expansion stops at the lowering
+/// specialization limit, which rejects larger programs itself.
+fn recheck_generic_instances(
+    p: &Program,
+    table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    context: &TypeCheckContext,
+) -> Result<(), FrontendError> {
+    const MAX_RECHECKED_INSTANCES: usize = 64;
+    // Each item carries the generic functions on its expansion path: a callee
+    // already on the path is recursive expansion, which lowering rejects with
+    // its own diagnostic, so it is not re-checked (or expanded) here.
+    let mut work: Vec<(SymbolId, Vec<Type>, Vec<SymbolId>)> = context
+        .generic_calls
+        .values()
+        .filter(|site| site.caller_template.is_none())
+        .map(|site| (site.callee, site.type_arguments.clone(), Vec::new()))
+        .collect();
+    let mut seen = BTreeSet::new();
+    while let Some((callee, arguments, path)) = work.pop() {
+        if path.contains(&callee) {
+            continue;
+        }
+        if seen.len() == MAX_RECHECKED_INSTANCES {
+            break;
+        }
+        if !seen.insert(format!("{callee:?}{arguments:?}")) {
+            continue;
+        }
+        let Some(template) = p.functions.iter().find(|f| f.name == callee) else {
+            continue;
+        };
+        let mut substitution: BTreeMap<SymbolId, Type> = template
+            .type_params
+            .iter()
+            .copied()
+            .zip(arguments.iter().cloned())
+            .collect();
+        close_nominal_substitution(&mut substitution, &p.arena);
+        let mut function = template.clone();
+        function.type_params.clear();
+        function.trait_bounds.clear();
+        for (_, ty) in &mut function.params {
+            *ty = substitute_type_variables(ty, &substitution);
+        }
+        function.ret = substitute_type_variables(&function.ret, &substitution);
+        let mut instance_context = TypeCheckContext {
+            contract_pure_callees: context.contract_pure_callees.clone(),
+            instance_substitution: substitution,
+            ..Default::default()
+        };
+        type_check_function_with_tables(
+            &function,
+            &p.arena,
+            table,
+            record_table,
+            adt_table,
+            &p.impls,
+            &mut instance_context,
+        )
+        .map_err(|mut e| {
+            let args = arguments
+                .iter()
+                .map(|t| format!("{t:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            e.message = format!(
+                "in generic instance '{}<{args}>': {}",
+                resolve_symbol_name(&p.arena, callee).unwrap_or("<unknown>"),
+                e.message
+            );
+            e
+        })?;
+        let mut next_path = path.clone();
+        next_path.push(callee);
+        work.extend(
+            instance_context
+                .generic_calls
+                .values()
+                .map(|site| (site.callee, site.type_arguments.clone(), next_path.clone())),
+        );
+    }
+    Ok(())
+}
+
+fn type_check_program_context(p: &Program) -> Result<TypeCheckContext, FrontendError> {
+    // SEP-EVO-W1-G / GAP-02: one choke point names nominal types in every
+    // type-check failure, so no message (or detail item) leaks SymbolId(n).
+    if !program_has_generic_nominals(p) {
+        return type_check_program_context_inner(p)
+            .map_err(|e| name_symbol_ids_in_error(e, &p.arena));
+    }
+    // SEP-W4: instances that only inference reveals are materialized on a
+    // private copy; lowering runs the same driver on the program it lowers.
+    let mut expanded = p.clone();
+    let outcome = instantiate_program(&mut expanded, type_check_program_context_inner);
+    outcome.map_err(|e| name_symbol_ids_in_error(e, &expanded.arena))
+}
+
+/// SEP-W4: the checked facts lowering consumes, for a program on which
+/// `instantiate_program` already ran: generic call sites and the nominal
+/// instance each generic record literal / enum constructor builds.
+#[doc(hidden)]
+pub fn type_check_program_generic_facts(
+    p: &Program,
+) -> Result<
+    (
+        BTreeMap<ExprId, InferredGenericCall>,
+        BTreeMap<ExprId, Type>,
+    ),
+    FrontendError,
+> {
+    type_check_program_context_inner(p)
+        .map(|context| (context.generic_calls, context.nominal_exprs))
+        .map_err(|e| name_symbol_ids_in_error(e, &p.arena))
+}
+
+fn type_check_program_context_inner(p: &Program) -> Result<TypeCheckContext, FrontendError> {
     validate_executable_imports(p)?;
     let table = build_fn_table(p)?;
     let record_table = build_record_table(p)?;
@@ -363,8 +583,25 @@ pub fn type_check_program_with_generic_calls(
             p.arena.function_anchor(main_id),
         ));
     }
-    let mut context = TypeCheckContext::default();
+    let mut context = TypeCheckContext {
+        contract_pure_callees: contract_pure_callees(p),
+        ..Default::default()
+    };
     for f in &p.functions {
+        context.bound_trait_methods = f
+            .trait_bounds
+            .iter()
+            .flat_map(|bound| {
+                p.traits
+                    .iter()
+                    .filter(move |t| t.name == bound.bound)
+                    .flat_map(move |t| {
+                        t.methods
+                            .iter()
+                            .map(move |m| ((bound.param, m.name), m.clone()))
+                    })
+            })
+            .collect();
         type_check_function_with_tables(
             f,
             &p.arena,
@@ -373,8 +610,10 @@ pub fn type_check_program_with_generic_calls(
             &adt_table,
             &p.impls,
             &mut context,
-        )?;
+        )
+        .map_err(|e| anchor_unlocated(e, p.arena.function_anchor(f.name)))?;
     }
+    context.bound_trait_methods.clear();
     for imp in &p.impls {
         for method in &imp.methods {
             type_check_function_with_tables(
@@ -388,7 +627,8 @@ pub fn type_check_program_with_generic_calls(
             )?;
         }
     }
-    Ok(context.generic_calls)
+    recheck_generic_instances(p, &table, &record_table, &adt_table, &context)?;
+    Ok(context)
 }
 
 pub fn derive_validation_plan_table(
@@ -484,6 +724,13 @@ fn type_check_function_with_tables(
 ) -> Result<(), FrontendError> {
     validate_function_generic_arity(func, arena)?;
     loop_stack.caller_template = (!func.type_params.is_empty()).then_some(func.name);
+    loop_stack.type_params = func.type_params.clone();
+    loop_stack.eq_bounded = func
+        .trait_bounds
+        .iter()
+        .filter(|b| resolve_symbol_name(arena, b.bound).ok() == Some(BUILTIN_EQ_BOUND))
+        .map(|b| b.param)
+        .collect();
     if func.params.len() != func.param_defaults.len() {
         return Err(FrontendError {
             detail: None,
@@ -638,7 +885,9 @@ fn type_check_function_with_tables(
     // the same structural criterion the IR lowering can prove (its body ends
     // in `Ret` with no join left to fall into), so `check` and `compile`
     // accept and reject exactly the same functions.
-    if func.ret != Type::Unit && !block_must_return(&func.body, arena) {
+    if func.ret != Type::Unit
+        && !block_must_return(&func.body, arena, &loop_stack.exhaustive_unguarded_matches)
+    {
         return Err(FrontendError {
             detail: None,
             pos: 0,
@@ -654,11 +903,39 @@ fn type_check_function_with_tables(
 
 /// S2043 CP04: whether the last statement of `block` returns on every path.
 /// Only `return`, an `if` whose both branches must return, and a `match`
-/// whose every arm and explicit `_` default must return qualify; loops,
-/// guards and a `match` without `_` (its implicit default traps and then
-/// reaches the join) never do. Statements after a returning one do not
-/// make an earlier return count: the last statement decides.
-fn block_must_return(block: &[StmtId], arena: &AstArena) -> bool {
+/// whose every arm and explicit `_` default must return qualify; loops and
+/// guards never do. Statements after a returning one do not make an earlier
+/// return count: the last statement decides.
+///
+/// SEP-EVO-W1-D (S2043 amendment): a `match` without `_` also qualifies
+/// when its unguarded arms are statically exhaustive (`exhaustive`, recorded
+/// by the checker) and every arm must return; its implicit default stays a
+/// terminal trap. A guarded or non-exhaustive `match` without `_` never
+/// qualifies.
+/// SEP-EVO-W1-D / GAP-06: an operand whose type comes only from context:
+/// `Option::None`, an empty sequence literal `[]` or `map_empty()`.
+fn is_contextual_equality_operand(
+    expr_id: ExprId,
+    arena: &AstArena,
+) -> Result<bool, FrontendError> {
+    Ok(match arena.expr(expr_id) {
+        Expr::SequenceLiteral(sequence) => sequence.items.is_empty(),
+        Expr::AdtCtor(ctor) => {
+            // Bound first, then compared: the builtin-registry scanner treats a
+            // quoted literal compared directly against a resolved name as a
+            // dispatched builtin call name.
+            let family = resolve_symbol_name(arena, ctor.adt_name)?;
+            let variant = resolve_symbol_name(arena, ctor.variant_name)?;
+            ctor.payload.is_empty() && family == "Option" && variant == "None"
+        }
+        Expr::Call(name, args) => {
+            args.is_empty() && resolve_symbol_name(arena, *name)? == "map_empty"
+        }
+        _ => false,
+    })
+}
+
+fn block_must_return(block: &[StmtId], arena: &AstArena, exhaustive: &BTreeSet<ExprId>) -> bool {
     let Some(last) = block.last() else {
         return false;
     };
@@ -668,12 +945,23 @@ fn block_must_return(block: &[StmtId], arena: &AstArena) -> bool {
             then_block,
             else_block,
             ..
-        } => block_must_return(then_block, arena) && block_must_return(else_block, arena),
-        Stmt::Match { arms, default, .. } => {
-            default
-                .as_ref()
-                .is_some_and(|default| block_must_return(default, arena))
-                && arms.iter().all(|arm| block_must_return(&arm.block, arena))
+        } => {
+            block_must_return(then_block, arena, exhaustive)
+                && block_must_return(else_block, arena, exhaustive)
+        }
+        Stmt::Match {
+            scrutinee,
+            arms,
+            default,
+        } => {
+            let default_returns = match default {
+                Some(default) => block_must_return(default, arena, exhaustive),
+                None => exhaustive.contains(scrutinee),
+            };
+            default_returns
+                && arms
+                    .iter()
+                    .all(|arm| block_must_return(&arm.block, arena, exhaustive))
         }
         _ => false,
     }
@@ -709,7 +997,7 @@ fn check_requires_clauses(
         .collect::<Result<Vec<_>, FrontendError>>()?;
     let mut env = ScopeEnv::with_params(&params);
     for condition in &func.requires {
-        ensure_requires_expr_supported(*condition, arena)?;
+        ensure_requires_expr_supported(*condition, arena, &loop_stack.contract_pure_callees)?;
         let condition_ty = infer_expr_type(
             *condition,
             arena,
@@ -778,7 +1066,7 @@ fn check_ensures_clauses(
         }
     }
     for condition in &func.ensures {
-        ensure_ensures_expr_supported(*condition, arena)?;
+        ensure_ensures_expr_supported(*condition, arena, &loop_stack.contract_pure_callees)?;
         let condition_ty = infer_expr_type(
             *condition,
             arena,
@@ -842,7 +1130,7 @@ fn check_invariant_clauses(
         }
     }
     for condition in &func.invariants {
-        ensure_invariant_expr_supported(*condition, arena)?;
+        ensure_invariant_expr_supported(*condition, arena, &loop_stack.contract_pure_callees)?;
         let condition_ty = infer_expr_type(
             *condition,
             arena,
@@ -1023,7 +1311,7 @@ pub fn validate_generic_argument(ty: &Type) -> Result<(), &'static str> {
             .ok_or("type size exceeds 64 nodes")?;
         let next = depth + 1;
         match ty {
-            Type::I32 | Type::U32 | Type::Bool | Type::Quad | Type::Text | Type::Record(_) | Type::TypeVar(_) => {}
+            Type::I32 | Type::U32 | Type::Int(_) | Type::Bool | Type::Quad | Type::Text | Type::Record(_) | Type::TypeVar(_) => {}
             Type::Tuple(items) => {
                 for item in items {
                     visit(item, next, remaining)?;
@@ -1049,9 +1337,40 @@ pub fn validate_generic_argument(ty: &Type) -> Result<(), &'static str> {
 #[derive(Default)]
 struct TypeCheckContext {
     loops: Vec<LoopTypeFrame>,
+    /// SEP-W3: the type parameters of the function being checked; local
+    /// annotations may name them (opaque in the template body).
+    type_params: Vec<SymbolId>,
+    /// SEP-W3: set by generic call inference immediately before checking a
+    /// closure-literal argument whose result type variable is still unbound;
+    /// the next closure literal takes it and infers its result from the body.
+    infer_closure_result: bool,
+    /// SEP-W3: type parameters of the checked function bounded by the
+    /// built-in `Eq` marker; `==`/`!=` are admitted on them and each call
+    /// site proves the concrete argument supports equality.
+    eq_bounded: Vec<SymbolId>,
+    /// SEP-W3: non-empty only while re-checking a monomorphized instance
+    /// (`type_check_generic_instances`); local annotations are substituted.
+    instance_substitution: BTreeMap<SymbolId, Type>,
     caller_template: Option<SymbolId>,
     generic_calls: BTreeMap<ExprId, InferredGenericCall>,
     generic_call_checks: usize,
+    /// SEP-EVO-W1-C / GAP-03: operator offsets of `&&`/`||` resolved on
+    /// `quad` operands (knowledge-lattice meet/join), and (SEP-EVO-W1-G) of
+    /// quad `->` and `qtruth_impl` calls, for the opt-in W0260 lint.
+    /// Recording never changes a typing result.
+    quad_lattice_operators: BTreeSet<usize>,
+    /// SEP-EVO-W1-D / GAP-06 (S2043 amendment): scrutinees of statement
+    /// matches without `_` whose unguarded arms are statically exhaustive.
+    exhaustive_unguarded_matches: BTreeSet<ExprId>,
+    /// SEP-W2 / GAP-07: callees a contract clause may call: user functions
+    /// that transitively call only pure builtins and other such functions.
+    contract_pure_callees: BTreeSet<String>,
+    /// SEP-W2: trait methods callable on a bounded type parameter of the
+    /// function being checked: (type parameter, method) -> trait signature.
+    bound_trait_methods: BTreeMap<(SymbolId, SymbolId), TraitMethodSig>,
+    /// SEP-W4: the nominal instance each record literal / enum constructor of a
+    /// generic template builds (symbolic inside a template body).
+    nominal_exprs: BTreeMap<ExprId, Type>,
 }
 
 impl TypeCheckContext {
@@ -1202,11 +1521,17 @@ fn check_if_branches_joined(
         impl_list,
     )?;
     if ct != Type::Bool {
-        return Err(FrontendError {
-            detail: None,
-            pos: 0,
-            message: "if condition must be bool; explicit compare is required for quad".to_string(),
-        });
+        // SEP-EVO-W1-G / GAP-02 (B08 bug1): anchor at the condition when the
+        // parser proved its token; otherwise the error stays unlocated.
+        return Err(anchor_type_error(
+            FrontendError {
+                detail: None,
+                pos: 0,
+                message: "if condition must be bool; explicit compare is required for quad"
+                    .to_string(),
+            },
+            arena.expr_anchor(condition),
+        ));
     }
 
     let mut then_env = env.clone();
@@ -1432,9 +1757,17 @@ fn check_match_arms_joined(
             adt_table,
         )? {
             Some((family_label, missing)) if !missing.is_empty() => {
-                return Err(non_exhaustive_match_error(&family_label, &missing, false)?)
+                // SEP-EVO-W1-G / GAP-02 (B08 bug2): anchor at the scrutinee.
+                return Err(anchor_type_error(
+                    non_exhaustive_match_error(&family_label, &missing, false)?,
+                    arena.expr_anchor(scrutinee),
+                ));
             }
-            Some(_) => {}
+            Some(_) => {
+                if arms.iter().all(|arm| arm.guard.is_none()) {
+                    loop_stack.exhaustive_unguarded_matches.insert(scrutinee);
+                }
+            }
             None => {
                 return Err(FrontendError {
                     detail: None,
@@ -1587,12 +1920,16 @@ fn run_loop_body_to_fixed_point_with_cap(
                 impl_list,
             )?;
             if condition_ty != Type::Bool {
-                return Err(FrontendError {
-                    detail: None,
-                    pos: 0,
-                    message: "while condition must be bool; explicit compare is required for quad"
-                        .to_string(),
-                });
+                return Err(anchor_type_error(
+                    FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message:
+                            "while condition must be bool; explicit compare is required for quad"
+                                .to_string(),
+                    },
+                    arena.expr_anchor(condition),
+                ));
             }
         }
 
@@ -1666,7 +2003,33 @@ fn run_loop_body_to_fixed_point_with_cap(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_stmt(
+    stmt_id: StmtId,
+    arena: &AstArena,
+    env: &mut ScopeEnv,
+    ret_ty: Type,
+    table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    loop_stack: &mut TypeCheckContext,
+    impl_list: &[ImplDecl],
+) -> Result<StmtFlow, FrontendError> {
+    check_stmt_unanchored(
+        stmt_id,
+        arena,
+        env,
+        ret_ty,
+        table,
+        record_table,
+        adt_table,
+        loop_stack,
+        impl_list,
+    )
+    .map_err(|e| anchor_unlocated(e, arena.stmt_anchor(stmt_id)))
+}
+
+fn check_stmt_unanchored(
     stmt_id: StmtId,
     arena: &AstArena,
     env: &mut ScopeEnv,
@@ -1689,14 +2052,18 @@ fn check_stmt(
                     format!("const '{}'", resolve_symbol_name(arena, *name)?),
                 )?;
                 ensure_storage_type_supported(
-                    &canonicalize_declared_type(ann, record_table, adt_table, arena)?,
+                    &opaque_type_params_as_storage(
+                        &local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?,
+                        &loop_stack.type_params,
+                    ),
                     arena,
                     format!("const '{}'", resolve_symbol_name(arena, *name)?),
                 )?;
             }
             ensure_const_initializer_safe(*value, arena, env)?;
             let final_ty = if let Some(ann) = ty {
-                let expected_ty = canonicalize_declared_type(ann, record_table, adt_table, arena)?;
+                let expected_ty =
+                    local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?;
                 let vt = infer_expr_type_with_expected(
                     *value,
                     arena,
@@ -1749,13 +2116,17 @@ fn check_stmt(
                     format!("let '{}'", resolve_symbol_name(arena, *name)?),
                 )?;
                 ensure_storage_type_supported(
-                    &canonicalize_declared_type(ann, record_table, adt_table, arena)?,
+                    &opaque_type_params_as_storage(
+                        &local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?,
+                        &loop_stack.type_params,
+                    ),
                     arena,
                     format!("let '{}'", resolve_symbol_name(arena, *name)?),
                 )?;
             }
             let final_ty = if let Some(ann) = ty {
-                let expected_ty = canonicalize_declared_type(ann, record_table, adt_table, arena)?;
+                let expected_ty =
+                    local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?;
                 let vt = infer_expr_type_with_expected(
                     *value,
                     arena,
@@ -1808,13 +2179,17 @@ fn check_stmt(
                     "tuple destructuring bind".to_string(),
                 )?;
                 ensure_storage_type_supported(
-                    &canonicalize_declared_type(ann, record_table, adt_table, arena)?,
+                    &opaque_type_params_as_storage(
+                        &local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?,
+                        &loop_stack.type_params,
+                    ),
                     arena,
                     "tuple destructuring bind".to_string(),
                 )?;
             }
             let final_ty = if let Some(ann) = ty {
-                let expected_ty = canonicalize_declared_type(ann, record_table, adt_table, arena)?;
+                let expected_ty =
+                    local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?;
                 let vt = infer_expr_type_with_expected(
                     *value,
                     arena,
@@ -1917,6 +2292,8 @@ fn check_stmt(
                 loop_stack,
                 impl_list,
             )?;
+            // SEP-W4: a pattern names the template; the value is its instance.
+            let record_name = &pattern_record_instance(*record_name, &value_ty, arena);
             if value_ty != Type::Record(*record_name) {
                 return Err(FrontendError {
                     detail: None,
@@ -1977,6 +2354,8 @@ fn check_stmt(
                 loop_stack,
                 impl_list,
             )?;
+            // SEP-W4: a pattern names the template; the value is its instance.
+            let record_name = &pattern_record_instance(*record_name, &value_ty, arena);
             if value_ty != Type::Record(*record_name) {
                 return Err(FrontendError {
                     detail: None,
@@ -2028,7 +2407,7 @@ fn check_stmt(
                     RecordPatternTarget::Discard => {}
                     RecordPatternTarget::QuadLiteral(_) => {
                         saw_refutable_item = true;
-                        if canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?
+                        if canonicalize_member_type(&field.ty, record_table, adt_table, arena)?
                             != Type::Quad
                         {
                             return Err(FrontendError {
@@ -2036,7 +2415,7 @@ fn check_stmt(
                                 pos: 0,
                                 message: format!(
                                     "record let-else literal pattern requires quad field, got {:?}",
-                                    canonicalize_declared_type(
+                                    canonicalize_member_type(
                                         &field.ty,
                                         record_table,
                                         adt_table,
@@ -2093,7 +2472,10 @@ fn check_stmt(
                     "let-else tuple destructuring bind".to_string(),
                 )?;
                 ensure_storage_type_supported(
-                    &canonicalize_declared_type(ann, record_table, adt_table, arena)?,
+                    &opaque_type_params_as_storage(
+                        &local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?,
+                        &loop_stack.type_params,
+                    ),
                     arena,
                     "let-else tuple destructuring bind".to_string(),
                 )?;
@@ -2110,7 +2492,8 @@ fn check_stmt(
                 impl_list,
             )?;
             let final_ty = if let Some(ann) = ty {
-                let expected_ty = canonicalize_declared_type(ann, record_table, adt_table, arena)?;
+                let expected_ty =
+                    local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?;
                 ensure_binding_value_type(
                     expected_ty.clone(),
                     vt,
@@ -2183,7 +2566,7 @@ fn check_stmt(
                         "discard binding".to_string(),
                     )?;
                     let expected_ty =
-                        canonicalize_declared_type(ann, record_table, adt_table, arena)?;
+                        local_annotation_type(ann, record_table, adt_table, arena, loop_stack)?;
                     ensure_storage_type_supported(
                         &expected_ty,
                         arena,
@@ -2612,13 +2995,16 @@ fn check_stmt(
                 impl_list,
             )?;
             if condition_ty != Type::Bool {
-                return Err(FrontendError {
-                    detail: None,
-                    pos: 0,
-                    message:
-                        "guard clause condition must be bool; explicit compare is required for quad"
-                            .to_string(),
-                });
+                return Err(anchor_type_error(
+                    FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message:
+                            "guard clause condition must be bool; explicit compare is required for quad"
+                                .to_string(),
+                    },
+                    arena.expr_anchor(*condition),
+                ));
             }
             let mut else_env = env.clone();
             check_return_payload(
@@ -2764,12 +3150,67 @@ pub fn substitute_type_variables(ty: &Type, subst: &BTreeMap<SymbolId, Type>) ->
         | Type::Bytes
         | Type::I32
         | Type::U32
+        | Type::Int(_)
         | Type::Fx
         | Type::F64
         | Type::RangeI32
-        | Type::Record(_)
-        | Type::Adt(_)
         | Type::Unit => ty.clone(),
+        // SEP-W4: an application symbol the substitution rewrites (see
+        // `close_nominal_substitution`); the family is preserved.
+        Type::Record(id) => match subst.get(id) {
+            Some(Type::Record(target)) => Type::Record(*target),
+            _ => ty.clone(),
+        },
+        Type::Adt(id) => match subst.get(id) {
+            Some(Type::Record(target)) => Type::Adt(*target),
+            _ => ty.clone(),
+        },
+    }
+}
+
+/// SEP-W4: the record a destructuring pattern naming `name` binds against: the
+/// value's instance when `name` is that instance's generic template.
+fn pattern_record_instance(name: SymbolId, value_ty: &Type, arena: &AstArena) -> SymbolId {
+    match value_ty {
+        Type::Record(value) if nominal_base(arena, *value) == name => *value,
+        _ => name,
+    }
+}
+
+/// SEP-W4: canonicalizes the declared type of a record field or enum payload.
+/// A symbolic instance (`Pair<?A>`, inside a generic template) keeps the type
+/// variables its application mentions; every other declaration has none, so
+/// admitting the type variables a member mentions is exact.
+fn canonicalize_member_type(
+    ty: &Type,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    arena: &AstArena,
+) -> Result<Type, FrontendError> {
+    let mut vars = Vec::new();
+    collect_type_vars(ty, &mut vars);
+    crate::canonicalize_declared_type_generic(ty, record_table, adt_table, arena, &vars)
+}
+
+fn collect_type_vars(ty: &Type, out: &mut Vec<SymbolId>) {
+    match ty {
+        Type::TypeVar(id) => out.push(*id),
+        Type::Tuple(items) => items.iter().for_each(|t| collect_type_vars(t, out)),
+        Type::Sequence(s) => collect_type_vars(&s.item, out),
+        Type::Map(m) => {
+            collect_type_vars(&m.key, out);
+            collect_type_vars(&m.val, out);
+        }
+        Type::Closure(c) => {
+            collect_type_vars(&c.param, out);
+            collect_type_vars(&c.ret, out);
+        }
+        Type::Measured(b, _) | Type::Option(b) => collect_type_vars(b, out),
+        Type::Result(a, b) => {
+            collect_type_vars(a, out);
+            collect_type_vars(b, out);
+        }
+        _ => {}
     }
 }
 
@@ -2846,6 +3287,7 @@ fn ensure_typevars_declared(
         | Type::Bytes
         | Type::I32
         | Type::U32
+        | Type::Int(_)
         | Type::Fx
         | Type::F64
         | Type::RangeI32
@@ -2988,6 +3430,29 @@ fn collect_generic_constraints(
             }
             Ok(())
         }
+        // SEP-W4: two applications of the same template constrain their
+        // arguments pairwise (`Pair<?A>` against `Pair<i32>` binds A).
+        Type::Record(expected_id) | Type::Adt(expected_id)
+            if matches!(actual, Type::Record(_) | Type::Adt(_)) =>
+        {
+            let actual_id = match actual {
+                Type::Record(id) | Type::Adt(id) => *id,
+                _ => unreachable!(),
+            };
+            if let (Some(e), Some(a)) = (
+                arena.nominal_app(*expected_id),
+                arena.nominal_app(actual_id),
+            ) {
+                if e.base == a.base && e.args.len() == a.args.len() {
+                    let pairs: Vec<(Type, Type)> =
+                        e.args.iter().cloned().zip(a.args.iter().cloned()).collect();
+                    for (ea, aa) in pairs {
+                        collect_generic_constraints(&ea, &aa, arena, subst)?;
+                    }
+                }
+            }
+            Ok(())
+        }
         // Leaves for generic-constraint purposes: no TypeVar can occur
         // inside them, so there is nothing to bind. Record/Adt are nominal
         // leaves specifically because they carry no applied type arguments
@@ -3001,6 +3466,7 @@ fn collect_generic_constraints(
         | Type::Bytes
         | Type::I32
         | Type::U32
+        | Type::Int(_)
         | Type::Fx
         | Type::F64
         | Type::RangeI32
@@ -3032,7 +3498,10 @@ fn check_map_key_type(
     arena: &AstArena,
     operation: &str,
 ) -> Result<(), FrontendError> {
-    if is_scalar_map_key(key) {
+    // SEP-W3: a template body's own type parameter (the only TypeVar that
+    // survives annotation canonicalization); each instance is re-checked
+    // with the concrete key by `type_check_generic_instances`.
+    if is_scalar_map_key(key) || matches!(key, Type::TypeVar(_)) {
         return Ok(());
     }
     let message = if let Type::Record(name) = key {
@@ -3066,7 +3535,46 @@ fn check_map_key_type(
     })
 }
 
+/// SEP-W5T / RO-09-1: a type error raised without a position takes the
+/// innermost enclosing expression's (then statement's, then function's)
+/// parser-recorded offset, so no checker diagnostic in a parsed program is
+/// reported unlocated when a source anchor exists. Located errors pass
+/// through untouched.
+fn anchor_unlocated(error: FrontendError, anchor: Option<usize>) -> FrontendError {
+    if error.pos == 0 && error.detail.is_none() {
+        anchor_type_error(error, anchor)
+    } else {
+        error
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn infer_expr_type(
+    expr_id: ExprId,
+    arena: &AstArena,
+    env: &mut ScopeEnv,
+    table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    ret_ty: Type,
+    loop_stack: &mut TypeCheckContext,
+    impl_list: &[ImplDecl],
+) -> Result<Type, FrontendError> {
+    infer_expr_type_unanchored(
+        expr_id,
+        arena,
+        env,
+        table,
+        record_table,
+        adt_table,
+        ret_ty,
+        loop_stack,
+        impl_list,
+    )
+    .map_err(|e| anchor_unlocated(e, arena.expr_anchor(expr_id)))
+}
+
+fn infer_expr_type_unanchored(
     expr_id: ExprId,
     arena: &AstArena,
     env: &mut ScopeEnv,
@@ -3128,6 +3636,14 @@ fn infer_expr_type(
         Expr::NumericLiteral(literal) => match literal {
             NumericLiteral::I32(_) => Ok(Type::I32),
             NumericLiteral::U32(_) => Ok(Type::U32),
+            NumericLiteral::Int(kind, value) => int_literal_in_range(*kind, *value),
+            NumericLiteral::Unsuffixed(value) => Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!(
+                    "integer literal {value} does not fit i32; give it an integer type (e.g. '{value}i64' or 'let x: u64 = {value}')"
+                ),
+            }),
             NumericLiteral::F64(_) => Ok(Type::F64),
             NumericLiteral::Fx(_) => Ok(Type::Fx),
         },
@@ -3194,6 +3710,8 @@ fn infer_expr_type(
             Ok(Type::Tuple(item_tys))
         }
         Expr::RecordLiteral(record_literal) => infer_record_literal_type(
+            expr_id,
+            None,
             record_literal,
             arena,
             env,
@@ -3238,6 +3756,7 @@ fn infer_expr_type(
             impl_list,
         ),
         Expr::AdtCtor(ctor_expr) => infer_adt_ctor_type(
+            expr_id,
             ctor_expr,
             arena,
             env,
@@ -3291,13 +3810,16 @@ fn infer_expr_type(
                 impl_list,
             )?;
             if cond_ty != Type::Bool {
-                return Err(FrontendError {
-                    detail: None,
-                    pos: 0,
-                    message:
-                        "if expression condition must be bool; explicit compare is required for quad"
-                            .to_string(),
-                });
+                return Err(anchor_type_error(
+                    FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message:
+                            "if expression condition must be bool; explicit compare is required for quad"
+                                .to_string(),
+                    },
+                    arena.expr_anchor(if_expr.condition),
+                ));
             }
             // SSF-08 Lane 1 (#1659): both branches are checked from a clone
             // of the pre-if env, and their resulting states are joined back
@@ -3441,6 +3963,112 @@ fn infer_expr_type(
                         "assert builtin is statement-only and cannot be used as expression value"
                             .to_string(),
                 });
+            }
+            // SEP-EVO-W1-G / GAP-03: W0260 also names the reserved builtin
+            // qtruth_impl, which shares the '->' table (T -> T == S).
+            if resolve_symbol_name(arena, *name)? == "qtruth_impl" {
+                if let Some(pos) = arena.expr_anchor(expr_id) {
+                    loop_stack.quad_lattice_operators.insert(pos);
+                }
+            }
+            // SEP-W4: `x as T` / `x as? T` between integer families.
+            if let Some((checked, target)) = int_cast_target(resolve_symbol_name(arena, *name)?) {
+                if args.len() != 1 || args[0].name.is_some() {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: "integer conversion takes exactly one operand".to_string(),
+                    });
+                }
+                let source = match int_literal_value(args[0].value, arena) {
+                    // An unsuffixed literal operand is already the target value.
+                    Some((None, value)) => match &target {
+                        Type::Int(kind) => int_literal_in_range(*kind, value)?,
+                        _ => Type::I32,
+                    },
+                    _ => infer_expr_type(
+                        args[0].value,
+                        arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                    )?,
+                };
+                if !matches!(source, Type::I32 | Type::U32 | Type::Int(_)) {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "'as' converts only between integer types, got {}",
+                            diagnostic_type_text(&source, arena)
+                        ),
+                    });
+                }
+                return Ok(if checked {
+                    Type::Option(Box::new(target))
+                } else {
+                    target
+                });
+            }
+            // SEP-W4: `unwrap(x)` / `x.unwrap()`, `expect(x, msg)` on Option/Result
+            // and `panic(msg)`; failure traps AssertionFailed. User functions of
+            // the same name take precedence.
+            let builtin_name = resolve_symbol_name(arena, *name)?;
+            if matches!(builtin_name, "unwrap" | "expect" | "panic") && !table.contains_key(name) {
+                let arity = if builtin_name == "expect" { 2 } else { 1 };
+                if args.len() != arity || args.iter().any(|arg| arg.name.is_some()) {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "builtin '{builtin_name}' takes exactly {arity} positional argument(s)"
+                        ),
+                    });
+                }
+                let mut arg_tys = Vec::with_capacity(arity);
+                for arg in args {
+                    arg_tys.push(infer_expr_type(
+                        arg.value,
+                        arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                    )?);
+                }
+                let message_ty = if builtin_name == "unwrap" {
+                    &Type::Text
+                } else {
+                    &arg_tys[arity - 1]
+                };
+                if *message_ty != Type::Text {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!("builtin '{builtin_name}' message must be text"),
+                    });
+                }
+                if builtin_name == "panic" {
+                    return Ok(Type::Unit);
+                }
+                return match &arg_tys[0] {
+                    Type::Option(inner) | Type::Result(inner, _) => Ok(inner.as_ref().clone()),
+                    other => Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "builtin '{builtin_name}' requires an Option(T) or Result(T, E) value, got {}",
+                            diagnostic_type_text(other, arena)
+                        ),
+                    }),
+                };
             }
             // builtin len(sequence) -> i32
             if resolve_symbol_name(arena, *name)? == "len" {
@@ -3711,6 +4339,63 @@ fn infer_expr_type(
                     })
                 });
             }
+            // SEP-W2: builtin map_remove(Map(K, V), K) -> Map(K, V), user-shadowable
+            // like the other post-v0 Map calls.
+            if call_name == "map_remove" && !table.contains_key(name) {
+                if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message:
+                            "builtin 'map_remove' takes exactly two positional arguments (map, key)"
+                                .to_string(),
+                    });
+                }
+                let map_ty = infer_expr_type(
+                    args[0].value,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                )?;
+                let Type::Map(ref map_type) = map_ty else {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "builtin 'map_remove' first argument must be Map, got {map_ty:?}"
+                        ),
+                    });
+                };
+                check_map_key_type(&map_type.key, record_table, arena, "map_remove")?;
+                let key_ty = infer_expr_type_with_expected(
+                    args[1].value,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    Some(map_type.key.as_ref().clone()),
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                )?;
+                if key_ty != *map_type.key {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "builtin 'map_remove' key type {key_ty:?} does not match map key type {:?}",
+                            map_type.key
+                        ),
+                    });
+                }
+                return Ok(map_ty);
+            }
             // builtin map_empty() — requires contextual Map type; handled in
             // infer_expr_type_with_expected. If we reach here, context is absent.
             if resolve_symbol_name(arena, *name)? == "map_empty" {
@@ -3834,13 +4519,16 @@ fn infer_expr_type(
                         ),
                     });
                 }
-                let actual_default_ty = infer_expr_type(
+                // SEP-EVO-W1-D / GAP-06: the map value type is the contextual
+                // type of the default (`map_get(m, k, [])`), as lowering uses.
+                let actual_default_ty = infer_expr_type_with_expected(
                     args[2].value,
                     arena,
                     env,
                     table,
                     record_table,
                     adt_table,
+                    Some(val_ty.clone()),
                     ret_ty,
                     loop_stack,
                     impl_list,
@@ -3913,13 +4601,14 @@ fn infer_expr_type(
                         ),
                     });
                 }
-                let actual_val_ty = infer_expr_type(
+                let actual_val_ty = infer_expr_type_with_expected(
                     args[2].value,
                     arena,
                     env,
                     table,
                     record_table,
                     adt_table,
+                    Some(val_ty.clone()),
                     ret_ty,
                     loop_stack,
                     impl_list,
@@ -4088,7 +4777,13 @@ fn infer_expr_type(
                     impl_list,
                 )?;
                 match &arg_ty {
-                    Type::Text | Type::Bool | Type::I32 | Type::U32 | Type::Quad => {
+                    Type::Text
+                    | Type::Bool
+                    | Type::I32
+                    | Type::U32
+                    | Type::Int(_)
+                    | Type::Quad
+                    | Type::F64 => {
                         return Ok(Type::Text);
                     }
                     Type::Record(sym) => {
@@ -4106,7 +4801,7 @@ fn infer_expr_type(
                             detail: None,
                             pos: 0,
                             message: format!(
-                                "builtin 'to_text' currently supports text, bool, i32, u32, and quad; got {:?}",
+                                "builtin 'to_text' currently supports text, bool, i32, u32, f64, and quad; got {:?}",
                                 other
                             ),
                         });
@@ -4209,22 +4904,74 @@ fn infer_expr_type(
                 if closure_ty.family != ClosureValueFamily::UnaryDirect
                     || closure_ty.capture != ClosureCapturePolicy::Immutable
                 {
-                    return Err(FrontendError {
-                        detail: None,
-                        pos: 0,
-                        message:
-                            "direct invocation currently admits only the UnaryDirect immutable closure family in M8.4 Wave 3"
-                                .to_string(),
-                    });
+                    return Err(anchor_type_error(
+                        FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message:
+                                "direct invocation currently admits only the UnaryDirect immutable closure family in M8.4 Wave 3"
+                                    .to_string(),
+                        },
+                        arena.expr_anchor(expr_id),
+                    ));
+                }
+                // SEP-W2: a multi-parameter closure takes its arguments as the
+                // tuple parameter (`Closure(A, B -> R)` = `Closure((A, B) -> R)`).
+                let packed_params = match closure_ty.param.as_ref() {
+                    Type::Tuple(items) if args.len() > 1 && items.len() == args.len() => {
+                        Some(items)
+                    }
+                    _ => None,
+                };
+                if let Some(items) = packed_params {
+                    if args.iter().any(|arg| arg.name.is_some()) {
+                        return Err(anchor_type_error(
+                            FrontendError {
+                                detail: None,
+                                pos: 0,
+                                message: "closure arguments are positional".to_string(),
+                            },
+                            arena.expr_anchor(expr_id),
+                        ));
+                    }
+                    for (arg, item) in args.iter().zip(items) {
+                        let arg_ty = infer_expr_type_with_expected(
+                            arg.value,
+                            arena,
+                            env,
+                            table,
+                            record_table,
+                            adt_table,
+                            Some(item.clone()),
+                            ret_ty.clone(),
+                            loop_stack,
+                            impl_list,
+                        )?;
+                        ensure_binding_value_type(
+                            item.clone(),
+                            arg_ty,
+                            arg.value,
+                            arena,
+                            format!(
+                                "closure argument for '{}'",
+                                resolve_symbol_name(arena, *name)?
+                            ),
+                        )
+                        .map_err(|e| anchor_type_error(e, arena.expr_anchor(expr_id)))?;
+                    }
+                    return Ok(closure_ty.ret.as_ref().clone());
                 }
                 if args.len() != 1 || args.iter().any(|arg| arg.name.is_some()) {
-                    return Err(FrontendError {
-                        detail: None,
-                        pos: 0,
-                        message:
-                            "direct invocation of first-class closure values currently requires exactly one positional argument in M8.4 Wave 3"
-                                .to_string(),
-                    });
+                    return Err(anchor_type_error(
+                        FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message:
+                                "direct invocation of first-class closure values requires one positional argument per closure parameter"
+                                    .to_string(),
+                        },
+                        arena.expr_anchor(expr_id),
+                    ));
                 }
                 let arg_ty = infer_expr_type_with_expected(
                     args[0].value,
@@ -4247,8 +4994,152 @@ fn infer_expr_type(
                         "closure argument for '{}'",
                         resolve_symbol_name(arena, *name)?
                     ),
-                )?;
+                )
+                .map_err(|e| anchor_type_error(e, arena.expr_anchor(expr_id)))?;
                 return Ok(closure_ty.ret.as_ref().clone());
+            } else if let Some(receiver) = args.first().filter(|_| {
+                impl_list
+                    .iter()
+                    .any(|imp| imp.methods.iter().any(|m| m.name == *name))
+            }) {
+                // SEP-W2: `method(receiver, args...)` dispatches statically to
+                // the receiver type's impl method.
+                let receiver_ty = infer_expr_type(
+                    receiver.value,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                )?;
+                // A bounded type parameter dispatches through the trait's
+                // signature; monomorphization picks the impl at lowering.
+                if let Type::TypeVar(param) = receiver_ty {
+                    let Some(sig) = loop_stack.bound_trait_methods.get(&(param, *name)).cloned()
+                    else {
+                        return Err(anchor_type_error(
+                            FrontendError {
+                                detail: None,
+                                pos: 0,
+                                message: format!(
+                                    "type parameter '{}' has no trait bound providing method '{}'",
+                                    resolve_symbol_name(arena, param)?,
+                                    resolve_symbol_name(arena, *name)?
+                                ),
+                            },
+                            arena.expr_anchor(expr_id),
+                        ));
+                    };
+                    let self_ty = |ty: &Type| match ty {
+                        Type::TypeVar(s) if resolve_symbol_name(arena, *s).ok() == Some("Self") => {
+                            Type::TypeVar(param)
+                        }
+                        Type::Record(s) if resolve_symbol_name(arena, *s).ok() == Some("Self") => {
+                            Type::TypeVar(param)
+                        }
+                        other => other.clone(),
+                    };
+                    if sig.params.len() != args.len() || args.iter().any(|a| a.name.is_some()) {
+                        return Err(anchor_type_error(
+                            FrontendError {
+                                detail: None,
+                                pos: 0,
+                                message: format!(
+                                    "trait method '{}' takes {} positional arguments (receiver first)",
+                                    resolve_symbol_name(arena, *name)?,
+                                    sig.params.len()
+                                ),
+                            },
+                            arena.expr_anchor(expr_id),
+                        ));
+                    }
+                    for (arg, (_, declared)) in args.iter().zip(&sig.params).skip(1) {
+                        let declared = self_ty(declared);
+                        let arg_ty = infer_expr_type_with_expected(
+                            arg.value,
+                            arena,
+                            env,
+                            table,
+                            record_table,
+                            adt_table,
+                            Some(declared.clone()),
+                            ret_ty.clone(),
+                            loop_stack,
+                            impl_list,
+                        )?;
+                        ensure_binding_value_type(
+                            declared,
+                            arg_ty,
+                            arg.value,
+                            arena,
+                            format!(
+                                "argument of trait method '{}'",
+                                resolve_symbol_name(arena, *name)?
+                            ),
+                        )
+                        .map_err(|e| anchor_type_error(e, arena.expr_anchor(expr_id)))?;
+                    }
+                    return Ok(self_ty(&sig.ret));
+                }
+                let (_, method) = resolve_trait_method(arena, impl_list, *name, &receiver_ty)
+                    .map_err(|e| anchor_type_error(e, arena.expr_anchor(expr_id)))?
+                    .expect("an impl defines the method");
+                if method.params.len() != args.len() || args.iter().any(|a| a.name.is_some()) {
+                    return Err(anchor_type_error(
+                        FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!(
+                                "trait method '{}' takes {} positional arguments (receiver first)",
+                                resolve_symbol_name(arena, *name)?,
+                                method.params.len()
+                            ),
+                        },
+                        arena.expr_anchor(expr_id),
+                    ));
+                }
+                for (arg, (_, declared)) in args.iter().zip(&method.params).skip(1) {
+                    let declared = canonicalize_declared_type_generic(
+                        declared,
+                        record_table,
+                        adt_table,
+                        arena,
+                        &[],
+                    )?;
+                    let arg_ty = infer_expr_type_with_expected(
+                        arg.value,
+                        arena,
+                        env,
+                        table,
+                        record_table,
+                        adt_table,
+                        Some(declared.clone()),
+                        ret_ty.clone(),
+                        loop_stack,
+                        impl_list,
+                    )?;
+                    ensure_binding_value_type(
+                        declared,
+                        arg_ty,
+                        arg.value,
+                        arena,
+                        format!(
+                            "argument of trait method '{}'",
+                            resolve_symbol_name(arena, *name)?
+                        ),
+                    )
+                    .map_err(|e| anchor_type_error(e, arena.expr_anchor(expr_id)))?;
+                }
+                return canonicalize_declared_type_generic(
+                    &method.ret,
+                    record_table,
+                    adt_table,
+                    arena,
+                    &[],
+                );
             } else {
                 return Err(FrontendError {
                     detail: None,
@@ -4256,7 +5147,8 @@ fn infer_expr_type(
                     message: format!("unknown function '{}'", resolve_symbol_name(arena, *name)?),
                 });
             };
-            let ordered_args = reorder_call_args(*name, args, &sig, arena)?;
+            let ordered_args = reorder_call_args(*name, args, &sig, arena)
+                .map_err(|e| anchor_type_error(e, arena.expr_anchor(expr_id)))?;
             // FA-02-016 / #1648: generic call-site substitution.
             // When the function is generic (sig.type_params non-empty), infer a
             // substitution map TypeVar(T) → concrete_type from the argument
@@ -4302,7 +5194,14 @@ fn infer_expr_type(
                 // cannot desync inference from the ABI-bound parameter it
                 // actually corresponds to.
                 let mut subst: BTreeMap<SymbolId, Type> = BTreeMap::new();
+                // SEP-W2: closure literals need a contextual type, so they are
+                // inferred after the other arguments bound the type variables.
+                let mut deferred = Vec::new();
                 for (i, arg) in ordered_args.slots.iter().enumerate() {
+                    if matches!(arena.expr(*arg), Expr::Closure(_)) {
+                        deferred.push((i, *arg));
+                        continue;
+                    }
                     let at = infer_expr_type(
                         *arg,
                         arena,
@@ -4314,6 +5213,32 @@ fn infer_expr_type(
                         loop_stack,
                         impl_list,
                     )?;
+                    collect_generic_constraints(&sig.params[i], &at, arena, &mut subst)?;
+                }
+                for (i, arg) in deferred {
+                    let expected = substitute_type_variables(&sig.params[i], &subst);
+                    // The closure's result may be the only constraint on a
+                    // type parameter (`seq_map(xs, (x => to_text(x)))`).
+                    loop_stack.infer_closure_result = matches!(
+                        &expected,
+                        Type::Closure(c) if matches!(
+                            c.ret.as_ref(),
+                            Type::TypeVar(v) if sig.type_params.contains(v) && !subst.contains_key(v)
+                        )
+                    );
+                    let at = infer_expr_type_with_expected(
+                        arg,
+                        arena,
+                        env,
+                        table,
+                        record_table,
+                        adt_table,
+                        Some(expected),
+                        ret_ty.clone(),
+                        loop_stack,
+                        impl_list,
+                    )?;
+                    loop_stack.infer_closure_result = false;
                     collect_generic_constraints(&sig.params[i], &at, arena, &mut subst)?;
                 }
                 // Every declared type parameter must have been bound by at
@@ -4345,10 +5270,28 @@ fn infer_expr_type(
                 // T: TraitName is satisfied by the concrete type substituted for T.
                 for bound in &sig.trait_bounds {
                     if let Some(concrete_ty) = subst.get(&bound.param) {
-                        let satisfied = impl_list.iter().any(|imp| {
-                            imp.trait_name == bound.bound
-                                && concrete_type_matches_impl_for(concrete_ty, imp.for_type)
-                        });
+                        // SEP-W3: `Eq` is a built-in marker bound satisfied
+                        // by every type with stable or structural equality.
+                        let builtin_eq = resolve_symbol_name(arena, bound.bound)?
+                            == BUILTIN_EQ_BOUND
+                            && (matches!(concrete_ty, Type::TypeVar(p) if loop_stack.eq_bounded.contains(p))
+                                || supports_stable_equality_type(
+                                    concrete_ty,
+                                    record_table,
+                                    adt_table,
+                                    arena,
+                                )?
+                                || structural_equality_type(
+                                    concrete_ty,
+                                    record_table,
+                                    adt_table,
+                                    arena,
+                                )?);
+                        let satisfied = builtin_eq
+                            || impl_list.iter().any(|imp| {
+                                imp.trait_name == bound.bound
+                                    && concrete_type_matches_impl_for(concrete_ty, imp.for_type)
+                            });
                         if !satisfied {
                             return Err(FrontendError {
                                 detail: None,
@@ -4363,6 +5306,8 @@ fn infer_expr_type(
                         }
                     }
                 }
+                // SEP-W4: rewrite applications of the type parameters too.
+                close_nominal_substitution(&mut subst, arena);
                 // Substitute TypeVar → concrete in all param types and ret.
                 let concrete_params: Vec<Type> = sig
                     .params
@@ -4388,38 +5333,53 @@ fn infer_expr_type(
                     if at != expected_ty {
                         if expected_ty == Type::Fx && is_numeric_for_fx_gap(&at) {
                             if !is_fx_literal_expr(*arg, arena) {
-                                return Err(FrontendError {
+                                return Err(anchor_type_error(
+                                    FrontendError {
+                                        detail: None,
+                                        pos: 0,
+                                        message: format!(
+                                            "{}; arg {} for '{}' currently requires an fx literal or an existing fx-typed value",
+                                            fx_coercion_gap_message(),
+                                            i,
+                                            fn_name,
+                                        ),
+                                    },
+                                    arena.expr_anchor(expr_id),
+                                ));
+                            }
+                        } else {
+                            return Err(anchor_type_error(
+                                FrontendError {
                                     detail: None,
                                     pos: 0,
                                     message: format!(
-                                        "{}; arg {} for '{}' currently requires an fx literal or an existing fx-typed value",
-                                        fx_coercion_gap_message(),
+                                        "arg {} for '{}' has type {}, expected {}",
                                         i,
                                         fn_name,
+                                        diagnostic_type_text(&at, arena),
+                                        diagnostic_type_text(&expected_ty, arena),
                                     ),
-                                });
-                            }
-                        } else {
-                            return Err(FrontendError {
-                                detail: None,
-                                pos: 0,
-                                message: format!(
-                                    "arg {} for '{}' has type {:?}, expected {:?}",
-                                    i, fn_name, at, expected_ty,
-                                ),
-                            });
+                                },
+                                arena.expr_anchor(expr_id),
+                            ));
                         }
                     }
                 }
-                if let [param] = sig.type_params.as_slice() {
+                {
                     // A call can be visited again during contextual checking or
-                    // a data-flow join. Its instantiated type must agree.
+                    // a data-flow join. Its instantiated types must agree.
                     let site = InferredGenericCall {
                         caller_template: loop_stack.caller_template,
                         callee: *name,
-                        type_argument: subst
-                            .remove(param)
-                            .expect("inference checked every parameter"),
+                        type_arguments: sig
+                            .type_params
+                            .iter()
+                            .map(|param| {
+                                subst
+                                    .remove(param)
+                                    .expect("inference checked every parameter")
+                            })
+                            .collect(),
                     };
                     if let Some(previous) = loop_stack.generic_calls.insert(expr_id, site.clone()) {
                         if previous != site {
@@ -4452,35 +5412,45 @@ fn infer_expr_type(
                 if at != expected_ty {
                     if expected_ty == Type::Fx && is_numeric_for_fx_gap(&at) {
                         if !is_fx_literal_expr(*arg, arena) {
-                            return Err(FrontendError {
+                            return Err(anchor_type_error(
+                                FrontendError {
+                                    detail: None,
+                                    pos: 0,
+                                    message: format!(
+                                        "{}; arg {} for '{}' currently requires an fx literal or an existing fx-typed value",
+                                        fx_coercion_gap_message(),
+                                        i,
+                                        resolve_symbol_name(arena, *name)?,
+                                    ),
+                                },
+                                arena.expr_anchor(expr_id),
+                            ));
+                        }
+                    } else {
+                        return Err(anchor_type_error(
+                            FrontendError {
                                 detail: None,
                                 pos: 0,
                                 message: format!(
-                                    "{}; arg {} for '{}' currently requires an fx literal or an existing fx-typed value",
-                                    fx_coercion_gap_message(),
+                                    "arg {} for '{}' has type {}, expected {}",
                                     i,
                                     resolve_symbol_name(arena, *name)?,
+                                    diagnostic_type_text(&at, arena),
+                                    diagnostic_type_text(&expected_ty, arena),
                                 ),
-                            });
-                        }
-                    } else {
-                        return Err(FrontendError {
-                            detail: None,
-                            pos: 0,
-                            message: format!(
-                                "arg {} for '{}' has type {:?}, expected {:?}",
-                                i,
-                                resolve_symbol_name(arena, *name)?,
-                                at,
-                                expected_ty
-                            ),
-                        });
+                            },
+                            arena.expr_anchor(expr_id),
+                        ));
                     }
                 }
             }
             Ok(sig.ret.clone())
         }
         Expr::Unary(op, inner) => {
+            // SEP-W4: `-128i8` is one literal; check the signed value.
+            if let Some((Some(kind), value)) = int_literal_value(expr_id, arena) {
+                return int_literal_in_range(kind, value);
+            }
             let t = infer_expr_type(
                 *inner,
                 arena,
@@ -4502,22 +5472,31 @@ fn infer_expr_type(
                         message: format!("operator ! unsupported for {:?}", t),
                     }),
                 },
+                UnaryOp::BitNot => {
+                    if matches!(t, Type::I32 | Type::U32 | Type::Int(_)) {
+                        Ok(t)
+                    } else {
+                        Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!("operator ~ requires i32 or u32, got {t:?}"),
+                        })
+                    }
+                }
                 UnaryOp::Pos | UnaryOp::Neg => {
                     if t == Type::I32 {
                         Ok(Type::I32)
+                    } else if matches!(t, Type::Int(kind) if kind.is_signed()) {
+                        Ok(t)
                     } else if t == Type::F64 {
                         Ok(Type::F64)
                     } else if t == Type::Fx {
                         Ok(Type::Fx)
                     } else if let Some((base, _)) = measured {
-                        if *base == Type::F64 {
+                        // SEP-W5T / RO-09-6: unary +/- wherever the plain
+                        // carrier has it (f64, fx, i32; not u32).
+                        if matches!(*base, Type::F64 | Type::Fx | Type::I32) {
                             Ok(t)
-                        } else if *base == Type::Fx {
-                            Err(FrontendError {
-                                detail: None,
-                                pos: 0,
-                                message: fx_measured_arithmetic_gap_message().to_string(),
-                            })
                         } else {
                             Err(FrontendError {
                                 detail: None,
@@ -4536,28 +5515,72 @@ fn infer_expr_type(
             }
         }
         Expr::Binary(l, op, r) => {
-            let lt = infer_expr_type(
-                *l,
-                arena,
-                env,
-                table,
-                record_table,
-                adt_table,
-                ret_ty.clone(),
-                loop_stack,
-                impl_list,
-            )?;
-            let rt = infer_expr_type(
-                *r,
-                arena,
-                env,
-                table,
-                record_table,
-                adt_table,
-                ret_ty.clone(),
-                loop_stack,
-                impl_list,
-            )?;
+            // SEP-W4: an unsuffixed integer literal operand adopts the other
+            // operand's integer family (`x + 1`, `1 < x`); lowering mirrors it.
+            let left_untyped = matches!(int_literal_value(*l, arena), Some((None, _)));
+            let right_untyped = matches!(int_literal_value(*r, arena), Some((None, _)));
+            let peer = if left_untyped && !right_untyped {
+                Some(infer_expr_type(
+                    *r,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                )?)
+            } else {
+                None
+            };
+            let lt = match peer {
+                Some(Type::Int(kind)) => adopt_int_literal(*l, kind, arena)?,
+                _ => infer_expr_type(
+                    *l,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                )?,
+            };
+            // SEP-EVO-W1-D / GAP-06: a right operand of `==`/`!=` that only a
+            // context can type (`Option::None`, `[]`, `map_empty()`) takes the
+            // left operand's type, exactly as lowering does.
+            let rt = if let (true, Type::Int(kind)) = (right_untyped, &lt) {
+                adopt_int_literal(*r, *kind, arena)?
+            } else if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                && is_contextual_equality_operand(*r, arena)?
+            {
+                infer_expr_type_with_expected(
+                    *r,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    Some(lt.clone()),
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                )?
+            } else {
+                infer_expr_type(
+                    *r,
+                    arena,
+                    env,
+                    table,
+                    record_table,
+                    adt_table,
+                    ret_ty.clone(),
+                    loop_stack,
+                    impl_list,
+                )?
+            };
             match op {
                 BinaryOp::Eq | BinaryOp::Ne => {
                     if lt == Type::RangeI32 && rt == Type::RangeI32 {
@@ -4568,7 +5591,12 @@ fn infer_expr_type(
                                 .to_string(),
                         });
                     }
-                    if !supports_stable_equality_type(&lt, record_table, adt_table, arena)? {
+                    let eq_bounded =
+                        matches!(&lt, Type::TypeVar(p) if loop_stack.eq_bounded.contains(p));
+                    if !eq_bounded
+                        && !structural_equality_type(&lt, record_table, adt_table, arena)?
+                        && !supports_stable_equality_type(&lt, record_table, adt_table, arena)?
+                    {
                         let message = if matches!(lt, Type::Record(_)) {
                             "record equality is allowed only when every field type already supports stable equality"
                         } else {
@@ -4590,11 +5618,44 @@ fn infer_expr_type(
                         })
                     }
                 }
+                // SEP-W2: bit operations on same-family plain i32/u32.
+                BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::Shl
+                | BinaryOp::Shr => {
+                    if lt == rt && matches!(lt, Type::I32 | Type::U32 | Type::Int(_)) {
+                        Ok(lt)
+                    } else {
+                        Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!(
+                                "bit operators require two operands of the same plain integer family (i8..i64 or u8..u64); got {} and {}",
+                                diagnostic_type_text(&lt, arena),
+                                diagnostic_type_text(&rt, arena)
+                            ),
+                        })
+                    }
+                }
                 BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
                     // SHF-3A2 (#2008): plain same-family u32 ordering is
                     // unsigned (`semantic.compiler.u32/0.1`); measured u32 and
-                    // mixed families stay rejected below.
-                    if (lt == Type::I32 && rt == Type::I32) || (lt == Type::U32 && rt == Type::U32)
+                    // mixed families stay rejected below. SEP-W2: plain f64
+                    // (IEEE, NaN unordered) and fx order too.
+                    if (lt == Type::I32 && rt == Type::I32)
+                        || (lt == Type::U32 && rt == Type::U32)
+                        || (lt == Type::F64 && rt == Type::F64)
+                        || (lt == Type::Fx && rt == Type::Fx)
+                        || (lt == rt && matches!(lt, Type::Int(_)))
+                        // SEP-W5T / RO-09-6: same carrier and same unit order
+                        // exactly as the carrier does (u32 unsigned, f64 IEEE
+                        // with NaN unordered, fx/i32 signed); a positive unit
+                        // factor preserves order. Mixed units stay rejected.
+                        || (lt == rt
+                            && measured_numeric_parts(&lt).is_some_and(|(b, _)| {
+                                matches!(b, Type::I32 | Type::U32 | Type::F64 | Type::Fx)
+                            }))
                     {
                         Ok(Type::Bool)
                     } else if lt == rt {
@@ -4616,8 +5677,17 @@ fn infer_expr_type(
                         return Err(FrontendError {
                             detail: None,
                             pos: 0,
-                            message: format!("operator type mismatch: {:?} vs {:?}", lt, rt),
+                            message: format!(
+                                "operator type mismatch: {} vs {}",
+                                diagnostic_type_text(&lt, arena),
+                                diagnostic_type_text(&rt, arena)
+                            ),
                         });
+                    }
+                    if lt == Type::Quad {
+                        if let Some(pos) = arena.operator_anchor(expr_id) {
+                            loop_stack.quad_lattice_operators.insert(pos);
+                        }
                     }
                     match lt {
                         Type::Quad | Type::Bool => Ok(lt),
@@ -4630,6 +5700,10 @@ fn infer_expr_type(
                 }
                 BinaryOp::Implies => {
                     if lt == Type::Quad && rt == Type::Quad {
+                        // SEP-EVO-W1-G / GAP-03: W0260 also names quad '->'.
+                        if let Some(pos) = arena.operator_anchor(expr_id) {
+                            loop_stack.quad_lattice_operators.insert(pos);
+                        }
                         Ok(Type::Quad)
                     } else {
                         Err(FrontendError {
@@ -4660,6 +5734,10 @@ fn infer_expr_type(
                                     .to_string(),
                         });
                     }
+                    if lt == rt && matches!(lt, Type::Int(_)) {
+                        // SEP-W4: checked same-family arithmetic (rev32).
+                        return Ok(lt);
+                    }
                     if lt == Type::U32 && rt == Type::U32 {
                         // SHF-3A2 (#2008): checked plain-u32 arithmetic.
                         return Ok(Type::U32);
@@ -4677,11 +5755,22 @@ fn infer_expr_type(
                     if measured_numeric_parts(&lt).is_some()
                         || measured_numeric_parts(&rt).is_some()
                     {
+                        if matches!(op, BinaryOp::Mul | BinaryOp::Div) {
+                            if let Some(t) =
+                                measured_product(&lt, &rt, *op == BinaryOp::Div, arena)?
+                            {
+                                return Ok(t);
+                            }
+                        }
                         if lt != rt {
                             return Err(FrontendError {
                                 detail: None,
                                 pos: 0,
-                                message: format!("operator type mismatch: {:?} vs {:?}", lt, rt),
+                                message: format!(
+                                    "operator type mismatch: {} vs {}",
+                                    diagnostic_type_text(&lt, arena),
+                                    diagnostic_type_text(&rt, arena)
+                                ),
                             });
                         }
                         let (base, _) = measured_numeric_parts(&lt).ok_or(FrontendError {
@@ -4690,19 +5779,18 @@ fn infer_expr_type(
                             message: format!("operator unsupported for {:?}", lt),
                         })?;
                         return match op {
-                            BinaryOp::Add | BinaryOp::Sub if *base == Type::F64 => Ok(lt),
-                            BinaryOp::Add | BinaryOp::Sub if *base == Type::Fx => {
-                                Err(FrontendError {
-                                    detail: None,
-                                    pos: 0,
-                                    message: fx_measured_arithmetic_gap_message().to_string(),
-                                })
+                            // SEP-W5T / RO-09-6: same-unit +/- on every measured
+                            // carrier, with the carrier's own overflow policy.
+                            BinaryOp::Add | BinaryOp::Sub
+                                if matches!(*base, Type::F64 | Type::Fx | Type::I32 | Type::U32) =>
+                            {
+                                Ok(lt)
                             }
                             BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => Err(FrontendError {
                                 detail: None,
                                 pos: 0,
                                 message:
-                                    "*, /, % on unit-carrying values are rejected in the first-wave units surface"
+                                    "% on unit-carrying values is rejected: a remainder has no defined unit"
                                         .to_string(),
                             }),
                             _ => Err(FrontendError {
@@ -4741,6 +5829,39 @@ fn infer_expr_type(
                 }
             }
         }
+    }
+}
+
+/// SEP-W4: a literal's value must fit its integer family.
+fn int_literal_in_range(kind: IntKind, value: i128) -> Result<Type, FrontendError> {
+    if kind.contains(value) {
+        Ok(Type::Int(kind))
+    } else {
+        let (lo, hi) = kind.range();
+        Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!(
+                "integer literal {value} is out of range for {} ({lo}..={hi})",
+                kind.name()
+            ),
+        })
+    }
+}
+
+/// SEP-W4: types an unsuffixed literal-like expression as `kind`.
+fn adopt_int_literal(
+    expr_id: ExprId,
+    kind: IntKind,
+    arena: &AstArena,
+) -> Result<Type, FrontendError> {
+    match int_literal_value(expr_id, arena) {
+        Some((_, value)) => int_literal_in_range(kind, value),
+        None => Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: "expected an integer literal".to_string(),
+        }),
     }
 }
 
@@ -5163,101 +6284,24 @@ mod tests {
         );
     }
 
-    // FA-02-018 / #1650: generic record/ADT declarations are rejected at
-    // the canonical owner boundary (build_record_table/build_adt_table),
-    // never merely tolerated until an unrelated later error happens to
-    // catch them. These are whole-program (type_check_program) regressions
-    // complementing the direct build_record_table/build_adt_table unit
-    // tests in lib.rs.
-
+    // SEP-W4 supersedes FA-02-018 / #1650: generic record/enum declarations
+    // are admitted as templates, including nested TypeVar field/payload
+    // positions; a declaration alone needs no instance.
     #[test]
-    fn type_check_program_rejects_generic_record_declaration() {
-        let src = r#"
-            record Box<T> { value: T }
-            fn main() { return; }
-        "#;
-        let err = typecheck_source(src)
-            .expect_err("a generic record declaration must not be admitted into Stable Foundation");
+    fn type_check_program_admits_generic_record_and_adt_templates() {
+        for src in [
+            "record Box<T> { value: T }\nfn main() { return; }\n",
+            "enum Maybe<T> { Some(T), None }\nfn main() { return; }\n",
+            "record Box<T> { value: Option(T) }\nfn main() { return; }\n",
+            "enum Wrapper<T> { Boxed(Option(T)) }\nfn main() { return; }\n",
+        ] {
+            typecheck_source(src).expect("generic template declaration is admitted");
+        }
+        let err =
+            typecheck_source("record Box<T> { value: T, junk: Nope }\nfn main() { return; }\n")
+                .expect_err("a template's fields must still resolve");
         assert!(
-            err.message.contains("Box")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation"),
-            "unexpected error: {}",
-            err.message
-        );
-        // Owner-boundary proof: this must be #1650's declaration-admission
-        // diagnostic, not the old accidental construction-time failure
-        // (which never runs, because the declaration is rejected first).
-        assert!(
-            !err.message.contains("deferred to M9.1 Wave 2"),
-            "rejection must come from the owner boundary, not the old accidental \
-             construction-time TypeVar-canonicalization failure: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn type_check_program_rejects_generic_adt_declaration() {
-        let src = r#"
-            enum Maybe<T> { Some(T), None }
-            fn main() { return; }
-        "#;
-        let err = typecheck_source(src)
-            .expect_err("a generic enum declaration must not be admitted into Stable Foundation");
-        assert!(
-            err.message.contains("Maybe")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation"),
-            "unexpected error: {}",
-            err.message
-        );
-        assert!(
-            !err.message.contains("deferred to M9.1 Wave 2"),
-            "rejection must come from the owner boundary, not the old accidental \
-             construction-time TypeVar-canonicalization failure: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn type_check_program_rejects_generic_record_with_nested_typevar_field() {
-        // The rejection must fire on type_params alone, independent of how
-        // (or whether) T is actually used in field types -- proving it is
-        // the owner-layer declaration check, not something that happens to
-        // trip over a nested TypeVar during field canonicalization.
-        let src = r#"
-            record Box<T> { value: Option(T) }
-            fn main() { return; }
-        "#;
-        let err = typecheck_source(src).expect_err(
-            "a generic record must reject regardless of nested field TypeVar positions",
-        );
-        assert!(
-            err.message.contains("Box")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation"),
-            "unexpected error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn type_check_program_rejects_generic_adt_with_nested_typevar_payload() {
-        let src = r#"
-            enum Wrapper<T> { Boxed(Option(T)) }
-            fn main() { return; }
-        "#;
-        let err = typecheck_source(src).expect_err(
-            "a generic enum must reject regardless of nested payload TypeVar positions",
-        );
-        assert!(
-            err.message.contains("Wrapper")
-                && err
-                    .message
-                    .contains("not part of the current Stable Foundation"),
+            err.message.contains("Nope"),
             "unexpected error: {}",
             err.message
         );
@@ -5288,12 +6332,9 @@ mod tests {
     }
 
     #[test]
-    fn generic_record_syntax_still_parses_but_type_check_program_rejects() {
-        // Parser fidelity (Model B precedent from #1635/#1634): raw AST
-        // representation of `<T>` on a record/ADT is deliberately
-        // preserved (see generic_record_type_params_are_parsed_and_stored
-        // in parser.rs, unmodified); only canonical Stable Foundation
-        // admission is narrowed.
+    fn generic_record_syntax_parses_and_type_check_program_admits_it() {
+        // Parser fidelity: the raw AST keeps `<T>` on a record/ADT. SEP-W4
+        // admits the template (superseding the #1650 narrowing).
         let program = parse_program(
             r#"
                 record Box<T> { value: T }
@@ -5302,8 +6343,7 @@ mod tests {
         )
         .expect("generic record syntax must still parse -- raw AST fidelity is preserved");
         assert_eq!(program.records[0].type_params.len(), 1);
-        type_check_program(&program)
-            .expect_err("canonical admission must still reject the parsed generic declaration");
+        type_check_program(&program).expect("SEP-W4: a generic template is admitted");
     }
 
     // FA-02-016 / #1648 corrective: `type_check_function_with_table` accepts
@@ -6383,15 +7423,16 @@ mod tests {
         // FA-02-002 / #1634, extending the #1649 consistency guard above to
         // the out-of-contract-arity case specifically: since #1649,
         // type_check_function shares build_fn_table with type_check_program,
-        // so both must reject a two-parameter generic function identically
-        // rather than diverging again.
+        // so both must reject an out-of-contract generic function
+        // identically. SEP-EVO-W1-E2 admits two parameters, so the
+        // out-of-contract case is now three.
         let single_src = r#"
-            fn pair<T, U>(x: T, y: U) -> T {
+            fn triple<T, U, V>(x: T, y: U, z: V) -> T {
                 return x;
             }
         "#;
         let program_src = r#"
-            fn pair<T, U>(x: T, y: U) -> T {
+            fn triple<T, U, V>(x: T, y: U, z: V) -> T {
                 return x;
             }
             fn main() {
@@ -6404,7 +7445,7 @@ mod tests {
         let full_result = type_check_program(&full);
         assert!(
             single_result.is_err() && full_result.is_err(),
-            "both APIs must reject an out-of-contract two-parameter generic function; \
+            "both APIs must reject an out-of-contract three-parameter generic function; \
              single={single_result:?} full={full_result:?}",
         );
     }
@@ -6605,16 +7646,21 @@ mod tests {
         typecheck_source(src).expect("same-family i32 relationals should typecheck");
     }
 
+    /// SEP-W2: plain f64/fx ordering is admitted; text ordering stays out.
     #[test]
-    fn non_i32_relational_surface_stays_out_of_scope() {
+    fn real_relationals_typecheck_and_text_relationals_stay_out_of_scope() {
+        typecheck_source(
+            "fn main() {\n    let ok: bool = 1.0 < 2.0;\n    assert(ok);\n    return;\n}\n",
+        )
+        .expect("f64 ordering is admitted");
         let src = r#"
             fn main() {
-                let ok: bool = 1.0 < 2.0;
+                let ok: bool = "a" < "b";
                 return;
             }
         "#;
 
-        let err = typecheck_source(src).expect_err("f64 relational surface must reject");
+        let err = typecheck_source(src).expect_err("text relational surface must reject");
         assert!(err.message.contains(first_wave_relational_gap_message()));
     }
 
@@ -6667,7 +7713,7 @@ mod tests {
     }
 
     #[test]
-    fn measured_fx_addition_still_reports_narrow_slice_gap() {
+    fn measured_fx_addition_typechecks() {
         let src = r#"
             fn main() {
                 let x: fx[m] = 1.0fx;
@@ -6677,21 +7723,15 @@ mod tests {
             }
         "#;
 
-        let err = typecheck_source(src)
-            .expect_err("measured fx arithmetic must stay outside the first slice");
-        assert!(err
-            .message
-            .contains("unit-carrying fx arithmetic is not part of the first post-stable fx arithmetic slice yet"));
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured fx addition should typecheck");
     }
 
-    // SSF-07 (issue #1578) closes the "cross-family and measured arithmetic
-    // remain excluded" decision as already made and enforced, not still
-    // pending -- these pin the remaining measured/fx combinations that
-    // `measured_fx_addition_still_reports_narrow_slice_gap` above doesn't
-    // cover. Each is expected to pass immediately against unmodified code;
-    // this is a coverage freeze, not a bugfix.
+    // SSF-07 (issue #1578) froze measured i32/u32/fx arithmetic as excluded;
+    // SEP-W5T / RO-09-6 is the later decision that admits it per carrier.
     #[test]
-    fn measured_fx_subtraction_reports_narrow_slice_gap() {
+    fn measured_fx_subtraction_typechecks() {
         let src = r#"
             fn main() {
                 let x: fx[m] = 2.0fx;
@@ -6701,15 +7741,13 @@ mod tests {
             }
         "#;
 
-        let err = typecheck_source(src)
-            .expect_err("measured fx subtraction must stay outside the first slice");
-        assert!(err
-            .message
-            .contains("unit-carrying fx arithmetic is not part of the first post-stable fx arithmetic slice yet"));
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured fx subtraction should typecheck");
     }
 
     #[test]
-    fn measured_fx_unary_minus_reports_narrow_slice_gap() {
+    fn measured_fx_unary_minus_typechecks() {
         let src = r#"
             fn main() {
                 let x: fx[m] = 1.0fx;
@@ -6718,15 +7756,13 @@ mod tests {
             }
         "#;
 
-        let err = typecheck_source(src)
-            .expect_err("measured fx unary minus must stay outside the first slice");
-        assert!(err
-            .message
-            .contains("unit-carrying fx arithmetic is not part of the first post-stable fx arithmetic slice yet"));
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured fx unary minus should typecheck");
     }
 
     #[test]
-    fn measured_fx_unary_plus_reports_narrow_slice_gap() {
+    fn measured_fx_unary_plus_typechecks() {
         let src = r#"
             fn main() {
                 let x: fx[m] = 1.0fx;
@@ -6735,11 +7771,9 @@ mod tests {
             }
         "#;
 
-        let err = typecheck_source(src)
-            .expect_err("measured fx unary plus must stay outside the first slice");
-        assert!(err
-            .message
-            .contains("unit-carrying fx arithmetic is not part of the first post-stable fx arithmetic slice yet"));
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured fx unary plus should typecheck");
     }
 
     #[test]
@@ -6753,11 +7787,10 @@ mod tests {
             }
         "#;
 
-        let err = typecheck_source(src).expect_err(
-            "mul on a measured operand must be rejected in the first-wave units surface",
-        );
+        // SEP-W5S / RO-09-6: m * m is m^2 (dimension algebra), never m.
+        let err = typecheck_source(src).expect_err("m * m is not f64[m]");
         assert!(
-            err.message.contains("first-wave units surface") || err.message.contains("unsupported"),
+            err.message.contains("type mismatch in let 'product'") && err.message.contains("m^2"),
             "unexpected error: {}",
             err.message
         );
@@ -6774,11 +7807,10 @@ mod tests {
             }
         "#;
 
-        let err = typecheck_source(src).expect_err(
-            "div on a measured operand must be rejected in the first-wave units surface",
-        );
+        // SEP-W5S / RO-09-6: m / m is dimensionless (plain f64), never m.
+        let err = typecheck_source(src).expect_err("m / m is not f64[m]");
         assert!(
-            err.message.contains("first-wave units surface") || err.message.contains("unsupported"),
+            err.message.contains("type mismatch in let 'quotient'"),
             "unexpected error: {}",
             err.message
         );
@@ -6799,7 +7831,7 @@ mod tests {
             "mod on a measured operand must be rejected in the first-wave units surface",
         );
         assert!(
-            err.message.contains("first-wave units surface") || err.message.contains("unsupported"),
+            err.message.contains("a remainder has no defined unit"),
             "unexpected error: {}",
             err.message
         );
@@ -6879,7 +7911,7 @@ mod tests {
     }
 
     #[test]
-    fn measured_i32_unary_minus_rejects() {
+    fn measured_i32_unary_minus_typechecks() {
         let src = r#"
             fn main() {
                 let x: i32[m] = 1;
@@ -6888,13 +7920,9 @@ mod tests {
             }
         "#;
 
-        let err =
-            typecheck_source(src).expect_err("unary minus on a measured i32 must be rejected");
-        assert!(
-            err.message.contains("unsupported"),
-            "expected an operator-unsupported error, got: {}",
-            err.message
-        );
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured i32 unary minus should typecheck");
     }
 
     // The u32 fixtures below must initialize with a `u32`-suffixed literal
@@ -6925,7 +7953,7 @@ mod tests {
     }
 
     #[test]
-    fn measured_i32_unary_plus_rejects() {
+    fn measured_i32_unary_plus_typechecks() {
         let src = r#"
             fn main() {
                 let x: i32[m] = 1;
@@ -6934,12 +7962,9 @@ mod tests {
             }
         "#;
 
-        let err = typecheck_source(src).expect_err("unary plus on a measured i32 must be rejected");
-        assert!(
-            err.message.contains("unsupported"),
-            "expected an operator-unsupported error, got: {}",
-            err.message
-        );
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured i32 unary plus should typecheck");
     }
 
     #[test]
@@ -6961,7 +7986,7 @@ mod tests {
     }
 
     #[test]
-    fn measured_i32_binary_addition_rejects() {
+    fn measured_i32_binary_addition_typechecks() {
         let src = r#"
             fn main() {
                 let x: i32[m] = 1;
@@ -6971,17 +7996,13 @@ mod tests {
             }
         "#;
 
-        let err =
-            typecheck_source(src).expect_err("binary addition on measured i32 must be rejected");
-        assert!(
-            err.message.contains("unsupported"),
-            "expected an operator-unsupported error, got: {}",
-            err.message
-        );
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured i32 binary addition should typecheck");
     }
 
     #[test]
-    fn measured_i32_binary_subtraction_rejects() {
+    fn measured_i32_binary_subtraction_typechecks() {
         let src = r#"
             fn main() {
                 let x: i32[m] = 2;
@@ -6991,17 +8012,13 @@ mod tests {
             }
         "#;
 
-        let err =
-            typecheck_source(src).expect_err("binary subtraction on measured i32 must be rejected");
-        assert!(
-            err.message.contains("unsupported"),
-            "expected an operator-unsupported error, got: {}",
-            err.message
-        );
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured i32 binary subtraction should typecheck");
     }
 
     #[test]
-    fn measured_u32_binary_addition_rejects() {
+    fn measured_u32_binary_addition_typechecks() {
         let src = r#"
             fn main() {
                 let x: u32[m] = 1u32;
@@ -7011,17 +8028,13 @@ mod tests {
             }
         "#;
 
-        let err =
-            typecheck_source(src).expect_err("binary addition on measured u32 must be rejected");
-        assert!(
-            err.message.contains("unsupported"),
-            "expected an operator-unsupported error, got: {}",
-            err.message
-        );
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured u32 binary addition should typecheck");
     }
 
     #[test]
-    fn measured_u32_binary_subtraction_rejects() {
+    fn measured_u32_binary_subtraction_typechecks() {
         let src = r#"
             fn main() {
                 let x: u32[m] = 2u32;
@@ -7031,13 +8044,9 @@ mod tests {
             }
         "#;
 
-        let err =
-            typecheck_source(src).expect_err("binary subtraction on measured u32 must be rejected");
-        assert!(
-            err.message.contains("unsupported"),
-            "expected an operator-unsupported error, got: {}",
-            err.message
-        );
+        // SEP-W5T / RO-09-6 lifts the SSF-07 measured-carrier exclusion: same-unit
+        // +/- and unary operators follow the plain carrier's own contract.
+        typecheck_source(src).expect("measured u32 binary subtraction should typecheck");
     }
 
     #[test]
@@ -8572,22 +9581,42 @@ mod tests {
             .contains("requires clause condition must be bool"));
     }
 
+    /// SEP-W2 / GAP-07: pure helper calls are admitted in requires clauses; a
+    /// callee that reaches an effect (here transitively through `wrap`) is not.
     #[test]
-    fn function_requires_clause_rejects_call_surface() {
-        let src = r#"
+    fn function_requires_clause_admits_pure_calls_and_rejects_effects() {
+        let ok = r#"
             fn check(flag: bool) -> bool = flag;
 
-            fn choose(flag: bool) -> bool requires(check(flag)) {
+            fn choose(flag: bool) -> bool requires(check(flag) && len([1, 2]) == 2) {
+                return flag;
+            }
+
+            fn main() { return; }
+        "#;
+        typecheck_source(ok).expect("pure requires calls are admitted");
+
+        let src = r#"
+            fn noisy(flag: bool) -> bool {
+                print("side effect");
+                return flag;
+            }
+            fn wrap(flag: bool) -> bool = noisy(flag);
+
+            fn choose(flag: bool) -> bool requires(wrap(flag)) {
                 return flag;
             }
 
             fn main() { return; }
         "#;
 
-        let err = typecheck_source(src).expect_err("requires clause should reject call surface");
-        assert!(err
-            .message
-            .contains("requires clause currently allows only parameter references"));
+        let err = typecheck_source(src).expect_err("requires clause must reject effectful calls");
+        assert!(
+            err.message
+                .contains("requires clause may call only pure functions; 'wrap'"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
@@ -8631,22 +9660,42 @@ mod tests {
             .contains("ensures clause condition must be bool"));
     }
 
+    /// SEP-W2 / GAP-07: pure helper calls are admitted in ensures clauses; a
+    /// callee that reaches an effect (here transitively through `wrap`) is not.
     #[test]
-    fn function_ensures_clause_rejects_call_surface() {
-        let src = r#"
+    fn function_ensures_clause_admits_pure_calls_and_rejects_effects() {
+        let ok = r#"
             fn check(flag: bool) -> bool = flag;
 
-            fn choose(flag: bool) -> bool ensures(check(result)) {
+            fn choose(flag: bool) -> bool ensures(check(result) && len([1, 2]) == 2) {
+                return flag;
+            }
+
+            fn main() { return; }
+        "#;
+        typecheck_source(ok).expect("pure ensures calls are admitted");
+
+        let src = r#"
+            fn noisy(flag: bool) -> bool {
+                print("side effect");
+                return flag;
+            }
+            fn wrap(flag: bool) -> bool = noisy(flag);
+
+            fn choose(flag: bool) -> bool ensures(wrap(result)) {
                 return flag;
             }
 
             fn main() { return; }
         "#;
 
-        let err = typecheck_source(src).expect_err("ensures clause should reject call surface");
-        assert!(err.message.contains(
-            "ensures clause currently allows only parameter references, optional result binding"
-        ));
+        let err = typecheck_source(src).expect_err("ensures clause must reject effectful calls");
+        assert!(
+            err.message
+                .contains("ensures clause may call only pure functions; 'wrap'"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
@@ -8707,22 +9756,42 @@ mod tests {
             .contains("invariant clause condition must be bool"));
     }
 
+    /// SEP-W2 / GAP-07: pure helper calls are admitted in invariant clauses; a
+    /// callee that reaches an effect (here transitively through `wrap`) is not.
     #[test]
-    fn function_invariant_clause_rejects_call_surface() {
-        let src = r#"
+    fn function_invariant_clause_admits_pure_calls_and_rejects_effects() {
+        let ok = r#"
             fn check(flag: bool) -> bool = flag;
 
-            fn choose(flag: bool) -> bool invariant(check(result)) {
+            fn choose(flag: bool) -> bool invariant(check(result) && len([1, 2]) == 2) {
+                return flag;
+            }
+
+            fn main() { return; }
+        "#;
+        typecheck_source(ok).expect("pure invariant calls are admitted");
+
+        let src = r#"
+            fn noisy(flag: bool) -> bool {
+                print("side effect");
+                return flag;
+            }
+            fn wrap(flag: bool) -> bool = noisy(flag);
+
+            fn choose(flag: bool) -> bool invariant(wrap(result)) {
                 return flag;
             }
 
             fn main() { return; }
         "#;
 
-        let err = typecheck_source(src).expect_err("invariant clause should reject call surface");
-        assert!(err.message.contains(
-            "invariant clause currently allows only parameter references, optional result binding"
-        ));
+        let err = typecheck_source(src).expect_err("invariant clause must reject effectful calls");
+        assert!(
+            err.message
+                .contains("invariant clause may call only pure functions; 'wrap'"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
@@ -10520,11 +11589,14 @@ mod tests {
             }
         "#;
 
-        let err = typecheck_source(src)
-            .expect_err("mul/div/mod on unit-carrying values must reject in first wave");
-        assert!(err.message.contains(
-            "*, /, % on unit-carrying values are rejected in the first-wave units surface"
-        ));
+        // SEP-W5S / RO-09-6: * and / follow the dimension algebra (m * m is
+        // m^2, not m); % stays rejected (measured_arithmetic_rejects_mod).
+        let err = typecheck_source(src).expect_err("m * m is not f64[m]");
+        assert!(
+            err.message.contains("type mismatch in let 'area'") && err.message.contains("m^2"),
+            "{}",
+            err.message
+        );
     }
 
     // ── M9.1 Wave 3: generic call-site substitution ──────────────────────────
@@ -11597,11 +12669,11 @@ mod tests {
     }
 
     #[test]
-    fn or_pattern_match_arm_rejects_even_when_it_would_cover_two_variants() {
-        // SSF-07: or-patterns have no lowering implementation for any
-        // scrutinee family, so `match` rejects them deterministically at
-        // typecheck regardless of whether they would otherwise contribute
-        // useful exhaustiveness coverage.
+    fn or_pattern_match_arm_covers_two_variants_under_1_3() {
+        // SEP-W6-01 successor of SSF-07's
+        // `or_pattern_match_arm_rejects_even_when_it_would_cover_two_variants`:
+        // Foundation Source 1.3 admits or-pattern arms, and the or-arm's
+        // alternatives contribute exhaustiveness coverage.
         let src = r#"
             enum Color { Red, Blue, Green }
 
@@ -11614,16 +12686,13 @@ mod tests {
                 return;
             }
         "#;
-        let err = typecheck_source(src).expect_err("or-pattern match arm must be rejected");
-        assert!(
-            err.message.contains("or-pattern match arms"),
-            "unexpected error: {}",
-            err.message
-        );
+        typecheck_source(src).expect("or-pattern match arm covering two variants must typecheck");
     }
 
     #[test]
-    fn or_pattern_match_arm_rejects_even_when_it_would_be_exhaustive() {
+    fn or_pattern_match_arm_is_exhaustive_under_1_3() {
+        // SEP-W6-01 successor of SSF-07's
+        // `or_pattern_match_arm_rejects_even_when_it_would_be_exhaustive`.
         let src = r#"
             enum Flag { A, B }
 
@@ -11635,16 +12704,15 @@ mod tests {
                 return;
             }
         "#;
-        let err = typecheck_source(src).expect_err("or-pattern match arm must be rejected");
-        assert!(
-            err.message.contains("or-pattern match arms"),
-            "unexpected error: {}",
-            err.message
-        );
+        typecheck_source(src).expect("exhaustive or-pattern match arm must typecheck without '_'");
     }
 
     #[test]
-    fn or_pattern_match_arm_rejects_inside_value_producing_loop_body_too() {
+    fn or_pattern_match_arm_typechecks_inside_value_producing_loop_body_under_1_3() {
+        // SEP-W6-01 successor of SSF-07's
+        // `or_pattern_match_arm_rejects_inside_value_producing_loop_body_too`:
+        // the loop-expression match path now admits the exhaustive or-arm
+        // instead of surfacing any default-arm diagnostic.
         // Regression for a real ordering bug: check_loop_expr_stmt's own
         // "match requires default arm '_'" check used to run before its
         // per-arm build_and_apply_match_plan loop, so a no-wildcard
@@ -11672,12 +12740,7 @@ mod tests {
                 return;
             }
         "#;
-        let err = typecheck_source(src).expect_err("or-pattern match arm must be rejected");
-        assert!(
-            err.message.contains("or-pattern match arms"),
-            "unexpected error: {}",
-            err.message
-        );
+        typecheck_source(src).expect("exhaustive or-pattern arm in a loop body must typecheck");
     }
 
     #[test]
@@ -13731,10 +14794,10 @@ mod tests {
     }
 
     #[test]
-    fn match_or_pattern_rejects_regardless_of_consistent_capture_modes() {
-        // Or-pattern where all alternatives borrow the same way is still
-        // rejected — SSF-07 blanket-rejects or-pattern match arms before
-        // capture-mode consistency is even considered.
+    fn match_or_pattern_with_consistent_capture_modes_typechecks_under_1_3() {
+        // SEP-W6-01 successor of SSF-07's
+        // `match_or_pattern_rejects_regardless_of_consistent_capture_modes`:
+        // binding-free alternatives are trivially consistent and admitted.
         let src = r#"
             enum Flag { A, B, C }
             fn main() {
@@ -13746,23 +14809,15 @@ mod tests {
                 return;
             }
         "#;
-        let err = typecheck_source(src).expect_err("or-pattern match arm must be rejected");
-        assert!(
-            err.message.contains("or-pattern match arms"),
-            "unexpected error: {}",
-            err.message
-        );
+        typecheck_source(src).expect("binding-free or-pattern arm must typecheck");
     }
 
     #[test]
-    fn match_or_pattern_rejects_before_capture_mode_conflict_is_checked() {
-        // One arm binds with ref, the other without. Before SSF-07's
-        // blanket or-pattern rejection this failed on capture-mode
-        // inconsistency instead; now the blanket rejection fires first,
-        // regardless of whether the alternatives would have been internally
-        // consistent. The underlying capture-mode-conflict check itself is
-        // still exercised via `if let`, which does not route through this
-        // match-arm entry point.
+    fn match_or_pattern_rejects_inconsistent_names_and_capture_modes_under_1_3() {
+        // SEP-W6-01 successor of SSF-07's
+        // `match_or_pattern_rejects_before_capture_mode_conflict_is_checked`:
+        // with the blanket rejection gone, alternatives binding different
+        // names with different capture modes hit the binding-shape check.
         let src = r#"
             enum Wrap { Val(i32) }
             fn make() -> Wrap { return Wrap::Val(1); }
@@ -13774,10 +14829,72 @@ mod tests {
                 return;
             }
         "#;
-        let err = typecheck_source(src).expect_err("or-pattern match arm must be rejected");
+        let err =
+            typecheck_source(src).expect_err("inconsistent or-pattern bindings must be rejected");
         assert!(
-            err.message.contains("or-pattern match arms"),
+            err.message.contains(
+                "all or-pattern alternatives must bind the same names with the same capture modes"
+            ),
             "unexpected error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn match_or_pattern_rejects_binding_type_mismatch_under_1_3() {
+        // SEP-W6-01 P1-A: alternatives binding the same name must agree on type.
+        let src = r#"
+            fn f(r: Result(i32, bool)) -> i32 {
+                let x: i32 = match r {
+                    Result::Ok(v) | Result::Err(v) => { 1 }
+                };
+                return x;
+            }
+            fn main() { return; }
+        "#;
+        let err = typecheck_source(src).expect_err("binding type mismatch must reject");
+        assert!(
+            err.message
+                .contains("or-pattern binding 'v' must have the same type in every alternative"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn exclusive_singleton_range_is_empty_at_typecheck_under_1_3() {
+        // SEP-W6-01 P1-B: `5..5` stays negative; the rejection moves from
+        // lowering (Foundation Source 1.2) to typecheck (1.3).
+        let src = r#"
+            fn f(x: i32) -> i32 {
+                let r: i32 = match x { 5..5 => { 1 } _ => { 0 } };
+                return r;
+            }
+            fn main() { return; }
+        "#;
+        let err = typecheck_source(src).expect_err("empty exclusive range must reject");
+        assert!(
+            err.message
+                .contains("integer range match pattern 5..5 is empty"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn reversed_inclusive_range_still_rejects_under_1_3() {
+        let src = r#"
+            fn f(x: i32) -> i32 {
+                let r: i32 = match x { 5..=4 => { 1 } _ => { 0 } };
+                return r;
+            }
+            fn main() { return; }
+        "#;
+        let err = typecheck_source(src).expect_err("reversed range must reject");
+        assert!(
+            err.message
+                .contains("int range pattern start (5) must be <= end (4)"),
+            "{}",
             err.message
         );
     }
@@ -15136,6 +16253,19 @@ fn infer_value_block_type(
                     impl_list,
                 )?;
             }
+            Stmt::LetElseTuple {
+                items,
+                else_return: None,
+                ..
+            } if is_plain_nested_tuple_let(items) => {
+                // SEP-W6-01 P1-C: plain nested tuple `let` is not yet admitted
+                // before a block's tail value.
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: "value-producing block does not yet support nested tuple let destructuring before the tail value".to_string(),
+                });
+            }
             _ => {
                 return Err(FrontendError {
                     detail: None,
@@ -15181,13 +16311,11 @@ fn build_pattern_arm_env(
     record_table: &RecordTable,
     adt_table: &AdtTable,
 ) -> Result<ScopeEnv, FrontendError> {
-    if matches!(pattern, MatchPattern::Or(_)) {
-        return Err(FrontendError {
-            detail: None,
-            pos: 0,
-            message: "or-pattern match arms ('A | B') are not supported; split into separate arms with identical bodies instead".to_string(),
-        });
-    }
+    // SEP-W6-01 P1-A (Foundation Source 1.3): or-pattern arms are admitted;
+    // `build_match_pattern_plan` checks that every alternative binds the
+    // same names with the same types and capture modes and records each
+    // alternative's capture paths, so the capture applied below covers
+    // whichever alternative matches at runtime.
     let mut plan = BindingPlan::default();
     build_match_pattern_plan(
         pattern,
@@ -15337,7 +16465,10 @@ fn infer_match_expr_type(
             adt_table,
         )? {
             Some((family_label, missing)) if !missing.is_empty() => {
-                return Err(non_exhaustive_match_error(&family_label, &missing, true)?)
+                return Err(anchor_type_error(
+                    non_exhaustive_match_error(&family_label, &missing, true)?,
+                    arena.expr_anchor(match_expr.scrutinee),
+                ));
             }
             Some(_) => {
                 result_ty.expect("exhaustive enum match expression should have at least one arm")
@@ -15399,6 +16530,22 @@ fn infer_loop_expr_type(
     })
 }
 
+/// SEP-W6-01 P1-C: a `LetElseTuple` with no else arm and only name, `_` and
+/// nested items is the parser's carrier for a plain nested tuple `let`.
+fn is_plain_nested_tuple_let(items: &[TuplePatternItem]) -> bool {
+    fn irrefutable(items: &[TuplePatternItem]) -> bool {
+        items.iter().all(|item| match item {
+            TuplePatternItem::Bind { .. } | TuplePatternItem::Discard => true,
+            TuplePatternItem::Nested(nested) => irrefutable(nested),
+            TuplePatternItem::QuadLiteral(_) => false,
+        })
+    }
+    items
+        .iter()
+        .any(|item| matches!(item, TuplePatternItem::Nested(_)))
+        && irrefutable(items)
+}
+
 fn check_loop_expr_stmt(
     stmt_id: StmtId,
     arena: &AstArena,
@@ -15411,6 +16558,18 @@ fn check_loop_expr_stmt(
     impl_list: &[ImplDecl],
 ) -> Result<StmtFlow, FrontendError> {
     match arena.stmt(stmt_id) {
+        // SEP-W6-01 P1-C: a plain nested tuple `let` is carried as an
+        // irrefutable `LetElseTuple`; name it so the diagnostic does not
+        // claim the user wrote a let-else.
+        Stmt::LetElseTuple {
+            items,
+            else_return: None,
+            ..
+        } if is_plain_nested_tuple_let(items) => Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: "loop expression body currently does not allow let-else or nested tuple let destructuring".to_string(),
+        }),
         Stmt::LetElseTuple { .. } | Stmt::LetElseRecord { .. } => Err(FrontendError {
             detail: None,
             pos: 0,
@@ -15545,7 +16704,7 @@ fn validate_impl_conformance(
     for imp in impls {
         let mut seen_methods = BTreeSet::new();
         for method in &imp.methods {
-            validate_function_generic_arity(method, arena)?;
+            validate_method_generic_arity(method, arena)?;
             if !seen_methods.insert(method.name) {
                 return Err(FrontendError {
                     detail: None,
@@ -15819,8 +16978,8 @@ fn substitute_trait_self_type(
 fn validate_top_level_name_collisions(
     program: &Program,
     fn_table: &FnTable,
-    record_table: &RecordTable,
-    adt_table: &AdtTable,
+    _record_table: &RecordTable,
+    _adt_table: &AdtTable,
     schema_table: &SchemaTable,
 ) -> Result<(), FrontendError> {
     for record in &program.records {
@@ -15834,7 +16993,8 @@ fn validate_top_level_name_collisions(
                 ),
             });
         }
-        if adt_table.contains_key(&record.name) {
+        // SEP-W5S: declared enums only; the table also holds schema types.
+        if program.adts.iter().any(|a| a.name == record.name) {
             return Err(FrontendError {
                 detail: None,
                 pos: 0,
@@ -15866,7 +17026,8 @@ fn validate_top_level_name_collisions(
                 ),
             });
         }
-        if record_table.contains_key(&adt.name) {
+        // SEP-W5R: declared records only; the table also holds schema types.
+        if program.records.iter().any(|r| r.name == adt.name) {
             return Err(FrontendError {
                 detail: None,
                 pos: 0,
@@ -15898,7 +17059,7 @@ fn validate_top_level_name_collisions(
                 ),
             });
         }
-        if record_table.contains_key(&schema.name) {
+        if program.records.iter().any(|r| r.name == schema.name) {
             return Err(FrontendError {
                 detail: None,
                 pos: 0,
@@ -15908,7 +17069,7 @@ fn validate_top_level_name_collisions(
                 ),
             });
         }
-        if adt_table.contains_key(&schema.name) {
+        if program.adts.iter().any(|a| a.name == schema.name) {
             return Err(FrontendError {
                 detail: None,
                 pos: 0,
@@ -15939,7 +17100,32 @@ fn validate_record_declarations(
             });
         }
         let mut seen = BTreeSet::new();
+        // SEP-W4: a template or symbolic instance mentions its own type
+        // parameters; it resolves generically and its storage is checked on
+        // each concrete instance instead.
+        let generic = !record.type_params.is_empty();
         for field in &record.fields {
+            if generic {
+                if !seen.insert(field.name) {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "record '{}' cannot repeat field '{}'",
+                            resolve_symbol_name(&program.arena, record.name)?,
+                            resolve_symbol_name(&program.arena, field.name)?
+                        ),
+                    });
+                }
+                canonicalize_declared_type_generic(
+                    &field.ty,
+                    record_table,
+                    adt_table,
+                    &program.arena,
+                    &record.type_params,
+                )?;
+                continue;
+            }
             if !seen.insert(field.name) {
                 return Err(FrontendError {
                     detail: None,
@@ -16027,6 +17213,17 @@ fn validate_adt_declarations(
                 });
             }
             for (index, item_ty) in variant.payload.iter().enumerate() {
+                if !adt.type_params.is_empty() {
+                    // SEP-W4: see validate_record_declarations.
+                    canonicalize_declared_type_generic(
+                        item_ty,
+                        record_table,
+                        adt_table,
+                        &program.arena,
+                        &adt.type_params,
+                    )?;
+                    continue;
+                }
                 ensure_type_resolved(
                     item_ty,
                     record_table,
@@ -16162,7 +17359,7 @@ fn derive_validation_field_plans(
         .map(|field| {
             Ok(ValidationFieldPlan {
                 name: field.name,
-                ty: canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?,
+                ty: canonicalize_member_type(&field.ty, record_table, adt_table, arena)?,
             })
         })
         .collect()
@@ -16441,11 +17638,19 @@ fn ensure_type_resolved(
                 Err(FrontendError {
                     detail: None,
                     pos: 0,
-                    message: format!(
-                        "unknown record type '{}' in {}",
-                        resolve_symbol_name(arena, *name)?,
-                        context
-                    ),
+                    message: if arena.nominal_app(*name).is_some() {
+                        format!(
+                            "{} in {}",
+                            crate::unknown_nominal_message(arena, record_table, adt_table, *name)?,
+                            context
+                        )
+                    } else {
+                        format!(
+                            "unknown record type '{}' in {}",
+                            resolve_symbol_name(arena, *name)?,
+                            context
+                        )
+                    },
                 })
             }
         }
@@ -16528,6 +17733,7 @@ pub(crate) fn ensure_executable_type_supported(
         | Type::Bytes
         | Type::I32
         | Type::U32
+        | Type::Int(_)
         | Type::Fx
         | Type::F64
         | Type::Unit
@@ -16679,6 +17885,15 @@ pub(crate) fn ensure_executable_type_supported(
 /// it is included because exhaustiveness requires a decision for every
 /// variant regardless of reachability. `Type::QVec` remains reserved and
 /// not yet promoted, as it is for executable admission.
+/// SEP-W3: a template body's own type parameter is storable: every instance
+/// substitutes an argument already admitted by `validate_generic_argument`, and
+/// the instance is lowered with concrete types. Only the function's declared
+/// parameters are erased here; any other type variable still fails below.
+fn opaque_type_params_as_storage(ty: &Type, type_params: &[SymbolId]) -> Type {
+    let erase = type_params.iter().map(|p| (*p, Type::I32)).collect();
+    substitute_type_variables(ty, &erase)
+}
+
 fn ensure_storage_type_supported(
     ty: &Type,
     arena: &AstArena,
@@ -16691,6 +17906,7 @@ fn ensure_storage_type_supported(
         | Type::Bytes
         | Type::I32
         | Type::U32
+        | Type::Int(_)
         | Type::Fx
         | Type::F64
         | Type::Unit => Ok(()),
@@ -16749,6 +17965,26 @@ fn ensure_storage_type_supported(
     }
 }
 
+/// SEP-W2: Bytes, and Maps whose values compare (stably or structurally),
+/// compare by deep value through `$structural_eq` (rev30). Only the top-level
+/// operand family is widened: a Bytes field inside a record or sequence still
+/// lowers to CMP_EQ, which keeps rejecting it.
+fn structural_equality_type(
+    ty: &Type,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    arena: &AstArena,
+) -> Result<bool, FrontendError> {
+    match ty.erase_units() {
+        Type::Bytes => Ok(true),
+        Type::Map(map) => Ok(
+            structural_equality_type(&map.val, record_table, adt_table, arena)?
+                || supports_stable_equality_type(&map.val, record_table, adt_table, arena)?,
+        ),
+        _ => Ok(false),
+    }
+}
+
 fn supports_stable_equality_type(
     ty: &Type,
     record_table: &RecordTable,
@@ -16759,25 +17995,118 @@ fn supports_stable_equality_type(
     supports_stable_equality_type_inner(ty, record_table, adt_table, arena, &mut active)
 }
 
-fn ensure_requires_expr_supported(expr_id: ExprId, arena: &AstArena) -> Result<(), FrontendError> {
-    ensure_contract_expr_supported(expr_id, arena, "requires", "parameter references")
+/// SEP-W2 / GAP-07: builtins without effects, traps aside (a trap in a
+/// clause is a deterministic contract failure, like any operator trap).
+const CONTRACT_PURE_BUILTINS: &[&str] = &[
+    "len",
+    "push",
+    "prepend",
+    "contains",
+    "is_empty",
+    "pop",
+    "map_empty",
+    "map_contains",
+    "map_get",
+    "map_set",
+    "map_len",
+    "map_keys",
+    "map_remove",
+    "to_text",
+    "text_len",
+    "text_byte_at",
+    "text_slice",
+    "text_starts_with",
+    "text_ends_with",
+    "text_find",
+    "text_is_empty",
+    "bytes_empty",
+    "bytes_len",
+    "bytes_push",
+    "bytes_extend",
+    "bytes_get",
+    "bytes_slice",
+    "write_u16_le",
+    "write_u32_le",
+    "write_i32_le",
+    "read_u16_le",
+    "read_u32_le",
+    "read_i32_le",
+    "qtruth_and",
+    "qtruth_or",
+    "qtruth_not",
+    "qtruth_impl",
+    "sin",
+    "cos",
+    "tan",
+    "sqrt",
+    "abs",
+    "pow",
+];
+
+/// Greatest fixpoint: start from every user function and drop one that calls
+/// anything other than a pure builtin or a still-admitted function (an effect
+/// builtin, a closure value, an unknown name). Recursion stays admitted; the
+/// Steps/Frames quotas bound it deterministically at run time.
+fn contract_pure_callees(p: &Program) -> BTreeSet<String> {
+    let calls: BTreeMap<String, BTreeSet<String>> = p
+        .functions
+        .iter()
+        .map(|f| {
+            let mut out = BTreeSet::new();
+            crate::calls::called_names(&p.arena, f, &mut out);
+            (p.arena.symbol_name(f.name).to_string(), out)
+        })
+        .collect();
+    let mut pure: BTreeSet<String> = calls.keys().cloned().collect();
+    loop {
+        let before = pure.len();
+        let snapshot = pure.clone();
+        pure.retain(|name| {
+            calls[name].iter().all(|callee| {
+                snapshot.contains(callee) || CONTRACT_PURE_BUILTINS.contains(&callee.as_str())
+            })
+        });
+        if pure.len() == before {
+            break;
+        }
+    }
+    pure.extend(CONTRACT_PURE_BUILTINS.iter().map(|name| name.to_string()));
+    pure
 }
 
-fn ensure_ensures_expr_supported(expr_id: ExprId, arena: &AstArena) -> Result<(), FrontendError> {
+fn ensure_requires_expr_supported(
+    expr_id: ExprId,
+    arena: &AstArena,
+    pure: &BTreeSet<String>,
+) -> Result<(), FrontendError> {
+    ensure_contract_expr_supported(expr_id, arena, "requires", "parameter references", pure)
+}
+
+fn ensure_ensures_expr_supported(
+    expr_id: ExprId,
+    arena: &AstArena,
+    pure: &BTreeSet<String>,
+) -> Result<(), FrontendError> {
     ensure_contract_expr_supported(
         expr_id,
         arena,
         "ensures",
         "parameter references, optional result binding",
+        pure,
     )
 }
 
-fn ensure_invariant_expr_supported(expr_id: ExprId, arena: &AstArena) -> Result<(), FrontendError> {
+fn ensure_invariant_expr_supported(
+    expr_id: ExprId,
+    arena: &AstArena,
+    pure: &BTreeSet<String>,
+) -> Result<(), FrontendError> {
     ensure_contract_expr_supported(
         expr_id,
         arena,
         "invariant",
         "parameter references, optional result binding",
+        pure,
     )
 }
 
@@ -16786,6 +18115,7 @@ fn ensure_contract_expr_supported(
     arena: &AstArena,
     clause_name: &str,
     binding_desc: &str,
+    pure: &BTreeSet<String>,
 ) -> Result<(), FrontendError> {
     match arena.expr(expr_id) {
         Expr::QuadLiteral(_)
@@ -16795,29 +18125,52 @@ fn ensure_contract_expr_supported(
         | Expr::Var(_) => Ok(()),
         Expr::Tuple(items) => {
             for item in items {
-                ensure_contract_expr_supported(*item, arena, clause_name, binding_desc)?;
+                ensure_contract_expr_supported(*item, arena, clause_name, binding_desc, pure)?;
             }
             Ok(())
         }
         Expr::RecordField(field_expr) => {
-            ensure_contract_expr_supported(field_expr.base, arena, clause_name, binding_desc)
+            ensure_contract_expr_supported(field_expr.base, arena, clause_name, binding_desc, pure)
         }
         Expr::SequenceIndex(index_expr) => {
-            ensure_contract_expr_supported(index_expr.base, arena, clause_name, binding_desc)?;
-            ensure_contract_expr_supported(index_expr.index, arena, clause_name, binding_desc)
+            ensure_contract_expr_supported(index_expr.base, arena, clause_name, binding_desc, pure)?;
+            ensure_contract_expr_supported(index_expr.index, arena, clause_name, binding_desc, pure)
         }
         Expr::Unary(_, inner) => {
-            ensure_contract_expr_supported(*inner, arena, clause_name, binding_desc)
+            ensure_contract_expr_supported(*inner, arena, clause_name, binding_desc, pure)
         }
         Expr::Binary(lhs, _, rhs) => {
-            ensure_contract_expr_supported(*lhs, arena, clause_name, binding_desc)?;
-            ensure_contract_expr_supported(*rhs, arena, clause_name, binding_desc)
+            ensure_contract_expr_supported(*lhs, arena, clause_name, binding_desc, pure)?;
+            ensure_contract_expr_supported(*rhs, arena, clause_name, binding_desc, pure)
+        }
+        Expr::SequenceLiteral(sequence) => {
+            for item in &sequence.items {
+                ensure_contract_expr_supported(*item, arena, clause_name, binding_desc, pure)?;
+            }
+            Ok(())
+        }
+        // SEP-W2 / GAP-07: positional calls of pure callees.
+        Expr::Call(callee, args) => {
+            let name = resolve_symbol_name(arena, *callee)?;
+            if !pure.contains(name) {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "{clause_name} clause may call only pure functions; '{name}' performs or may perform an effect (directly, through a callee, or through a closure value)"
+                    ),
+                });
+            }
+            for arg in args {
+                ensure_contract_expr_supported(arg.value, arena, clause_name, binding_desc, pure)?;
+            }
+            Ok(())
         }
         _ => Err(FrontendError {
             detail: None,
             pos: 0,
             message: format!(
-                "{clause_name} clause currently allows only {binding_desc}, tuple literals, record/sequence reads, and pure unary/binary operator expressions"
+                "{clause_name} clause currently allows only {binding_desc}, tuple literals, record/sequence reads, pure function calls, and pure unary/binary operator expressions"
             ),
         }),
     }
@@ -16882,6 +18235,7 @@ fn supports_stable_equality_type_inner(
         | Type::Text
         | Type::I32
         | Type::U32
+        | Type::Int(_)
         | Type::Fx
         | Type::F64
         | Type::Unit => Ok(true),
@@ -16935,8 +18289,7 @@ fn supports_stable_equality_type_inner(
                 // P1A0-R1P-D4: declared field types are stored raw (a named
                 // enum is spelled `Record`), so resolve them through the
                 // canonical authority before classifying them.
-                let field_ty =
-                    canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?;
+                let field_ty = canonicalize_member_type(&field.ty, record_table, adt_table, arena)?;
                 if !supports_stable_equality_type_inner(
                     &field_ty,
                     record_table,
@@ -16952,7 +18305,43 @@ fn supports_stable_equality_type_inner(
             Ok(true)
         }
         Type::Closure(_) => Ok(false),
-        Type::Adt(_) => Ok(false),
+        // SEP-EVO-W1-D / GAP-06: a nominal, non-generic enum supports stable
+        // equality iff every payload type of every variant does. Values are
+        // equal iff they are the same variant with equal payloads (CmpEq's
+        // existing ADT comparison). A recursive enum stays unsupported, as a
+        // recursive record does.
+        Type::Adt(name) => {
+            if !active.insert(*name) {
+                return Ok(false);
+            }
+            let adt = adt_table.get(name).ok_or(FrontendError {
+                detail: None,
+                pos: 0,
+                message: "enum equality subset references unknown enum type".to_string(),
+            })?;
+            if !adt.type_params.is_empty() {
+                active.remove(name);
+                return Ok(false);
+            }
+            for variant in &adt.variants {
+                for payload in &variant.payload {
+                    let payload_ty =
+                        canonicalize_member_type(payload, record_table, adt_table, arena)?;
+                    if !supports_stable_equality_type_inner(
+                        &payload_ty,
+                        record_table,
+                        adt_table,
+                        arena,
+                        active,
+                    )? {
+                        active.remove(name);
+                        return Ok(false);
+                    }
+                }
+            }
+            active.remove(name);
+            Ok(true)
+        }
         Type::Map(_) => Ok(false),
         // TypeVar is an owner-layer marker; equality support is unknown until
         // monomorphisation substitutes the variable (Wave 2).
@@ -16961,6 +18350,8 @@ fn supports_stable_equality_type_inner(
 }
 
 fn infer_record_literal_type(
+    expr_id: ExprId,
+    expected: Option<&Type>,
     record_literal: &RecordLiteralExpr,
     arena: &AstArena,
     env: &mut ScopeEnv,
@@ -16971,22 +18362,55 @@ fn infer_record_literal_type(
     loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
-    let record = record_table
+    let mut literal_name = record_literal.name;
+    if let Some(template) = record_table
         .get(&record_literal.name)
-        .ok_or(FrontendError {
-            detail: None,
-            pos: 0,
-            message: format!(
-                "unknown record type '{}' in record literal",
-                resolve_symbol_name(arena, record_literal.name)?
-            ),
-        })?;
-    let record_name = resolve_symbol_name(arena, record_literal.name)?;
+        .filter(|r| is_nominal_template(arena, r.name, &r.type_params))
+    {
+        let members: Vec<(ExprId, Type)> = record_literal
+            .fields
+            .iter()
+            .filter_map(|f| {
+                template
+                    .fields
+                    .iter()
+                    .find(|d| d.name == f.name)
+                    .map(|d| (f.value, d.ty.clone()))
+            })
+            .collect();
+        literal_name = resolve_template_instance(
+            template.name,
+            &template.type_params,
+            &members,
+            expected,
+            "record",
+            arena,
+            env,
+            table,
+            record_table,
+            adt_table,
+            ret_ty.clone(),
+            loop_stack,
+            impl_list,
+        )?;
+        loop_stack
+            .nominal_exprs
+            .insert(expr_id, Type::Record(literal_name));
+    }
+    let record = record_table.get(&literal_name).ok_or(FrontendError {
+        detail: None,
+        pos: 0,
+        message: format!(
+            "unknown record type '{}' in record literal",
+            resolve_symbol_name(arena, literal_name)?
+        ),
+    })?;
+    let record_name = resolve_symbol_name(arena, literal_name)?;
     let mut field_types = BTreeMap::new();
     for field in &record.fields {
         field_types.insert(
             field.name,
-            canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?,
+            canonicalize_member_type(&field.ty, record_table, adt_table, arena)?,
         );
     }
     let mut seen = BTreeSet::new();
@@ -17048,7 +18472,78 @@ fn infer_record_literal_type(
             });
         }
     }
-    Ok(Type::Record(record_literal.name))
+    Ok(Type::Record(literal_name))
+}
+
+/// SEP-W4: the instance symbol a literal or constructor of generic template
+/// `base` builds: the expected instance of the same template when there is
+/// one, otherwise the instance its member values determine. An instance that
+/// is not materialized yet is requested from the instantiation driver.
+#[allow(clippy::too_many_arguments)]
+fn resolve_template_instance(
+    base: SymbolId,
+    type_params: &[SymbolId],
+    members: &[(ExprId, Type)],
+    expected: Option<&Type>,
+    family: &str,
+    arena: &AstArena,
+    env: &mut ScopeEnv,
+    table: &FnTable,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    ret_ty: Type,
+    loop_stack: &mut TypeCheckContext,
+    impl_list: &[ImplDecl],
+) -> Result<SymbolId, FrontendError> {
+    if let Some(Type::Record(id) | Type::Adt(id)) = expected {
+        if arena.nominal_app(*id).is_some_and(|app| app.base == base) {
+            return Ok(*id);
+        }
+    }
+    let mut subst = BTreeMap::new();
+    for (value, declared) in members {
+        let actual = infer_expr_type(
+            *value,
+            arena,
+            env,
+            table,
+            record_table,
+            adt_table,
+            ret_ty.clone(),
+            loop_stack,
+            impl_list,
+        )?;
+        collect_generic_constraints(declared, &actual, arena, &mut subst)?;
+    }
+    let base_name = resolve_symbol_name(arena, base)?;
+    let mut args = Vec::new();
+    for param in type_params {
+        let Some(arg) = subst.get(param) else {
+            return Err(FrontendError {
+                detail: None,
+                pos: arena
+                    .expr_anchor(members.first().map_or(ExprId(0), |m| m.0))
+                    .unwrap_or(0),
+                message: format!(
+                    "cannot infer type argument '{}' of generic {family} '{base_name}'; \
+                     give the binding a type such as '{base_name}<..>'",
+                    resolve_symbol_name(arena, *param)?
+                ),
+            });
+        };
+        args.push(arg.clone());
+    }
+    match arena.lookup_nominal_app(base, &args) {
+        Some(id) => Ok(id),
+        None => {
+            arena.note_missing_nominal(base, args);
+            Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!("generic {family} '{base_name}' instance is not materialized yet"),
+            })
+        }
+    }
 }
 
 fn infer_record_field_access_type(
@@ -17106,7 +18601,7 @@ fn infer_record_field_access_type(
                 resolve_symbol_name(arena, field_expr.field)?
             ),
         })?;
-    canonicalize_declared_type(&field.ty, record_table, adt_table, arena)
+    canonicalize_member_type(&field.ty, record_table, adt_table, arena)
 }
 
 fn infer_sequence_index_type(
@@ -17218,7 +18713,7 @@ fn infer_record_update_type(
     for field in &record.fields {
         field_types.insert(
             field.name,
-            canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?,
+            canonicalize_member_type(&field.ty, record_table, adt_table, arena)?,
         );
     }
     let mut seen = BTreeSet::new();
@@ -17271,6 +18766,7 @@ fn infer_record_update_type(
 }
 
 fn infer_adt_ctor_type(
+    expr_id: ExprId,
     ctor_expr: &AdtCtorExpr,
     arena: &AstArena,
     env: &mut ScopeEnv,
@@ -17296,12 +18792,49 @@ fn infer_adt_ctor_type(
     )? {
         return Ok(ty);
     }
-    let adt = adt_table.get(&ctor_expr.adt_name).ok_or(FrontendError {
+    let mut adt_name = ctor_expr.adt_name;
+    if let Some(template) = adt_table
+        .get(&ctor_expr.adt_name)
+        .filter(|a| is_nominal_template(arena, a.name, &a.type_params))
+    {
+        let members: Vec<(ExprId, Type)> = template
+            .variants
+            .iter()
+            .find(|v| v.name == ctor_expr.variant_name)
+            .map(|v| {
+                ctor_expr
+                    .payload
+                    .iter()
+                    .copied()
+                    .zip(v.payload.iter().cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        adt_name = resolve_template_instance(
+            template.name,
+            &template.type_params,
+            &members,
+            expected,
+            "enum",
+            arena,
+            env,
+            table,
+            record_table,
+            adt_table,
+            ret_ty.clone(),
+            loop_stack,
+            impl_list,
+        )?;
+        loop_stack
+            .nominal_exprs
+            .insert(expr_id, Type::Adt(adt_name));
+    }
+    let adt = adt_table.get(&adt_name).ok_or(FrontendError {
         detail: None,
         pos: 0,
         message: format!(
             "unknown enum type '{}' in constructor",
-            resolve_symbol_name(arena, ctor_expr.adt_name)?
+            resolve_symbol_name(arena, adt_name)?
         ),
     })?;
     let variant = adt
@@ -17337,7 +18870,7 @@ fn infer_adt_ctor_type(
         .enumerate()
     {
         let canonical_expected =
-            canonicalize_declared_type(expected_ty, record_table, adt_table, arena)?;
+            canonicalize_member_type(expected_ty, record_table, adt_table, arena)?;
         let actual_ty = infer_expr_type_with_expected(
             *payload_expr,
             arena,
@@ -17363,7 +18896,7 @@ fn infer_adt_ctor_type(
             ),
         )?;
     }
-    Ok(Type::Adt(ctor_expr.adt_name))
+    Ok(Type::Adt(adt_name))
 }
 
 fn infer_expr_type_with_expected(
@@ -17378,6 +18911,12 @@ fn infer_expr_type_with_expected(
     loop_stack: &mut TypeCheckContext,
     impl_list: &[ImplDecl],
 ) -> Result<Type, FrontendError> {
+    // SEP-W4: an unsuffixed integer literal takes an expected integer family.
+    if let (Some(Type::Int(kind)), Some((None, _))) =
+        (expected.as_ref(), int_literal_value(expr_id, arena))
+    {
+        return adopt_int_literal(expr_id, *kind, arena);
+    }
     match arena.expr(expr_id) {
         Expr::Tuple(items) => {
             let expected_items = match expected.as_ref() {
@@ -17461,6 +19000,7 @@ fn infer_expr_type_with_expected(
             impl_list,
         ),
         Expr::AdtCtor(ctor_expr) => infer_adt_ctor_type(
+            expr_id,
             ctor_expr,
             arena,
             env,
@@ -17468,6 +19008,19 @@ fn infer_expr_type_with_expected(
             record_table,
             adt_table,
             expected.as_ref(),
+            ret_ty,
+            loop_stack,
+            impl_list,
+        ),
+        Expr::RecordLiteral(record_literal) => infer_record_literal_type(
+            expr_id,
+            expected.as_ref(),
+            record_literal,
+            arena,
+            env,
+            table,
+            record_table,
+            adt_table,
             ret_ty,
             loop_stack,
             impl_list,
@@ -17674,9 +19227,26 @@ fn infer_closure_literal_type(
         }
     }
 
+    let infer_result = core::mem::take(&mut loop_stack.infer_closure_result);
     let mut closure_env = env.clone();
     closure_env.push_scope();
     closure_env.insert(closure.param, expected_closure.param.as_ref().clone());
+    if infer_result {
+        let body_ty = infer_expr_type(
+            closure.body,
+            arena,
+            &mut closure_env,
+            table,
+            record_table,
+            adt_table,
+            ret_ty,
+            loop_stack,
+            impl_list,
+        )?;
+        let mut inferred = expected_closure.clone();
+        inferred.ret = Box::new(body_ty);
+        return Ok(Type::Closure(inferred));
+    }
     let body_ty = infer_expr_type_with_expected(
         closure.body,
         arena,
@@ -17881,7 +19451,10 @@ fn resolve_match_family_spec(
                     resolve_symbol_name(arena, *adt_name)?,
                 ),
             })?;
-            let family_name = resolve_symbol_name(arena, *adt_name)?.to_string();
+            // SEP-W4: patterns name the template (`Opt::Some`), so an instance's
+            // family is its template's name.
+            let family_name =
+                resolve_symbol_name(arena, nominal_base(arena, *adt_name))?.to_string();
             let mut variants = Vec::new();
             // P1A0-R1P-D3: a family spec carries semantic payload types, as the
             // Option/Result arms below already do. The AdtTable keeps declared
@@ -17893,7 +19466,7 @@ fn resolve_match_family_spec(
                     payload: variant
                         .payload
                         .iter()
-                        .map(|ty| canonicalize_declared_type(ty, record_table, adt_table, arena))
+                        .map(|ty| canonicalize_member_type(ty, record_table, adt_table, arena))
                         .collect::<Result<Vec<_>, _>>()?,
                 });
             }
@@ -18031,13 +19604,16 @@ fn check_match_guard(
             impl_list,
         )?;
         if guard_ty != Type::Bool {
-            return Err(FrontendError {
-                detail: None,
-                pos: 0,
-                message:
-                    "match guard condition must be bool; explicit compare is required for quad"
-                        .to_string(),
-            });
+            return Err(anchor_type_error(
+                FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message:
+                        "match guard condition must be bool; explicit compare is required for quad"
+                            .to_string(),
+                },
+                arena.expr_anchor(expr_id),
+            ));
         }
     }
     Ok(())
@@ -18089,7 +19665,11 @@ fn check_return_payload(
         return Err(FrontendError {
             detail: None,
             pos: 0,
-            message: format!("return type mismatch: expected {:?}, got {:?}", ret_ty, got),
+            message: format!(
+                "return type mismatch: expected {}, got {}",
+                diagnostic_type_text(&ret_ty, arena),
+                diagnostic_type_text(&got, arena)
+            ),
         });
     }
     Ok(())
@@ -18126,10 +19706,62 @@ fn ensure_binding_value_type(
         detail: None,
         pos: 0,
         message: format!(
-            "type mismatch in {}: {:?} vs {:?}",
-            context, expected, actual
+            "type mismatch in {}: {} vs {}",
+            context,
+            diagnostic_type_text(&expected, arena),
+            diagnostic_type_text(&actual, arena)
         ),
     })
+}
+
+/// SEP-EVO-W1-B / GAP-02: renders a type for a diagnostic as its `Debug`
+/// form with every nominal symbol (record, enum, unit, type parameter) shown
+/// by its source name instead of `SymbolId(n)`; a type without nominal
+/// symbols renders byte-identically to `{:?}`.
+fn diagnostic_type_text(ty: &Type, arena: &AstArena) -> String {
+    name_symbol_ids(&format!("{:?}", ty), arena)
+}
+
+fn name_symbol_ids_in_error(mut error: FrontendError, arena: &AstArena) -> FrontendError {
+    error.message = name_symbol_ids(&error.message, arena);
+    if let Some(detail) = error.detail.as_mut() {
+        for item in &mut detail.items {
+            item.message = name_symbol_ids(&item.message, arena);
+        }
+    }
+    error
+}
+
+/// Replaces each `SymbolId(n)` in Debug-rendered text with the symbol's
+/// source name; an unresolvable id is left as written.
+fn name_symbol_ids(raw: &str, arena: &AstArena) -> String {
+    const MARK: &str = "SymbolId(";
+    if !raw.contains(MARK) {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find(MARK) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + MARK.len()..];
+        let close = after.find(')').unwrap_or(after.len());
+        let name = after[..close]
+            .parse::<u32>()
+            .ok()
+            .and_then(|id| resolve_symbol_name(arena, SymbolId(id)).ok());
+        match name {
+            Some(name) if close < after.len() => {
+                out.push_str(name);
+                rest = &after[close + 1..];
+            }
+            _ => {
+                out.push_str(MARK);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// S2043 CP02: attaches a parser-recorded source anchor to a type-check
@@ -18137,6 +19769,102 @@ fn ensure_binding_value_type(
 /// projection can prove a range against the source tokens; `pos` alone stays
 /// a legacy point. An error that already carries detail keeps it, and a
 /// missing anchor leaves the error unlocated.
+/// SEP-W5S / RO-09-6: the dimension algebra of measured `f64` `*` and `/`.
+/// A plain `f64` operand is dimensionless (scaling); exponents add (or
+/// subtract for `/`); a dimensionless result is plain `f64`. Units are
+/// interned by the parser in canonical form, so a result unit the program
+/// never names cannot be a type and is rejected with that reason. `None`
+/// for operand families the algebra does not cover (i32/u32/fx).
+/// `measured_product` reports a derived unit the arena has not interned yet
+/// with this exact message shape; [`missing_unit_name`] recovers the unit so
+/// the parser's inference fixpoint can intern it (SEP-W5T / RO-09-6).
+const MISSING_UNIT_PREFIX: &str = "the derived unit '";
+const MISSING_UNIT_SUFFIX: &str = "' could not be inferred within the unit-inference bound";
+
+/// The canonical unit named by a missing-derived-unit error, if `error` is one.
+pub(crate) fn missing_unit_name(error: &FrontendError) -> Option<String> {
+    error
+        .message
+        .strip_prefix(MISSING_UNIT_PREFIX)?
+        .strip_suffix(MISSING_UNIT_SUFFIX)
+        .map(str::to_string)
+}
+
+pub fn measured_product(
+    lt: &Type,
+    rt: &Type,
+    div: bool,
+    arena: &AstArena,
+) -> Result<Option<Type>, FrontendError> {
+    // SEP-W5T / RO-09-6: every measured numeric carrier (f64, i32, u32,
+    // fx). Both operands must share the carrier; a plain operand of that
+    // carrier is a dimensionless scale factor.
+    let side = |t: &Type| match t {
+        Type::F64 | Type::I32 | Type::U32 | Type::Fx => Some((t.clone(), None)),
+        Type::Measured(b, u) if matches!(**b, Type::F64 | Type::I32 | Type::U32 | Type::Fx) => {
+            Some(((**b).clone(), Some(*u)))
+        }
+        _ => None,
+    };
+    let (Some((base, a)), Some((rbase, b))) = (side(lt), side(rt)) else {
+        return Ok(None);
+    };
+    if base != rbase || (a.is_none() && b.is_none()) {
+        return Ok(None);
+    }
+    let exps = |u: Option<SymbolId>| -> Result<crate::types::UnitExponents, FrontendError> {
+        match u {
+            None => Ok(BTreeMap::new()),
+            Some(s) => crate::types::parse_unit(resolve_symbol_name(arena, s)?).map_err(|m| {
+                FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: m,
+                }
+            }),
+        }
+    };
+    let mut e = exps(a)?;
+    for (n, k) in exps(b)? {
+        let delta = if div {
+            k.checked_neg().ok_or_else(|| FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!("unit exponent overflow for base unit '{n}'"),
+            })?
+        } else {
+            k
+        };
+        let slot = e.entry(n.clone()).or_insert(0);
+        let next = slot.checked_add(delta).ok_or_else(|| FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!("unit exponent overflow for base unit '{n}'"),
+        })?;
+        if next == i32::MIN {
+            return Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!("unit exponent overflow for base unit '{n}'"),
+            });
+        }
+        *slot = next;
+    }
+    e.retain(|_, k| *k != 0);
+    if e.is_empty() {
+        return Ok(Some(base));
+    }
+    let name = crate::types::render_unit(&e);
+    match arena.symbol_to_id.get(&name) {
+        Some(id) => Ok(Some(Type::Measured(Box::new(base), *id))),
+        None => Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!("{MISSING_UNIT_PREFIX}{name}{MISSING_UNIT_SUFFIX}"),
+        }),
+    }
+}
+
 fn anchor_type_error(mut error: FrontendError, anchor: Option<usize>) -> FrontendError {
     if let (None, Some(pos)) = (&error.detail, anchor) {
         error.pos = pos;
@@ -18414,7 +20142,7 @@ pub(crate) fn build_record_pattern_plan(
                 name: *name,
                 capture: *capture,
                 path: base.record_field(item.field),
-                ty: canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?,
+                ty: canonicalize_member_type(&field.ty, record_table, adt_table, arena)?,
             });
         }
     }
@@ -18545,6 +20273,18 @@ pub(crate) fn build_match_pattern_plan(
                     ),
                 });
             }
+            // SEP-W6-01 P1-B: an exclusive range with equal bounds (`5..5`)
+            // matches no value; it is rejected here rather than in lowering.
+            if !range.inclusive && range.start == range.end {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "integer range match pattern {}..{} is empty",
+                        range.start, range.end
+                    ),
+                });
+            }
             Ok(())
         }
         MatchPattern::Adt(adt_pat) => build_adt_pattern_plan(
@@ -18576,11 +20316,19 @@ pub(crate) fn build_match_pattern_plan(
             )?;
             validate_binding_plan_conflicts(&first_plan)?;
 
-            let baseline: Vec<(u32, CaptureMode)> = first_plan
-                .items
-                .iter()
-                .map(|it| (it.name.0, it.capture))
-                .collect();
+            // SEP-W6-01 P1-A: alternatives must bind the same set of names
+            // (in any order) with the same capture modes and the same types.
+            let shape_of = |plan: &BindingPlan| {
+                let mut shape: Vec<(u32, CaptureMode)> = plan
+                    .items
+                    .iter()
+                    .map(|it| (it.name.0, it.capture))
+                    .collect();
+                shape.sort_by_key(|(name, _)| *name);
+                shape
+            };
+            let baseline = shape_of(&first_plan);
+            let mut alt_plans = Vec::new();
 
             for alt in &alts[1..] {
                 let mut alt_plan = BindingPlan::default();
@@ -18595,21 +20343,48 @@ pub(crate) fn build_match_pattern_plan(
                 )?;
                 validate_binding_plan_conflicts(&alt_plan)?;
 
-                let shape: Vec<(u32, CaptureMode)> = alt_plan
-                    .items
-                    .iter()
-                    .map(|it| (it.name.0, it.capture))
-                    .collect();
-
-                if shape != baseline {
+                if shape_of(&alt_plan) != baseline {
                     return Err(FrontendError {
                         detail: None,
                         pos: 0,
                         message: "all or-pattern alternatives must bind the same names with the same capture modes".to_string(),
                     });
                 }
+                for item in &alt_plan.items {
+                    let first_item = first_plan
+                        .items
+                        .iter()
+                        .find(|first| first.name == item.name)
+                        .expect("or-pattern shapes were compared above");
+                    if first_item.ty != item.ty {
+                        return Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!(
+                                "or-pattern binding '{}' must have the same type in every alternative",
+                                resolve_symbol_name(arena, item.name)?
+                            ),
+                        });
+                    }
+                }
+                alt_plans.push(alt_plan);
             }
+            // Binding names and types come from the first alternative; the
+            // capture paths of every alternative are kept (they are
+            // variant-disjoint), so the arm's capture effect covers
+            // whichever alternative matched.
             out.items.extend(first_plan.items);
+            for alt_plan in alt_plans {
+                for item in alt_plan.items {
+                    // A repeated alternative (`Some(v) | Some(v)`) adds no
+                    // new capture path.
+                    if !out.items.iter().any(|existing| {
+                        existing.path == item.path && existing.capture == item.capture
+                    }) {
+                        out.items.push(item);
+                    }
+                }
+            }
             Ok(())
         }
     }

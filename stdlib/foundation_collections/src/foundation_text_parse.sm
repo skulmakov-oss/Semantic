@@ -1,0 +1,128 @@
+// SEP-EVO-W1-E / GAP-08: strict decimal parsing and small text utilities.
+//
+// Parsing grammar: one or more ASCII digits '0'..'9'; fl_parse_i32 also
+// admits one leading '-'. No '+', whitespace, separators or empty input;
+// leading zeros are accepted. An out-of-range value is Option::None:
+// nothing here traps on any input.
+
+// ASCII '0' = 48, '9' = 57, '-' = 45.
+fn fl_is_ascii_digit(b: u32) -> bool = b >= 48u32 && b <= 57u32;
+
+fn fl_text_byte_or_zero(s: text, at: u32) -> u32 {
+    match text_byte_at(s, at) {
+        Option::Some(b) => { return b; }
+        Option::None => { return 0u32; }
+    }
+    return 0u32;
+}
+
+fn fl_parse_u32(s: text) -> Option(u32) {
+    let n: u32 = text_len(s);
+    if n == 0u32 { return Option::None; }
+    let mut acc: u32 = 0u32;
+    let mut i: u32 = 0u32;
+    while i < n {
+        let b: u32 = fl_text_byte_or_zero(s, i);
+        if !fl_is_ascii_digit(b) { return Option::None; }
+        let d: u32 = b - 48u32;
+        // 4294967295 = 429496729 * 10 + 5
+        if acc > 429496729u32 || (acc == 429496729u32 && d > 5u32) { return Option::None; }
+        acc = acc * 10u32 + d;
+        i = i + 1u32;
+    }
+    return Option::Some(acc);
+}
+
+// The i32 value of an ASCII digit byte (at most nine steps).
+fn fl_digit_i32(b: u32) -> i32 {
+    let mut d: i32 = 0;
+    let mut k: u32 = 48u32;
+    while k < b {
+        d = d + 1;
+        k = k + 1u32;
+    }
+    return d;
+}
+
+fn fl_parse_i32(s: text) -> Option(i32) {
+    let n: u32 = text_len(s);
+    if n == 0u32 { return Option::None; }
+    let negative: bool = fl_text_byte_or_zero(s, 0u32) == 45u32;
+    let mut i: u32 = 0u32;
+    if negative { i = 1u32; }
+    if i == n { return Option::None; }
+    // Accumulate toward negative so -2147483648 needs no overflow.
+    let mut acc: i32 = 0;
+    while i < n {
+        let b: u32 = fl_text_byte_or_zero(s, i);
+        if !fl_is_ascii_digit(b) { return Option::None; }
+        let d: i32 = fl_digit_i32(b);
+        // -2147483648 = -214748364 * 10 - 8
+        if acc < 0 - 214748364 || (acc == 0 - 214748364 && d > 8) { return Option::None; }
+        acc = acc * 10 - d;
+        i = i + 1u32;
+    }
+    if negative { return Option::Some(acc); }
+    if acc == 0 - 2147483647 - 1 { return Option::None; }
+    return Option::Some(0 - acc);
+}
+
+fn fl_text_slice_or_empty(s: text, start: u32, end: u32) -> text {
+    match text_slice(s, start, end) {
+        Option::Some(t) => { return t; }
+        Option::None => { return ""; }
+    }
+    return "";
+}
+
+// Joins parts with sep between consecutive parts; [] joins to "".
+fn fl_text_join(parts: Sequence(text), sep: text) -> text {
+    let mut out: text = "";
+    let mut first: bool = true;
+    for part in parts {
+        if first {
+            out = part;
+            first = false;
+        } else {
+            out = out + sep + part;
+        }
+    }
+    return out;
+}
+
+// Splits s at every non-overlapping occurrence of sep, left to right. An
+// empty sep returns [s]; n occurrences give n + 1 parts (empty parts kept),
+// so fl_text_join(fl_text_split(s, sep), sep) == s.
+fn fl_text_split(s: text, sep: text) -> Sequence(text) {
+    let mut out: Sequence(text) = [];
+    if text_is_empty(sep) { return push(out, s); }
+    let sep_len: u32 = text_len(sep);
+    let mut rest: text = s;
+    let mut searching: bool = true;
+    while searching {
+        match text_find(rest, sep) {
+            Option::Some(at) => {
+                out = push(out, fl_text_slice_or_empty(rest, 0u32, at));
+                rest = fl_text_slice_or_empty(rest, at + sep_len, text_len(rest));
+            }
+            Option::None => { searching = false; }
+        }
+    }
+    return push(out, rest);
+}
+
+// SEP-EVO-W1-G / GAP-08: positional formatting. Each "{}" in template, left
+// to right, is replaced by the next arg; args are inserted verbatim (a "{}"
+// inside an arg is not expanded). The placeholder count must equal
+// len(args), otherwise Option::None. There is no escape syntax: pass "{}" as
+// an arg to emit it literally. Values are formatted by the caller (to_text).
+fn fl_text_format(template: text, args: Sequence(text)) -> Option(text) {
+    let parts = fl_text_split(template, "{}");
+    let n = len(args);
+    if len(parts) != n + 1 { return Option::None; }
+    let mut out: text = parts[0];
+    for i in 0..n {
+        out = out + args[i] + parts[i + 1];
+    }
+    return Option::Some(out);
+}

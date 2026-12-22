@@ -1,0 +1,22 @@
+enum Dir { North, East, South, West }
+fn make(d: i32) -> Dir {
+    print("eval");
+    if d == 0 { return Dir::North; }
+    if d == 1 { return Dir::East; }
+    if d == 2 { return Dir::South; }
+    return Dir::West;
+}
+fn tick(x: bool) -> bool {
+    print("guard");
+    return x;
+}
+fn main() {
+    let a: i32 = match make(1) {
+        Dir::North | Dir::East if tick(false) => { 1 }
+        Dir::East | Dir::South => { 2 }
+        Dir::North | Dir::West => { 3 }
+        Dir::South => { 4 }
+    };
+    assert(a == 2);
+    return;
+}

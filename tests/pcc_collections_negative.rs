@@ -20,8 +20,9 @@ struct NegativeFixture {
 fn pcc_collections_negative_fixtures_fail_with_expected_markers() {
     let fixtures = [
         NegativeFixture {
-            path: "tests/fixtures/pcc/collections/fail/map_remove_unsupported.sm",
-            expected_markers: &["E0201", "unknown function", "map_remove"],
+            // SEP-W2: map_remove is native (rev30); the malformed key stays negative.
+            path: "tests/fixtures/pcc/collections/fail/map_remove_wrong_key_type.sm",
+            expected_markers: &["E0201", "builtin 'map_remove' key type", "does not match"],
         },
         NegativeFixture {
             path: "tests/fixtures/pcc/collections/fail/map_iteration_unsupported.sm",

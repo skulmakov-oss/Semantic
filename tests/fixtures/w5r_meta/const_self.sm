@@ -1,0 +1,2 @@
+const SELF: Sequence(i32) = [len(SELF)];
+fn main() { return; }

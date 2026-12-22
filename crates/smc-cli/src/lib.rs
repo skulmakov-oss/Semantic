@@ -21,12 +21,15 @@ mod canonical_json;
 pub mod compatibility;
 #[cfg(feature = "std")]
 mod config;
+mod contract_proof;
+mod contract_symbolic;
 #[cfg(feature = "std")]
 pub mod diagnostic_schema;
 #[cfg(feature = "std")]
 mod executable_bundle;
 #[cfg(feature = "std")]
 mod formatter;
+mod fp;
 #[cfg(feature = "std")]
 mod hub;
 #[cfg(feature = "std")]
@@ -39,9 +42,14 @@ pub mod lsp;
 mod package_manifest;
 mod platform_paths;
 #[cfg(feature = "std")]
+mod profile_migration;
+mod ring;
+mod sat;
+#[cfg(feature = "std")]
 mod schema_versioning;
 #[cfg(feature = "std")]
 mod source_access;
+mod tv;
 #[cfg(feature = "std")]
 mod ui_event_script;
 #[cfg(feature = "std")]

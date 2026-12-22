@@ -1,0 +1,3 @@
+const LATER_USER: Sequence(i32) = [FIRST];
+const FIRST: i32 = 1;
+fn main() { return; }

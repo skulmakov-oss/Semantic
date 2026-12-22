@@ -205,8 +205,8 @@ fn fold_constants_and_identities(instrs: &mut Vec<IrInstr>) -> u32 {
             IrInstr::JmpIf { cond, label } => {
                 out.push(IrInstr::JmpIf { cond, label });
             }
-            IrInstr::Assert { cond } => {
-                out.push(IrInstr::Assert { cond });
+            IrInstr::Assert { cond, origin } => {
+                out.push(IrInstr::Assert { cond, origin });
             }
             IrInstr::Call { dst, name, args } => {
                 out.push(IrInstr::Call { dst, name, args });
@@ -559,28 +559,37 @@ fn fold_constants_and_identities(instrs: &mut Vec<IrInstr>) -> u32 {
                 out.push(IrInstr::QTruthImpl { dst, lhs, rhs });
             }
             IrInstr::CmpEq { dst, lhs, rhs } => {
-                match (cst.get(&lhs).copied(), cst.get(&rhs).copied()) {
-                    (Some(a), Some(b)) => {
+                match cst
+                    .get(&lhs)
+                    .copied()
+                    .zip(cst.get(&rhs).copied())
+                    .and_then(|(a, b)| const_eq(a, b))
+                {
+                    Some(eq) => {
                         rewrites = rewrites.saturating_add(1);
-                        let eq = const_eq(a, b);
                         cst.insert(dst, ConstVal::Bool(eq));
                         out.push(IrInstr::LoadBool { dst, val: eq });
                     }
-                    _ => {
+                    None => {
                         cst.remove(&dst);
                         out.push(IrInstr::CmpEq { dst, lhs, rhs });
                     }
                 }
             }
             IrInstr::CmpNe { dst, lhs, rhs } => {
-                match (cst.get(&lhs).copied(), cst.get(&rhs).copied()) {
-                    (Some(a), Some(b)) => {
+                match cst
+                    .get(&lhs)
+                    .copied()
+                    .zip(cst.get(&rhs).copied())
+                    .and_then(|(a, b)| const_eq(a, b))
+                {
+                    Some(eq) => {
                         rewrites = rewrites.saturating_add(1);
-                        let ne = !const_eq(a, b);
+                        let ne = !eq;
                         cst.insert(dst, ConstVal::Bool(ne));
                         out.push(IrInstr::LoadBool { dst, val: ne });
                     }
-                    _ => {
+                    None => {
                         cst.remove(&dst);
                         out.push(IrInstr::CmpNe { dst, lhs, rhs });
                     }
@@ -1023,15 +1032,17 @@ fn quad_or_const(a: QuadVal, b: QuadVal) -> QuadVal {
     u8_to_quad_const(quad_to_u8_const(a) | quad_to_u8_const(b))
 }
 
-fn const_eq(a: ConstVal, b: ConstVal) -> bool {
+/// S12-03: returns `None` on mismatched `ConstVal` variants so `CmpEq`/`CmpNe`
+/// never folds away a VM `TypeMismatchRuntime` trap on untyped/raw IR.
+fn const_eq(a: ConstVal, b: ConstVal) -> Option<bool> {
     match (a, b) {
-        (ConstVal::Quad(x), ConstVal::Quad(y)) => x == y,
-        (ConstVal::Bool(x), ConstVal::Bool(y)) => x == y,
-        (ConstVal::F64(x), ConstVal::F64(y)) => x == y,
-        (ConstVal::I32(x), ConstVal::I32(y)) => x == y,
-        (ConstVal::U32(x), ConstVal::U32(y)) => x == y,
-        (ConstVal::Fx(x), ConstVal::Fx(y)) => x == y,
-        _ => false,
+        (ConstVal::Quad(x), ConstVal::Quad(y)) => Some(x == y),
+        (ConstVal::Bool(x), ConstVal::Bool(y)) => Some(x == y),
+        (ConstVal::F64(x), ConstVal::F64(y)) => Some(x == y),
+        (ConstVal::I32(x), ConstVal::I32(y)) => Some(x == y),
+        (ConstVal::U32(x), ConstVal::U32(y)) => Some(x == y),
+        (ConstVal::Fx(x), ConstVal::Fx(y)) => Some(x == y),
+        _ => None,
     }
 }
 
@@ -1546,5 +1557,41 @@ mod tests {
             "one-sided SubF64 identity must not be elided over raw IR, got {:?}",
             module.functions[0].instrs
         );
+    }
+
+    #[test]
+    fn crystalfold_does_not_fold_mismatched_const_cmp_eq_or_ne() {
+        let mut module = IrModule {
+            functions: vec![IrFunction {
+                name: "main".to_string(),
+                instrs: vec![
+                    IrInstr::LoadI32 { dst: 0, val: 1 },
+                    IrInstr::LoadBool { dst: 1, val: true },
+                    IrInstr::CmpEq {
+                        dst: 2,
+                        lhs: 0,
+                        rhs: 1,
+                    },
+                    IrInstr::CmpNe {
+                        dst: 3,
+                        lhs: 0,
+                        rhs: 1,
+                    },
+                ],
+                ownership_events: Vec::new(),
+                params: Vec::new(),
+            }],
+        };
+
+        let rep = CrystalFoldPass.run(&mut module).expect("valid fixture");
+        assert_eq!(rep.num_rewrites, 0);
+        assert!(matches!(
+            module.functions[0].instrs[2],
+            IrInstr::CmpEq { .. }
+        ));
+        assert!(matches!(
+            module.functions[0].instrs[3],
+            IrInstr::CmpNe { .. }
+        ));
     }
 }

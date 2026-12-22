@@ -1,0 +1,32 @@
+// SEP-W5 S11 / RO-07-1: closure witnesses built from the program's own
+// lambdas (typed by a checked call) with sampled captured values.
+
+// A closure counterexample: the default lambda, argument 7.
+fn apply(f: Closure(i32 -> i32), x: i32) -> i32 {
+    let y: i32 = f(x);
+    assert(y != 7);
+    return y;
+}
+
+// A captured-environment witness: only a non-default capture fails.
+fn at_zero(f: Closure(i32 -> i32)) -> i32 {
+    let a: i32 = f(0);
+    assert(a != 64);
+    return a;
+}
+
+// No program lambda has this type: no witness, and the detail says why.
+fn pred(p: Closure(i32 -> bool), x: i32) -> bool {
+    let b: bool = p(x);
+    assert(b || x != 3);
+    return b;
+}
+
+fn main() {
+    let off: i32 = 2;
+    let g: Closure(i32 -> i32) = (v => v + off);
+    let r: i32 = apply(g, 1);
+    let t: i32 = at_zero(g);
+    assert(r == 3 && t == 2);
+    return;
+}

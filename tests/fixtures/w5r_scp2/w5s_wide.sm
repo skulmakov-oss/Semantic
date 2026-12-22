@@ -1,0 +1,68 @@
+// SEP-W5S / RO-07-4: wide integers, fixed point, floats and closures in scp-2.
+
+fn w_i64_sum(a: i64, b: i64) -> i64
+    requires(a >= 0i64 && b >= 0i64)
+    ensures(result >= a)
+{
+    return a + b;
+}
+
+fn w_u8_inc(a: u8) -> u8
+    ensures(result > a)
+{
+    return a + 1u8;
+}
+
+fn w_u64_divmod(a: u64, b: u64) -> u64
+    requires(b != 0u64)
+    ensures(result * b + a % b == a)
+{
+    return a / b;
+}
+
+fn w_i64_shift(a: i64, s: i64) -> i64
+    requires(s >= 0i64 && s < 8i64)
+    ensures(result == a << s || true)
+{
+    return a >> s;
+}
+
+fn bad_i16_mul(a: i16) -> i16
+    ensures(result != 1000i16)
+{
+    return a * 10i16;
+}
+
+fn bad_u16_cast(a: u16) -> i16
+    ensures(result >= 0i16)
+{
+    return (a as i16) - 1i16;
+}
+
+fn bad_fx_half(a: fx) -> fx
+    ensures(result * 2.0fx == a)
+{
+    return a / 2.0fx;
+}
+
+fn f_nan_breaks_reflexivity(a: f64) -> f64
+    ensures(result == result)
+{
+    return a + 1.0;
+}
+
+fn f_independent(a: f64, k: i32) -> i32
+    requires(k > 0)
+    ensures(result > 0)
+{
+    let unused = a * 2.0;
+    return k;
+}
+
+fn cl_param(f: Closure(quad -> quad), x: quad) -> quad
+    ensures(x == x)
+{
+    return f(x);
+}
+
+fn main() { return; }

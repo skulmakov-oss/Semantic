@@ -75,3 +75,40 @@ fn checked_replace<T>(items: Sequence(T), index: i32, value: T) -> Option(Sequen
 fn put<T>(map: Map(i32, T), key: i32, value: T) -> Map(i32, T) {
     return map_set(map, key, value);
 }
+
+// SEP-W3: higher-order collection functions and generic key interning.
+fn seq_map<A, B>(items: Sequence(A), f: Closure(A -> B)) -> Sequence(B) {
+    let mut out: Sequence(B) = [];
+    for item in items { out = push(out, f(item)); }
+    return out;
+}
+
+fn seq_filter<T>(items: Sequence(T), keep: Closure(T -> bool)) -> Sequence(T) {
+    let mut out: Sequence(T) = [];
+    for item in items {
+        if keep(item) { out = push(out, item); }
+    }
+    return out;
+}
+
+fn seq_fold<T, A>(items: Sequence(T), init: A, f: Closure(A, T -> A)) -> A {
+    let mut acc = init;
+    for item in items { acc = f(acc, item); }
+    return acc;
+}
+
+fn seq_contains<T: Eq>(items: Sequence(T), value: T) -> bool {
+    for item in items {
+        if item == value { return true; }
+    }
+    return false;
+}
+
+// Dense id for `key`: the existing id, or the next one (map_len) after
+// inserting it. Interned ids index a dense Sequence afterwards (GAP-04).
+fn key_intern<K>(ids: Map(K, i32), key: K) -> (Map(K, i32), i32) {
+    let found: i32 = map_get(ids, key, 0 - 1);
+    if found >= 0 { return (ids, found); }
+    let id: i32 = map_len(ids);
+    return (map_set(ids, key, id), id);
+}

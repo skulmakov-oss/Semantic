@@ -3,9 +3,9 @@ use crate::types::{
     AdtCtorExpr, AdtDecl, AdtMatchPattern, AdtPatternItem, AdtVariant, AstArena, BinaryOp,
     BlockExpr, CallArg, CaptureMode, ClosureCapturePolicy, ClosureLiteral, ClosureValueFamily,
     ExecutableImport, ExecutableImportSelectItem, Expr, ExprId, FrontendError, FrontendErrorDetail,
-    FrontendErrorItem, Function, GrammarAdmission, IfExpr, IfLetExpr, ImplDecl, IntRangePattern,
-    IterableLoopDesugaring, LogosAtom, LogosCompareOp, LogosCondition, LogosEntity,
-    LogosEntityField, LogosEntityFieldKind, LogosEvidenceOp, LogosImport, LogosLaw,
+    FrontendErrorItem, Function, GrammarAdmission, IfExpr, IfLetExpr, ImplDecl, IntKind,
+    IntRangePattern, IterableLoopDesugaring, LogosAtom, LogosCompareOp, LogosCondition,
+    LogosEntity, LogosEntityField, LogosEntityFieldKind, LogosEvidenceOp, LogosImport, LogosLaw,
     LogosLegacyDirective, LogosLegacyDirectiveKind, LogosProgram, LogosSystem, LogosWhen, LoopExpr,
     MapType, MatchArm, MatchExpr, MatchExprArm, MatchPattern, NumericLiteral, Program, QuadVal,
     RangeExpr, RecordDecl, RecordField, RecordFieldExpr, RecordInitField, RecordLiteralExpr,
@@ -206,7 +206,7 @@ pub fn parse_rustlike_with_profile(
     profile: &ParserProfile,
 ) -> Result<Program, FrontendError> {
     canonical_profile_admission(profile)?;
-    let tokens = lex_tokens(input)?;
+    let tokens = crate::meta::expand_tokens(lex_tokens(input)?)?;
     let mut p = Parser {
         tokens,
         idx: 0,
@@ -216,11 +216,42 @@ pub fn parse_rustlike_with_profile(
         type_param_scope: Vec::new(),
         self_type_scope: None,
         if_head: false,
+        try_ok: false,
+        try_ret: None,
+        try_counter: 0,
         logos_recovery: LogosRecoveryState::default(),
+        saw_units: false,
         #[cfg(test)]
         recovery_token_visits: 0,
     };
-    p.parse_program()
+    let mut program = p.parse_program()?;
+    if p.saw_units {
+        infer_derived_units(&mut program);
+    }
+    Ok(program)
+}
+
+/// Upper bound on derived units interned by [`infer_derived_units`].
+const MAX_INFERRED_UNITS: usize = 256;
+
+/// SEP-W5T / RO-09-6: a product or quotient of measured values has a derived
+/// unit (`f64[m] * f64[s]` is `f64[m*s]`) even when no annotation names it.
+/// Types refer to units by interned symbol, so this fixpoint interns each
+/// derived unit the checker reports as missing, until the program checks or
+/// fails for another reason. Only programs with unit annotations run it. The
+/// bound keeps it total; past it the checker's own diagnostic stands.
+fn infer_derived_units(program: &mut Program) {
+    for _ in 0..MAX_INFERRED_UNITS {
+        match crate::typecheck::type_check_program(program) {
+            Err(e) => match crate::typecheck::missing_unit_name(&e) {
+                Some(name) if !program.arena.symbol_to_id.contains_key(&name) => {
+                    program.arena.intern_symbol(&name);
+                }
+                _ => return,
+            },
+            Ok(()) => return,
+        }
+    }
 }
 
 pub fn parse_logos_with_profile(
@@ -238,7 +269,11 @@ pub fn parse_logos_with_profile(
         type_param_scope: Vec::new(),
         self_type_scope: None,
         if_head: false,
+        try_ok: false,
+        try_ret: None,
+        try_counter: 0,
         logos_recovery: LogosRecoveryState::default(),
+        saw_units: false,
         #[cfg(test)]
         recovery_token_visits: 0,
     };
@@ -268,8 +303,12 @@ pub fn admit_program_with_profile(
     if let Err(e) = canonical_profile_admission(profile) {
         return GrammarAdmission::Exclusive(Err(e));
     }
+    let tokens = match crate::meta::expand_tokens(tokens.to_vec()) {
+        Ok(tokens) => tokens,
+        Err(e) => return GrammarAdmission::Exclusive(Err(e)),
+    };
     let mut p = Parser {
-        tokens: tokens.to_vec(),
+        tokens,
         idx: 0,
         source: source.to_string(),
         arena: AstArena::default(),
@@ -277,7 +316,11 @@ pub fn admit_program_with_profile(
         type_param_scope: Vec::new(),
         self_type_scope: None,
         if_head: false,
+        try_ok: false,
+        try_ret: None,
+        try_counter: 0,
         logos_recovery: LogosRecoveryState::default(),
+        saw_units: false,
         #[cfg(test)]
         recovery_token_visits: 0,
     };
@@ -303,7 +346,11 @@ pub fn admit_logos_program_with_profile(
         type_param_scope: Vec::new(),
         self_type_scope: None,
         if_head: false,
+        try_ok: false,
+        try_ret: None,
+        try_counter: 0,
         logos_recovery: LogosRecoveryState::default(),
+        saw_units: false,
         #[cfg(test)]
         recovery_token_visits: 0,
     };
@@ -330,6 +377,8 @@ impl EvidenceBasis {
 }
 
 struct Parser<'a> {
+    /// SEP-W5T / RO-09-6: a unit annotation was parsed (gates unit inference).
+    saw_units: bool,
     tokens: Vec<Token>,
     idx: usize,
     source: String,
@@ -354,6 +403,15 @@ struct Parser<'a> {
     /// scrutinee of an `if let` (not inside blocks nested in it). There, a
     /// brace group directly followed by `else` is the then-block.
     if_head: bool,
+    /// SEP-EVO-W1-D / HOLD-1: set by `parse_block` immediately before each
+    /// direct statement and consumed by `parse_stmt`, so `let v = e?;` is
+    /// admitted only as a direct statement of a statement block.
+    try_ok: bool,
+    /// SEP-EVO-W1-D / HOLD-1: declared return type of the function whose body
+    /// is being parsed; selects the Option or Result propagation patterns.
+    try_ret: Option<Type>,
+    /// SEP-EVO-W1-D / HOLD-1: per-parse counter for hidden `try#n` bindings.
+    try_counter: usize,
     #[cfg(test)]
     recovery_token_visits: usize,
 }
@@ -388,6 +446,7 @@ impl<'a> Parser<'a> {
         let mut functions = Vec::new();
         let mut traits = Vec::new();
         let mut impls = Vec::new();
+        let mut consts = Vec::new();
         loop {
             let i = self.next_non_layout_idx();
             if i >= self.tokens.len() {
@@ -406,6 +465,7 @@ impl<'a> Parser<'a> {
                 TokenKind::KwSchema => schemas.push(self.parse_schema_decl()?),
                 TokenKind::KwTrait => traits.push(self.parse_trait_decl()?),
                 TokenKind::KwImpl => impls.push(self.parse_impl_decl()?),
+                TokenKind::KwConst => consts.push(self.parse_stmt()?),
                 _ => {
                     return Err(FrontendError {
                         detail: None,
@@ -417,7 +477,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(Program {
+        let mut program = Program {
             arena: ::core::mem::take(&mut self.arena),
             imports,
             adts,
@@ -426,7 +486,10 @@ impl<'a> Parser<'a> {
             functions,
             traits,
             impls,
-        })
+        };
+        crate::meta::apply_consts(&mut program, &consts)?;
+        crate::nominal_generics::materialize_nominal_instances(&mut program)?;
+        Ok(program)
     }
 
     /// SSF-09 Decision E: RustLike's own admission scan. Mirrors
@@ -456,6 +519,7 @@ impl<'a> Parser<'a> {
         let mut functions = Vec::new();
         let mut traits = Vec::new();
         let mut impls = Vec::new();
+        let mut consts = Vec::new();
         let outcome: Result<Program, FrontendError> = loop {
             let i = self.next_non_layout_idx();
             if i >= self.tokens.len() {
@@ -522,6 +586,13 @@ impl<'a> Parser<'a> {
                         Err(e) => break Err(e),
                     }
                 }
+                TokenKind::KwConst => {
+                    basis.promote(EvidenceBasis::Exclusive);
+                    match self.parse_stmt() {
+                        Ok(stmt) => consts.push(stmt),
+                        Err(e) => break Err(e),
+                    }
+                }
                 _ => {
                     break Err(FrontendError {
                         detail: None,
@@ -533,15 +604,20 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        .map(|()| Program {
-            arena: ::core::mem::take(&mut self.arena),
-            imports,
-            adts,
-            records,
-            schemas,
-            functions,
-            traits,
-            impls,
+        .and_then(|()| {
+            let mut program = Program {
+                arena: ::core::mem::take(&mut self.arena),
+                imports,
+                adts,
+                records,
+                schemas,
+                functions,
+                traits,
+                impls,
+            };
+            crate::meta::apply_consts(&mut program, &consts)?;
+            crate::nominal_generics::materialize_nominal_instances(&mut program)?;
+            Ok(program)
         });
         match basis {
             EvidenceBasis::None => GrammarAdmission::NoClaim,
@@ -661,7 +737,8 @@ impl<'a> Parser<'a> {
                 };
                 params.push((pname, pty));
                 param_defaults.push(default);
-                if self.eat(TokenKind::Comma) {
+                // SEP-EVO-W1-D / GAP-06: one optional trailing comma.
+                if self.eat(TokenKind::Comma) && !self.check(TokenKind::RParen) {
                     continue;
                 }
                 break;
@@ -674,6 +751,7 @@ impl<'a> Parser<'a> {
             Type::Unit
         };
         let (requires, ensures, invariants) = self.parse_contract_clauses()?;
+        let outer_try_ret = self.try_ret.replace(ret.clone());
         let body = if self.eat(TokenKind::Assign) {
             let expr = self.parse_expr()?;
             self.expect(
@@ -684,6 +762,7 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_block()?
         };
+        self.try_ret = outer_try_ret;
         self.pop_type_param_scope(type_params.len());
         Ok(Function {
             name,
@@ -865,7 +944,7 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::Colon, "expected ':' after parameter name")?;
                 let pty = self.parse_type()?;
                 params.push((pname, pty));
-                if self.eat(TokenKind::Comma) {
+                if self.eat(TokenKind::Comma) && !self.check(TokenKind::RParen) {
                     continue;
                 }
                 break;
@@ -1225,11 +1304,150 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LBrace, "expected '{'")?;
         let mut out = Vec::new();
         while !self.check(TokenKind::RBrace) {
+            self.try_ok = true;
             out.push(self.parse_stmt()?);
         }
         self.expect(TokenKind::RBrace, "expected '}'")?;
         self.if_head = outer_if_head;
         Ok(out)
+    }
+
+    /// SEP-EVO-W1-D / HOLD-1: bounded `?` propagation, as a block-continuation
+    /// desugaring onto existing statements (no new AST node, IR or opcode).
+    ///
+    /// `let [mut] v [: T] = e?; rest` in a function returning `Option(_)`
+    /// becomes
+    /// `match e { Option::Some(#p) => { let [mut] v [: T] = #p; rest }
+    ///            Option::None => { return Option::None; } }`
+    /// and in a function returning `Result(_, E)`
+    /// `match e { Result::Ok(#p) => { let ... = #p; rest }
+    ///            Result::Err(#e) => { return Result::Err(#e); } }`.
+    /// `rest` is every remaining statement of the enclosing statement block,
+    /// so scoping and evaluation order are unchanged. The existing checker
+    /// enforces the family and error-type rules (a mismatched operand fails
+    /// the match pattern; a mismatched `E` fails the `return`), exhaustive
+    /// unguarded matches count as returning under the S2043 amendment, and
+    /// `return` stays rejected wherever it was (closures, value loops).
+    /// `#p`/`#e` contain `#`, so they never collide with source names.
+    fn parse_let_try_continuation(
+        &mut self,
+        try_ok: bool,
+        name: SymbolId,
+        name_pos: usize,
+        is_mut: bool,
+        ty: Option<Type>,
+        value: ExprId,
+    ) -> Result<StmtId, FrontendError> {
+        let question_pos = self.pos();
+        if !try_ok {
+            return Err(FrontendError {
+                detail: None,
+                pos: question_pos,
+                message: "'?' is admitted only as the whole initializer of a 'let' statement \
+                          directly inside a statement block"
+                    .to_string(),
+            });
+        }
+        // `?` applies to the whole initializer. Where Rust precedence would
+        // bind it to the last operand (`a + o?`), reject instead of silently
+        // propagating over the whole operator expression; no binary, unary or
+        // range expression has an Option/Result type here anyway.
+        if matches!(
+            self.arena.expr(value),
+            Expr::Binary(..) | Expr::Unary(..) | Expr::Range(..)
+        ) {
+            return Err(FrontendError {
+                detail: None,
+                pos: question_pos,
+                message: "'?' must follow a call, variable, field, index, block, if or match \
+                          expression; it never applies to an operator expression"
+                    .to_string(),
+            });
+        }
+        let (family, ok_variant, fail_variant) = match self.try_ret.as_ref() {
+            Some(Type::Option(_)) => ("Option", "Some", "None"),
+            Some(Type::Result(..)) => ("Result", "Ok", "Err"),
+            _ => {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: question_pos,
+                    message: "'?' requires the enclosing function to return Option(T) or \
+                              Result(T, E)"
+                        .to_string(),
+                });
+            }
+        };
+        self.expect(TokenKind::Question, "expected '?'")?;
+        self.expect(TokenKind::Semi, "expected ';' after '?'")?;
+        let n = self.try_counter;
+        self.try_counter += 1;
+        let payload = self.arena.intern_symbol(&format!("try#{n}"));
+        let residual = self.arena.intern_symbol(&format!("try#{n}#residual"));
+        let adt_name = self.arena.intern_symbol(family);
+        let ok_name = self.arena.intern_symbol(ok_variant);
+        let fail_name = self.arena.intern_symbol(fail_variant);
+
+        let bound = self.arena.alloc_expr(Expr::Var(payload));
+        let let_stmt = self.arena.alloc_stmt(Stmt::Let {
+            name,
+            is_mut,
+            ty,
+            value: bound,
+        });
+        self.arena.set_stmt_anchor(let_stmt, name_pos);
+        let mut ok_block = vec![let_stmt];
+        while !self.check(TokenKind::RBrace) {
+            self.try_ok = true;
+            ok_block.push(self.parse_stmt()?);
+        }
+
+        let is_result = family == "Result";
+        let (fail_items, fail_payload) = if is_result {
+            (
+                vec![AdtPatternItem::Bind {
+                    name: residual,
+                    capture: CaptureMode::Move,
+                }],
+                vec![self.arena.alloc_expr(Expr::Var(residual))],
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let fail_value = self.arena.alloc_expr(Expr::AdtCtor(AdtCtorExpr {
+            adt_name,
+            variant_name: fail_name,
+            payload: fail_payload,
+        }));
+        let fail_return = self.arena.alloc_stmt(Stmt::Return(Some(fail_value)));
+        let arms = vec![
+            MatchArm {
+                pat: MatchPattern::Adt(AdtMatchPattern {
+                    adt_name,
+                    variant_name: ok_name,
+                    items: vec![AdtPatternItem::Bind {
+                        name: payload,
+                        capture: CaptureMode::Move,
+                    }],
+                }),
+                guard: None,
+                block: ok_block,
+            },
+            MatchArm {
+                pat: MatchPattern::Adt(AdtMatchPattern {
+                    adt_name,
+                    variant_name: fail_name,
+                    items: fail_items,
+                }),
+                guard: None,
+                block: vec![fail_return],
+            },
+        ];
+        // No anchor: the synthesized match has no `match` token to prove.
+        Ok(self.arena.alloc_stmt(Stmt::Match {
+            scrutinee: value,
+            arms,
+            default: None,
+        }))
     }
 
     /// S2043 CP05: parses an `if` condition or `if let` scrutinee with the
@@ -1242,6 +1460,32 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt(&mut self) -> Result<StmtId, FrontendError> {
+        let start = self.anchor_start();
+        let id = self.parse_stmt_unanchored()?;
+        if let Some(start) = start {
+            self.arena.anchor_stmt_start(id, start);
+        }
+        Ok(id)
+    }
+
+    /// SEP-W5T / RO-09-1: the offset of the first token of the construct
+    /// about to be parsed (separators and layout tokens are not part of it).
+    /// Anchors use this, not `pos()`: `check` looks past layout tokens, so
+    /// the raw index can still sit on the preceding line's newline.
+    fn anchor_start(&self) -> Option<usize> {
+        self.tokens[self.idx.min(self.tokens.len())..]
+            .iter()
+            .find(|t| {
+                !matches!(
+                    t.kind,
+                    TokenKind::Semi | TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent
+                )
+            })
+            .map(|t| t.pos)
+    }
+
+    fn parse_stmt_unanchored(&mut self) -> Result<StmtId, FrontendError> {
+        let try_ok = core::mem::replace(&mut self.try_ok, false);
         if self.eat(TokenKind::KwConst) {
             let name = self.expect_symbol()?;
             let ty = if self.eat(TokenKind::Colon) {
@@ -1292,6 +1536,9 @@ impl<'a> Parser<'a> {
                     });
                 }
                 let items = self.parse_tuple_pattern_items_after_lparen()?;
+                // SEP-W6-01 P1-C: a name may be bound once per destructuring
+                // let at every nesting depth, as within one tuple level.
+                self.reject_repeated_nested_tuple_binding(&items)?;
                 let ty = if self.eat(TokenKind::Colon) {
                     Some(self.parse_type()?)
                 } else {
@@ -1308,6 +1555,27 @@ impl<'a> Parser<'a> {
                         else_return,
                     }));
                 }
+                // SEP-W6-01 P1-C: a plain (no `else`) tuple destructuring
+                // bind must be irrefutable at every nesting depth; a quad
+                // literal anywhere in it, nested included, still requires
+                // let-else. (Before W6-01 a nested literal reached lowering
+                // and was rejected there with the nested-tuple message.)
+                fn tuple_pattern_has_quad_literal(items: &[TuplePatternItem]) -> bool {
+                    items.iter().any(|item| match item {
+                        TuplePatternItem::QuadLiteral(_) => true,
+                        TuplePatternItem::Nested(nested) => tuple_pattern_has_quad_literal(nested),
+                        TuplePatternItem::Bind { .. } | TuplePatternItem::Discard => false,
+                    })
+                }
+                if tuple_pattern_has_quad_literal(&items) {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: self.pos(),
+                        message:
+                            "quad literal tuple patterns currently require let-else; plain tuple destructuring bind supports only name/_/ref items"
+                                .to_string(),
+                    });
+                }
                 // M9.4 Wave 3: if any item is Nested, emit LetElseTuple (no else arm)
                 // so the typecheck path can handle recursive binding.
                 // Note: `=` and `value` are already consumed above.
@@ -1323,22 +1591,10 @@ impl<'a> Parser<'a> {
                         else_return: None,
                     }));
                 }
-                if items
-                    .iter()
-                    .any(|item| matches!(item, TuplePatternItem::QuadLiteral(_)))
-                {
-                    return Err(FrontendError {
-                        detail: None,
-                        pos: self.pos(),
-                        message:
-                            "quad literal tuple patterns currently require let-else; plain tuple destructuring bind supports only name/_/ref items"
-                                .to_string(),
-                    });
-                }
                 self.expect(TokenKind::Semi, "expected ';'")?;
                 return Ok(self.arena.alloc_stmt(Stmt::LetTuple { items, ty, value }));
             }
-            let name_pos = self.pos();
+            let name_pos = self.anchor_start().unwrap_or_else(|| self.pos());
             let name = self.expect_symbol()?;
             if self.check(TokenKind::LBrace) {
                 if let_is_mut {
@@ -1376,6 +1632,10 @@ impl<'a> Parser<'a> {
             };
             self.expect(TokenKind::Assign, "expected '='")?;
             let value = self.parse_expr()?;
+            if self.check(TokenKind::Question) {
+                return self
+                    .parse_let_try_continuation(try_ok, name, name_pos, let_is_mut, ty, value);
+            }
             if self.check(TokenKind::KwElse) {
                 return Err(FrontendError {
                     detail: None,
@@ -1445,6 +1705,29 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat(TokenKind::KwWhile) {
+            // SEP-W3: `while let P = e { body }` is
+            // `loop { match e { P => { body } _ => { break; } } }`; `e` is
+            // re-evaluated each iteration, `continue`/`break` keep their
+            // loop meaning.
+            if self.eat(TokenKind::KwLet) {
+                let pat = self.parse_match_pattern()?;
+                self.expect(TokenKind::Assign, "expected '=' after pattern in while-let")?;
+                let scrutinee = self.parse_if_head_expr()?;
+                let block = self.parse_block()?;
+                let exit = self.arena.alloc_stmt(Stmt::Break(None));
+                let matched = self.arena.alloc_stmt(Stmt::Match {
+                    scrutinee,
+                    arms: vec![MatchArm {
+                        pat,
+                        guard: None,
+                        block,
+                    }],
+                    default: Some(vec![exit]),
+                });
+                return Ok(self.arena.alloc_stmt(Stmt::Loop {
+                    body: vec![matched],
+                }));
+            }
             let condition = self.parse_expr()?;
             let body = self.parse_block()?;
             return Ok(self.arena.alloc_stmt(Stmt::While { condition, body }));
@@ -1486,6 +1769,10 @@ impl<'a> Parser<'a> {
             }));
         }
         if self.eat(TokenKind::KwIf) {
+            if self.check(TokenKind::KwLet) {
+                let stmt = self.parse_if_after_kw_if()?;
+                return Ok(self.arena.alloc_stmt(stmt));
+            }
             let condition = self.parse_if_head_expr()?;
             let then_block = self.parse_block()?;
             let else_block = if self.eat(TokenKind::KwElse) {
@@ -1563,6 +1850,46 @@ impl<'a> Parser<'a> {
             i += 1;
         }
         self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::Assign)
+    }
+
+    /// SEP-W6-01 P1-C: rejects a binding name repeated across nesting
+    /// levels of a destructuring let (`let ((a, b), a) = ...`), with the
+    /// same diagnostic a repeat within one level already gets; each level
+    /// is already checked while it is parsed.
+    fn reject_repeated_nested_tuple_binding(
+        &self,
+        items: &[TuplePatternItem],
+    ) -> Result<(), FrontendError> {
+        fn collect(items: &[TuplePatternItem], out: &mut Vec<SymbolId>) {
+            for item in items {
+                match item {
+                    TuplePatternItem::Bind { name, .. } => out.push(*name),
+                    TuplePatternItem::Nested(nested) => collect(nested, out),
+                    TuplePatternItem::Discard | TuplePatternItem::QuadLiteral(_) => {}
+                }
+            }
+        }
+        if !items
+            .iter()
+            .any(|item| matches!(item, TuplePatternItem::Nested(_)))
+        {
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        collect(items, &mut names);
+        for (index, name) in names.iter().enumerate() {
+            if names[..index].contains(name) {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: self.pos(),
+                    message: format!(
+                        "tuple destructuring pattern cannot repeat '{}'",
+                        self.arena.symbol_name(*name)
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn parse_tuple_pattern_items_after_lparen(
@@ -1819,6 +2146,33 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_if_after_kw_if(&mut self) -> Result<Stmt, FrontendError> {
+        // SEP-W4: statement `if let P = e { .. } [else ..]` is a statement
+        // match with one arm and a (possibly empty) default arm.
+        if self.eat(TokenKind::KwLet) {
+            let pat = self.parse_match_pattern()?;
+            self.expect(TokenKind::Assign, "expected '=' after pattern in if-let")?;
+            let scrutinee = self.parse_if_head_expr()?;
+            let block = self.parse_block()?;
+            let default = if self.eat(TokenKind::KwElse) {
+                if self.eat(TokenKind::KwIf) {
+                    let nested = self.parse_if_after_kw_if()?;
+                    vec![self.arena.alloc_stmt(nested)]
+                } else {
+                    self.parse_block()?
+                }
+            } else {
+                Vec::new()
+            };
+            return Ok(Stmt::Match {
+                scrutinee,
+                arms: vec![MatchArm {
+                    pat,
+                    guard: None,
+                    block,
+                }],
+                default: Some(default),
+            });
+        }
         let condition = self.parse_if_head_expr()?;
         let then_block = self.parse_block()?;
         let else_block = if self.eat(TokenKind::KwElse) {
@@ -1839,7 +2193,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<ExprId, FrontendError> {
-        self.parse_where()
+        let start = self.anchor_start();
+        let id = self.parse_where()?;
+        if let Some(start) = start {
+            self.arena.anchor_expr_start(id, start);
+        }
+        Ok(id)
     }
 
     fn parse_where(&mut self) -> Result<ExprId, FrontendError> {
@@ -1863,33 +2222,99 @@ impl<'a> Parser<'a> {
 
     fn parse_impl(&mut self) -> Result<ExprId, FrontendError> {
         let mut left = self.parse_or()?;
-        while self.eat(TokenKind::Implies) {
+        loop {
+            let op_pos = self.pos();
+            if !self.eat(TokenKind::Implies) {
+                break;
+            }
             let right = self.parse_or()?;
             left = self
                 .arena
                 .alloc_expr(Expr::Binary(left, BinaryOp::Implies, right));
+            self.arena.set_operator_anchor(left, op_pos);
         }
         Ok(left)
     }
 
+    /// SEP-W3: `a and b` / `a or b` are the explicit short-circuit
+    /// operators on bool: they desugar to `if a { b } else { false }` /
+    /// `if a { true } else { b }`, so `b` is evaluated only when needed.
+    /// `&&`/`||` keep their existing eager evaluation and quad lattice
+    /// meaning. `and`/`or` are contextual: only an identifier in infix
+    /// position (never valid there before), so they stay usable as names.
+    fn eat_contextual_infix(&mut self, word: &str) -> bool {
+        let idx = self.next_non_layout_idx();
+        let is_word = self
+            .tokens
+            .get(idx)
+            .is_some_and(|t| t.kind == TokenKind::Ident && t.text == word);
+        if is_word {
+            self.eat(TokenKind::Ident)
+        } else {
+            false
+        }
+    }
+
+    fn short_circuit(&mut self, left: ExprId, right: ExprId, is_and: bool) -> ExprId {
+        let constant = self.arena.alloc_expr(Expr::BoolLiteral(!is_and));
+        let (then_tail, else_tail) = if is_and {
+            (right, constant)
+        } else {
+            (constant, right)
+        };
+        self.arena.alloc_expr(Expr::If(IfExpr {
+            condition: left,
+            then_block: BlockExpr {
+                statements: Vec::new(),
+                tail: then_tail,
+            },
+            else_block: BlockExpr {
+                statements: Vec::new(),
+                tail: else_tail,
+            },
+        }))
+    }
+
     fn parse_or(&mut self) -> Result<ExprId, FrontendError> {
         let mut left = self.parse_and()?;
-        while self.eat(TokenKind::OrOr) {
+        loop {
+            let op_pos = self.pos();
+            if self.eat_contextual_infix("or") {
+                let right = self.parse_and()?;
+                left = self.short_circuit(left, right, false);
+                self.arena.set_operator_anchor(left, op_pos);
+                continue;
+            }
+            if !self.eat(TokenKind::OrOr) {
+                break;
+            }
             let right = self.parse_and()?;
             left = self
                 .arena
                 .alloc_expr(Expr::Binary(left, BinaryOp::OrOr, right));
+            self.arena.set_operator_anchor(left, op_pos);
         }
         Ok(left)
     }
 
     fn parse_and(&mut self) -> Result<ExprId, FrontendError> {
         let mut left = self.parse_eq()?;
-        while self.eat(TokenKind::AndAnd) {
+        loop {
+            let op_pos = self.pos();
+            if self.eat_contextual_infix("and") {
+                let right = self.parse_eq()?;
+                left = self.short_circuit(left, right, true);
+                self.arena.set_operator_anchor(left, op_pos);
+                continue;
+            }
+            if !self.eat(TokenKind::AndAnd) {
+                break;
+            }
             let right = self.parse_eq()?;
             left = self
                 .arena
                 .alloc_expr(Expr::Binary(left, BinaryOp::AndAnd, right));
+            self.arena.set_operator_anchor(left, op_pos);
         }
         Ok(left)
     }
@@ -1924,7 +2349,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_cmp(&mut self) -> Result<ExprId, FrontendError> {
-        let mut left = self.parse_range()?;
+        let mut left = self.parse_bitor()?;
         loop {
             let op = if self.eat(TokenKind::LAngle) {
                 Some(BinaryOp::Lt)
@@ -1940,16 +2365,68 @@ impl<'a> Parser<'a> {
             let Some(op) = op else {
                 break;
             };
+            let right = self.parse_bitor()?;
+            left = self.arena.alloc_expr(Expr::Binary(left, op, right));
+        }
+        Ok(left)
+    }
+
+    /// SEP-W2: Rust precedence for bit operations: `|` < `^` < `&` bind looser than
+    /// shifts and arithmetic but tighter than comparisons (`a & 1 == 0` is
+    /// `(a & 1) == 0`).
+    fn parse_bitor(&mut self) -> Result<ExprId, FrontendError> {
+        let mut left = self.parse_bitxor()?;
+        while self.eat(TokenKind::Pipe) {
+            let right = self.parse_bitxor()?;
+            left = self
+                .arena
+                .alloc_expr(Expr::Binary(left, BinaryOp::BitOr, right));
+        }
+        Ok(left)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<ExprId, FrontendError> {
+        let mut left = self.parse_bitand()?;
+        while self.eat(TokenKind::Caret) {
+            let right = self.parse_bitand()?;
+            left = self
+                .arena
+                .alloc_expr(Expr::Binary(left, BinaryOp::BitXor, right));
+        }
+        Ok(left)
+    }
+
+    fn parse_bitand(&mut self) -> Result<ExprId, FrontendError> {
+        let mut left = self.parse_range()?;
+        while self.eat(TokenKind::Amp) {
             let right = self.parse_range()?;
+            left = self
+                .arena
+                .alloc_expr(Expr::Binary(left, BinaryOp::BitAnd, right));
+        }
+        Ok(left)
+    }
+
+    fn parse_shift(&mut self) -> Result<ExprId, FrontendError> {
+        let mut left = self.parse_add()?;
+        loop {
+            let op = if self.eat(TokenKind::Shl) {
+                BinaryOp::Shl
+            } else if self.eat(TokenKind::Shr) {
+                BinaryOp::Shr
+            } else {
+                break;
+            };
+            let right = self.parse_add()?;
             left = self.arena.alloc_expr(Expr::Binary(left, op, right));
         }
         Ok(left)
     }
 
     fn parse_range(&mut self) -> Result<ExprId, FrontendError> {
-        let left = self.parse_add()?;
+        let left = self.parse_shift()?;
         if self.eat(TokenKind::DotDotEq) {
-            let end = self.parse_add()?;
+            let end = self.parse_shift()?;
             return Ok(self.arena.alloc_expr(Expr::Range(RangeExpr {
                 start: left,
                 end,
@@ -1957,7 +2434,7 @@ impl<'a> Parser<'a> {
             })));
         }
         if self.eat(TokenKind::DotDot) {
-            let end = self.parse_add()?;
+            let end = self.parse_shift()?;
             return Ok(self.arena.alloc_expr(Expr::Range(RangeExpr {
                 start: left,
                 end,
@@ -1990,24 +2467,24 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_mul(&mut self) -> Result<ExprId, FrontendError> {
-        let mut left = self.parse_unary()?;
+        let mut left = self.parse_cast()?;
         loop {
             if self.eat(TokenKind::Star) {
-                let right = self.parse_unary()?;
+                let right = self.parse_cast()?;
                 left = self
                     .arena
                     .alloc_expr(Expr::Binary(left, BinaryOp::Mul, right));
                 continue;
             }
             if self.eat(TokenKind::Slash) {
-                let right = self.parse_unary()?;
+                let right = self.parse_cast()?;
                 left = self
                     .arena
                     .alloc_expr(Expr::Binary(left, BinaryOp::Div, right));
                 continue;
             }
             if self.eat(TokenKind::Percent) {
-                let right = self.parse_unary()?;
+                let right = self.parse_cast()?;
                 left = self
                     .arena
                     .alloc_expr(Expr::Binary(left, BinaryOp::Mod, right));
@@ -2018,6 +2495,41 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
+    /// SEP-W4: `expr as T` (checked, traps when out of range) and
+    /// `expr as? T` (`Option<T>`) between integer families. Binds tighter
+    /// than `*` and looser than unary operators, as in Rust. Desugars to the
+    /// compiler-internal calls `$as_<T>` / `$try_as_<T>`.
+    fn parse_cast(&mut self) -> Result<ExprId, FrontendError> {
+        let mut expr = self.parse_unary()?;
+        while self.check(TokenKind::Ident) && self.tokens[self.next_non_layout_idx()].text == "as" {
+            let _ = self.advance();
+            let checked = self.eat(TokenKind::Question);
+            let target = match self.parse_type()? {
+                Type::I32 => "i32",
+                Type::U32 => "u32",
+                Type::Int(kind) => kind.name(),
+                _ => {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: self.pos(),
+                        message: "'as' converts only between integer types (i8..i64, u8..u64)"
+                            .to_string(),
+                    })
+                }
+            };
+            let prefix = if checked { "$try_as_" } else { "$as_" };
+            let name = self.arena.intern_symbol(&format!("{prefix}{target}"));
+            expr = self.arena.alloc_expr(Expr::Call(
+                name,
+                vec![CallArg {
+                    name: None,
+                    value: expr,
+                }],
+            ));
+        }
+        Ok(expr)
+    }
+
     fn parse_unary(&mut self) -> Result<ExprId, FrontendError> {
         if self.eat(TokenKind::Bang) {
             let inner = self.parse_unary()?;
@@ -2026,6 +2538,10 @@ impl<'a> Parser<'a> {
         if self.eat(TokenKind::Plus) {
             let inner = self.parse_unary()?;
             return Ok(self.arena.alloc_expr(Expr::Unary(UnaryOp::Pos, inner)));
+        }
+        if self.eat(TokenKind::Tilde) {
+            let inner = self.parse_unary()?;
+            return Ok(self.arena.alloc_expr(Expr::Unary(UnaryOp::BitNot, inner)));
         }
         if self.eat(TokenKind::Minus) {
             let inner = self.parse_unary()?;
@@ -2119,6 +2635,9 @@ impl<'a> Parser<'a> {
             if self.starts_short_lambda_head() {
                 return self.parse_short_lambda_apply_after_lparen(None, false);
             }
+            if self.starts_multi_lambda_head() {
+                return self.parse_multi_lambda_after_lparen();
+            }
             return self.parse_paren_expr_or_tuple();
         }
         if self.eat(TokenKind::LBracket) {
@@ -2177,7 +2696,7 @@ impl<'a> Parser<'a> {
             return self.parse_numeric_literal_expr(&format!("{value}u32"), token.pos);
         }
         if self.check(TokenKind::Ident) {
-            let name_pos = self.pos();
+            let name_pos = self.anchor_start().unwrap_or_else(|| self.pos());
             let name = self.expect_symbol()?;
             if self.eat(TokenKind::PathSep) {
                 let variant_name = self.expect_symbol()?;
@@ -2195,7 +2714,11 @@ impl<'a> Parser<'a> {
             if self.eat(TokenKind::LParen) {
                 let args = self.parse_call_args()?;
                 self.expect(TokenKind::RParen, "expected ')'")?;
-                return Ok(self.arena.alloc_expr(Expr::Call(name, args)));
+                let call = self.arena.alloc_expr(Expr::Call(name, args));
+                // SEP-EVO-W1-B / GAP-02: the callee identifier anchors the
+                // call's own argument/arity diagnostics.
+                self.arena.set_expr_anchor(call, name_pos);
+                return Ok(call);
             }
             if self.starts_record_literal_head() {
                 self.expect(
@@ -2299,7 +2822,7 @@ impl<'a> Parser<'a> {
     ) -> Result<Vec<RecordInitField>, FrontendError> {
         let mut fields = Vec::new();
         while !self.check(TokenKind::RBrace) {
-            let field_pos = self.pos();
+            let field_pos = self.anchor_start().unwrap_or_else(|| self.pos());
             let field_name = self.expect_symbol()?;
             let value = if self.eat(TokenKind::Colon) {
                 self.parse_expr()?
@@ -2384,6 +2907,110 @@ impl<'a> Parser<'a> {
         self.check(TokenKind::Ident) && self.peek_next_kind() == Some(TokenKind::FatArrow)
     }
 
+    /// SEP-W2: `(a, b, ...) =>` after the closure's opening parenthesis.
+    fn starts_multi_lambda_head(&self) -> bool {
+        let kind = |i: usize| self.tokens.get(i).map(|t| t.kind);
+        let mut i = self.next_non_layout_idx();
+        if kind(i) != Some(TokenKind::LParen) {
+            return false;
+        }
+        let mut names = 0;
+        loop {
+            i = self.next_non_layout_idx_from(i + 1);
+            if kind(i) != Some(TokenKind::Ident) {
+                return false;
+            }
+            names += 1;
+            i = self.next_non_layout_idx_from(i + 1);
+            match kind(i) {
+                Some(TokenKind::Comma) => continue,
+                Some(TokenKind::RParen) => break,
+                _ => return false,
+            }
+        }
+        names >= 2 && kind(self.next_non_layout_idx_from(i + 1)) == Some(TokenKind::FatArrow)
+    }
+
+    /// SEP-W2: `((a, b) => body)` is the unary closure `($args => { let (a, b) =
+    /// $args; body })` over a tuple parameter, so the closure ABI, SemCode
+    /// encoding and verifier are unchanged; `((a, b) => body)(x, y)` binds
+    /// directly like the unary immediate form.
+    fn parse_multi_lambda_after_lparen(&mut self) -> Result<ExprId, FrontendError> {
+        self.expect(TokenKind::LParen, "expected '(' before closure parameters")?;
+        let mut params = Vec::new();
+        loop {
+            let name = self.expect_symbol()?;
+            if params.contains(&name) {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: self.pos(),
+                    message: "duplicate closure parameter name".to_string(),
+                });
+            }
+            params.push(name);
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen, "expected ')' after closure parameters")?;
+        self.expect(
+            TokenKind::FatArrow,
+            "expected '=>' after closure parameters",
+        )?;
+        let body = self.parse_expr()?;
+        self.expect(TokenKind::RParen, "expected ')' after closure body")?;
+        if self.eat(TokenKind::LParen) {
+            let args = self.parse_call_args()?;
+            self.expect(TokenKind::RParen, "expected ')' after closure arguments")?;
+            if args.len() != params.len() || args.iter().any(|a| a.name.is_some()) {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: self.pos(),
+                    message: format!(
+                        "closure immediate call requires exactly {} positional arguments",
+                        params.len()
+                    ),
+                });
+            }
+            // A block of `let`s over the enclosing scope; no closure value exists,
+            // so nothing is captured.
+            let statements = params
+                .iter()
+                .zip(&args)
+                .map(|(name, arg)| {
+                    self.arena.alloc_stmt(Stmt::Let {
+                        name: *name,
+                        is_mut: false,
+                        ty: None,
+                        value: arg.value,
+                    })
+                })
+                .collect();
+            return Ok(self.arena.alloc_expr(Expr::Block(BlockExpr {
+                statements,
+                tail: body,
+            })));
+        }
+        let packed = self.arena.intern_symbol("$args");
+        let unpacked = self.arena.alloc_expr(Expr::Var(packed));
+        let destructure = self.arena.alloc_stmt(Stmt::LetTuple {
+            items: params
+                .iter()
+                .map(|name| TuplePatternItem::Bind {
+                    name: *name,
+                    capture: CaptureMode::Move,
+                })
+                .collect(),
+            ty: None,
+            value: unpacked,
+        });
+        let block = self.arena.alloc_expr(Expr::Block(BlockExpr {
+            statements: vec![destructure],
+            tail: body,
+        }));
+        self.build_first_class_closure_literal(packed, block)
+    }
+
     fn parse_call_args(&mut self) -> Result<Vec<CallArg>, FrontendError> {
         let mut args = Vec::new();
         let mut named_seen = false;
@@ -2416,7 +3043,7 @@ impl<'a> Parser<'a> {
                 }
             };
             args.push(arg);
-            if self.eat(TokenKind::Comma) {
+            if self.eat(TokenKind::Comma) && !self.check(TokenKind::RParen) {
                 continue;
             }
             break;
@@ -3469,7 +4096,15 @@ impl<'a> Parser<'a> {
                 {
                     let _ = self.advance();
                     self.expect(TokenKind::LParen, "expected '(' after Closure type name")?;
-                    let param_ty = self.parse_type()?;
+                    let mut param_ty = self.parse_type()?;
+                    // SEP-W2: `Closure(A, B -> R)` takes the tuple `(A, B)`.
+                    if self.check(TokenKind::Comma) {
+                        let mut items = vec![param_ty];
+                        while self.eat(TokenKind::Comma) {
+                            items.push(self.parse_type()?);
+                        }
+                        param_ty = Type::Tuple(items);
+                    }
                     self.expect(
                         TokenKind::Implies,
                         "expected '->' between Closure parameter and return types",
@@ -3492,12 +4127,33 @@ impl<'a> Parser<'a> {
             } else if t == "Bytes" {
                 let _ = self.advance();
                 Type::Bytes
+            } else if let Some(kind) = IntKind::from_name(&t) {
+                let _ = self.advance();
+                Type::Int(kind)
             } else {
                 let record_name = self.expect_symbol()?;
                 // If the name matches a type parameter in scope, emit TypeVar
                 // rather than a nominal Record reference.
                 if self.type_param_scope.contains(&record_name) {
                     Type::TypeVar(record_name)
+                } else if self.eat(TokenKind::LAngle) {
+                    // SEP-W4: applied nominal type `Name<T, ..>`.
+                    let mut args = vec![self.parse_type()?];
+                    while self.eat(TokenKind::Comma) {
+                        args.push(self.parse_type()?);
+                    }
+                    // `Box<Pair<A, B>>` lexes its closer as one `>>`; split it.
+                    let close = self.next_non_layout_idx();
+                    if self.tokens.get(close).map(|t| t.kind) == Some(TokenKind::Shr) {
+                        let tok = &mut self.tokens[close];
+                        tok.kind = TokenKind::RAngle;
+                        tok.text = ">".to_string();
+                        tok.pos += 1;
+                        self.idx = close;
+                    } else {
+                        self.expect(TokenKind::RAngle, "expected '>' after type arguments")?;
+                    }
+                    Type::Record(self.arena.register_nominal_app(record_name, args))
                 } else {
                     Type::Record(record_name)
                 }
@@ -3537,8 +4193,36 @@ impl<'a> Parser<'a> {
                     .to_string(),
             });
         }
-        let unit = self.expect_symbol()?;
+        // SEP-W5S / RO-09-6: a unit expression, interned in canonical form so
+        // that unit equality stays symbol equality.
+        let start = self.pos();
+        let mut text = String::new();
+        while matches!(
+            self.peek().kind,
+            TokenKind::Ident
+                | TokenKind::Num
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::Caret
+                | TokenKind::Minus
+        ) {
+            text.push_str(&self.advance().text);
+        }
         self.expect(TokenKind::RBracket, "expected ']' after unit annotation")?;
+        let exps = crate::types::parse_unit(&text).map_err(|m| FrontendError {
+            detail: None,
+            pos: start,
+            message: m,
+        })?;
+        if exps.is_empty() {
+            return Err(FrontendError {
+                detail: None,
+                pos: start,
+                message: format!("unit '{text}' is dimensionless; use the plain type"),
+            });
+        }
+        let unit = self.arena.intern_symbol(&crate::types::render_unit(&exps));
+        self.saw_units = true;
         Ok(Type::Measured(Box::new(base), unit))
     }
 
@@ -4311,6 +4995,7 @@ impl<'a> Parser<'a> {
             .intern_symbol(&self.tokens[self.idx].text.clone());
         self.idx += 1;
         self.expect_raw(TokenKind::RBracket, "expected ']'", "E0234")?;
+        self.saw_units = true;
         Ok(Type::Measured(Box::new(base), unit))
     }
 
@@ -4434,6 +5119,10 @@ impl<'a> Parser<'a> {
                 NumericLiteral::F64(parse_decimal_f64_literal(core, "f64", pos)?)
             }
             Some("fx") => NumericLiteral::Fx(parse_decimal_f64_literal(core, "fx", pos)?),
+            Some(name) if IntKind::from_name(name).is_some() => {
+                let kind = IntKind::from_name(name).expect("checked above");
+                NumericLiteral::Int(kind, parse_wide_int_literal(core, name, pos)?)
+            }
             Some(_) => {
                 return Err(FrontendError {
                     detail: None,
@@ -4445,7 +5134,15 @@ impl<'a> Parser<'a> {
                 self.require_f64_feature("f64 literals are disabled by profile policy")?;
                 NumericLiteral::F64(parse_decimal_f64_literal(core, "f64", pos)?)
             }
-            None => NumericLiteral::I32(parse_i32_literal(core, pos)?),
+            // SEP-W4: an unsuffixed literal outside i32 takes its family from
+            // the expected integer type.
+            None => match parse_i32_literal(core, pos) {
+                Ok(value) => NumericLiteral::I32(value),
+                Err(err) => match parse_wide_int_literal(core, "integer", pos) {
+                    Ok(value) => NumericLiteral::Unsuffixed(value),
+                    Err(_) => return Err(err),
+                },
+            },
         };
         Ok(self.arena.alloc_expr(Expr::NumericLiteral(literal)))
     }
@@ -4722,7 +5419,9 @@ fn parse_i64_pattern_bound(text: &str, pos: usize) -> Result<i64, FrontendError>
 }
 
 fn split_numeric_suffix(text: &str) -> (&str, Option<&str>) {
-    for suffix in ["i32", "u32", "f64", "fx"] {
+    for suffix in [
+        "i32", "u32", "f64", "i16", "u16", "i64", "u64", "fx", "i8", "u8",
+    ] {
         if let Some(core) = text.strip_suffix(suffix) {
             return (core, Some(suffix));
         }
@@ -4756,6 +5455,25 @@ fn parse_i32_literal(text: &str, pos: usize) -> Result<i32, FrontendError> {
         pos,
         message: "invalid i32 literal".to_string(),
     })
+}
+
+/// SEP-W4: an integer magnitude up to `u64::MAX`; the family range is
+/// checked by the type checker (so `-128i8` is admitted).
+fn parse_wide_int_literal(text: &str, family: &str, pos: usize) -> Result<i128, FrontendError> {
+    let error = || FrontendError {
+        detail: None,
+        pos,
+        message: format!("invalid {family} literal"),
+    };
+    if text.contains('.') {
+        return Err(error());
+    }
+    let parsed = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        u64::from_str_radix(&strip_digit_separators(hex), 16)
+    } else {
+        strip_digit_separators(text).parse::<u64>()
+    };
+    parsed.map(i128::from).map_err(|_| error())
 }
 
 fn parse_u32_literal(text: &str, pos: usize) -> Result<u32, FrontendError> {
@@ -5612,22 +6330,63 @@ fn main() {
         );
     }
 
+    /// SEP-W2: `Closure(A, B -> R)` is admitted as `Closure((A, B) -> R)`; the
+    /// literal `((a, b) => body)` unpacks that tuple parameter.
     #[test]
-    fn rustlike_parser_rejects_multi_arg_closure_type_annotation() {
+    fn rustlike_parser_accepts_multi_arg_closure_type_and_literal() {
         let src = r#"
 fn apply(f: Closure(f64, f64 -> f64)) -> f64 {
-    return 0.0;
+    return f(1.0, 2.0);
 }
 fn main() {
+    let g: Closure(f64, f64 -> f64) = ((a, b) => a + b);
     return;
 }
 "#;
 
-        let err = parse_rustlike_with_profile(src, &ParserProfile::foundation_default())
-            .expect_err("multi-parameter Closure type annotation must reject");
-        assert!(err
-            .message
-            .contains("expected '->' between Closure parameter and return types"));
+        let program = parse_rustlike_with_profile(src, &ParserProfile::foundation_default())
+            .expect("multi-parameter Closure type annotation parses");
+        let Type::Closure(closure_ty) = &program.functions[0].params[0].1 else {
+            panic!("expected closure parameter type");
+        };
+        assert_eq!(
+            closure_ty.param.as_ref(),
+            &Type::Tuple(vec![Type::F64, Type::F64])
+        );
+        let main = &program.functions[1];
+        let Stmt::Let { value, .. } = program.arena.stmt(main.body[0]) else {
+            panic!("expected closure let statement");
+        };
+        let Expr::Closure(closure) = program.arena.expr(*value) else {
+            panic!("expected closure literal");
+        };
+        assert!(closure.captures.is_empty());
+        assert!(matches!(
+            program.arena.expr(closure.body),
+            Expr::Block(block) if matches!(program.arena.stmt(block.statements[0]), Stmt::LetTuple { .. })
+        ));
+    }
+
+    #[test]
+    fn rustlike_parser_rejects_malformed_multi_arg_closures() {
+        for (src, fragment) in [
+            (
+                "fn apply(f: Closure(f64, -> f64)) -> f64 {\n    return 0.0;\n}\n",
+                "",
+            ),
+            (
+                "fn main() {\n    let g: Closure(f64, f64 -> f64) = ((a, a) => a);\n    return;\n}\n",
+                "duplicate closure parameter name",
+            ),
+            (
+                "fn main() {\n    let v: f64 = ((a, b) => a + b)(1.0);\n    return;\n}\n",
+                "exactly 2 positional arguments",
+            ),
+        ] {
+            let err = parse_rustlike_with_profile(src, &ParserProfile::foundation_default())
+                .expect_err(src);
+            assert!(err.message.contains(fragment), "{src}: {}", err.message);
+        }
     }
 
     #[test]
@@ -7309,6 +8068,41 @@ fn main() {
     }
 
     #[test]
+    fn rustlike_parser_rejects_name_repeated_across_nested_tuple_levels() {
+        // SEP-W6-01 P1-C: a name repeated across nesting levels rejects with
+        // the same diagnostic as a flat repeat (phase transfer: Foundation
+        // Source 1.2 rejected this at lowering with the nested-tuple message).
+        let src = r#"
+fn main() {
+    let ((a, b), a) = ((1, 2), 3);
+    return;
+}
+        "#;
+        let err = parse_rustlike_with_profile(src, &ParserProfile::foundation_default())
+            .expect_err("nested repeated name should reject");
+        assert!(err
+            .message
+            .contains("tuple destructuring pattern cannot repeat 'a'"));
+    }
+
+    #[test]
+    fn rustlike_parser_rejects_nested_quad_literal_in_plain_tuple_let() {
+        // SEP-W6-01 P1-C: a refutable quad literal anywhere in a plain tuple
+        // let still requires let-else.
+        let src = r#"
+fn main() {
+    let ((T, b), c) = ((T, 2), 3);
+    return;
+}
+        "#;
+        let err = parse_rustlike_with_profile(src, &ParserProfile::foundation_default())
+            .expect_err("nested quad literal should reject");
+        assert!(err
+            .message
+            .contains("quad literal tuple patterns currently require let-else"));
+    }
+
+    #[test]
     fn rustlike_parser_rejects_duplicate_binding_in_record_destructuring_bind() {
         let src = r#"
 record DecisionContext {
@@ -8353,6 +9147,10 @@ fn apply<T: Eq, U>(x: T, y: U) -> i32 {
             type_param_scope: vec![sentinel],
             self_type_scope: None,
             if_head: false,
+            try_ok: false,
+            try_ret: None,
+            try_counter: 0,
+            saw_units: false,
             logos_recovery: LogosRecoveryState::default(),
             recovery_token_visits: 0,
         };
@@ -8391,6 +9189,10 @@ fn apply<T: Eq, U>(x: T, y: U) -> i32 {
             type_param_scope: Vec::new(),
             self_type_scope: None,
             if_head: false,
+            try_ok: false,
+            try_ret: None,
+            try_counter: 0,
+            saw_units: false,
             logos_recovery: LogosRecoveryState::default(),
             recovery_token_visits: 0,
         };
@@ -8683,6 +9485,10 @@ mod grammar_admission_tests {
             type_param_scope: Vec::new(),
             self_type_scope: None,
             if_head: false,
+            try_ok: false,
+            try_ret: None,
+            try_counter: 0,
+            saw_units: false,
             logos_recovery: LogosRecoveryState::default(),
             recovery_token_visits: 0,
         };
@@ -9583,7 +10389,7 @@ mod grammar_admission_tests {
     #[test]
     fn i32_literal_errors_use_the_numeric_token_position() {
         for (bad, message) in [
-            ("99999999999", "invalid i32 literal"),
+            ("99999999999999999999999", "invalid i32 literal"),
             ("0x", "invalid i32 hexadecimal literal"),
             ("1.5i32", "i32 literal cannot contain decimal point"),
         ] {
@@ -9667,9 +10473,9 @@ mod grammar_admission_tests {
     fn numeric_error_position_is_a_utf8_byte_offset() {
         let src = format!(
             "// \u{e9}\u{4e2d}\n{}",
-            numeric_stmt_source("let a: i32 = 99999999999;")
+            numeric_stmt_source("let a: i32 = 99999999999999999999999;")
         );
-        let expected = src.find("99999999999").unwrap();
+        let expected = src.find("99999999999999999999999").unwrap();
         assert_ne!(
             src[..expected].len(),
             src[..expected].chars().count(),
@@ -9682,10 +10488,10 @@ mod grammar_admission_tests {
 
     #[test]
     fn numeric_error_position_follows_the_actual_line_endings() {
-        let lf = numeric_stmt_source("let a: i32 = 99999999999;");
+        let lf = numeric_stmt_source("let a: i32 = 99999999999999999999999;");
         let crlf = lf.replace('\n', "\r\n");
-        let lf_expected = lf.find("99999999999").unwrap();
-        let crlf_expected = crlf.find("99999999999").unwrap();
+        let lf_expected = lf.find("99999999999999999999999").unwrap();
+        let crlf_expected = crlf.find("99999999999999999999999").unwrap();
         assert_ne!(lf_expected, crlf_expected, "CRLF shifts the byte offset");
         assert_eq!(numeric_parse_error(&lf).pos, lf_expected);
         assert_eq!(numeric_parse_error(&crlf).pos, crlf_expected);

@@ -34,6 +34,7 @@ pub arena_nodes: usize,
 pub fn check_source(input: &str) -> Result<SemanticReport, SemanticError> {
 pub fn check_rustlike_program( program: &Program, source: &str, ) -> Result<SemanticReport, SemanticError> {
 pub fn check_source_with_profile( input: &str, profile: &ParserProfile, ) -> Result<SemanticReport, SemanticError> {
+pub fn rustlike_error_report(input: &str, error: FrontendError) -> SemanticError {
 pub fn check_file_with_provider( root: &Path, provider: &dyn crate::alloc_core::ModuleProvider, ) -> Result<SemanticReport, SemanticError> {
 pub fn check_file_with_provider_and_profile( root: &Path, provider: &dyn crate::alloc_core::ModuleProvider, profile: &ParserProfile, ) -> Result<SemanticReport, SemanticError> {
 pub fn analyze_logos_program( program: &LogosProgram, source: &str, ) -> Result<SemanticReport, SemanticError> {

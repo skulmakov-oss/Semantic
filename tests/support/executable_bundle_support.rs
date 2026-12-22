@@ -522,6 +522,7 @@ fn render_type(arena: &AstArena, ty: &Type) -> String {
         ),
         Type::I32 => "i32".to_string(),
         Type::U32 => "u32".to_string(),
+        Type::Int(kind) => kind.name().to_string(),
         Type::Fx => "fx".to_string(),
         Type::F64 => "f64".to_string(),
         Type::Measured(base, unit) => {

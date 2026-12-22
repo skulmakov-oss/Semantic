@@ -1,0 +1,24 @@
+// SEP-W5S / RO-07-5: eval-enum proofs authorize elision only for code that
+// reads no hidden state. `pure_pick` is pure; `noisy_pick` reads the PRNG.
+
+fn pure_pick(a: bool, b: bool) -> i32 {
+    let mut x = 1;
+    if a { x = x + 1; }
+    if b { x = x + 2; }
+    assert(x >= 1);
+    return x;
+}
+
+fn noisy_pick(a: bool) -> i32 {
+    let r = random_next_i32(0, 9);
+    let mut x = 1;
+    if a { x = 2; }
+    assert(x >= 1);
+    return x + r - r;
+}
+
+fn main() {
+    random_seed(7);
+    let s = pure_pick(true, false) + noisy_pick(true);
+    assert(s == 4);
+}

@@ -1,0 +1,136 @@
+record GroundFact {
+    pred: text,
+    a: text,
+    b: text,
+}
+
+record AtomPat {
+    pred: text,
+    v1: text,
+    v2: text,
+}
+
+record RuleDef {
+    id: text,
+    priority: i32,
+    head: AtomPat,
+    body: Sequence(AtomPat),
+}
+
+record DerivedInfo {
+    rule_id: text,
+    round: i32,
+}
+
+record ChainResult {
+    facts: Map(GroundFact, DerivedInfo),
+    rounds: i32,
+    converged: bool,
+}
+
+fn is_var(s: text) -> bool = text_starts_with(s, "?");
+
+fn validate_rule(r: RuleDef) -> Result(bool, text) {
+    if is_empty(r.body) { return Result::Err("empty_body:" + r.id); }
+    let mut bound: Map(text, bool) = map_empty();
+    for b in r.body {
+        if is_var(b.v1) { bound = map_set(bound, b.v1, true); }
+        if is_var(b.v2) { bound = map_set(bound, b.v2, true); }
+    }
+    if is_var(r.head.v1) && !map_contains(bound, r.head.v1) {
+        return Result::Err("unbound_head_var:" + r.head.v1);
+    }
+    if is_var(r.head.v2) && !map_contains(bound, r.head.v2) {
+        return Result::Err("unbound_head_var:" + r.head.v2);
+    }
+    return Result::Ok(true);
+}
+
+fn bind_term(env: Map(text, text), term: text, val: text) -> Option(Map(text, text)) {
+    if is_var(term) {
+        if map_contains(env, term) {
+            if map_get(env, term, "") == val {
+                return Option::Some(env);
+            }
+            return Option::None;
+        }
+        return Option::Some(map_set(env, term, val));
+    }
+    if term == val { return Option::Some(env); }
+    return Option::None;
+}
+
+fn subst_term(env: Map(text, text), term: text) -> text {
+    if is_var(term) { return map_get(env, term, term); }
+    return term;
+}
+
+fn match_body(
+    facts_list: Sequence(GroundFact),
+    body: Sequence(AtomPat),
+    idx: i32,
+    envs: Sequence(Map(text, text))
+) -> Sequence(Map(text, text)) {
+    if idx >= len(body) { return envs; }
+    let pat = body[idx];
+    let mut next_envs: Sequence(Map(text, text)) = [];
+    for env in envs {
+        for f in facts_list {
+            if f.pred == pat.pred {
+                match bind_term(env, pat.v1, f.a) {
+                    Option::Some(e1) => {
+                        match bind_term(e1, pat.v2, f.b) {
+                            Option::Some(e2) => { next_envs = push(next_envs, e2); }
+                            Option::None => {}
+                        }
+                    }
+                    Option::None => {}
+                }
+            }
+        }
+    }
+    return match_body(facts_list, body, idx + 1, next_envs);
+}
+
+fn forward_chain(
+    seeds: Sequence(GroundFact),
+    rules: Sequence(RuleDef),
+    max_rounds: i32
+) -> Result(ChainResult, text) {
+    if max_rounds <= 0 { return Result::Err("invalid_cap"); }
+    for r in rules {
+        match validate_rule(r) {
+            Result::Ok(_) => {}
+            Result::Err(msg) => { return Result::Err(msg); }
+        }
+    }
+    let mut kb: Map(GroundFact, DerivedInfo) = map_empty();
+    for s in seeds {
+        if !map_contains(kb, s) {
+            kb = map_set(kb, s, DerivedInfo { rule_id: "SEED", round: 0 });
+        }
+    }
+    for round in 1..=max_rounds {
+        let snapshot = map_keys(kb);
+        let mut added = false;
+        for r in rules {
+            let empty_env: Map(text, text) = map_empty();
+            let matches = match_body(snapshot, r.body, 0, [empty_env]);
+            for env in matches {
+                let gf = GroundFact {
+                    pred: r.head.pred,
+                    a: subst_term(env, r.head.v1),
+                    b: subst_term(env, r.head.v2),
+                };
+                if !map_contains(kb, gf) {
+                    kb = map_set(kb, gf, DerivedInfo { rule_id: r.id, round });
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            return Result::Ok(ChainResult { facts: kb, rounds: round, converged: true });
+        }
+    }
+    return Result::Ok(ChainResult { facts: kb, rounds: max_rounds, converged: false });
+}

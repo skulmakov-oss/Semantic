@@ -1414,6 +1414,32 @@ pub(crate) struct ParsedSemanticTomlManifest {
     pub(crate) manifest: PackageManifest,
     pub(crate) entry: String,
     pub(crate) package_version: Option<String>,
+    /// `[profile]` (SEP-W5 M2): `None` when the table is absent.
+    pub(crate) profile: Option<ManifestProfile>,
+}
+
+/// Per-package execution profile opted into by `semantic.toml` `[profile]`.
+/// It only selects among already-supported options; it never selects an
+/// execution envelope, so it cannot widen admission.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ManifestProfile {
+    /// `Some(true)` for `opt = "O1"`, `Some(false)` for `"O0"`.
+    pub(crate) opt_o1: Option<bool>,
+    pub(crate) cost_model: Option<sm_runtime_core::CostModel>,
+}
+
+/// The `[profile]` of the `semantic.toml` at project root `input`, if any.
+/// Only project-root (directory) inputs consult a manifest profile. An
+/// unreadable or invalid manifest yields `None` here: the project-root
+/// resolver that every command runs reports it with the canonical diagnostic
+/// (and refuses to build or run), so this lookup never changes error text.
+pub(crate) fn manifest_profile_for_input(input: &Path) -> Option<ManifestProfile> {
+    let path = input.join(SEMANTIC_TOML_FILE_NAME);
+    if !input.is_dir() || !path.is_file() {
+        return None;
+    }
+    let source = fs::read_to_string(&path).ok()?;
+    parse_semantic_toml_manifest(&path, &source).ok()?.profile
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1430,6 +1456,8 @@ pub(crate) enum SemanticTomlManifestErrorCode {
     ProjectEntryMustNotEscapeRoot,
     InvalidStringValue,
     InvalidKeyValueEntry,
+    UnsupportedProfileField,
+    InvalidProfileValue,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1463,6 +1491,7 @@ pub(crate) fn parse_semantic_toml_manifest(
         package_name: Option<String>,
         package_version: Option<String>,
         project_entry: Option<String>,
+        profile: Option<ManifestProfile>,
     }
 
     fn parse_toml_string(
@@ -1534,6 +1563,9 @@ pub(crate) fn parse_semantic_toml_manifest(
                 ));
             }
             section = Some(line[1..line.len() - 1].trim().to_string());
+            if section.as_deref() == Some("profile") {
+                parsed.profile.get_or_insert_with(ManifestProfile::default);
+            }
             continue;
         }
         let (key, value) = line.split_once('=').ok_or_else(|| {
@@ -1589,6 +1621,53 @@ pub(crate) fn parse_semantic_toml_manifest(
                     ));
                 }
             },
+            Some("profile") => {
+                let profile = parsed.profile.get_or_insert_with(ManifestProfile::default);
+                let text = parse_toml_string(value, line_no, &format!("profile.{key}"))?;
+                let invalid = |what: &str| {
+                    semantic_toml_error(
+                        SemanticTomlManifestErrorCode::InvalidProfileValue,
+                        format!("line {line_no}: {what}"),
+                    )
+                };
+                match key {
+                    "opt" => {
+                        if profile.opt_o1.is_some() {
+                            return Err(invalid("duplicate profile field 'opt'"));
+                        }
+                        profile.opt_o1 = Some(match text.as_str() {
+                            "O0" => false,
+                            "O1" => true,
+                            other => {
+                                return Err(invalid(&format!(
+                                    "unknown profile.opt '{other}'; expected O0 or O1"
+                                )))
+                            }
+                        });
+                    }
+                    "cost_model" => {
+                        if profile.cost_model.is_some() {
+                            return Err(invalid("duplicate profile field 'cost_model'"));
+                        }
+                        profile.cost_model = Some(
+                            sm_runtime_core::CostModel::parse(&text).ok_or_else(|| {
+                                invalid(&format!(
+                                    "unknown profile.cost_model '{text}'; expected legacy-v1, calibrated-v2, calibrated-v3 or calibrated-v4-effects"
+                                ))
+                            })?,
+                        );
+                    }
+                    other => {
+                        return Err(semantic_toml_error(
+                            SemanticTomlManifestErrorCode::UnsupportedProfileField,
+                            format!(
+                                "line {}: unsupported semantic.toml profile field '{}'",
+                                line_no, other
+                            ),
+                        ));
+                    }
+                }
+            }
             Some(other) => {
                 return Err(semantic_toml_error(
                     SemanticTomlManifestErrorCode::UnsupportedSection,
@@ -1673,6 +1752,7 @@ pub(crate) fn parse_semantic_toml_manifest(
         manifest,
         entry,
         package_version: parsed.package_version,
+        profile: parsed.profile,
     })
 }
 // Same check DL-010 added to `validate_contained_relative_path` et al.: a Windows

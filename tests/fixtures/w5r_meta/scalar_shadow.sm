@@ -1,0 +1,5 @@
+const LEVEL: i32 = 5;
+fn f(LEVEL: i32) -> i32 {
+    return LEVEL;
+}
+fn main() { assert(f(1) == 1); return; }

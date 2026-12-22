@@ -1,0 +1,15 @@
+derive_macro Getters = getters_of;
+fn getters_of(item: DeriveItem) -> text {
+    let mut out: text = "";
+    let mut i: i32 = 0;
+    while i < len(item.fields) {
+        let f: DeriveField = item.fields[i];
+        out = out + "fn " + item.name + "_get_" + f.name + "(v: " + item.name + ") -> " + f.ty + " { return v." + f.name + "; } ";
+        i = i + 1;
+    }
+    return out;
+}
+
+derive(Getters) record R { a: i32 }
+fn R_get_a(v: R) -> i32 { return 0; }
+fn main() { return; }

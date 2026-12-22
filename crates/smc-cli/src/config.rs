@@ -363,6 +363,9 @@ fn validate_value_against_type(
         Type::U32 => validate_integer_number(value, path, diagnostics, "u32", |raw| {
             raw.parse::<u32>().is_ok()
         }),
+        Type::Int(kind) => validate_integer_number(value, path, diagnostics, kind.name(), |raw| {
+            raw.parse::<i128>().is_ok_and(|n| kind.contains(n))
+        }),
         Type::F64 => validate_decimal_number(value, path, diagnostics, "f64"),
         Type::Fx => validate_decimal_number(value, path, diagnostics, "fx"),
         Type::Measured(base, unit) => {
@@ -502,6 +505,7 @@ fn display_config_type(ty: &Type, contract: &ConfigContract) -> String {
         Type::Bytes => "Bytes".to_string(),
         Type::I32 => "i32".to_string(),
         Type::U32 => "u32".to_string(),
+        Type::Int(kind) => kind.name().to_string(),
         Type::Fx => "fx".to_string(),
         Type::F64 => "f64".to_string(),
         Type::Measured(base, unit) => format!(

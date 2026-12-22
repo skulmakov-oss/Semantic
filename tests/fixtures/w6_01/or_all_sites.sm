@@ -1,0 +1,85 @@
+enum Light { Red, Amber, Green, Off }
+
+fn quad_expr(q: quad) -> i32 {
+    let r: i32 = match q {
+        T | S => { 1 }
+        F => { 2 }
+        _ => { 3 }
+    };
+    return r;
+}
+
+fn quad_stmt(q: quad) -> i32 {
+    match q {
+        N | F => { return 10; }
+        _ => { return 20; }
+    }
+}
+
+fn i32_stmt_guarded(x: i32) -> i32 {
+    match x {
+        1 | 3 | 5 if x > 2 => { return 1; }
+        1 | 2 => { return 2; }
+        _ => { return 0; }
+    }
+}
+
+fn u32_expr(x: u32) -> i32 {
+    let r: i32 = match x {
+        0 | 4294967295 => { 1 }
+        7..=9 | 100 => { 2 }
+        _ => { 0 }
+    };
+    return r;
+}
+
+fn light_stmt(l: Light) -> i32 {
+    match l {
+        Light::Red | Light::Amber => { return 1; }
+        Light::Green | Light::Off => { return 2; }
+    }
+}
+
+fn option_loop(o: Option(i32)) -> i32 {
+    let r: i32 = loop {
+        match o {
+            Option::Some(v) | Option::Some(v) => { break v; }
+            Option::None => { break 0 - 1; }
+        }
+    };
+    return r;
+}
+
+fn result_iflet(r: Result(i32, i32)) -> i32 {
+    let v: i32 = if let Result::Ok(x) | Result::Err(x) = r { x } else { 0 };
+    return v;
+}
+
+fn main() {
+    assert(quad_expr(T) == 1);
+    assert(quad_expr(S) == 1);
+    assert(quad_expr(F) == 2);
+    assert(quad_expr(N) == 3);
+    assert(quad_stmt(N) == 10);
+    assert(quad_stmt(F) == 10);
+    assert(quad_stmt(T) == 20);
+    assert(i32_stmt_guarded(1) == 2);
+    assert(i32_stmt_guarded(3) == 1);
+    assert(i32_stmt_guarded(2) == 2);
+    assert(i32_stmt_guarded(5) == 1);
+    assert(i32_stmt_guarded(4) == 0);
+    assert(u32_expr(0u32) == 1);
+    assert(u32_expr(4294967295u32) == 1);
+    assert(u32_expr(8u32) == 2);
+    assert(u32_expr(100u32) == 2);
+    assert(u32_expr(10u32) == 0);
+    assert(light_stmt(Light::Red) == 1);
+    assert(light_stmt(Light::Amber) == 1);
+    assert(light_stmt(Light::Green) == 2);
+    assert(light_stmt(Light::Off) == 2);
+    assert(option_loop(Option::Some(4)) == 4);
+    assert(option_loop(Option::None) == 0 - 1);
+    assert(result_iflet(Result::Ok(6)) == 6);
+    assert(result_iflet(Result::Err(9)) == 9);
+    return;
+}

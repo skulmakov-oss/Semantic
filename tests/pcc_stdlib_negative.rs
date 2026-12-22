@@ -51,7 +51,7 @@ fn pcc_stdlib_negative_fixtures_fail_with_expected_markers() {
             path: "tests/fixtures/pcc/stdlib/fail/to_text_sequence.sm",
             expected_markers: &[
                 "E0201",
-                "builtin 'to_text' currently supports text, bool, i32, u32, and quad",
+                "builtin 'to_text' currently supports text, bool, i32, u32, f64, and quad",
             ],
         },
         NegativeFixture {

@@ -1,0 +1,6 @@
+derive_macro Bad = bad;
+fn bad(item: DeriveItem) -> text {
+    return "fn " + item.name + "_oops() -> i32 { return true; } ";
+}
+derive(Bad) record R { a: i32 }
+fn main() { return; }

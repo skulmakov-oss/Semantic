@@ -1,0 +1,2 @@
+macro_rules! bad { ($x:float) => { 1 }; }
+fn main() { return; }

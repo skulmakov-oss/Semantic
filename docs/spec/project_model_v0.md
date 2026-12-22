@@ -35,6 +35,27 @@ unknown fields are rejected deterministically. `[package].version` is accepted
 as descriptive compatibility metadata and does not grant capabilities or
 change verifier admission.
 
+### Optional `[profile]` (SEP-W5 M2, explicit per-package opt-in)
+
+    [profile]
+    opt = "O1"                    # "O0" | "O1"
+    cost_model = "calibrated-v3"  # "legacy-v1" | "calibrated-v2" | "calibrated-v3" | "calibrated-v4-effects"
+
+- Both keys are optional strings. Unknown keys or values and duplicate keys are manifest
+  errors. There are no keys for envelopes, quotas, capabilities or trust.
+- Precedence: CLI flag (`--opt-level`, `--cost-model`) > `[profile]` > default (`O0`,
+  `legacy-v1`). Only project-root inputs (`smc compile|run <dir>`) read the table.
+- Admission is unchanged. `calibrated-v2`/`calibrated-v3`/`calibrated-v4-effects` still require
+  `--envelope trusted-compiler`, whichever source selected them. A profile cannot select an
+  envelope.
+- Identity: when the table is present, the companion provenance records `profile` (`id`
+  `<opt>+<cost_model>`, with the source of each part). `smc run-smc` applies the recorded cost
+  model when no `--cost-model` is given, refuses a conflicting one, and refuses a
+  profile-bearing provenance whose `artifact_hash` is not the declared artifact.
+- No table means no change: artifact bytes, provenance and Steps are identical to pre-M2.
+  Rollback is removing the table.
+
+
 ## Source and discovery rules
 
 - The manifest directory is the project root.
