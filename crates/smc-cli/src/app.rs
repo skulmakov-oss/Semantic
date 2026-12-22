@@ -643,12 +643,12 @@ fn cmd_work_prove(subject: &str, _profile: Option<&str>) -> Result<(), String> {
 fn cmd_contracts_scp2(
     input: &str,
     json: bool,
-    cert: Option<&str>,
+    proof_doc: Option<&str>,
     deny: bool,
     opt: OptLevel,
     config: ExecutionConfig,
 ) -> Result<(), String> {
-    use crate::contract_proof::{analyze, certificate_body, Limits, Verdict};
+    use crate::contract_proof::{analyze, proof_body, Limits, Verdict};
     let (source, program) = contracts_program(input)?;
     let a = analyze(&source, &program, opt, Limits::default(), config)?;
     let count = |v| a.findings.iter().filter(|f| f.verdict == v).count();
@@ -710,8 +710,8 @@ fn cmd_contracts_scp2(
             a.findings.len()
         );
     }
-    if let Some(path) = cert {
-        let body = certificate_body(&a);
+    if let Some(path) = proof_doc {
+        let body = proof_body(&a);
         let digest = sm_format::sha256::sha256_prefixed_hex(body.as_bytes());
         std::fs::write(
             format!("{path}.rup"),
@@ -744,15 +744,15 @@ fn contracts_program(input: &str) -> Result<(String, sm_front::types::Program), 
     Ok((effective, program))
 }
 
-const CONTRACT_CERT_HEADER: &str = "SEMANTIC-CONTRACT-PROOF/1";
+const CONTRACT_PROOF_HEADER: &str = "SEMANTIC-CONTRACT-PROOF/1";
 
-fn contract_certificate_body(
+fn contract_proof_body(
     source: &str,
     obligations: &[sm_front::contract_static::Obligation],
     limits: sm_front::contract_static::ProverLimits,
 ) -> String {
     let mut body = format!(
-        "{CONTRACT_CERT_HEADER}\nsource {}\nlimits fuel={} depth={} domain={}\n",
+        "{CONTRACT_PROOF_HEADER}\nsource {}\nlimits fuel={} depth={} domain={}\n",
         sm_format::sha256::sha256_prefixed_hex(source.as_bytes()),
         limits.fuel,
         limits.max_call_depth,
@@ -780,7 +780,7 @@ fn cmd_contracts(args: &[String]) -> Result<(), String> {
     use sm_front::contract_static::{analyze_contracts, ContractVerdict, ProverLimits};
     let usage = "usage: smc contracts <input.sm|project-root> [--json] [--cert <out.proof>] [--deny refuted] [--calculus scp-1|scp-2] [--opt-level O0|O1] [--max-steps N]";
     let input = args.first().ok_or_else(|| usage.to_string())?;
-    let (mut json, mut cert, mut deny) = (false, None, false);
+    let (mut json, mut proof_doc, mut deny) = (false, None, false);
     let (mut calculus, mut opt, mut max_steps) = ("scp-1".to_string(), None, None);
     let mut cost_model = None;
     let mut i = 1;
@@ -823,7 +823,7 @@ fn cmd_contracts(args: &[String]) -> Result<(), String> {
             }
             "--cert" => {
                 i += 1;
-                cert = Some(args.get(i).ok_or_else(|| usage.to_string())?.clone());
+                proof_doc = Some(args.get(i).ok_or_else(|| usage.to_string())?.clone());
             }
             "--deny" => {
                 i += 1;
@@ -844,7 +844,7 @@ fn cmd_contracts(args: &[String]) -> Result<(), String> {
         return cmd_contracts_scp2(
             input,
             json,
-            cert.as_deref(),
+            proof_doc.as_deref(),
             deny,
             opt.unwrap_or(OptLevel::O0),
             config,
@@ -904,8 +904,8 @@ fn cmd_contracts(args: &[String]) -> Result<(), String> {
         }
         println!("contracts: {proved} proved, {refuted} refuted, {unknown} unknown (run-time checks unchanged)");
     }
-    if let Some(path) = cert {
-        let body = contract_certificate_body(&source, &obligations, limits);
+    if let Some(path) = proof_doc {
+        let body = contract_proof_body(&source, &obligations, limits);
         let digest = sm_format::sha256::sha256_prefixed_hex(body.as_bytes());
         std::fs::write(&path, format!("{body}digest {digest}\n"))
             .map_err(|e| format!("cannot write certificate '{path}': {e}"))?;
@@ -927,19 +927,19 @@ fn cmd_contracts(args: &[String]) -> Result<(), String> {
 fn cmd_contracts_run(args: &[String]) -> Result<(), String> {
     const USAGE: &str =
         "usage: smc contracts-run <input.sm|project-root> <cert.proof> [--check-equivalence]";
-    let (input, cert_path, check) = match args {
+    let (input, proof_path, check) = match args {
         [i, c] => (i, c, false),
         [i, c, flag] if flag == "--check-equivalence" => (i, c, true),
         _ => return Err(USAGE.to_string()),
     };
-    let cert = std::fs::read_to_string(cert_path)
-        .map_err(|e| format!("cannot read certificate '{cert_path}': {e}"))?;
-    if !cert.starts_with(crate::contract_proof::CERT_HEADER) {
+    let proof_doc = std::fs::read_to_string(proof_path)
+        .map_err(|e| format!("cannot read certificate '{proof_path}': {e}"))?;
+    if !proof_doc.starts_with(crate::contract_proof::PROOF_HEADER) {
         return Err("contracts-run needs an scp-2 certificate".to_string());
     }
     let (source, program) = contracts_program(input)?;
-    let proofs = std::fs::read_to_string(format!("{cert_path}.rup")).unwrap_or_default();
-    let r = crate::contract_proof::check_certificate(&cert, &source, &program, &proofs)?;
+    let proofs = std::fs::read_to_string(format!("{proof_path}.rup")).unwrap_or_default();
+    let r = crate::contract_proof::check_proof_document(&proof_doc, &source, &program, &proofs)?;
     let token = sm_verify::verify_semcode_token_with_quotas(&r.artifact, r.config.quotas)
         .map_err(|e| format!("artifact not admitted: {e:?}"))?;
     let entry = token
@@ -1042,23 +1042,24 @@ fn cmd_opt_validate(args: &[String]) -> Result<(), String> {
 
 fn cmd_contracts_verify(args: &[String]) -> Result<(), String> {
     use sm_front::contract_static::{analyze_contracts, ProverLimits};
-    let [input, cert_path] = args else {
+    let [input, proof_path] = args else {
         return Err("usage: smc contracts-verify <input.sm|project-root> <cert.proof>".to_string());
     };
-    let cert = std::fs::read_to_string(cert_path)
-        .map_err(|e| format!("cannot read certificate '{cert_path}': {e}"))?
+    let proof_doc = std::fs::read_to_string(proof_path)
+        .map_err(|e| format!("cannot read certificate '{proof_path}': {e}"))?
         .replace("\r\n", "\n");
-    if cert.starts_with(crate::contract_proof::CERT_HEADER) {
+    if proof_doc.starts_with(crate::contract_proof::PROOF_HEADER) {
         let (source, program) = contracts_program(input)?;
-        let proofs = std::fs::read_to_string(format!("{cert_path}.rup")).unwrap_or_default();
-        let r = crate::contract_proof::check_certificate(&cert, &source, &program, &proofs)?;
+        let proofs = std::fs::read_to_string(format!("{proof_path}.rup")).unwrap_or_default();
+        let r =
+            crate::contract_proof::check_proof_document(&proof_doc, &source, &program, &proofs)?;
         println!(
             "certificate VALID (scp-2): {} sites; {} proved and {} refuted claims re-checked in the VM, {} unknown",
             r.sites, r.proved, r.refuted, r.unknown
         );
         return Ok(());
     }
-    let (body, digest_line) = cert
+    let (body, digest_line) = proof_doc
         .trim_end_matches('\n')
         .rsplit_once('\n')
         .ok_or("certificate REJECTED: truncated")?;
@@ -1071,7 +1072,7 @@ fn cmd_contracts_verify(args: &[String]) -> Result<(), String> {
         return Err("certificate REJECTED: digest mismatch (tampered or truncated)".to_string());
     }
     let mut lines = body.lines();
-    if lines.next() != Some(CONTRACT_CERT_HEADER) {
+    if lines.next() != Some(CONTRACT_PROOF_HEADER) {
         return Err("certificate REJECTED: unknown format".to_string());
     }
     let (source, program) = contracts_program(input)?;
@@ -1096,8 +1097,7 @@ fn cmd_contracts_verify(args: &[String]) -> Result<(), String> {
             _ => return Err("certificate REJECTED: bad limits".to_string()),
         }
     }
-    let recomputed =
-        contract_certificate_body(&source, &analyze_contracts(&program, limits), limits);
+    let recomputed = contract_proof_body(&source, &analyze_contracts(&program, limits), limits);
     if recomputed != body {
         let first = recomputed
             .lines()

@@ -37,7 +37,7 @@ use sm_vm::{
 };
 
 pub(crate) const CALCULUS: &str = "scp-2";
-pub(crate) const CERT_HEADER: &str = "SEMANTIC-CONTRACT-PROOF/2";
+pub(crate) const PROOF_HEADER: &str = "SEMANTIC-CONTRACT-PROOF/2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verdict {
@@ -1519,9 +1519,9 @@ fn attribute(src: &str, sites: &mut [Site]) {
 
 // ---------------------------------------------------------------- certificate
 
-pub(crate) fn certificate_body(a: &Analysis) -> String {
+pub(crate) fn proof_body(a: &Analysis) -> String {
     let mut body = format!(
-        "{CERT_HEADER}\ncalculus {CALCULUS}\nsource {}\nartifact {} opt={}\n{}\nlimits points={} steps={}\n",
+        "{PROOF_HEADER}\ncalculus {CALCULUS}\nsource {}\nartifact {} opt={}\n{}\nlimits points={} steps={}\n",
         sm_format::sha256::sha256_prefixed_hex(a.source.as_bytes()),
         sm_format::sha256::sha256_prefixed_hex(&a.artifact),
         opt_name(a.opt),
@@ -1569,14 +1569,14 @@ fn reject<T>(why: impl Into<String>) -> Result<T, String> {
 
 /// Independent checker for `SEMANTIC-CONTRACT-PROOF/2`. `cert` is the whole
 /// certificate text, `source`/`program` the bundled input.
-pub(crate) fn check_certificate(
-    cert: &str,
+pub(crate) fn check_proof_document(
+    proof_doc: &str,
     source: &str,
     program: &Program,
     proofs: &str,
 ) -> Result<CheckReport, String> {
-    let cert = cert.replace("\r\n", "\n");
-    let Some((body, digest)) = cert.trim_end_matches('\n').rsplit_once('\n') else {
+    let proof_doc = proof_doc.replace("\r\n", "\n");
+    let Some((body, digest)) = proof_doc.trim_end_matches('\n').rsplit_once('\n') else {
         return reject("truncated");
     };
     let body = format!("{body}\n");
@@ -1589,7 +1589,7 @@ pub(crate) fn check_certificate(
         return reject("digest mismatch (tampered or truncated)");
     }
     let mut lines = body.lines();
-    if lines.next() != Some(CERT_HEADER) || lines.next() != Some(&format!("calculus {CALCULUS}")) {
+    if lines.next() != Some(PROOF_HEADER) || lines.next() != Some(&format!("calculus {CALCULUS}")) {
         return reject("unknown format or calculus");
     }
     if lines.next()
@@ -2180,7 +2180,7 @@ fn main() {
 }
 "#;
 
-    fn certified() -> (Vec<Site>, CheckReport) {
+    fn proved_fixture() -> (Vec<Site>, CheckReport) {
         let program = sm_front::parse_program(SRC).expect("parse");
         let a = analyze(
             SRC,
@@ -2190,17 +2190,18 @@ fn main() {
             exec_config(None, sm_runtime_core::CostModel::LegacyV1),
         )
         .expect("analyze");
-        let body = certificate_body(&a);
+        let body = proof_body(&a);
         let digest = sm_format::sha256::sha256_prefixed_hex(body.as_bytes());
-        let cert = format!("{body}digest {digest}\n");
-        let report = check_certificate(&cert, SRC, &program, &proof_stream(&a)).expect("valid");
+        let proof_doc = format!("{body}digest {digest}\n");
+        let report =
+            check_proof_document(&proof_doc, SRC, &program, &proof_stream(&a)).expect("valid");
         let (_, sites, _) = compile_sites(SRC, OptLevel::O0).expect("compile");
         (sites, report)
     }
 
     #[test]
     fn elision_is_authorized_only_by_checked_proofs_of_the_contract_kinds() {
-        let (sites, r) = certified();
+        let (sites, r) = proved_fixture();
         let key = |s: &Site| (s.function.clone(), s.pc);
         for s in &sites {
             let authorized = r.authorized.contains(&key(s));
@@ -2223,7 +2224,7 @@ fn main() {
 
     #[test]
     fn eliding_authorized_sites_preserves_result_traps_and_steps() {
-        let (_, r) = certified();
+        let (_, r) = proved_fixture();
         let token = verify_semcode_token_with_quotas(&r.artifact, r.config.quotas).expect("token");
         let entry = token.require_entry("main").expect("main");
         let (plain, seen) =
