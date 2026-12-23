@@ -9525,8 +9525,13 @@ fn lower_stmt(
             let else_label = format!("{}_else", base);
             let ok_label = format!("{}_ok", base);
             let alternatives = nested_or_free_alternatives(pattern);
-            let mut keys: Vec<(SymbolId, String, Type)> = Vec::new();
             let mut label_seq = 0usize;
+            // Each alternative's tests jump to its own bind block, placed
+            // after the `else return`, so the else payload is lowered with
+            // the locals as they were before the pattern's bindings (a name
+            // the pattern shadows still means the outer binding there, as
+            // the checker's `else_env` has it).
+            let mut alternative_binds: Vec<Vec<(SymbolId, u16, Type)>> = Vec::new();
             for (k, alternative) in alternatives.iter().enumerate() {
                 if k > 0 {
                     ctx.instrs.push(IrInstr::Label {
@@ -9553,30 +9558,10 @@ fn lower_stmt(
                     record_table,
                     adt_table,
                 )?;
-                if k == 0 {
-                    for (name, _, ty) in &binds {
-                        keys.push((*name, ctx.lowered_locals.bind(arena, *name)?, ty.clone()));
-                    }
-                }
-                for (name, reg, _) in binds {
-                    let Some((_, key, _)) = keys.iter().find(|(key_name, _, _)| *key_name == name)
-                    else {
-                        return Err(FrontendError {
-                            detail: None,
-                            pos: 0,
-                            message: "all or-pattern alternatives must bind the same names with the same capture modes".to_string(),
-                        });
-                    };
-                    ctx.instrs.push(IrInstr::StoreVar {
-                        name: key.clone(),
-                        src: reg,
-                        activation_site: None,
-                        write_site: None,
-                    });
-                }
                 ctx.instrs.push(IrInstr::Jmp {
-                    label: ok_label.clone(),
+                    label: format!("{}_bind_{}", base, k),
                 });
+                alternative_binds.push(binds);
             }
             ctx.instrs.push(IrInstr::Label { name: else_label });
             lower_return_payload(
@@ -9598,6 +9583,43 @@ fn lower_stmt(
                 &mut ctx.ownership_events,
                 &mut ctx.lowered_locals,
             )?;
+            let mut keys: Vec<(SymbolId, String, Type)> = Vec::new();
+            for (k, binds) in alternative_binds.into_iter().enumerate() {
+                ctx.instrs.push(IrInstr::Label {
+                    name: format!("{}_bind_{}", base, k),
+                });
+                if k == 0 {
+                    for (name, _, ty) in &binds {
+                        keys.push((*name, ctx.lowered_locals.bind(arena, *name)?, ty.clone()));
+                    }
+                }
+                if binds.len() != keys.len() {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: "all or-pattern alternatives must bind the same names with the same capture modes".to_string(),
+                    });
+                }
+                for (name, reg, _) in binds {
+                    let Some((_, key, _)) = keys.iter().find(|(key_name, _, _)| *key_name == name)
+                    else {
+                        return Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: "all or-pattern alternatives must bind the same names with the same capture modes".to_string(),
+                        });
+                    };
+                    ctx.instrs.push(IrInstr::StoreVar {
+                        name: key.clone(),
+                        src: reg,
+                        activation_site: None,
+                        write_site: None,
+                    });
+                }
+                ctx.instrs.push(IrInstr::Jmp {
+                    label: ok_label.clone(),
+                });
+            }
             ctx.instrs.push(IrInstr::Label { name: ok_label });
             for (name, _, ty) in keys {
                 env.insert(name, ty);
@@ -15757,15 +15779,17 @@ fn append_match_pattern_borrow_events<'p>(
         .into_iter()
         .filter(|pat| !pat.is_nested_form())
         .collect();
-    if !nested_patterns.is_empty() {
+    let nested_borrowed_dynamic_root = if nested_patterns.is_empty() {
+        false
+    } else {
         append_nested_pattern_borrow_events(
             scrutinee,
             &nested_patterns,
             arena,
             ownership_events,
             lowered_locals,
-        )?;
-    }
+        )?
+    };
     let any_arm_borrows_adt_payload = patterns.iter().any(|pat| {
                 matches!(pat, sm_front::types::MatchPattern::Adt(adt_pat) if adt_pat.items.iter().any(|item| {
                     matches!(
@@ -15782,7 +15806,7 @@ fn append_match_pattern_borrow_events<'p>(
     } else {
         None
     };
-    let mut borrowed_dynamic_scrutinee_root = false;
+    let mut borrowed_dynamic_scrutinee_root = nested_borrowed_dynamic_root;
     for pat in patterns {
         if let sm_front::types::MatchPattern::Adt(adt_pat) = pat {
             if let Some(path) = &scrutinee_path {
@@ -15881,22 +15905,24 @@ fn nested_pattern_borrow_suffixes(
 /// SEP-W6-02: borrow events for the `ref` captures of nested patterns,
 /// mirroring the legacy ADT payload rule: an exact scrutinee path borrows
 /// each captured sub-path; a dynamic-fallback path borrows its root once.
+/// Returns `true` when it borrowed a dynamic-fallback root, so the legacy
+/// scan of the same match does not borrow it a second time.
 fn append_nested_pattern_borrow_events(
     scrutinee: ExprId,
     patterns: &[&sm_front::types::MatchPattern],
     arena: &AstArena,
     ownership_events: &mut Vec<OwnershipPathEvent>,
     lowered_locals: &LoweredLocalEnv,
-) -> Result<(), FrontendError> {
+) -> Result<bool, FrontendError> {
     let mut any = Vec::new();
     for pat in patterns {
         nested_pattern_borrow_suffixes(pat, &AccessPath::new(String::new()), &mut any);
     }
     if any.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let Some(path) = sequence_access_path_from_expr(scrutinee, arena, lowered_locals)? else {
-        return Ok(());
+        return Ok(false);
     };
     if path.is_dynamic_fallback() {
         ownership_events.push(OwnershipPathEvent {
@@ -15905,7 +15931,7 @@ fn append_nested_pattern_borrow_events(
             activation_site: None,
             write_site: None,
         });
-        return Ok(());
+        return Ok(true);
     }
     for pat in patterns {
         let mut suffixes = Vec::new();
@@ -15919,7 +15945,7 @@ fn append_nested_pattern_borrow_events(
             });
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 #[inline]

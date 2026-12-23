@@ -210,7 +210,8 @@ Admitted forms:
 
 Not admitted: a record or bool or text scrutinee at the top of an arm, a
 bare name at the top of an arm, negative or suffixed range bounds (as in
-P1-B), enum let-else in value-producing blocks and loop bodies, and `ref`
+P1-B), enum let-else in value-producing blocks and value-producing `loop`
+expression bodies (statement `while` and `loop` bodies accept it), and `ref`
 captures in enum let-else ("enum let-else does not yet support `ref`
 captures; bind by value or use match").
 
@@ -223,9 +224,16 @@ tuple value, got ..", "tuple pattern arity mismatch: ..", "tuple pattern
 requires at least two items", "record pattern 'R' does not match value of
 type ..", "record type 'R' has no field named 'f' in record pattern",
 "quad match pattern requires quad scrutinee, got ..", "integer match pattern
-requires i32 or u32 scrutinee, got ..". A name may be bound only once per
-pattern at every depth ("pattern binds 'x' more than once"). Or-alternatives
-at any depth follow the P1-A binding-consistency rules.
+requires i32 or u32 scrutinee, got ..". In a pattern that uses a W6-02 form,
+a name may be bound only once at every depth ("pattern binds 'x' more than
+once"); patterns with no W6-02 form keep their 1.2/P1 checks unchanged.
+Or-alternatives at any depth follow the P1-A binding-consistency rules. A
+nested pattern may expand into at most 64 or-free alternatives ("nested
+pattern expands to N or-alternatives, more than the limit of 64; split the
+arm"). Known conservative limitation, as in P1-A: alternatives that capture
+overlapping paths with different capture modes (`(Option::Some(ref x), y) |
+(y, Option::Some(ref x))`) are rejected as conflicting captures even though
+they cannot both match.
 
 ### Matching
 
@@ -243,7 +251,9 @@ at any depth follow the P1-A binding-consistency rules.
 
 Enum let-else evaluates the value once, tests the alternatives the same way,
 binds the selected alternative's names into the enclosing scope, and runs
-the `else return` when none matches.
+the `else return` when none matches. The `else return` payload sees the
+scope as it was before the statement: a name the pattern shadows still
+denotes the outer binding there.
 
 ### Exhaustiveness
 
@@ -254,8 +264,9 @@ constructor of a tuple or record; `N`, `F`, `T`, `S` for `quad`. Integer
 domains are treated as infinite, so an integer position is covered only by a
 binding or `_`. Guarded arms do not count. The diagnostic names one missing
 pattern: "non-exhaustive match for Option(T); missing pattern:
-Option::Some(Option::None)" or "non-exhaustive match for tuple of 2 items;
-missing pattern: (N, N)". Matches with no nested form keep the 1.2 variant
+Option::Some(Option::None)", "non-exhaustive match for tuple of 2 items;
+missing pattern: (N, N)" or "... missing pattern: Shape::Dot(Point { x: _, y:
+_ })". Matches with no nested form keep the 1.2 variant
 check and its messages.
 
 ### Ownership
@@ -274,9 +285,25 @@ format, verifier, VM or cost-model change. Every match with no nested form
 and no tuple scrutinee lowers exactly as before, so programs accepted under
 1.2/P1 keep their SemCode bytes.
 
+### Exact SSF-07 transitions (W6-02)
+
+OWNER confirmed decision D3 on 2026-12-23: the W6-01 and W6-02 GOs cover the
+SSF-07 reclassification of pinned negative tests for the newly admitted
+forms. W6-02 changes no fixture under `examples/qualification/match_surface/`
+and no repository `.sm` program that was rejected before changes outcome
+except the new `tests/fixtures/w6_02/` positives. One registry entry moves:
+
+| Registry entry (`crates/sm-front/src/language_surface.rs`) | 1.2 | 1.3 |
+| --- | --- | --- |
+| `control.let_else.adt_pattern` | unsupported, parse reject | current-main-experimental, executable |
+| `control.match.nested_pattern` | (new entry) | current-main-experimental, executable |
+| `control.match.tuple_scrutinee` | (new entry) | current-main-experimental, executable |
+
 ### Evidence
 
-- `tests/w6_02_nested_patterns.rs` and `tests/fixtures/w6_02/`.
+- `tests/w6_02_nested_patterns.rs` and `tests/fixtures/w6_02/`;
+- `tests/s2043_language_surface.rs` (registry probes run through the
+  pipeline).
 
 ## Exact SSF-07 transitions
 

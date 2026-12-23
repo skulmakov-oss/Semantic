@@ -2524,6 +2524,7 @@ fn check_stmt_unanchored(
             )?;
             validate_binding_plan_conflicts(&plan)?;
             reject_repeated_pattern_binding(pattern, arena)?;
+            reject_oversized_or_expansion(pattern)?;
             if plan
                 .items
                 .iter()
@@ -16411,6 +16412,7 @@ fn build_pattern_arm_env(
     validate_binding_plan_conflicts(&plan)?;
     if pattern.is_nested_form() {
         reject_repeated_pattern_binding(pattern, arena)?;
+        reject_oversized_or_expansion(pattern)?;
     }
 
     let mut arm_env = env.clone();
@@ -19837,10 +19839,22 @@ impl ExhCx<'_> {
             ExhCtor::Quad(v) => format!("{:?}", v),
             ExhCtor::Int => "_".to_string(),
             ExhCtor::Product => match ty {
-                Type::Record(name) => format!(
-                    "{} {{ .. }}",
-                    resolve_symbol_name(self.arena, nominal_base(self.arena, *name))?
-                ),
+                Type::Record(name) => {
+                    let fields = self.record_field_types(ty)?;
+                    let mut parts = Vec::new();
+                    for ((field, _), arg) in fields.iter().zip(args.iter()) {
+                        parts.push(format!(
+                            "{}: {}",
+                            resolve_symbol_name(self.arena, *field)?,
+                            arg
+                        ));
+                    }
+                    format!(
+                        "{} {{ {} }}",
+                        resolve_symbol_name(self.arena, nominal_base(self.arena, *name))?,
+                        parts.join(", ")
+                    )
+                }
                 _ => format!("({})", args.join(", ")),
             },
             ExhCtor::Variant(name) => {
@@ -20676,6 +20690,29 @@ pub(crate) fn build_adt_pattern_plan(
                 build_match_pattern_plan(sub, item_ty, &path, out, arena, record_table, adt_table)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// SEP-W6-02: the most or-free alternatives one nested pattern may expand
+/// into; lowering tests each alternative in turn.
+const MAX_NESTED_OR_ALTERNATIVES: usize = 64;
+
+/// SEP-W6-02: rejects a nested pattern whose or-patterns expand into more
+/// than `MAX_NESTED_OR_ALTERNATIVES` alternatives, so `check` and `compile`
+/// agree instead of lowering running out of registers.
+fn reject_oversized_or_expansion(pattern: &MatchPattern) -> Result<(), FrontendError> {
+    let count = pattern.or_free_alternative_count();
+    if count > MAX_NESTED_OR_ALTERNATIVES {
+        return Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!(
+                "nested pattern expands to {} or-alternatives, more than the limit of {}; split the arm",
+                if count == usize::MAX { "too many".to_string() } else { count.to_string() },
+                MAX_NESTED_OR_ALTERNATIVES
+            ),
+        });
     }
     Ok(())
 }

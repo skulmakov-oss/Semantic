@@ -679,6 +679,31 @@ impl MatchPattern {
         }
     }
 
+    /// SEP-W6-02: how many or-free alternatives this pattern expands into
+    /// when every or-pattern, at any depth, is expanded (saturating).
+    pub fn or_free_alternative_count(&self) -> usize {
+        fn product<'a>(items: impl Iterator<Item = &'a MatchPattern>) -> usize {
+            items.fold(1usize, |acc, item| {
+                acc.saturating_mul(item.or_free_alternative_count())
+            })
+        }
+        match self {
+            MatchPattern::Quad(_)
+            | MatchPattern::Wildcard
+            | MatchPattern::IntRange(_)
+            | MatchPattern::Bind { .. } => 1,
+            MatchPattern::Or(alts) => alts.iter().fold(0usize, |acc, alt| {
+                acc.saturating_add(alt.or_free_alternative_count())
+            }),
+            MatchPattern::Tuple(items) => product(items.iter()),
+            MatchPattern::Record(record) => product(record.fields.iter().map(|(_, sub)| sub)),
+            MatchPattern::Adt(adt) => product(adt.items.iter().filter_map(|item| match item {
+                AdtPatternItem::Pattern(sub) => Some(sub.as_ref()),
+                _ => None,
+            })),
+        }
+    }
+
     /// SEP-W6-02: the names this pattern binds, in source order. For an
     /// or-pattern, the first alternative's names (the checker requires
     /// every alternative to bind the same set).

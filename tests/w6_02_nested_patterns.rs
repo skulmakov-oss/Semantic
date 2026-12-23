@@ -177,6 +177,28 @@ fn w6_02_enum_let_else_binds_into_the_enclosing_scope() {
 }
 
 #[test]
+fn w6_02_enum_let_else_else_payload_sees_the_outer_binding_it_shadows() {
+    // R2 finding 1: the `else return` must be lowered with the scope as it
+    // was before the pattern's bindings, as the checker types it.
+    let dir = mk_temp_dir("w6_02_let_else_shadow");
+    let out = run_fixture(&dir, "let_else_shadow.sm");
+    assert_eq!(out.lines().collect::<Vec<_>>(), ["3", "7"], "{out}");
+    let out = run_fixture(&dir, "let_else_shadow_loop.sm");
+    assert_eq!(out.lines().collect::<Vec<_>>(), ["100"], "{out}");
+}
+
+#[test]
+fn w6_02_enum_let_else_forms_or_record_tuple_loop_and_u32_payloads() {
+    let dir = mk_temp_dir("w6_02_let_else_forms");
+    let out = run_fixture(&dir, "let_else_forms.sm");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["4", "8", "-1", "5", "-9", "-9", "5", "0", "3", "1", "1", "2", "3"],
+        "{out}"
+    );
+}
+
+#[test]
 fn w6_02_nested_patterns_work_at_every_match_site() {
     let dir = mk_temp_dir("w6_02_sites");
     let out = run_fixture(&dir, "all_sites.sm");
@@ -253,7 +275,11 @@ fn w6_02_negative_matrix_rejects_at_typecheck() {
         ),
         (
             "nonexhaustive_record.sm",
-            "non-exhaustive match for enum 'Shape'; missing pattern: Shape::Dot(Point { .. })",
+            "non-exhaustive match for enum 'Shape'; missing pattern: Shape::Dot(Point { x: _, y: _ })",
+        ),
+        (
+            "or_blowup.sm",
+            "nested pattern expands to 65536 or-alternatives, more than the limit of 64",
         ),
         ("tuple_arity.sm", "tuple pattern arity mismatch"),
         (
