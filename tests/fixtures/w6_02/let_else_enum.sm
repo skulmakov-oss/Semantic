@@ -1,0 +1,16 @@
+fn unwrap_or(o: Option(i32), d: i32) -> i32 {
+    let Option::Some(v) = o else return d;
+    return v + 1;
+}
+fn inner(o: Option(Option(i32))) -> i32 {
+    let Option::Some(Option::Some(v)) = o else return -1;
+    return v;
+}
+fn main() {
+    print(to_text(unwrap_or(Option::Some(4), 0)));
+    print(to_text(unwrap_or(Option::None, 9)));
+    print(to_text(inner(Option::Some(Option::Some(3)))));
+    print(to_text(inner(Option::Some(Option::None))));
+    print(to_text(inner(Option::None)));
+    return;
+}

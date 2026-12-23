@@ -1,0 +1,15 @@
+enum Box2<T> { Full(T), Empty }
+fn f(b: Box2<Option(i32)>) -> i32 {
+    let r: i32 = match b {
+        Box2::Full(Option::Some(x)) => { x }
+        Box2::Full(Option::None) => { -1 }
+        Box2::Empty => { 0 }
+    };
+    return r;
+}
+fn main() {
+    print(to_text(f(Box2::Full(Option::Some(12)))));
+    print(to_text(f(Box2::Full(Option::None))));
+    print(to_text(f(Box2::Empty)));
+    return;
+}

@@ -1,0 +1,10 @@
+record Point { x: i32, y: i32 }
+enum Shape { Dot(Point), Empty }
+fn f(s: Shape) -> i32 {
+    let r: i32 = match s {
+        Shape::Dot(Point { x: 0, y }) => { y }
+        Shape::Empty => { 0 }
+    };
+    return r;
+}
+fn main() { print(to_text(f(Shape::Empty))); return; }

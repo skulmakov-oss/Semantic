@@ -1,0 +1,14 @@
+fn depth(o: Option(Option(i32))) -> i32 {
+    let r: i32 = match o {
+        Option::Some(Option::Some(x)) => { x }
+        Option::Some(Option::None) => { -1 }
+        Option::None => { -2 }
+    };
+    return r;
+}
+fn main() {
+    print(to_text(depth(Option::Some(Option::Some(41)))));
+    print(to_text(depth(Option::Some(Option::None))));
+    print(to_text(depth(Option::None)));
+    return;
+}

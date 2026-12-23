@@ -1,0 +1,12 @@
+fn f(o: Option(Option(text))) -> text {
+    match o {
+        Option::Some(Option::Some(ref s)) => { print(s); }
+        _ => {}
+    }
+    match o {
+        Option::Some(Option::Some(s)) => { return s; }
+        _ => {}
+    }
+    return "none";
+}
+fn main() { print(f(Option::Some(Option::Some("hello")))); return; }

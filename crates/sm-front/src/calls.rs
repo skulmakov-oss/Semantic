@@ -68,6 +68,9 @@ fn calls_in_stmt(arena: &AstArena, stmt_id: StmtId, out: &mut dyn FnMut(ExprId))
         Stmt::LetElseRecord {
             value, else_return, ..
         }
+        | Stmt::LetElsePattern {
+            value, else_return, ..
+        }
         | Stmt::LetElseTuple {
             value, else_return, ..
         } => {

@@ -246,6 +246,15 @@ Current message families include:
   before the tail value (SEP-W6-01 candidate)
 - loop expression body currently does not allow let-else or nested tuple
   let destructuring (SEP-W6-01 candidate)
+- SEP-W6-02 (successor candidate `foundation_source_profile_v1_3.md`):
+  "tuple pattern requires tuple value, got ...", "tuple pattern arity
+  mismatch: ...", "tuple pattern requires at least two items", "record
+  pattern 'R' does not match value of type ...", "record type 'R' has no
+  field named 'f' in record pattern", "pattern binds 'x' more than once",
+  "non-exhaustive match for LABEL; missing pattern: PATTERN", "enum pattern
+  let is refutable and requires let-else: ...", "enum let-else requires an
+  enum, Option(T) or Result(T, E) value, got ...", "enum let-else does not
+  yet support `ref` captures; bind by value or use match"
 - tuple destructuring assignment requires tuple value
 - tuple destructuring assignment arity mismatch
 - unknown tuple assignment target
