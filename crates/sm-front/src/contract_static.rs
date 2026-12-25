@@ -826,13 +826,7 @@ fn universal(p: &Program, f: &Function, limits: ProverLimits, out: &mut Vec<Obli
                     continue;
                 }
                 let r = match &body {
-                    Ok(result) => {
-                        let mut env = point.clone();
-                        if let Some(rs) = run.result_sym {
-                            env.push((rs, *result));
-                        }
-                        Interp::new(p, limits).eval(*c, &mut env)
-                    }
+                    Ok((_, exit)) => Interp::new(p, limits).eval(*c, &mut exit.clone()),
                     Err(e) => Err(e.clone()),
                 };
                 let (v, why) = verdict_of(r);
@@ -899,17 +893,23 @@ fn suffix(why: &str) -> String {
 }
 
 /// The body alone (the function's own clauses are evaluated by the caller).
-fn run_body(it: &mut Interp<'_>, f: &Function, args: Vec<Val>) -> R<Val> {
+/// Returns the environment of the exit clauses: the parameters at their final
+/// values, then `result`.
+fn run_body(it: &mut Interp<'_>, f: &Function, args: Vec<Val>) -> R<(Val, Vec<(SymbolId, Val)>)> {
     let mut env = Vec::new();
     for ((sym, ty), v) in f.params.iter().zip(args) {
         env.push((*sym, Interp::coerce(v, ty)?));
     }
     it.depth = 1;
-    match it.exec_stmts(&f.body, &mut env)? {
-        Flow::Return(v) => Interp::coerce(v, &f.ret),
-        Flow::Normal if f.ret == Type::Unit => Ok(Val::Unit),
-        _ => unsupported("function body ends without return"),
+    let result = match it.exec_stmts(&f.body, &mut env)? {
+        Flow::Return(v) => Interp::coerce(v, &f.ret)?,
+        Flow::Normal if f.ret == Type::Unit => Val::Unit,
+        _ => return unsupported("function body ends without return"),
+    };
+    if let Some(rs) = it.result_sym {
+        env.push((rs, result));
     }
+    Ok((result, env))
 }
 
 fn call_sites(p: &Program, limits: ProverLimits, out: &mut Vec<Obligation>) {
@@ -1069,19 +1069,13 @@ fn call_sites(p: &Program, limits: ProverLimits, out: &mut Vec<Obligation>) {
                 );
             for (k, i, c) in posts {
                 let r = match &body {
-                    Ok(res) => {
-                        let mut env = base.clone();
-                        if let Some(rs) = run.result_sym {
-                            env.push((rs, *res));
-                        }
-                        Interp::new(p, limits).eval(c, &mut env)
-                    }
+                    Ok((_, exit)) => Interp::new(p, limits).eval(c, &mut exit.clone()),
                     Err(e) => Err(e.clone()),
                 };
                 let (v, w) = verdict_of(r);
                 let res = body
                     .as_ref()
-                    .map(|v| format!(" -> {}", v.render()))
+                    .map(|(v, _)| format!(" -> {}", v.render()))
                     .unwrap_or_default();
                 push(k, i, v, format!("{rendered}{res}{}", suffix(&w)));
             }
