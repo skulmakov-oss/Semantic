@@ -2536,8 +2536,10 @@ fn check_stmt_unanchored(
                     message: "enum let-else does not yet support `ref` captures; bind by value or use match".to_string(),
                 });
             }
-            apply_binding_plan(env, &plan);
+            // The capture is recorded before the names are bound: the value's
+            // root is resolved by name, and the pattern may reuse that name.
             apply_arm_pattern_capture(*value, &plan, arena, env)?;
+            apply_binding_plan(env, &plan);
             Ok(StmtFlow::Continue)
         }
         Stmt::LetElseTuple {
@@ -19719,6 +19721,17 @@ impl ExhCx<'_> {
                 let Type::Tuple(item_tys) = ty else {
                     return Err(exh_internal("tuple pattern on non-tuple type"));
                 };
+                if items.len() != item_tys.len() {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "tuple pattern arity mismatch: pattern has {} items, value has {}",
+                            items.len(),
+                            item_tys.len()
+                        ),
+                    });
+                }
                 ExhPat::Ctor(
                     ExhCtor::Product,
                     items
@@ -19744,6 +19757,9 @@ impl ExhCx<'_> {
                 ExhPat::Ctor(ExhCtor::Product, args)
             }
             MatchPattern::Adt(adt_pat) => {
+                if resolve_symbol_name(self.arena, adt_pat.adt_name)? != self.family_name(ty)? {
+                    return Err(exh_internal("enum pattern of another enum type"));
+                }
                 let variants = self.variants(ty)?;
                 let name = resolve_symbol_name(self.arena, adt_pat.variant_name)?.to_string();
                 let payload = variants
@@ -19751,6 +19767,9 @@ impl ExhCx<'_> {
                     .find(|(variant, _)| *variant == name)
                     .map(|(_, payload)| payload.clone())
                     .ok_or_else(|| exh_internal("unknown variant"))?;
+                if adt_pat.items.len() != payload.len() {
+                    return Err(exh_internal("enum pattern payload arity mismatch"));
+                }
                 let mut args = Vec::new();
                 for (item, item_ty) in adt_pat.items.iter().zip(payload.iter()) {
                     args.push(match item {
@@ -19774,11 +19793,9 @@ impl ExhCx<'_> {
     }
 
     fn family_name(&self, ty: &Type) -> Result<String, FrontendError> {
-        Ok(
-            resolve_match_family_spec(ty, self.arena, self.record_table, self.adt_table)?
-                .map(|family| family.family_name)
-                .unwrap_or_default(),
-        )
+        resolve_match_family_spec(ty, self.arena, self.record_table, self.adt_table)?
+            .map(|family| family.family_name)
+            .ok_or_else(|| exh_internal("enum pattern on non-enum type"))
     }
 
     fn record_field_types(&self, ty: &Type) -> Result<Vec<(SymbolId, Type)>, FrontendError> {
@@ -19989,7 +20006,11 @@ fn exh_specialize(row: &[ExhPat], ctor: &ExhCtor, arity: usize) -> Option<Vec<Ex
 /// patterns, with no default arm. Guarded arms do not count. Returns the
 /// scrutinee label with no missing entries when exhaustive; otherwise the
 /// non-exhaustive error naming one missing pattern.
-fn nested_match_exhaustiveness(
+///
+/// Lowering runs the same analysis, because `sm_ir::lower_expr_to_ir` accepts
+/// an expression that was never type-checked.
+#[doc(hidden)]
+pub fn nested_match_exhaustiveness(
     scrutinee_ty: &Type,
     patterns: &[(&MatchPattern, Option<ExprId>)],
     arena: &AstArena,

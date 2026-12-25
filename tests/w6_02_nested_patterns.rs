@@ -315,6 +315,10 @@ fn w6_02_negative_matrix_rejects_at_typecheck() {
         ),
         ("let_else_non_enum.sm", "enum let-else requires an enum"),
         ("nested_move_reuse.sm", "use of partially moved value"),
+        (
+            "let_else_same_name_move.sm",
+            "use of partially moved value",
+        ),
         ("nested_ref_then_move.sm", "cannot move from borrowed path"),
     ];
     for (file, fragment) in check_rejects {
@@ -346,4 +350,77 @@ fn w6_02_legacy_patterns_are_not_classified_as_nested_forms() {
         found,
         "legacy patterns must not be classified as nested forms"
     );
+}
+
+#[test]
+fn w6_02_let_else_may_reuse_the_value_name() {
+    let dir = mk_temp_dir("w6_02_let_else_same_name");
+    let out = run_fixture(&dir, "let_else_same_name.sm");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["7", "-1", "8", "-1"],
+        "{out}"
+    );
+}
+
+/// `lower_expr_to_ir` does not type-check its input, so lowering must reject
+/// these itself instead of relying on the checker having run.
+#[test]
+fn w6_02_unchecked_lowering_fails_closed() {
+    let lower = |src: &str| {
+        let program = sm_front::parse_program(src).expect("parse");
+        let f = &program.functions[0];
+        let vars = f.params.iter().cloned().collect();
+        let sm_front::Stmt::Let { value, .. } = program.arena.stmt(f.body[0]) else {
+            panic!("fixture must start with a let: {src}");
+        };
+        sm_ir::lower_expr_to_ir(*value, &program.arena, &vars, &Default::default())
+            .map(|_| ())
+            .map_err(|err| format!("{err:?}"))
+    };
+    let source = |param: &str, arms: &str| {
+        format!(
+            "fn f(o: {param}) -> i32 {{ let r: i32 = match o {{ {arms} }}; return r; }} \
+             enum E {{ Some(i32) }} fn main() {{ return; }}"
+        )
+    };
+    for (param, arms, fragment) in [
+        (
+            "Option(i32)",
+            "Option::Some(1) => { 1 }",
+            "non-exhaustive match",
+        ),
+        (
+            "(i32, i32)",
+            "(0, y) => { y }",
+            "non-exhaustive match for tuple of 2 items",
+        ),
+        (
+            "Option(i32)",
+            "E::Some(1) => { 1 } _ => { 0 }",
+            "match arm pattern type 'E' does not match scrutinee Option(T)",
+        ),
+        (
+            "(i32, i32)",
+            "(a, b, 7) => { a } _ => { 0 }",
+            "tuple pattern arity mismatch",
+        ),
+        (
+            "(i32, i32)",
+            "(a, b, c) => { a }",
+            "tuple pattern arity mismatch",
+        ),
+    ] {
+        let err = lower(&source(param, arms)).expect_err(arms);
+        assert!(err.contains(fragment), "{arms}: {err}");
+    }
+    for (param, arms) in [
+        ("(i32, i32)", "(0, y) => { y } (x, _) => { x }"),
+        (
+            "Option(i32)",
+            "Option::Some(1) => { 1 } Option::Some(x) => { x } Option::None => { 0 }",
+        ),
+    ] {
+        lower(&source(param, arms)).expect(arms);
+    }
 }

@@ -231,9 +231,9 @@ Or-alternatives at any depth follow the P1-A binding-consistency rules. A
 nested pattern may expand into at most 64 or-free alternatives ("nested
 pattern expands to N or-alternatives, more than the limit of 64; split the
 arm"). Known conservative limitation, as in P1-A: alternatives that capture
-overlapping paths with different capture modes (`(Option::Some(ref x), y) |
-(y, Option::Some(ref x))`) are rejected as conflicting captures even though
-they cannot both match.
+different but overlapping paths are rejected as conflicting captures when at
+least one capture moves (`(Option::Some(x), y) | (y, Option::Some(x))`), even
+though only one alternative is selected.
 
 ### Matching
 

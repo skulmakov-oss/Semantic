@@ -22,8 +22,8 @@ use sm_front::types::{
     SequenceCollectionFamily, SequenceType,
 };
 use sm_front::{
-    substitute_type_variables, type_check_program_with_generic_calls, CallArg, LoopExpr,
-    TuplePatternItem,
+    nested_match_exhaustiveness, substitute_type_variables, type_check_program_with_generic_calls,
+    CallArg, LoopExpr, TuplePatternItem,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10241,6 +10241,7 @@ fn lower_stmt(
                     &scr_ty,
                     arms.iter().map(|arm| (&arm.pat, arm.guard)),
                     arena,
+                    record_table,
                     adt_table,
                 )? {
                     Some((family_label, missing)) if !missing.is_empty() => {
@@ -12166,6 +12167,17 @@ fn lower_nested_pattern_tests(
                     pos: 0,
                     message: format!("enum pattern on non-enum value {:?} in lowering", ty),
                 })?;
+            let pattern_family = resolve_symbol_name(arena, adt_pat.adt_name)?;
+            if pattern_family != family.family_name {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "match arm pattern type '{}' does not match scrutinee {} in lowering",
+                        pattern_family, family.display_label,
+                    ),
+                });
+            }
             let variant_name = resolve_symbol_name(arena, adt_pat.variant_name)?.to_string();
             let variant = family
                 .variants
@@ -12266,6 +12278,17 @@ fn lower_nested_pattern_tests(
                     message: format!("tuple pattern on non-tuple value {:?} in lowering", ty),
                 });
             };
+            if items.len() != item_tys.len() {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "tuple pattern arity mismatch in lowering: pattern has {} items, value has {}",
+                        items.len(),
+                        item_tys.len()
+                    ),
+                });
+            }
             for (index, (item, item_ty)) in items.iter().zip(item_tys.iter()).enumerate() {
                 if matches!(item, MatchPattern::Wildcard) {
                     continue;
@@ -12494,15 +12517,20 @@ fn missing_exhaustive_sum_variants<'a>(
     scrutinee_ty: &Type,
     patterns: impl IntoIterator<Item = (&'a MatchPattern, Option<ExprId>)>,
     arena: &AstArena,
+    record_table: &RecordTable,
     adt_table: &AdtTable,
 ) -> Result<Option<(String, Vec<String>)>, FrontendError> {
     let patterns: Vec<(&'a MatchPattern, Option<ExprId>)> = patterns.into_iter().collect();
-    // SEP-W6-02: a match with a tuple scrutinee or nested patterns and no
-    // default arm reaches lowering only after the checker's pattern-matrix
-    // analysis proved it exhaustive (sm-front `nested_match_exhaustiveness`);
-    // lowering emits the usual unreachable-fallthrough trap for it.
+    // SEP-W6-02: same pattern-matrix analysis as the checker, so lowering
+    // stays fail-closed for an expression that bypassed it.
     if matches!(scrutinee_ty, Type::Tuple(_)) || patterns.iter().any(|(p, _)| p.is_nested_form()) {
-        return Ok(Some(("nested match".to_string(), Vec::new())));
+        return nested_match_exhaustiveness(
+            scrutinee_ty,
+            &patterns,
+            arena,
+            record_table,
+            adt_table,
+        );
     }
     let Some(family) = resolve_match_family_for_lowering(scrutinee_ty, arena, adt_table)? else {
         return Ok(None);
@@ -13240,6 +13268,7 @@ fn lower_loop_expr_stmt(
                     &scr_ty,
                     arms.iter().map(|arm| (&arm.pat, arm.guard)),
                     arena,
+                    record_table,
                     adt_table,
                 )? {
                     Some((family_label, missing)) if !missing.is_empty() => {
@@ -13733,6 +13762,7 @@ fn lower_match_expr(
             &scr_ty,
             match_expr.arms.iter().map(|arm| (&arm.pat, arm.guard)),
             arena,
+            record_table,
             adt_table,
         )? {
             Some((family_label, missing)) if !missing.is_empty() => {
