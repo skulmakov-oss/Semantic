@@ -9600,8 +9600,9 @@ fn lower_stmt(
                         message: "all or-pattern alternatives must bind the same names with the same capture modes".to_string(),
                     });
                 }
-                for (name, reg, _) in binds {
-                    let Some((_, key, _)) = keys.iter().find(|(key_name, _, _)| *key_name == name)
+                for (name, reg, ty) in binds {
+                    let Some((_, key, key_ty)) =
+                        keys.iter().find(|(key_name, _, _)| *key_name == name)
                     else {
                         return Err(FrontendError {
                             detail: None,
@@ -9609,6 +9610,16 @@ fn lower_stmt(
                             message: "all or-pattern alternatives must bind the same names with the same capture modes".to_string(),
                         });
                     };
+                    if *key_ty != ty {
+                        return Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!(
+                                "or-pattern binding '{}' must have the same type in every alternative",
+                                resolve_symbol_name(arena, name)?
+                            ),
+                        });
+                    }
                     ctx.instrs.push(IrInstr::StoreVar {
                         name: key.clone(),
                         src: reg,
@@ -10232,7 +10243,7 @@ fn lower_stmt(
                     detail: None,
                     pos: 0,
                     message:
-                        "match scrutinee must be quad, enum, Option(T), Result(T, E), i32, or u32"
+                        "match scrutinee must be quad, enum, Option(T), Result(T, E), i32, u32, or tuple"
                             .to_string(),
                 });
             }
@@ -13259,7 +13270,7 @@ fn lower_loop_expr_stmt(
                     detail: None,
                     pos: 0,
                     message:
-                        "match scrutinee must be quad, enum, Option(T), Result(T, E), i32, or u32"
+                        "match scrutinee must be quad, enum, Option(T), Result(T, E), i32, u32, or tuple"
                             .to_string(),
                 });
             }
@@ -13752,7 +13763,7 @@ fn lower_match_expr(
             detail: None,
             pos: 0,
             message: format!(
-                "match expression scrutinee must be quad, enum, Option(T), Result(T, E), i32, or u32. Got: {:?}",
+                "match expression scrutinee must be quad, enum, Option(T), Result(T, E), i32, u32, or tuple. Got: {:?}",
                 scr_ty
             ),
         });
@@ -15890,7 +15901,7 @@ fn nested_pattern_borrow_suffixes(
     pat: &sm_front::types::MatchPattern,
     base: &AccessPath,
     out: &mut Vec<AccessPath>,
-) {
+) -> Result<(), FrontendError> {
     use sm_front::types::{AdtPatternItem, CaptureMode};
     match pat {
         MatchPattern::Bind {
@@ -15903,33 +15914,46 @@ fn nested_pattern_borrow_suffixes(
         | MatchPattern::IntRange(_) => {}
         MatchPattern::Or(alts) => {
             for alt in alts {
-                nested_pattern_borrow_suffixes(alt, base, out);
+                nested_pattern_borrow_suffixes(alt, base, out)?;
             }
         }
         MatchPattern::Tuple(items) => {
             for (index, item) in items.iter().enumerate() {
-                nested_pattern_borrow_suffixes(item, &base.tuple_index(index as u16), out);
+                let index = u16::try_from(index).map_err(|_| FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: "tuple pattern index exceeds v0 limit".to_string(),
+                })?;
+                nested_pattern_borrow_suffixes(item, &base.tuple_index(index), out)?;
             }
         }
         MatchPattern::Record(record) => {
             for (field, sub) in &record.fields {
-                nested_pattern_borrow_suffixes(sub, &base.field(*field), out);
+                nested_pattern_borrow_suffixes(sub, &base.field(*field), out)?;
             }
         }
         MatchPattern::Adt(adt) => {
             for (index, item) in adt.items.iter().enumerate() {
-                let path = base.adt_payload(adt.variant_name, index as u16);
+                let index = u16::try_from(index).map_err(|_| FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: "enum match payload index exceeds v0 limit".to_string(),
+                })?;
+                let path = base.adt_payload(adt.variant_name, index);
                 match item {
                     AdtPatternItem::Bind {
                         capture: CaptureMode::Borrow,
                         ..
                     } => out.push(path),
                     AdtPatternItem::Bind { .. } | AdtPatternItem::Discard => {}
-                    AdtPatternItem::Pattern(sub) => nested_pattern_borrow_suffixes(sub, &path, out),
+                    AdtPatternItem::Pattern(sub) => {
+                        nested_pattern_borrow_suffixes(sub, &path, out)?;
+                    }
                 }
             }
         }
     }
+    Ok(())
 }
 
 /// SEP-W6-02: borrow events for the `ref` captures of nested patterns,
@@ -15946,7 +15970,7 @@ fn append_nested_pattern_borrow_events(
 ) -> Result<bool, FrontendError> {
     let mut any = Vec::new();
     for pat in patterns {
-        nested_pattern_borrow_suffixes(pat, &AccessPath::new(String::new()), &mut any);
+        nested_pattern_borrow_suffixes(pat, &AccessPath::new(String::new()), &mut any)?;
     }
     if any.is_empty() {
         return Ok(false);
@@ -15965,7 +15989,7 @@ fn append_nested_pattern_borrow_events(
     }
     for pat in patterns {
         let mut suffixes = Vec::new();
-        nested_pattern_borrow_suffixes(pat, path.as_path(), &mut suffixes);
+        nested_pattern_borrow_suffixes(pat, path.as_path(), &mut suffixes)?;
         for full in suffixes {
             ownership_events.push(OwnershipPathEvent {
                 kind: OwnershipPathEventKind::Borrow,
@@ -22287,6 +22311,51 @@ mod opt_tests {
                 path: AccessPath::new(lowered_local_key_for(&main, "ctx")).field(quality_field),
                 write_site: Some(WriteSiteId(0)),
             }]
+        );
+    }
+
+    #[test]
+    fn w6_02_let_else_pattern_or_binding_type_mismatch_fails_closed() {
+        let src = r#"
+            enum E {
+                A(i32),
+                B(quad),
+            }
+
+            fn f(e: E) -> i32 {
+                let E::A(x) | E::B(x) = e else return 0;
+                return 1;
+            }
+
+            fn main() {
+                return;
+            }
+        "#;
+
+        let program = parse_program(src).expect("program should parse");
+        let fn_table = build_fn_table(&program).expect("function table should build");
+        let record_table = build_record_table(&program).expect("record table should build");
+        let adt_table = build_adt_table(&program).expect("adt table should build");
+        let f_fn = program
+            .functions
+            .iter()
+            .find(|func| program.arena.symbol_name(func.name) == "f")
+            .expect("f fn should exist");
+        let err = lower_function_to_ir_with_tables(
+            f_fn,
+            &program.arena,
+            &fn_table,
+            &record_table,
+            &adt_table,
+            &program.impls,
+            GenericContext::default(),
+        )
+        .expect_err("unchecked lowering must reject mismatched or-pattern binding types");
+        let err_text = format!("{err:?}");
+        assert!(
+            err_text
+                .contains("or-pattern binding 'x' must have the same type in every alternative"),
+            "unexpected error: {err_text}"
         );
     }
 

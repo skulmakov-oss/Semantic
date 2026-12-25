@@ -1714,7 +1714,7 @@ fn check_match_arms_joined(
             detail: None,
             pos: 0,
             message:
-                "match is allowed only for quad, enum, Option(T), Result(T, E), i32, or u32 scrutinee"
+                "match is allowed only for quad, enum, Option(T), Result(T, E), i32, u32, or tuple scrutinee"
                     .to_string(),
         });
     }
@@ -16462,7 +16462,7 @@ fn infer_match_expr_type(
             detail: None,
             pos: 0,
             message:
-                "match expression is allowed only for quad, enum, Option(T), Result(T, E), i32, or u32 scrutinee"
+                "match expression is allowed only for quad, enum, Option(T), Result(T, E), i32, u32, or tuple scrutinee"
                     .to_string(),
         });
     }

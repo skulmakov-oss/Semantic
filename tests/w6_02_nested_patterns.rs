@@ -304,7 +304,10 @@ fn w6_02_negative_matrix_rejects_at_typecheck() {
             "record type 'Point' has no field named 'z' in record pattern",
         ),
         ("record_scrutinee.sm", "expected '::' in enum match pattern"),
-        ("bool_scrutinee.sm", "match expression is allowed only for"),
+        (
+            "bool_scrutinee.sm",
+            "match expression is allowed only for quad, enum, Option(T), Result(T, E), i32, u32, or tuple scrutinee",
+        ),
         (
             "let_enum_without_else.sm",
             "enum pattern let is refutable and requires let-else",
