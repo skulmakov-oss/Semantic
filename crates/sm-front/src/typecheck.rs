@@ -1626,6 +1626,11 @@ fn expr_is_projection_shaped(expr_id: ExprId, arena: &AstArena) -> bool {
 /// bare call result, say `match make_pair() { (x, y) => .. }`) is still
 /// safely inert: the matched value is a fresh temporary with no reachable
 /// name to observe an inconsistent state through afterward.
+///
+/// Must run before `apply_binding_plan`: the root is resolved by name, so once
+/// the pattern's names are in scope a pattern that reuses the scrutinee's name
+/// (`match o { Option::Some(o) => .. }`) would have its capture recorded on the
+/// new binding instead of on the scrutinee.
 fn apply_arm_pattern_capture(
     scrutinee_expr: ExprId,
     plan: &BindingPlan,
@@ -2266,7 +2271,6 @@ fn check_stmt_unanchored(
             let mut plan = BindingPlan::default();
             build_tuple_pattern_plan(items, &tuple_ty, &PatternPath::root(), &mut plan)?;
             validate_binding_plan_conflicts(&plan)?;
-            apply_binding_plan(env, &plan);
             // SSF-08 Lane 1 (#1663): apply_arm_pattern_capture validates
             // capture-compatibility and marks the source path in one pass,
             // via canonical access-path extraction rather than a Var-only
@@ -2274,6 +2278,7 @@ fn check_stmt_unanchored(
             // field being destructured) is tracked correctly instead of
             // silently bypassed.
             apply_arm_pattern_capture(*value, &plan, arena, env)?;
+            apply_binding_plan(env, &plan);
             Ok(StmtFlow::Continue)
         }
         Stmt::LetRecord {
@@ -2327,7 +2332,6 @@ fn check_stmt_unanchored(
                 adt_table,
             )?;
             validate_binding_plan_conflicts(&plan)?;
-            apply_binding_plan(env, &plan);
             // SSF-08 Lane 1 (#1663): apply_arm_pattern_capture validates
             // capture-compatibility and marks the source path in one pass,
             // via canonical access-path extraction rather than a Var-only
@@ -2335,6 +2339,7 @@ fn check_stmt_unanchored(
             // field being destructured) is tracked correctly instead of
             // silently bypassed.
             apply_arm_pattern_capture(*value, &plan, arena, env)?;
+            apply_binding_plan(env, &plan);
             Ok(StmtFlow::Continue)
         }
         Stmt::LetElseRecord {
@@ -2447,7 +2452,6 @@ fn check_stmt_unanchored(
                 adt_table,
             )?;
             validate_binding_plan_conflicts(&plan)?;
-            apply_binding_plan(env, &plan);
             // SSF-08 Lane 1 (#1663): apply_arm_pattern_capture validates
             // capture-compatibility and marks the source path in one pass,
             // via canonical access-path extraction rather than a Var-only
@@ -2455,6 +2459,7 @@ fn check_stmt_unanchored(
             // field being destructured) is tracked correctly instead of
             // silently bypassed.
             apply_arm_pattern_capture(*value, &plan, arena, env)?;
+            apply_binding_plan(env, &plan);
             Ok(StmtFlow::Continue)
         }
         Stmt::LetElseTuple {
@@ -2542,7 +2547,6 @@ fn check_stmt_unanchored(
             let mut plan = BindingPlan::default();
             build_tuple_pattern_plan(items, &tuple_ty, &PatternPath::root(), &mut plan)?;
             validate_binding_plan_conflicts(&plan)?;
-            apply_binding_plan(env, &plan);
             // SSF-08 Lane 1 (#1663): apply_arm_pattern_capture validates
             // capture-compatibility and marks the source path in one pass,
             // via canonical access-path extraction rather than a Var-only
@@ -2550,6 +2554,7 @@ fn check_stmt_unanchored(
             // field being destructured) is tracked correctly instead of
             // silently bypassed.
             apply_arm_pattern_capture(*value, &plan, arena, env)?;
+            apply_binding_plan(env, &plan);
             Ok(StmtFlow::Continue)
         }
         Stmt::Discard { ty, value } => {
@@ -16329,9 +16334,9 @@ fn build_pattern_arm_env(
     validate_binding_plan_conflicts(&plan)?;
 
     let mut arm_env = env.clone();
+    apply_arm_pattern_capture(scrutinee, &plan, arena, &mut arm_env)?;
     arm_env.push_scope();
     apply_binding_plan(&mut arm_env, &plan);
-    apply_arm_pattern_capture(scrutinee, &plan, arena, &mut arm_env)?;
     Ok(arm_env)
 }
 
