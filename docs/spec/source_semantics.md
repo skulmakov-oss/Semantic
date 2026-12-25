@@ -286,6 +286,10 @@ Current first-wave function-contract semantics:
   environment
 - each `invariant` condition is type-checked in the same narrow environment,
   with `result` allowed only for non-unit returns
+- on exit, a parameter named by `ensures` or `invariant` denotes the parameter
+  itself at its final value: the body can change it by assigning to the
+  parameter, but a local that shadows the parameter, or that is named `result`,
+  does not affect the clause
 - the current stable subset allows only parameter references, tuple literals,
   record field reads, optional `result`, and pure unary/binary operator
   expressions

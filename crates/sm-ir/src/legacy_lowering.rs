@@ -1118,6 +1118,7 @@ fn lower_function_to_ir_with_tables_mode(
             write_site: None,
         });
     }
+    ctx.lowered_locals.contract_scope = Some((env.clone(), ctx.lowered_locals.scopes[0].clone()));
     for (clause, condition) in func.requires.iter().enumerate() {
         let (cond_reg, cond_ty) = lower_expr(
             *condition,
@@ -1157,7 +1158,6 @@ fn lower_function_to_ir_with_tables_mode(
         arena,
         &mut ctx.next_reg,
         &mut ctx.instrs,
-        &env,
         &mut ctx.loop_stack,
         fn_table,
         record_table,
@@ -1189,7 +1189,6 @@ fn lower_function_to_ir_with_tables_mode(
                 arena,
                 &mut ctx.next_reg,
                 &mut ctx.instrs,
-                &env,
                 &mut ctx.loop_stack,
                 fn_table,
                 record_table,
@@ -1207,7 +1206,6 @@ fn lower_function_to_ir_with_tables_mode(
                 arena,
                 &mut ctx.next_reg,
                 &mut ctx.instrs,
-                &env,
                 &mut ctx.loop_stack,
                 fn_table,
                 record_table,
@@ -11983,7 +11981,6 @@ fn lower_ensures_clauses(
     arena: &AstArena,
     next: &mut u16,
     out: &mut Vec<IrInstr>,
-    env: &ScopeEnv,
     loop_stack: &mut Vec<LoopLoweringFrame>,
     fn_table: &FnTable,
     record_table: &RecordTable,
@@ -11997,7 +11994,7 @@ fn lower_ensures_clauses(
         return Ok(());
     }
 
-    let mut contract_env = env.clone();
+    let (mut contract_env, body_scopes) = lowered_locals.enter_contract_scope()?;
     if let Some(result_symbol) = contract_result_symbol {
         let (result_reg, result_ty) = result_value.ok_or(FrontendError {
             detail: None,
@@ -12052,6 +12049,7 @@ fn lower_ensures_clauses(
         });
     }
 
+    lowered_locals.scopes = body_scopes;
     Ok(())
 }
 
@@ -12069,7 +12067,6 @@ fn lower_invariant_clauses(
     arena: &AstArena,
     next: &mut u16,
     out: &mut Vec<IrInstr>,
-    env: &ScopeEnv,
     loop_stack: &mut Vec<LoopLoweringFrame>,
     fn_table: &FnTable,
     record_table: &RecordTable,
@@ -12083,7 +12080,7 @@ fn lower_invariant_clauses(
         return Ok(());
     }
 
-    let mut contract_env = env.clone();
+    let (mut contract_env, body_scopes) = lowered_locals.enter_contract_scope()?;
     if let Some(result_symbol) = contract_result_symbol {
         if let Some((result_reg, result_ty)) = result_value.clone() {
             contract_env.insert_const(result_symbol, result_ty);
@@ -12146,6 +12143,7 @@ fn lower_invariant_clauses(
         });
     }
 
+    lowered_locals.scopes = body_scopes;
     Ok(())
 }
 
@@ -12203,7 +12201,6 @@ fn lower_return_payload(
                 arena,
                 next,
                 out,
-                env,
                 loop_stack,
                 fn_table,
                 record_table,
@@ -12221,7 +12218,6 @@ fn lower_return_payload(
                 arena,
                 next,
                 out,
-                env,
                 loop_stack,
                 fn_table,
                 record_table,
@@ -12249,7 +12245,6 @@ fn lower_return_payload(
                 arena,
                 next,
                 out,
-                env,
                 loop_stack,
                 fn_table,
                 record_table,
@@ -12267,7 +12262,6 @@ fn lower_return_payload(
                 arena,
                 next,
                 out,
-                env,
                 loop_stack,
                 fn_table,
                 record_table,
@@ -14465,6 +14459,10 @@ struct LoweredLocalEnv {
     /// never share, derive from, or be compared against one another's
     /// numbering.
     next_write_site: u32,
+    /// The function's parameters and their keys as bound on entry: the only
+    /// names besides `result` that a contract clause can refer to. Recorded
+    /// before the body, whose top-level `let`s share the parameters' scope.
+    contract_scope: Option<(ScopeEnv, BTreeMap<SymbolId, String>)>,
 }
 
 impl LoweredLocalEnv {
@@ -14474,7 +14472,23 @@ impl LoweredLocalEnv {
             next_id: 0,
             next_activation_site: 0,
             next_write_site: 0,
+            contract_scope: None,
         }
+    }
+
+    /// Makes the function's parameters the only visible names and returns
+    /// their environment with the scopes of the body, which the caller puts
+    /// back after lowering the clauses.
+    #[allow(clippy::type_complexity)]
+    fn enter_contract_scope(
+        &mut self,
+    ) -> Result<(ScopeEnv, Vec<BTreeMap<SymbolId, String>>), FrontendError> {
+        let (env, keys) = self.contract_scope.clone().ok_or(FrontendError {
+            detail: None,
+            pos: 0,
+            message: "contract clause lowered outside a function".to_string(),
+        })?;
+        Ok((env, core::mem::replace(&mut self.scopes, vec![keys])))
     }
 
     fn fresh_activation_site(&mut self) -> Result<ActivationSiteId, FrontendError> {
