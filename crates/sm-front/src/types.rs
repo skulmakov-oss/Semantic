@@ -382,6 +382,8 @@ pub enum ValueAvailability {
     Consumed,
 }
 
+/// SEP-W6-02 added `Pattern`: an exhaustive `match` in a downstream crate
+/// needs an arm for it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AdtPatternItem {
     /// M9.5 Wave A: binding now carries explicit capture mode (default `Move`).
@@ -390,6 +392,12 @@ pub enum AdtPatternItem {
         capture: CaptureMode,
     },
     Discard,
+    /// SEP-W6-02 (Foundation Source 1.3 candidate): a nested sub-pattern in
+    /// a payload slot -- an enum, tuple or record pattern, a literal, an
+    /// integer range or an or-pattern (`Option::Some(Option::Some(x))`,
+    /// `Option::Some(1 | 2)`). A plain name, `ref name` or `_` in a payload
+    /// slot stays `Bind`/`Discard`, exactly as before W6-02.
+    Pattern(Box<MatchPattern>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -476,6 +484,17 @@ pub enum Stmt {
     LetElseTuple {
         items: Vec<TuplePatternItem>,
         ty: Option<Type>,
+        value: ExprId,
+        else_return: Option<ExprId>,
+    },
+    /// SEP-W6-02 (Foundation Source 1.3 candidate): refutable enum let-else,
+    /// `let Option::Some(v) = o else return r;`. `pattern` is an enum
+    /// pattern (it may contain nested sub-patterns); its bindings enter the
+    /// enclosing scope when it matches, otherwise the `else return` runs.
+    /// An exhaustive `match` on `Stmt` in a downstream crate needs an arm
+    /// for this variant.
+    LetElsePattern {
+        pattern: MatchPattern,
         value: ExprId,
         else_return: Option<ExprId>,
     },
@@ -613,6 +632,8 @@ pub struct IntRangePattern {
     pub inclusive: bool,
 }
 
+/// SEP-W6-02 added `Tuple`, `Record` and `Bind`: an exhaustive `match` in a
+/// downstream crate needs arms for them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MatchPattern {
     Quad(QuadVal),
@@ -624,6 +645,110 @@ pub enum MatchPattern {
     Or(Vec<MatchPattern>),
     /// M9.4 Wave 1: integer range pattern — `1..=5 =>` or `0..10 =>`.
     IntRange(IntRangePattern),
+    /// SEP-W6-02: tuple pattern such as `(p, q)` -- at the top of an arm whose
+    /// scrutinee is a tuple, or nested inside another pattern.
+    Tuple(Vec<MatchPattern>),
+    /// SEP-W6-02: record pattern `Point { x, y: 0 }`, admitted only nested
+    /// inside another pattern (record scrutinees stay out of scope). Fields
+    /// not listed are not inspected.
+    Record(RecordMatchPattern),
+    /// SEP-W6-02: a name binding (`x` or `ref x`) in a nested position
+    /// (a tuple item or a record field). Never produced at the top of an arm.
+    Bind {
+        name: SymbolId,
+        capture: CaptureMode,
+    },
+}
+
+/// SEP-W6-02: a record pattern nested inside a match pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordMatchPattern {
+    pub record_name: SymbolId,
+    pub fields: Vec<(SymbolId, MatchPattern)>,
+}
+
+impl MatchPattern {
+    /// SEP-W6-02: `true` if this pattern uses a form admitted by W6-02 --
+    /// a nested sub-pattern in a payload slot, a tuple or record pattern,
+    /// or a nested binding -- anywhere inside it. Patterns accepted before
+    /// W6-02 return `false`, so their checking and lowering stay on the
+    /// pre-W6-02 paths.
+    pub fn is_nested_form(&self) -> bool {
+        match self {
+            MatchPattern::Quad(_) | MatchPattern::Wildcard | MatchPattern::IntRange(_) => false,
+            MatchPattern::Adt(adt) => adt
+                .items
+                .iter()
+                .any(|item| matches!(item, AdtPatternItem::Pattern(_))),
+            MatchPattern::Or(alts) => alts.iter().any(MatchPattern::is_nested_form),
+            MatchPattern::Tuple(_) | MatchPattern::Record(_) | MatchPattern::Bind { .. } => true,
+        }
+    }
+
+    /// SEP-W6-02: how many or-free alternatives this pattern expands into
+    /// when every or-pattern, at any depth, is expanded (saturating).
+    pub fn or_free_alternative_count(&self) -> usize {
+        fn product<'a>(items: impl Iterator<Item = &'a MatchPattern>) -> usize {
+            items.fold(1usize, |acc, item| {
+                acc.saturating_mul(item.or_free_alternative_count())
+            })
+        }
+        match self {
+            MatchPattern::Quad(_)
+            | MatchPattern::Wildcard
+            | MatchPattern::IntRange(_)
+            | MatchPattern::Bind { .. } => 1,
+            MatchPattern::Or(alts) => alts.iter().fold(0usize, |acc, alt| {
+                acc.saturating_add(alt.or_free_alternative_count())
+            }),
+            MatchPattern::Tuple(items) => product(items.iter()),
+            MatchPattern::Record(record) => product(record.fields.iter().map(|(_, sub)| sub)),
+            MatchPattern::Adt(adt) => product(adt.items.iter().filter_map(|item| match item {
+                AdtPatternItem::Pattern(sub) => Some(sub.as_ref()),
+                _ => None,
+            })),
+        }
+    }
+
+    /// SEP-W6-02: the names this pattern binds, in source order. For an
+    /// or-pattern, the first alternative's names (the checker requires
+    /// every alternative to bind the same set).
+    pub fn binding_names(&self) -> Vec<SymbolId> {
+        let mut out = Vec::new();
+        self.collect_binding_names(&mut out);
+        out
+    }
+
+    fn collect_binding_names(&self, out: &mut Vec<SymbolId>) {
+        match self {
+            MatchPattern::Quad(_) | MatchPattern::Wildcard | MatchPattern::IntRange(_) => {}
+            MatchPattern::Adt(adt) => {
+                for item in &adt.items {
+                    match item {
+                        AdtPatternItem::Bind { name, .. } => out.push(*name),
+                        AdtPatternItem::Discard => {}
+                        AdtPatternItem::Pattern(sub) => sub.collect_binding_names(out),
+                    }
+                }
+            }
+            MatchPattern::Or(alts) => {
+                if let Some(first) = alts.first() {
+                    first.collect_binding_names(out);
+                }
+            }
+            MatchPattern::Tuple(items) => {
+                for item in items {
+                    item.collect_binding_names(out);
+                }
+            }
+            MatchPattern::Record(record) => {
+                for (_, sub) in &record.fields {
+                    sub.collect_binding_names(out);
+                }
+            }
+            MatchPattern::Bind { name, .. } => out.push(*name),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

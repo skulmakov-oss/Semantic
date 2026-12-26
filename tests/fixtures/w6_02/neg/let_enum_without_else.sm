@@ -1,0 +1,5 @@
+fn f(o: Option(i32)) -> i32 {
+    let Option::Some(v) = o;
+    return v;
+}
+fn main() { print(to_text(f(Option::Some(1)))); return; }

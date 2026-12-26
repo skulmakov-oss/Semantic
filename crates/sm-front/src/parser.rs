@@ -1594,6 +1594,33 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::Semi, "expected ';'")?;
                 return Ok(self.arena.alloc_stmt(Stmt::LetTuple { items, ty, value }));
             }
+            // SEP-W6-02: refutable enum let-else, for example
+            // `let Option::Some(v) = value else return;`.
+            if self.check(TokenKind::Ident) && self.peek_next_kind() == Some(TokenKind::PathSep) {
+                if let_is_mut {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: self.pos(),
+                        message: "let mut currently requires a plain binding target".to_string(),
+                    });
+                }
+                let pattern = self.parse_match_pattern()?;
+                self.expect(TokenKind::Assign, "expected '='")?;
+                let value = self.parse_expr()?;
+                if !self.eat(TokenKind::KwElse) {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: self.pos(),
+                        message: "enum pattern let is refutable and requires let-else, for example `let Option::Some(v) = value else return;`".to_string(),
+                    });
+                }
+                let else_return = self.parse_else_return_payload("enum let-else")?;
+                return Ok(self.arena.alloc_stmt(Stmt::LetElsePattern {
+                    pattern,
+                    value,
+                    else_return,
+                }));
+            }
             let name_pos = self.anchor_start().unwrap_or_else(|| self.pos());
             let name = self.expect_symbol()?;
             if self.check(TokenKind::LBrace) {
@@ -3501,25 +3528,9 @@ impl<'a> Parser<'a> {
     }
 
     fn short_lambda_match_pattern_bindings(&self, pat: &MatchPattern) -> Vec<SymbolId> {
-        match pat {
-            MatchPattern::Quad(_) | MatchPattern::Wildcard | MatchPattern::IntRange(_) => {
-                Vec::new()
-            }
-            MatchPattern::Adt(adt_pat) => adt_pat
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                    AdtPatternItem::Bind { name, .. } => Some(*name),
-                    AdtPatternItem::Discard => None,
-                })
-                .collect(),
-            MatchPattern::Or(alts) => {
-                // Bindings from the first alternative (Wave 2/3 will enforce same names across alts).
-                alts.first()
-                    .map(|p| self.short_lambda_match_pattern_bindings(p))
-                    .unwrap_or_default()
-            }
-        }
+        // SEP-W6-02: nested bindings included; or-patterns use the first
+        // alternative (the checker requires every alternative to agree).
+        pat.binding_names()
     }
 
     fn ensure_short_lambda_block_capture_free(
@@ -3758,6 +3769,10 @@ impl<'a> Parser<'a> {
         if self.eat(TokenKind::Underscore) {
             return Ok(MatchPattern::Wildcard);
         }
+        // SEP-W6-02: tuple pattern such as `(p, q)` for a tuple scrutinee.
+        if self.check(TokenKind::LParen) {
+            return self.parse_tuple_match_pattern();
+        }
         if self.eat(TokenKind::QuadN) {
             return Ok(MatchPattern::Quad(QuadVal::N));
         } else if self.eat(TokenKind::QuadF) {
@@ -3854,27 +3869,15 @@ impl<'a> Parser<'a> {
             });
         }
         loop {
-            if self.eat(TokenKind::Underscore) {
-                items.push(AdtPatternItem::Discard);
-            } else if self.eat(TokenKind::KwRef) {
-                // M9.5 Wave B: `ref x` — borrow binding in ADT patterns.
-                items.push(AdtPatternItem::Bind {
-                    name: self.expect_symbol()?,
-                    capture: CaptureMode::Borrow,
-                });
-            } else if self.check(TokenKind::Ident) {
-                items.push(AdtPatternItem::Bind {
-                    name: self.expect_symbol()?,
-                    capture: CaptureMode::Move,
-                });
-            } else {
-                return Err(FrontendError {
-                    detail: None,
-                    pos: self.pos(),
-                    message: "enum match payload patterns currently support name/ref name/_ items"
-                        .to_string(),
-                });
-            }
+            // SEP-W6-02: a payload slot holds any sub-pattern. A plain name,
+            // `ref name` or `_` is still recorded as `Bind`/`Discard`, the
+            // pre-W6-02 shape, so legacy patterns parse to the same tree.
+            let item = match self.parse_sub_pattern()? {
+                MatchPattern::Bind { name, capture } => AdtPatternItem::Bind { name, capture },
+                MatchPattern::Wildcard => AdtPatternItem::Discard,
+                other => AdtPatternItem::Pattern(Box::new(other)),
+            };
+            items.push(item);
             if self.eat(TokenKind::Comma) {
                 if self.check(TokenKind::RParen) {
                     break;
@@ -3888,6 +3891,135 @@ impl<'a> Parser<'a> {
             "expected ')' after enum match pattern payload",
         )?;
         Ok(items)
+    }
+
+    /// SEP-W6-02: a sub-pattern -- a payload slot, a tuple item or a record
+    /// field target -- with `|` alternatives.
+    fn parse_sub_pattern(&mut self) -> Result<MatchPattern, FrontendError> {
+        let first = self.parse_sub_pattern_single()?;
+        if !self.check(TokenKind::Pipe) {
+            return Ok(first);
+        }
+        let mut alts = vec![first];
+        while self.eat(TokenKind::Pipe) {
+            alts.push(self.parse_sub_pattern_single()?);
+        }
+        Ok(MatchPattern::Or(alts))
+    }
+
+    /// SEP-W6-02: one sub-pattern without `|`: `_`, `name`, `ref name`, a
+    /// quad or integer literal, an integer range, `Type::Variant`,
+    /// `Type::Variant(p, q)`, `Record { field, other: p }` or a tuple `(p, q)`.
+    /// There is no rest pattern: `..` is accepted only inside a range.
+    fn parse_sub_pattern_single(&mut self) -> Result<MatchPattern, FrontendError> {
+        if self.eat(TokenKind::KwRef) {
+            return Ok(MatchPattern::Bind {
+                name: self.expect_symbol()?,
+                capture: CaptureMode::Borrow,
+            });
+        }
+        if self.check(TokenKind::LParen) {
+            return self.parse_tuple_match_pattern();
+        }
+        if self.check(TokenKind::Ident) {
+            match self.peek_next_kind() {
+                Some(TokenKind::PathSep) => return self.parse_match_pattern_single(),
+                Some(TokenKind::LBrace) => return self.parse_record_match_pattern(),
+                _ => {
+                    return Ok(MatchPattern::Bind {
+                        name: self.expect_symbol()?,
+                        capture: CaptureMode::Move,
+                    })
+                }
+            }
+        }
+        if self.check(TokenKind::Underscore)
+            || self.check(TokenKind::Num)
+            || self.check(TokenKind::QuadN)
+            || self.check(TokenKind::QuadF)
+            || self.check(TokenKind::QuadT)
+            || self.check(TokenKind::QuadS)
+        {
+            return self.parse_match_pattern_single();
+        }
+        Err(FrontendError {
+            detail: None,
+            pos: self.pos(),
+            message: "expected sub-pattern: _ | name | ref name | N|F|T|S | int | int..int | Type::Variant | Type::Variant(p) | Record { field: p } | (p, q)".to_string(),
+        })
+    }
+
+    /// SEP-W6-02: tuple pattern such as `(p, q)`, at least two items.
+    fn parse_tuple_match_pattern(&mut self) -> Result<MatchPattern, FrontendError> {
+        self.expect(TokenKind::LParen, "expected '(' to start tuple pattern")?;
+        let mut items = Vec::new();
+        loop {
+            if self.check(TokenKind::RParen) {
+                break;
+            }
+            items.push(self.parse_sub_pattern()?);
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen, "expected ')' after tuple pattern")?;
+        if items.len() < 2 {
+            return Err(FrontendError {
+                detail: None,
+                pos: self.pos(),
+                message: "tuple pattern requires at least two items".to_string(),
+            });
+        }
+        Ok(MatchPattern::Tuple(items))
+    }
+
+    /// SEP-W6-02: nested record pattern such as `Record { field, other: p }`.
+    /// `field` alone binds the field to its own name; fields left out are not
+    /// inspected.
+    fn parse_record_match_pattern(&mut self) -> Result<MatchPattern, FrontendError> {
+        let record_name = self.expect_symbol()?;
+        self.expect(TokenKind::LBrace, "expected '{' after record pattern name")?;
+        let mut fields: Vec<(SymbolId, MatchPattern)> = Vec::new();
+        loop {
+            if self.check(TokenKind::RBrace) {
+                break;
+            }
+            let field = self.expect_symbol()?;
+            if fields.iter().any(|(existing, _)| *existing == field) {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: self.pos(),
+                    message: format!(
+                        "record pattern cannot repeat field '{}'",
+                        self.arena.symbol_name(field)
+                    ),
+                });
+            }
+            let target = if self.eat(TokenKind::Colon) {
+                self.parse_sub_pattern()?
+            } else {
+                MatchPattern::Bind {
+                    name: field,
+                    capture: CaptureMode::Move,
+                }
+            };
+            fields.push((field, target));
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBrace, "expected '}' after record pattern")?;
+        if fields.is_empty() {
+            return Err(FrontendError {
+                detail: None,
+                pos: self.pos(),
+                message: "record pattern must list at least one field".to_string(),
+            });
+        }
+        Ok(MatchPattern::Record(crate::types::RecordMatchPattern {
+            record_name,
+            fields,
+        }))
     }
 
     fn parse_match_guard_opt(&mut self) -> Result<Option<ExprId>, FrontendError> {

@@ -1,0 +1,17 @@
+fn classify(a: i32, b: Option(i32)) -> i32 {
+    let r: i32 = match (a, b) {
+        (0, Option::None) => { 0 }
+        (0, Option::Some(y)) => { y }
+        (1 | 2, Option::Some(y)) => { 10 + y }
+        (x, _) => { 100 + x }
+    };
+    return r;
+}
+fn main() {
+    print(to_text(classify(0, Option::None)));
+    print(to_text(classify(0, Option::Some(5))));
+    print(to_text(classify(2, Option::Some(5))));
+    print(to_text(classify(2, Option::None)));
+    print(to_text(classify(9, Option::Some(1))));
+    return;
+}

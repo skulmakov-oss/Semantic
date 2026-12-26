@@ -1,0 +1,47 @@
+enum E { A(i32), B(i32), C(i32), D }
+
+fn left(o: Option(E)) -> i32 {
+    let r: i32 = match o {
+        Option::Some(E::A(v) | E::B(v)) | Option::Some(E::C(v)) => { v }
+        _ => { 0 - 1 }
+    };
+    return r;
+}
+
+fn right(o: Option(E)) -> i32 {
+    let r: i32 = match o {
+        Option::Some(E::C(v)) | Option::Some(E::A(v) | E::B(v)) => { v * 10 }
+        _ => { 0 - 2 }
+    };
+    return r;
+}
+
+fn pair(a: E, b: i32) -> i32 {
+    let r: i32 = match (a, b) {
+        (E::A(v) | E::B(v), n) | (E::C(v), n) => { v * 100 + n }
+        _ => { 0 - 3 }
+    };
+    return r;
+}
+
+fn els(o: Option(E)) -> i32 {
+    let Option::Some(E::A(v) | E::B(v)) | Option::Some(E::C(v)) = o else return 0 - 4;
+    return v + 1000;
+}
+
+fn main() {
+    print(to_text(left(Option::Some(E::A(1)))));
+    print(to_text(left(Option::Some(E::B(2)))));
+    print(to_text(left(Option::Some(E::C(3)))));
+    print(to_text(left(Option::Some(E::D))));
+    print(to_text(right(Option::Some(E::B(4)))));
+    print(to_text(right(Option::Some(E::C(5)))));
+    print(to_text(right(Option::None)));
+    print(to_text(pair(E::B(6), 7)));
+    print(to_text(pair(E::C(8), 9)));
+    print(to_text(pair(E::D, 0)));
+    print(to_text(els(Option::Some(E::B(1)))));
+    print(to_text(els(Option::Some(E::C(2)))));
+    print(to_text(els(Option::None)));
+    return;
+}

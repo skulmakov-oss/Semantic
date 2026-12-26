@@ -629,6 +629,9 @@ fn collect_local_calls_from_stmt(
         Stmt::LetElseRecord {
             value, else_return, ..
         }
+        | Stmt::LetElsePattern {
+            value, else_return, ..
+        }
         | Stmt::LetElseTuple {
             value, else_return, ..
         } => {

@@ -1,0 +1,12 @@
+fn f(o: Option(i32)) -> i32 {
+    if true {
+        let Option::Some(o) = o else return 0;
+    }
+    let Option::Some(y) = o else return 0;
+    return y;
+}
+
+fn main() {
+    print(to_text(f(Option::Some(3))));
+    return;
+}

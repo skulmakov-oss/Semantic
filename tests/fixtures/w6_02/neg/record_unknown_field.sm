@@ -1,0 +1,9 @@
+record Point { x: i32, y: i32 }
+fn f(o: Option(Point)) -> i32 {
+    let r: i32 = match o {
+        Option::Some(Point { z }) => { z }
+        _ => { 0 }
+    };
+    return r;
+}
+fn main() { print(to_text(f(Option::None))); return; }

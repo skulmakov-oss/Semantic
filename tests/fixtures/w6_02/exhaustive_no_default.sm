@@ -1,0 +1,28 @@
+fn both(a: quad, b: Option(quad)) -> i32 {
+    let r: i32 = match (a, b) {
+        (T, Option::Some(T)) => { 1 }
+        (T, _) => { 2 }
+        (F | N | S, Option::Some(_)) => { 3 }
+        (_, Option::None) => { 4 }
+    };
+    return r;
+}
+fn res(r: Result(Option(i32), Option(i32))) -> i32 {
+    let v: i32 = match r {
+        Result::Ok(Option::Some(x)) => { x }
+        Result::Ok(Option::None) | Result::Err(Option::None) => { 0 }
+        Result::Err(Option::Some(e)) => { -e }
+    };
+    return v;
+}
+fn main() {
+    print(to_text(both(T, Option::Some(T))));
+    print(to_text(both(T, Option::None)));
+    print(to_text(both(N, Option::Some(F))));
+    print(to_text(both(S, Option::None)));
+    print(to_text(res(Result::Ok(Option::Some(5)))));
+    print(to_text(res(Result::Ok(Option::None))));
+    print(to_text(res(Result::Err(Option::None))));
+    print(to_text(res(Result::Err(Option::Some(2)))));
+    return;
+}

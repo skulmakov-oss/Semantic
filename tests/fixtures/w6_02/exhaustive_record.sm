@@ -1,0 +1,18 @@
+record Flag { on: quad, n: i32 }
+enum Cell { Has(Flag), No }
+fn f(c: Cell) -> i32 {
+    let r: i32 = match c {
+        Cell::Has(Flag { on: T, n }) => { n }
+        Cell::Has(Flag { on: F | N, n: _ }) => { -1 }
+        Cell::Has(Flag { on: S }) => { -2 }
+        Cell::No => { 0 }
+    };
+    return r;
+}
+fn main() {
+    print(to_text(f(Cell::Has(Flag { on: T, n: 7 }))));
+    print(to_text(f(Cell::Has(Flag { on: N, n: 7 }))));
+    print(to_text(f(Cell::Has(Flag { on: S, n: 7 }))));
+    print(to_text(f(Cell::No)));
+    return;
+}
