@@ -382,6 +382,8 @@ pub enum ValueAvailability {
     Consumed,
 }
 
+/// SEP-W6-02 added `Pattern`: an exhaustive `match` in a downstream crate
+/// needs an arm for it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AdtPatternItem {
     /// M9.5 Wave A: binding now carries explicit capture mode (default `Move`).
@@ -489,6 +491,8 @@ pub enum Stmt {
     /// `let Option::Some(v) = o else return r;`. `pattern` is an enum
     /// pattern (it may contain nested sub-patterns); its bindings enter the
     /// enclosing scope when it matches, otherwise the `else return` runs.
+    /// An exhaustive `match` on `Stmt` in a downstream crate needs an arm
+    /// for this variant.
     LetElsePattern {
         pattern: MatchPattern,
         value: ExprId,
@@ -628,6 +632,8 @@ pub struct IntRangePattern {
     pub inclusive: bool,
 }
 
+/// SEP-W6-02 added `Tuple`, `Record` and `Bind`: an exhaustive `match` in a
+/// downstream crate needs arms for them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MatchPattern {
     Quad(QuadVal),
@@ -639,7 +645,7 @@ pub enum MatchPattern {
     Or(Vec<MatchPattern>),
     /// M9.4 Wave 1: integer range pattern — `1..=5 =>` or `0..10 =>`.
     IntRange(IntRangePattern),
-    /// SEP-W6-02: tuple pattern `(p, q, ..)` -- at the top of an arm whose
+    /// SEP-W6-02: tuple pattern such as `(p, q)` -- at the top of an arm whose
     /// scrutinee is a tuple, or nested inside another pattern.
     Tuple(Vec<MatchPattern>),
     /// SEP-W6-02: record pattern `Point { x, y: 0 }`, admitted only nested

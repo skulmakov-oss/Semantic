@@ -252,7 +252,8 @@ Current message families include:
   pattern 'R' does not match value of type ...", "record type 'R' has no
   field named 'f' in record pattern", "pattern binds 'x' more than once",
   "non-exhaustive match for LABEL; missing pattern: PATTERN", "enum pattern
-  let is refutable and requires let-else: ...", "enum let-else requires an
+  let is refutable and requires let-else, for example `let Option::Some(v) =
+  value else return;`", "enum let-else requires an
   enum, Option(T) or Result(T, E) value, got ...", "enum let-else does not
   yet support `ref` captures; bind by value or use match"
 - tuple destructuring assignment requires tuple value

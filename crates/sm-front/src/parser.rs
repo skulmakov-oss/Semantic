@@ -1594,8 +1594,8 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::Semi, "expected ';'")?;
                 return Ok(self.arena.alloc_stmt(Stmt::LetTuple { items, ty, value }));
             }
-            // SEP-W6-02: refutable enum let-else, `let Type::Variant(..) = e
-            // else return ..;`.
+            // SEP-W6-02: refutable enum let-else, for example
+            // `let Option::Some(v) = value else return;`.
             if self.check(TokenKind::Ident) && self.peek_next_kind() == Some(TokenKind::PathSep) {
                 if let_is_mut {
                     return Err(FrontendError {
@@ -1611,7 +1611,7 @@ impl<'a> Parser<'a> {
                     return Err(FrontendError {
                         detail: None,
                         pos: self.pos(),
-                        message: "enum pattern let is refutable and requires let-else: `let Type::Variant(..) = value else return ..;`".to_string(),
+                        message: "enum pattern let is refutable and requires let-else, for example `let Option::Some(v) = value else return;`".to_string(),
                     });
                 }
                 let else_return = self.parse_else_return_payload("enum let-else")?;
@@ -3769,7 +3769,7 @@ impl<'a> Parser<'a> {
         if self.eat(TokenKind::Underscore) {
             return Ok(MatchPattern::Wildcard);
         }
-        // SEP-W6-02: tuple pattern `(p, q, ..)` for a tuple scrutinee.
+        // SEP-W6-02: tuple pattern such as `(p, q)` for a tuple scrutinee.
         if self.check(TokenKind::LParen) {
             return self.parse_tuple_match_pattern();
         }
@@ -3908,8 +3908,9 @@ impl<'a> Parser<'a> {
     }
 
     /// SEP-W6-02: one sub-pattern without `|`: `_`, `name`, `ref name`, a
-    /// quad or integer literal, an integer range, `Type::Variant(..)`,
-    /// `Record { .. }` or a tuple `(p, q, ..)`.
+    /// quad or integer literal, an integer range, `Type::Variant`,
+    /// `Type::Variant(p, q)`, `Record { field, other: p }` or a tuple `(p, q)`.
+    /// There is no rest pattern: `..` is accepted only inside a range.
     fn parse_sub_pattern_single(&mut self) -> Result<MatchPattern, FrontendError> {
         if self.eat(TokenKind::KwRef) {
             return Ok(MatchPattern::Bind {
@@ -3944,11 +3945,11 @@ impl<'a> Parser<'a> {
         Err(FrontendError {
             detail: None,
             pos: self.pos(),
-            message: "expected sub-pattern: _ | name | ref name | N|F|T|S | int | int..int | Type::Variant(..) | Record { .. } | (p, q)".to_string(),
+            message: "expected sub-pattern: _ | name | ref name | N|F|T|S | int | int..int | Type::Variant | Type::Variant(p) | Record { field: p } | (p, q)".to_string(),
         })
     }
 
-    /// SEP-W6-02: `(p, q, ..)` tuple pattern, at least two items.
+    /// SEP-W6-02: tuple pattern such as `(p, q)`, at least two items.
     fn parse_tuple_match_pattern(&mut self) -> Result<MatchPattern, FrontendError> {
         self.expect(TokenKind::LParen, "expected '(' to start tuple pattern")?;
         let mut items = Vec::new();
@@ -3972,8 +3973,9 @@ impl<'a> Parser<'a> {
         Ok(MatchPattern::Tuple(items))
     }
 
-    /// SEP-W6-02: `Record { field, field: sub-pattern, .. }` nested record
-    /// pattern. `field` alone binds the field to its own name.
+    /// SEP-W6-02: nested record pattern such as `Record { field, other: p }`.
+    /// `field` alone binds the field to its own name; fields left out are not
+    /// inspected.
     fn parse_record_match_pattern(&mut self) -> Result<MatchPattern, FrontendError> {
         let record_name = self.expect_symbol()?;
         self.expect(TokenKind::LBrace, "expected '{' after record pattern name")?;

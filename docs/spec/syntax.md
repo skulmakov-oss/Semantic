@@ -270,7 +270,8 @@ Current statement rules:
   (Foundation Source 1.2; the SEP-W6-02 extension of the successor candidate
   `foundation_source_profile_v1_3.md` also accepts nested enum, record, tuple,
   literal, range and or sub-patterns in payload slots)
-- tuple scrutinees with tuple patterns (`match (a, b) { (0, y) => ... }`) and
+- tuple scrutinees with tuple patterns
+  (`match (a, b) { (0, y) => { return y; } _ => { return a; } }`) and
   refutable enum let-else (`let Option::Some(v) = o else return d;`) are
   specified by the SEP-W6-02 section of `foundation_source_profile_v1_3.md`
 - or-pattern arms (`P1 | P2 => ...`) and nonempty `lo..hi` / `lo..=hi` arms

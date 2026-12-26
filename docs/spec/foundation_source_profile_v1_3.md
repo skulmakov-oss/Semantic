@@ -189,7 +189,7 @@ FIELD := field | field ':' SUB
 ```
 
 At the top of a `match` arm the 1.2/P1 forms are unchanged, and a tuple
-pattern `(SUB, SUB, ..)` is admitted when the scrutinee is a tuple. A plain
+pattern such as `(SUB, SUB)` is admitted when the scrutinee is a tuple. A plain
 `NAME`, `ref NAME` or `_` in a payload slot keeps exactly its 1.2 meaning.
 
 Admitted forms:
@@ -200,7 +200,8 @@ Admitted forms:
 2. a record pattern inside an enum payload:
    `Shape::Dot(Point { x: 0, y })`; `field` alone binds the field to its own
    name; fields not listed are not inspected;
-3. a tuple scrutinee with tuple patterns: `match (a, b) { (0, y) => .. }`,
+3. a tuple scrutinee with tuple patterns:
+   `match (a, b) { (0, y) => { return y; } _ => { return a; } }`,
    and tuple patterns nested inside other patterns;
 4. refutable enum let-else: `let Option::Some(v) = o else return d;`, with
    the same nested forms (an or-pattern of enum patterns is also accepted);
@@ -208,7 +209,8 @@ Admitted forms:
    and tuple items: `Option::Some(1 | 2)`, `Option::Some(3..=9)`,
    `Option::Some(F | N)`.
 
-Not admitted: a record or bool or text scrutinee at the top of an arm, a
+Not admitted: a rest pattern (`..` stands only inside an integer range), a
+record or bool or text scrutinee at the top of an arm, a
 bare name at the top of an arm, negative or suffixed range bounds (as in
 P1-B), enum let-else in value-producing blocks and value-producing `loop`
 expression bodies (statement `while` and `loop` bodies accept it), and `ref`
@@ -298,6 +300,25 @@ except the new `tests/fixtures/w6_02/` positives. One registry entry moves:
 | `control.let_else.adt_pattern` | unsupported, parse reject | current-main-experimental, executable |
 | `control.match.nested_pattern` | (new entry) | current-main-experimental, executable |
 | `control.match.tuple_scrutinee` | (new entry) | current-main-experimental, executable |
+
+### Rust AST API (`sm-front`)
+
+W6-02 intentionally extends the public AST enums:
+
+| Enum | New variants |
+| --- | --- |
+| `MatchPattern` | `Tuple(Vec<MatchPattern>)`, `Record(RecordMatchPattern)`, `Bind { name, capture }` |
+| `AdtPatternItem` | `Pattern(Box<MatchPattern>)` |
+| `Stmt` | `LetElsePattern { pattern, value, else_return }` |
+
+These enums are not `#[non_exhaustive]`, so this is a source-breaking change
+for Rust code outside this repository that matches on them exhaustively: such
+a `match` stops compiling until it has arms for the new variants. A tool that
+does not support the new forms should report them as unsupported in those arms
+rather than ignore them. Existing variants keep their names, fields and
+meaning, and a program without W6-02 forms parses to the same tree as before.
+The crate version, the SemCode format and the live source profile identifier
+do not change.
 
 ### Evidence
 

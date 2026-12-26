@@ -4,7 +4,7 @@
 //! Executable evidence, lowered onto the existing instruction set (no new
 //! opcode, SemCode revision, verifier rule, VM behavior or cost-model change):
 //!
-//! * nested enum patterns (`Option::Some(Option::Some(x))`, `Result::Ok(..)`);
+//! * nested enum patterns (`Option::Some(Option::Some(x))`, `Result::Ok(Option::Some(x))`);
 //! * record patterns inside enum payloads;
 //! * tuple scrutinees and tuple patterns in `match`;
 //! * refutable enum let-else (`let Option::Some(v) = o else return d;`);
@@ -383,29 +383,207 @@ fn w6_02_negative_matrix_rejects_at_typecheck() {
     }
 }
 
+/// The message of the parse error `source` must produce.
+fn parse_error(source: &str) -> String {
+    sm_front::parse_program(source)
+        .expect_err("source must not parse")
+        .message
+}
+
 #[test]
-fn w6_02_legacy_patterns_are_not_classified_as_nested_forms() {
-    // The legacy-shape guard: patterns with no nested form parse to exactly
-    // the pre-W6-02 tree (Bind/Discard payload items), so their checking and
-    // lowering stay on the pre-W6-02 paths.
-    let program = sm_front::parse_program(
-        "enum E { A(i32, i32), B } fn main() { let e: E = E::B; match e { E::A(x, _) => {} E::B => {} } return; }",
+fn w6_02_let_else_diagnostic_example_compiles_and_runs() {
+    let message = parse_error(
+        "fn f(value: Option(i32)) { let Option::Some(v) = value; return; } fn main() { return; }",
+    );
+    assert!(message.starts_with("enum pattern let is refutable and requires let-else"));
+    let example = message
+        .split('`')
+        .nth(1)
+        .unwrap_or_else(|| panic!("no example in {message:?}"));
+    // The suggested statement is pasted unchanged into a program.
+    let source = format!(
+        "fn show(value: Option(i32)) {{\n    {example}\n    print(to_text(v));\n    return;\n}}\n\
+         fn main() {{\n    show(Option::Some(7));\n    show(Option::None);\n    return;\n}}\n"
+    );
+    let dir = mk_temp_dir("w6_02_let_else_example");
+    let path = dir.join("example.sm");
+    std::fs::write(&path, source).expect("write example");
+    let out = run_everywhere(&dir, "example", path.to_str().unwrap());
+    assert_eq!(out.lines().collect::<Vec<_>>(), ["7"]);
+}
+
+#[test]
+fn w6_02_sub_pattern_diagnostic_lists_only_accepted_forms() {
+    let slot = |form: &str| {
+        format!("fn main() {{ match o {{ Option::Some({form}) => {{}} _ => {{}} }} return; }}")
+    };
+    let message = parse_error(&slot(".."));
+    let forms: Vec<&str> = message
+        .strip_prefix("expected sub-pattern: ")
+        .unwrap_or_else(|| panic!("unexpected message {message:?}"))
+        .split(" | ")
+        .collect();
+    assert!(forms.len() >= 9, "{forms:?}");
+    for form in forms {
+        // `int` stands for a literal; every other form is source text as is.
+        let source = slot(&form.replace("int", "1"));
+        if let Err(err) = sm_front::parse_program(&source) {
+            panic!("suggested form {form:?} does not parse: {}", err.message);
+        }
+    }
+    // The hint changed, not the grammar: rest patterns stay rejected.
+    for form in ["E::A(..)", "P { .. }", "P { x, .. }", "(x, ..)"] {
+        assert!(sm_front::parse_program(&slot(form)).is_err(), "{form}");
+    }
+}
+
+/// The arm patterns in `body`: of statement matches, of `let` match
+/// expressions and of the matches in the body of a `let` loop expression.
+fn arm_patterns<'a>(
+    program: &'a sm_front::Program,
+    body: &[sm_front::StmtId],
+    out: &mut Vec<&'a sm_front::types::MatchPattern>,
+) {
+    for stmt in body {
+        match program.arena.stmt(*stmt) {
+            sm_front::Stmt::Match { arms, .. } => out.extend(arms.iter().map(|arm| &arm.pat)),
+            sm_front::Stmt::Let { value, .. } => match program.arena.expr(*value) {
+                sm_front::Expr::Match(expr) => out.extend(expr.arms.iter().map(|arm| &arm.pat)),
+                sm_front::Expr::Loop(expr) => arm_patterns(program, &expr.body, out),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+/// One match over `E` at each lowering site; `SLOT` is the second payload slot.
+const LEGACY_SITES: &str = r#"
+enum E { A(i32, i32), B }
+fn stmt_site(e: E) -> i32 {
+    match e {
+        E::A(x, SLOT) => { return x; }
+        E::B => { return 1; }
+        _ => { return 2; }
+    }
+}
+fn expr_site(e: E) -> i32 {
+    let r: i32 = match e {
+        E::A(x, SLOT) => { x }
+        E::B => { 1 }
+        _ => { 2 }
+    };
+    return r;
+}
+fn loop_site(e: E) -> i32 {
+    let r: i32 = loop {
+        match e {
+            E::A(x, SLOT) => { break x; }
+            E::B => { break 1; }
+            _ => { break 2; }
+        }
+    };
+    return r;
+}
+fn main() {
+    print(to_text(stmt_site(E::A(5, 0))));
+    print(to_text(stmt_site(E::B)));
+    print(to_text(expr_site(E::A(6, 0))));
+    print(to_text(expr_site(E::B)));
+    print(to_text(loop_site(E::A(7, 0))));
+    print(to_text(loop_site(E::B)));
+    return;
+}
+"#;
+const LEGACY_SITE_NAMES: [&str; 3] = ["stmt_site", "expr_site", "loop_site"];
+
+#[test]
+fn w6_02_legacy_patterns_parse_to_the_pre_w6_02_tree() {
+    use sm_front::types::{AdtPatternItem, CaptureMode, MatchPattern};
+    let source = LEGACY_SITES.replace("SLOT", "_");
+    let program = sm_front::parse_program(&source).expect("parse");
+    for site in LEGACY_SITE_NAMES {
+        let func = program
+            .functions
+            .iter()
+            .find(|f| program.arena.symbol_name(f.name) == site)
+            .expect(site);
+        let mut patterns = Vec::new();
+        arm_patterns(&program, &func.body, &mut patterns);
+        let [MatchPattern::Adt(a), MatchPattern::Adt(b)] = patterns.as_slice() else {
+            panic!("{site}: expected two enum arms, got {patterns:?}");
+        };
+        assert!(
+            matches!(
+                a.items.as_slice(),
+                [
+                    AdtPatternItem::Bind { name, capture: CaptureMode::Move },
+                    AdtPatternItem::Discard
+                ] if program.arena.symbol_name(*name) == "x"
+            ),
+            "{site}: {a:?}"
+        );
+        assert!(b.items.is_empty(), "{site}: {b:?}");
+        assert!(patterns.iter().all(|pat| !pat.is_nested_form()), "{site}");
+    }
+}
+
+#[test]
+fn w6_02_legacy_patterns_keep_the_legacy_checker() {
+    let check = |body: &str| {
+        sm_ir::compile_program_to_ir(&format!(
+            "enum E {{ A(i32, i32), B }} enum O {{ A(Option(i32), i32), B }}\n{body}\nfn main() {{ return; }}"
+        ))
+        .map(|_| ())
+        .map_err(|err| format!("{err:?}"))
+    };
+    // Each legacy program sits next to a nested one that the W6-02 checker
+    // answers differently, so taking the wrong path changes the result.
+    let legacy =
+        check("fn f(e: E) -> i32 { match e { E::A(x, _) => { return x; } } }").unwrap_err();
+    assert!(legacy.contains("missing variants: B"), "{legacy}");
+    let nested = check(
+        "fn f(e: E) -> i32 { match e { E::A(x, 0) => { return x; } E::A(x, _) => { return x; } } }",
     )
-    .expect("parse");
-    let main = program
-        .functions
-        .iter()
-        .find(|f| program.arena.symbol_name(f.name) == "main")
-        .expect("main");
-    let found = main.body.iter().any(|stmt| {
-        matches!(
-            program.arena.stmt(*stmt),
-            sm_front::Stmt::Match { arms, .. } if arms.iter().all(|arm| !arm.pat.is_nested_form())
-        )
-    });
+    .unwrap_err();
+    assert!(nested.contains("missing pattern: E::B"), "{nested}");
+
+    check("fn f(e: E) -> i32 { match e { E::A(x, x) => { return x; } E::B => { return 0; } } }")
+        .expect("a repeated name in a flat payload keeps its 1.2 behavior");
+    let nested = check(
+        "fn f(o: O) -> i32 { match o { O::A(Option::Some(x), x) => { return x; } _ => { return 0; } } }",
+    )
+    .unwrap_err();
     assert!(
-        found,
-        "legacy patterns must not be classified as nested forms"
+        nested.contains("pattern binds 'x' more than once"),
+        "{nested}"
+    );
+}
+
+#[test]
+fn w6_02_legacy_patterns_keep_the_legacy_lowering() {
+    // Legacy lowering reads the scrutinee's tag once, before the first arm;
+    // nested lowering reads it again in every arm that tests a variant.
+    let tag_reads = |slot: &str| {
+        let ir = sm_ir::compile_program_to_ir(&LEGACY_SITES.replace("SLOT", slot)).expect("lower");
+        LEGACY_SITE_NAMES.map(|site| {
+            let func = ir.iter().find(|f| f.name == site).expect(site);
+            func.instrs
+                .iter()
+                .filter(|instr| matches!(instr, sm_ir::IrInstr::AdtTag { .. }))
+                .count()
+        })
+    };
+    assert_eq!(tag_reads("_"), [1, 1, 1], "legacy arms");
+    assert_eq!(tag_reads("0"), [2, 2, 2], "nested control");
+
+    let dir = mk_temp_dir("w6_02_legacy_sites");
+    let path = dir.join("legacy_sites.sm");
+    std::fs::write(&path, LEGACY_SITES.replace("SLOT", "_")).expect("write");
+    let out = run_everywhere(&dir, "legacy_sites", path.to_str().unwrap());
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["5", "1", "6", "1", "7", "1"]
     );
 }
 

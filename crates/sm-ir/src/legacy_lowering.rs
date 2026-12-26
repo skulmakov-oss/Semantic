@@ -22390,6 +22390,20 @@ mod opt_tests {
     }
 
     #[test]
+    fn w6_02_unchecked_legacy_match_keeps_the_variant_check() {
+        let lower = |arms: &str| {
+            w6_02_lower_f_unchecked(&format!(
+                "enum E {{ A(i32, i32), B }} fn f(e: E) -> i32 {{ match e {{ {arms} }} }} fn main() {{ return; }}"
+            ))
+            .unwrap_err()
+        };
+        let legacy = lower("E::A(x, _) => { return x; }");
+        assert!(legacy.contains("missing variants: B"), "{legacy}");
+        let nested = lower("E::A(x, 0) => { return x; } E::A(x, _) => { return x; }");
+        assert!(nested.contains("missing pattern: E::B"), "{nested}");
+    }
+
+    #[test]
     fn w6_02_unchecked_record_pattern_names_fail_closed() {
         let source = |arms: &str| {
             format!(
