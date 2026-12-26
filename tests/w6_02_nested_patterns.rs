@@ -154,6 +154,56 @@ fn w6_02_literals_ranges_and_or_inside_payloads_run() {
     );
 }
 
+/// An or-pattern inside an or-alternative captures its name once per inner
+/// alternative; that is still one binding of the name.
+#[test]
+fn w6_02_or_pattern_inside_an_or_alternative_runs() {
+    let dir = mk_temp_dir("w6_02_or_in_or");
+    let out = run_fixture(&dir, "or_inside_or.sm");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["1", "2", "3", "-1", "40", "50", "-2", "607", "809", "-3", "1001", "1002", "-4"],
+        "{out}"
+    );
+}
+
+/// The or-expansion limit is for nested patterns: a flat arm may list more
+/// alternatives, also when another arm of the same match is nested.
+#[test]
+fn w6_02_flat_or_arm_beside_a_nested_arm_is_not_limited() {
+    let dir = mk_temp_dir("w6_02_flat_or");
+    let variants: Vec<String> = (0..65).map(|i| format!("V{i}")).collect();
+    let arm: Vec<String> = variants.iter().map(|v| format!("E::{v}")).collect();
+    let source = format!(
+        "enum E {{ {}, Nest(Option(i32)) }}\n\
+         fn f(e: E) -> i32 {{\n\
+             let r: i32 = match e {{\n\
+                 E::Nest(Option::Some(x)) => {{ x }}\n\
+                 {} => {{ 1 }}\n\
+                 _ => {{ 2 }}\n\
+             }};\n\
+             return r;\n\
+         }}\n\
+         fn main() {{\n\
+             print(to_text(f(E::Nest(Option::Some(9)))));\n\
+             print(to_text(f(E::V0)));\n\
+             print(to_text(f(E::V64)));\n\
+             print(to_text(f(E::Nest(Option::None))));\n\
+             return;\n\
+         }}\n",
+        variants.join(", "),
+        arm.join(" | ")
+    );
+    let path = dir.join("flat_or.sm");
+    std::fs::write(&path, source).expect("write source");
+    let out = run_everywhere(&dir, "flat_or", path.to_str().unwrap());
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["9", "1", "1", "2"],
+        "{out}"
+    );
+}
+
 #[test]
 fn w6_02_record_pattern_inside_enum_payload_runs() {
     let dir = mk_temp_dir("w6_02_record");
@@ -293,6 +343,10 @@ fn w6_02_negative_matrix_rejects_at_typecheck() {
         ("duplicate_binding.sm", "pattern binds 'x' more than once"),
         (
             "or_binding_mismatch.sm",
+            "all or-pattern alternatives must bind the same names",
+        ),
+        (
+            "or_flat_repeated_binding.sm",
             "all or-pattern alternatives must bind the same names",
         ),
         (

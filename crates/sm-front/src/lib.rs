@@ -149,7 +149,7 @@ pub use typecheck::{
 #[doc(hidden)]
 pub use typecheck::{
     measured_product, nested_match_exhaustiveness, quad_lattice_operator_sites,
-    substitute_type_variables, type_check_program_generic_facts,
+    reject_oversized_or_expansion, substitute_type_variables, type_check_program_generic_facts,
     type_check_program_with_generic_calls, validate_generic_argument, InferredGenericCall,
 };
 

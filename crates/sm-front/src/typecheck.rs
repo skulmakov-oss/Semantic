@@ -19743,6 +19743,23 @@ impl ExhCx<'_> {
             }
             MatchPattern::Record(record_pat) => {
                 let field_tys = self.record_field_types(ty)?;
+                let record_name = pattern_record_instance(record_pat.record_name, ty, self.arena);
+                if *ty != Type::Record(record_name) {
+                    return Err(exh_internal("record pattern of another record type"));
+                }
+                for (field_name, _) in &record_pat.fields {
+                    if !field_tys.iter().any(|(name, _)| name == field_name) {
+                        return Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!(
+                                "record type '{}' has no field named '{}' in record pattern",
+                                resolve_symbol_name(self.arena, record_name)?,
+                                resolve_symbol_name(self.arena, *field_name)?
+                            ),
+                        });
+                    }
+                }
                 let mut args = Vec::new();
                 for (field_name, field_ty) in &field_tys {
                     match record_pat
@@ -20033,6 +20050,10 @@ pub fn nested_match_exhaustiveness(
     for (pat, guard) in patterns {
         if guard.is_some() {
             continue;
+        }
+        // `useful` expands or-patterns; the limit covers nested forms only.
+        if pat.is_nested_form() {
+            reject_oversized_or_expansion(pat)?;
         }
         rows.push(vec![cx.to_pat(pat, scrutinee_ty)?]);
     }
@@ -20721,8 +20742,10 @@ const MAX_NESTED_OR_ALTERNATIVES: usize = 64;
 
 /// SEP-W6-02: rejects a nested pattern whose or-patterns expand into more
 /// than `MAX_NESTED_OR_ALTERNATIVES` alternatives, so `check` and `compile`
-/// agree instead of lowering running out of registers.
-fn reject_oversized_or_expansion(pattern: &MatchPattern) -> Result<(), FrontendError> {
+/// agree instead of lowering running out of registers. Lowering calls this
+/// too, before it expands a pattern that was never type-checked.
+#[doc(hidden)]
+pub fn reject_oversized_or_expansion(pattern: &MatchPattern) -> Result<(), FrontendError> {
     let count = pattern.or_free_alternative_count();
     if count > MAX_NESTED_OR_ALTERNATIVES {
         return Err(FrontendError {
@@ -20996,16 +21019,22 @@ pub(crate) fn build_match_pattern_plan(
 
             // SEP-W6-01 P1-A: alternatives must bind the same set of names
             // (in any order) with the same capture modes and the same types.
-            let shape_of = |plan: &BindingPlan| {
+            // SEP-W6-02: an or-pattern inside an alternative lists its name
+            // once per inner alternative; that is one binding. A name that is
+            // really bound twice (`E::A(x, x)`) stays a mismatch.
+            let shape_of = |alt: &MatchPattern, plan: &BindingPlan| {
                 let mut shape: Vec<(u32, CaptureMode)> = plan
                     .items
                     .iter()
                     .map(|it| (it.name.0, it.capture))
                     .collect();
                 shape.sort_by_key(|(name, _)| *name);
+                if reject_repeated_pattern_binding(alt, arena).is_ok() {
+                    shape.dedup();
+                }
                 shape
             };
-            let baseline = shape_of(&first_plan);
+            let baseline = shape_of(&alts[0], &first_plan);
             let mut alt_plans = Vec::new();
 
             for alt in &alts[1..] {
@@ -21021,7 +21050,7 @@ pub(crate) fn build_match_pattern_plan(
                 )?;
                 validate_binding_plan_conflicts(&alt_plan)?;
 
-                if shape_of(&alt_plan) != baseline {
+                if shape_of(alt, &alt_plan) != baseline {
                     return Err(FrontendError {
                         detail: None,
                         pos: 0,

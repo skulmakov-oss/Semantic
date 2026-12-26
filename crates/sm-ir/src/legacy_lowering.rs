@@ -22,8 +22,8 @@ use sm_front::types::{
     SequenceCollectionFamily, SequenceType,
 };
 use sm_front::{
-    nested_match_exhaustiveness, substitute_type_variables, type_check_program_with_generic_calls,
-    CallArg, LoopExpr, TuplePatternItem,
+    nested_match_exhaustiveness, reject_oversized_or_expansion, substitute_type_variables,
+    type_check_program_with_generic_calls, CallArg, LoopExpr, TuplePatternItem,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9524,6 +9524,7 @@ fn lower_stmt(
             let base = format!("let_else_pattern_{}", id);
             let else_label = format!("{}_else", base);
             let ok_label = format!("{}_ok", base);
+            reject_oversized_or_expansion(pattern)?;
             let alternatives = nested_or_free_alternatives(pattern);
             let mut label_seq = 0usize;
             // Each alternative's tests jump to its own bind block, placed
@@ -12361,9 +12362,6 @@ fn lower_nested_pattern_tests(
                 ),
             })?;
             for (field_name, sub) in &record_pat.fields {
-                if matches!(sub, MatchPattern::Wildcard) {
-                    continue;
-                }
                 let (index, field) = record
                     .fields
                     .iter()
@@ -12378,6 +12376,9 @@ fn lower_nested_pattern_tests(
                             resolve_symbol_name(arena, *field_name)?
                         ),
                     })?;
+                if matches!(sub, MatchPattern::Wildcard) {
+                    continue;
+                }
                 let field_ty =
                     canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?;
                 let sub_reg = alloc(next)?;
@@ -12437,6 +12438,11 @@ fn lower_nested_match_arm_entry(
     adt_table: &AdtTable,
     lowered_locals: &mut LoweredLocalEnv,
 ) -> Result<ScopeEnv, FrontendError> {
+    // Same condition as the checker: a flat arm of a match whose other arms
+    // are nested also lands here and has no limit.
+    if pat.is_nested_form() {
+        reject_oversized_or_expansion(pat)?;
+    }
     let alternatives = nested_or_free_alternatives(pat);
     let mut arm_env = env.clone();
     arm_env.push_scope();
@@ -22357,6 +22363,137 @@ mod opt_tests {
                 .contains("or-pattern binding 'x' must have the same type in every alternative"),
             "unexpected error: {err_text}"
         );
+    }
+
+    /// Lowers `f` of `src` without type-checking the program first.
+    fn w6_02_lower_f_unchecked(src: &str) -> Result<(), String> {
+        let program = parse_program(src).expect("program should parse");
+        let fn_table = build_fn_table(&program).expect("function table should build");
+        let record_table = build_record_table(&program).expect("record table should build");
+        let adt_table = build_adt_table(&program).expect("adt table should build");
+        let f_fn = program
+            .functions
+            .iter()
+            .find(|func| program.arena.symbol_name(func.name) == "f")
+            .expect("f fn should exist");
+        lower_function_to_ir_with_tables(
+            f_fn,
+            &program.arena,
+            &fn_table,
+            &record_table,
+            &adt_table,
+            &program.impls,
+            GenericContext::default(),
+        )
+        .map(|_| ())
+        .map_err(|err| format!("{err:?}"))
+    }
+
+    #[test]
+    fn w6_02_unchecked_record_pattern_names_fail_closed() {
+        let source = |arms: &str| {
+            format!(
+                "record Point {{ x: i32, y: i32 }} record Other {{ x: i32, y: i32 }} \
+                 fn f(o: Option(Point)) -> i32 {{ let r: i32 = match o {{ {arms} }}; return r; }} \
+                 fn main() {{ return; }}"
+            )
+        };
+        let unknown_field = "record type 'Point' has no field named 'nonexistent'";
+        for (arms, fragment) in [
+            // Default arm: only the arm's own lowering looks at the pattern.
+            (
+                "Option::Some(Point { nonexistent: _ }) => { 1 } _ => { 0 }",
+                unknown_field,
+            ),
+            (
+                "Option::Some(Point { x: 1, nonexistent: _ }) => { 1 } _ => { 0 }",
+                unknown_field,
+            ),
+            // No default arm: exhaustiveness looks at it first.
+            (
+                "Option::Some(Point { nonexistent: _ }) => { 1 } Option::None => { 0 }",
+                "in record pattern",
+            ),
+            (
+                "Option::Some(Point { nonexistent: 1 }) => { 1 } Option::None => { 0 }",
+                "in record pattern",
+            ),
+            (
+                "Option::Some(Other { x: _ }) => { 1 } Option::None => { 0 }",
+                "record pattern of another record type",
+            ),
+        ] {
+            let err = w6_02_lower_f_unchecked(&source(arms)).expect_err(arms);
+            assert!(err.contains(fragment), "{arms}: {err}");
+        }
+        w6_02_lower_f_unchecked(&source(
+            "Option::Some(Point { x: _, y }) => { y } Option::None => { 0 }",
+        ))
+        .expect("a wildcard on a declared field stays valid");
+    }
+
+    #[test]
+    fn w6_02_unchecked_or_expansion_uses_the_checker_limit() {
+        let tuple = |item: &str, len: usize| vec![item; len].join(", ");
+        let source = |len: usize, body: String| {
+            let ty = tuple("i32", len);
+            format!("fn f(o: Option(({ty}))) -> i32 {{ {body} }} fn main() {{ return; }}")
+        };
+        let bodies = |item: &str, len: usize| {
+            let pat = tuple(item, len);
+            [
+                format!("let r: i32 = match o {{ Option::Some(({pat})) => {{ 1 }} _ => {{ 0 }} }}; return r;"),
+                format!("let r: i32 = match o {{ Option::Some(({pat})) => {{ 1 }} Option::Some(_) => {{ 2 }} Option::None => {{ 0 }} }}; return r;"),
+                format!("match o {{ Option::Some(({pat})) => {{ return 1; }} _ => {{ return 0; }} }}"),
+                format!("let Option::Some(({pat})) = o else return 0; return 1;"),
+            ]
+        };
+        for body in bodies("1 | 2", 6) {
+            w6_02_lower_f_unchecked(&source(6, body.clone())).expect(&body);
+        }
+        // 2^7 is just above the limit. 4^16 would exhaust memory if it were
+        // expanded before being counted, so it must stay after 2^7.
+        for (item, len, count) in [("1 | 2", 7, "128"), ("1 | 2 | 3 | 4", 16, "4294967296")] {
+            for body in bodies(item, len) {
+                let err = w6_02_lower_f_unchecked(&source(len, body.clone())).expect_err(&body);
+                let expected = format!(
+                    "nested pattern expands to {count} or-alternatives, more than the limit of 64"
+                );
+                assert!(err.contains(&expected), "{body}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn w6_02_oversized_pattern_index_is_rejected_not_truncated() {
+        use sm_front::types::{AdtMatchPattern, AdtPatternItem, CaptureMode};
+        // The last item sits at index 65536, which `as u16` would turn into 0.
+        let last = usize::from(u16::MAX) + 1;
+        let name = SymbolId(0);
+        let capture = CaptureMode::Borrow;
+        let mut tuple = vec![MatchPattern::Wildcard; last];
+        tuple.push(MatchPattern::Bind { name, capture });
+        let mut payload = vec![AdtPatternItem::Discard; last];
+        payload.push(AdtPatternItem::Bind { name, capture });
+        let adt = MatchPattern::Adt(AdtMatchPattern {
+            adt_name: name,
+            variant_name: name,
+            items: payload,
+        });
+        for (pat, fragment) in [
+            (
+                MatchPattern::Tuple(tuple),
+                "tuple pattern index exceeds v0 limit",
+            ),
+            (adt, "enum match payload index exceeds v0 limit"),
+        ] {
+            let mut out = Vec::new();
+            let err =
+                nested_pattern_borrow_suffixes(&pat, &AccessPath::new(String::new()), &mut out)
+                    .expect_err(fragment);
+            assert!(err.message.contains(fragment), "{}", err.message);
+            assert!(out.is_empty(), "no truncated path may be recorded");
+        }
     }
 
     #[test]

@@ -1,0 +1,8 @@
+enum E { A(i32, i32), B(i32) }
+fn f(e: E) -> i32 {
+    let r: i32 = match e {
+        E::A(x, x) | E::B(x) => { x }
+    };
+    return r;
+}
+fn main() { print(to_text(f(E::B(1)))); return; }
