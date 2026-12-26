@@ -1,0 +1,7 @@
+fn f(b: bool) -> i32 {
+    let r: i32 = match b {
+        _ => { 0 }
+    };
+    return r;
+}
+fn main() { print(to_text(f(true))); return; }

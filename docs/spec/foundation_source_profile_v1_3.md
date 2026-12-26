@@ -3,12 +3,13 @@
 Status: additive successor candidate to Foundation Source 1.2; pending OWNER acceptance; not published stable
 Successor of: `docs/spec/foundation_source_profile_v1.md` (`semantic.foundation.source/1.2`)
 Candidate identifier: `semantic.foundation.source/1.3`
-Origin: SEP-W6-01 Pattern Completion P1, branch `evo-w6/01-pattern-p1` from `cca75ee3df615dc5958986f8788e7531a99a5dd0`
+Origin: SEP-W6-01 Pattern Completion P1, branch `evo-w6/01-pattern-p1` from `cca75ee3df615dc5958986f8788e7531a99a5dd0`; extended by SEP-W6-02 (nested and tuple patterns, OWNER decision D4 option B: same candidate, one activation), branch `evo-w6/02-nested-tuple-patterns` from `0f5228e483bdeaef367d591f9080e481a85e0d82`
 SemCode relationship: unchanged (`SEMCOD22` revision 23 by default; no opcode, header, verifier, VM, quota or cost-model change)
 
 ## Activation state
 
-This document is normative for the three source capabilities below. It does
+This document is normative for the source capabilities below (P1-A, P1-B,
+P1-C from SEP-W6-01 and the W6-02 section). It does
 **not** yet replace the live contract identifier. The live identifier stays
 `semantic.foundation.source/1.2` because the SSF-01 evidence map
 (`docs/roadmap/stable_foundation/stable_public_language_contract.md`) must
@@ -163,9 +164,167 @@ let destructuring before the tail value" and "loop expression body
 currently does not allow let-else or nested tuple let destructuring"
 respectively. The flat tuple `let` keeps its 1.2 placement.
 
-Not part of this candidate: nested tuple patterns in `match` arms, nested
-tuple `let` in value-producing blocks and loop bodies, tuple field access,
-new Copy semantics, or new reference types.
+Not part of this capability: nested tuple `let` in value-producing blocks
+and loop bodies, tuple field access, new Copy semantics, or new reference
+types. Tuple patterns in `match` arms are added by the W6-02 section below.
+
+## W6-02: nested and tuple patterns
+
+Added by SEP-W6-02 to this same candidate (OWNER decision D4, option B). The
+1.3 identifier is activated once, for P1 and W6-02 together, by a separate
+OWNER step.
+
+### Syntax
+
+A **sub-pattern** may stand in a payload slot of an enum pattern, as an item
+of a tuple pattern, or as the target of a record pattern field:
+
+```
+SUB   := ALT ('|' ALT)*
+ALT   := '_' | NAME | 'ref' NAME | QUAD | INT | INT '..' INT | INT '..=' INT
+       | Type '::' Variant [ '(' SUB (',' SUB)* ')' ]
+       | Record '{' FIELD (',' FIELD)* '}'
+       | '(' SUB ',' SUB (',' SUB)* ')'
+FIELD := field | field ':' SUB
+```
+
+At the top of a `match` arm the 1.2/P1 forms are unchanged, and a tuple
+pattern such as `(SUB, SUB)` is admitted when the scrutinee is a tuple. A plain
+`NAME`, `ref NAME` or `_` in a payload slot keeps exactly its 1.2 meaning.
+
+Admitted forms:
+
+1. nested enum patterns: `Option::Some(Option::Some(x))`,
+   `Result::Ok(Option::Some(x))`, and any depth of nominal enums, `Option(T)`
+   and `Result(T, E)`;
+2. a record pattern inside an enum payload:
+   `Shape::Dot(Point { x: 0, y })`; `field` alone binds the field to its own
+   name; fields not listed are not inspected;
+3. a tuple scrutinee with tuple patterns:
+   `match (a, b) { (0, y) => { return y; } _ => { return a; } }`,
+   and tuple patterns nested inside other patterns;
+4. refutable enum let-else: `let Option::Some(v) = o else return d;`, with
+   the same nested forms (an or-pattern of enum patterns is also accepted);
+5. quad and integer literals, integer ranges and or-patterns inside payloads
+   and tuple items: `Option::Some(1 | 2)`, `Option::Some(3..=9)`,
+   `Option::Some(F | N)`.
+
+Not admitted: a rest pattern (`..` stands only inside an integer range), a
+record or bool or text scrutinee at the top of an arm, a
+bare name at the top of an arm, negative or suffixed range bounds (as in
+P1-B), enum let-else in value-producing blocks and value-producing `loop`
+expression bodies (statement `while` and `loop` bodies accept it), and `ref`
+captures in enum let-else ("enum let-else does not yet support `ref`
+captures; bind by value or use match").
+
+### Typing
+
+Each sub-pattern is checked against the type of the slot it stands in: a
+payload slot has the variant's declared payload type, a tuple item the item
+type, a record field the field type. Diagnostics: "tuple pattern requires
+tuple value, got ..", "tuple pattern arity mismatch: ..", "tuple pattern
+requires at least two items", "record pattern 'R' does not match value of
+type ..", "record type 'R' has no field named 'f' in record pattern",
+"quad match pattern requires quad scrutinee, got ..", "integer match pattern
+requires i32 or u32 scrutinee, got ..". In a pattern that uses a W6-02 form,
+a name may be bound only once at every depth ("pattern binds 'x' more than
+once"); patterns with no W6-02 form keep their 1.2/P1 checks unchanged.
+Or-alternatives at any depth follow the P1-A binding-consistency rules. A
+nested pattern may expand into at most 64 or-free alternatives ("nested
+pattern expands to N or-alternatives, more than the limit of 64; split the
+arm"). Known conservative limitation, as in P1-A: alternatives that capture
+different but overlapping paths are rejected as conflicting captures when at
+least one capture moves (`(Option::Some(x), y) | (y, Option::Some(x))`), even
+though only one alternative is selected.
+
+### Matching
+
+1. The scrutinee is evaluated exactly once.
+2. Arms are tried in source order. Within an arm, or-alternatives at any
+   depth are expanded into or-free alternatives, tried left to right (the
+   leftmost or-pattern varies slowest); the first alternative whose every
+   test passes is selected.
+3. An alternative is tested top-down, left to right: a variant tag is
+   compared before its payload is read, then each payload slot, tuple item or
+   record field in order. The first failed test moves on to the next
+   alternative, then to the next arm.
+4. Guards and bodies follow P1-A: bindings of the selected alternative, then
+   the guard once; a false guard continues with the next arm.
+
+Enum let-else evaluates the value once, tests the alternatives the same way,
+binds the selected alternative's names into the enclosing scope, and runs
+the `else return` when none matches. The `else return` payload sees the
+scope as it was before the statement: a name the pattern shadows still
+denotes the outer binding there.
+
+### Exhaustiveness
+
+A `match` with a tuple scrutinee or any nested form and no `_` default arm
+must be exhaustive. Exhaustiveness is decided by pattern-matrix usefulness
+over constructors: the variants of an enum, `Option` or `Result`; the single
+constructor of a tuple or record; `N`, `F`, `T`, `S` for `quad`. Integer
+domains are treated as infinite, so an integer position is covered only by a
+binding or `_`. Guarded arms do not count. The diagnostic names one missing
+pattern: "non-exhaustive match for Option(T); missing pattern:
+Option::Some(Option::None)", "non-exhaustive match for tuple of 2 items;
+missing pattern: (N, N)" or "... missing pattern: Shape::Dot(Point { x: _, y:
+_ })". Matches with no nested form keep the 1.2 variant
+check and its messages.
+
+### Ownership
+
+Each binding captures the sub-value at its full pattern path (payload slot,
+tuple index or record field, composed with the scrutinee's own access path),
+with the existing move/borrow rules: a nested move makes a later whole-value
+use a partial-move error, a nested `ref` borrows that path.
+
+### Lowering
+
+Nested arms lower to sequential test chains over the existing instructions
+(`AdtTag`, `AdtGet`, `TupleGet`, `RecordGet`, `LoadQ`/`LoadI32`/`LoadU32`,
+`CmpEq`, the P1-B range compares, `JmpIf`, `Jmp`). No opcode, SemCode
+format, verifier, VM or cost-model change. Every match with no nested form
+and no tuple scrutinee lowers exactly as before, so programs accepted under
+1.2/P1 keep their SemCode bytes.
+
+### Exact SSF-07 transitions (W6-02)
+
+OWNER confirmed decision D3 on 2026-12-23: the W6-01 and W6-02 GOs cover the
+SSF-07 reclassification of pinned negative tests for the newly admitted
+forms. W6-02 changes no fixture under `examples/qualification/match_surface/`
+and no repository `.sm` program that was rejected before changes outcome
+except the new `tests/fixtures/w6_02/` positives. One registry entry moves:
+
+| Registry entry (`crates/sm-front/src/language_surface.rs`) | 1.2 | 1.3 |
+| --- | --- | --- |
+| `control.let_else.adt_pattern` | unsupported, parse reject | current-main-experimental, executable |
+| `control.match.nested_pattern` | (new entry) | current-main-experimental, executable |
+| `control.match.tuple_scrutinee` | (new entry) | current-main-experimental, executable |
+
+### Rust AST API (`sm-front`)
+
+W6-02 intentionally extends the public AST enums:
+
+| Enum | New variants |
+| --- | --- |
+| `MatchPattern` | `Tuple(Vec<MatchPattern>)`, `Record(RecordMatchPattern)`, `Bind { name, capture }` |
+| `AdtPatternItem` | `Pattern(Box<MatchPattern>)` |
+| `Stmt` | `LetElsePattern { pattern, value, else_return }` |
+
+These enums are not `#[non_exhaustive]`, so this is a source-breaking change
+for Rust code outside this repository that matches on them exhaustively: such
+a `match` stops compiling until it has arms for the new variants. A tool that
+does not support the new forms should report them as unsupported in those arms
+rather than ignore them. Existing variants keep their names, fields and
+meaning, and a program without W6-02 forms parses to the same tree as before.
+The crate version, the SemCode format and the live source profile identifier
+do not change.
+
+### Evidence
+
+- `tests/w6_02_nested_patterns.rs` and `tests/fixtures/w6_02/`;
+- `tests/s2043_language_surface.rs` (registry probes run through the
+  pipeline).
 
 ## Exact SSF-07 transitions
 

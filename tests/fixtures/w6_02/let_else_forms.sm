@@ -1,0 +1,52 @@
+enum Ev { Key(i32), Click(i32, i32), Quit }
+record Pos { x: i32, y: i32 }
+enum Msg { At(Pos), None }
+fn either(e: Ev) -> i32 {
+    let Ev::Key(v) | Ev::Click(v, _) = e else return -1;
+    return v;
+}
+fn pos_x(m: Msg) -> i32 {
+    let Msg::At(Pos { x, y: 0 }) = m else return -9;
+    return x;
+}
+fn pair(o: Option((i32, Option(i32)))) -> i32 {
+    let Option::Some((a, Option::Some(b))) = o else return 0;
+    return a + b;
+}
+fn sum_until_none(n: i32) -> i32 {
+    let mut i: i32 = 0;
+    let mut total: i32 = 0;
+    while i < n {
+        let none: Option(i32) = Option::None;
+        let o: Option(i32) = if i == 3 { none } else { Option::Some(i) };
+        let Option::Some(v) = o else return total;
+        total = total + v;
+        i = i + 1;
+    }
+    return total;
+}
+fn big(o: Option(u32)) -> i32 {
+    let r: i32 = match o {
+        Option::Some(4000000000) => { 1 }
+        Option::Some(3000000000..=3999999999) => { 2 }
+        Option::Some(_) => { 3 }
+        Option::None => { 0 }
+    };
+    return r;
+}
+fn main() {
+    print(to_text(either(Ev::Key(4))));
+    print(to_text(either(Ev::Click(8, 9))));
+    print(to_text(either(Ev::Quit)));
+    print(to_text(pos_x(Msg::At(Pos { x: 5, y: 0 }))));
+    print(to_text(pos_x(Msg::At(Pos { x: 5, y: 1 }))));
+    print(to_text(pos_x(Msg::None)));
+    print(to_text(pair(Option::Some((2, Option::Some(3))))));
+    print(to_text(pair(Option::Some((2, Option::None)))));
+    print(to_text(sum_until_none(10)));
+    print(to_text(sum_until_none(2)));
+    print(to_text(big(Option::Some(4000000000u32))));
+    print(to_text(big(Option::Some(3500000000u32))));
+    print(to_text(big(Option::Some(7u32))));
+    return;
+}

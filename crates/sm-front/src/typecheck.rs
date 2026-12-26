@@ -1701,13 +1701,20 @@ fn check_match_arms_joined(
     )?;
     if !matches!(
         st,
-        Type::Quad | Type::Adt(_) | Type::Option(_) | Type::Result(_, _) | Type::I32 | Type::U32
+        Type::Quad
+            | Type::Adt(_)
+            | Type::Option(_)
+            | Type::Result(_, _)
+            | Type::I32
+            | Type::U32
+            // SEP-W6-02: tuple scrutinee, matched by tuple patterns.
+            | Type::Tuple(_)
     ) {
         return Err(FrontendError {
             detail: None,
             pos: 0,
             message:
-                "match is allowed only for quad, enum, Option(T), Result(T, E), i32, or u32 scrutinee"
+                "match is allowed only for quad, enum, Option(T), Result(T, E), i32, u32, or tuple scrutinee"
                     .to_string(),
         });
     }
@@ -2458,6 +2465,79 @@ fn check_stmt_unanchored(
             // check -- so a projected source expression (e.g. a record
             // field being destructured) is tracked correctly instead of
             // silently bypassed.
+            apply_arm_pattern_capture(*value, &plan, arena, env)?;
+            apply_binding_plan(env, &plan);
+            Ok(StmtFlow::Continue)
+        }
+        Stmt::LetElsePattern {
+            pattern,
+            value,
+            else_return,
+        } => {
+            // SEP-W6-02: refutable enum let-else. The value must be a sum
+            // type; the pattern's bindings enter the enclosing scope.
+            let value_ty = infer_expr_type(
+                *value,
+                arena,
+                env,
+                table,
+                record_table,
+                adt_table,
+                ret_ty.clone(),
+                loop_stack,
+                impl_list,
+            )?;
+            if !matches!(
+                value_ty,
+                Type::Adt(_) | Type::Option(_) | Type::Result(_, _)
+            ) {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "enum let-else requires an enum, Option(T) or Result(T, E) value, got {:?}",
+                        value_ty
+                    ),
+                });
+            }
+            let mut else_env = env.clone();
+            check_return_payload(
+                *else_return,
+                arena,
+                &mut else_env,
+                table,
+                record_table,
+                adt_table,
+                ret_ty,
+                loop_stack,
+                impl_list,
+            )?;
+            let mut plan = BindingPlan::default();
+            build_match_pattern_plan(
+                pattern,
+                &value_ty,
+                &PatternPath::root(),
+                &mut plan,
+                arena,
+                record_table,
+                adt_table,
+            )?;
+            validate_binding_plan_conflicts(&plan)?;
+            reject_repeated_pattern_binding(pattern, arena)?;
+            reject_oversized_or_expansion(pattern)?;
+            if plan
+                .items
+                .iter()
+                .any(|item| item.capture == CaptureMode::Borrow)
+            {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: "enum let-else does not yet support `ref` captures; bind by value or use match".to_string(),
+                });
+            }
+            // The capture is recorded before the names are bound: the value's
+            // root is resolved by name, and the pattern may reuse that name.
             apply_arm_pattern_capture(*value, &plan, arena, env)?;
             apply_binding_plan(env, &plan);
             Ok(StmtFlow::Continue)
@@ -16332,6 +16412,10 @@ fn build_pattern_arm_env(
         adt_table,
     )?;
     validate_binding_plan_conflicts(&plan)?;
+    if pattern.is_nested_form() {
+        reject_repeated_pattern_binding(pattern, arena)?;
+        reject_oversized_or_expansion(pattern)?;
+    }
 
     let mut arm_env = env.clone();
     apply_arm_pattern_capture(scrutinee, &plan, arena, &mut arm_env)?;
@@ -16365,13 +16449,20 @@ fn infer_match_expr_type(
     // M9.4 Wave 3: widen to also allow i32/u32 (for int range patterns).
     if !matches!(
         scrutinee_ty,
-        Type::Quad | Type::Adt(_) | Type::Option(_) | Type::Result(_, _) | Type::I32 | Type::U32
+        Type::Quad
+            | Type::Adt(_)
+            | Type::Option(_)
+            | Type::Result(_, _)
+            | Type::I32
+            | Type::U32
+            // SEP-W6-02: tuple scrutinee, matched by tuple patterns.
+            | Type::Tuple(_)
     ) {
         return Err(FrontendError {
             detail: None,
             pos: 0,
             message:
-                "match expression is allowed only for quad, enum, Option(T), Result(T, E), i32, or u32 scrutinee"
+                "match expression is allowed only for quad, enum, Option(T), Result(T, E), i32, u32, or tuple scrutinee"
                     .to_string(),
         });
     }
@@ -16575,11 +16666,13 @@ fn check_loop_expr_stmt(
             pos: 0,
             message: "loop expression body currently does not allow let-else or nested tuple let destructuring".to_string(),
         }),
-        Stmt::LetElseTuple { .. } | Stmt::LetElseRecord { .. } => Err(FrontendError {
-            detail: None,
-            pos: 0,
-            message: "loop expression body currently does not allow let-else".to_string(),
-        }),
+        Stmt::LetElseTuple { .. } | Stmt::LetElseRecord { .. } | Stmt::LetElsePattern { .. } => {
+            Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: "loop expression body currently does not allow let-else".to_string(),
+            })
+        }
         Stmt::ForRange { .. } => Err(FrontendError {
             detail: None,
             pos: 0,
@@ -19520,6 +19613,19 @@ fn missing_exhaustive_sum_variants<'a>(
     record_table: &RecordTable,
     adt_table: &AdtTable,
 ) -> Result<Option<(String, Vec<String>)>, FrontendError> {
+    let patterns: Vec<(&'a MatchPattern, Option<ExprId>)> = patterns.into_iter().collect();
+    // SEP-W6-02: a tuple scrutinee or any nested pattern form is checked by
+    // the pattern-matrix analysis; every match accepted before W6-02 has
+    // neither and keeps the variant-set check below unchanged.
+    if matches!(scrutinee_ty, Type::Tuple(_)) || patterns.iter().any(|(p, _)| p.is_nested_form()) {
+        return nested_match_exhaustiveness(
+            scrutinee_ty,
+            &patterns,
+            arena,
+            record_table,
+            adt_table,
+        );
+    }
     let Some(family) = resolve_match_family_spec(scrutinee_ty, arena, record_table, adt_table)?
     else {
         return Ok(None);
@@ -19566,6 +19672,403 @@ fn missing_exhaustive_sum_variants<'a>(
             .map(|variant| variant.name.clone())
             .collect(),
     )))
+}
+
+// ──────────────────────────────────────────────────────────────
+// SEP-W6-02: exhaustiveness over nested patterns (pattern-matrix usefulness)
+// ──────────────────────────────────────────────────────────────
+
+/// A pattern reduced to what exhaustiveness needs: constructors and
+/// wildcards. Bindings are wildcards; record fields are in declaration order
+/// with unlisted fields as wildcards.
+#[derive(Debug, Clone)]
+enum ExhPat {
+    Wild,
+    Ctor(ExhCtor, Vec<ExhPat>),
+    Or(Vec<ExhPat>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum ExhCtor {
+    /// Variant by name within the column's sum family.
+    Variant(String),
+    /// The single constructor of a tuple or record type.
+    Product,
+    Quad(QuadVal),
+    /// Any integer literal or range: the integer domain is treated as
+    /// infinite, so integer columns are covered only by a wildcard.
+    Int,
+}
+
+struct ExhCx<'a> {
+    arena: &'a AstArena,
+    record_table: &'a RecordTable,
+    adt_table: &'a AdtTable,
+}
+
+impl ExhCx<'_> {
+    fn to_pat(&self, pat: &MatchPattern, ty: &Type) -> Result<ExhPat, FrontendError> {
+        Ok(match pat {
+            MatchPattern::Wildcard | MatchPattern::Bind { .. } => ExhPat::Wild,
+            MatchPattern::Quad(v) => ExhPat::Ctor(ExhCtor::Quad(*v), Vec::new()),
+            MatchPattern::IntRange(_) => ExhPat::Ctor(ExhCtor::Int, Vec::new()),
+            MatchPattern::Or(alts) => ExhPat::Or(
+                alts.iter()
+                    .map(|alt| self.to_pat(alt, ty))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            MatchPattern::Tuple(items) => {
+                let Type::Tuple(item_tys) = ty else {
+                    return Err(exh_internal("tuple pattern on non-tuple type"));
+                };
+                if items.len() != item_tys.len() {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "tuple pattern arity mismatch: pattern has {} items, value has {}",
+                            items.len(),
+                            item_tys.len()
+                        ),
+                    });
+                }
+                ExhPat::Ctor(
+                    ExhCtor::Product,
+                    items
+                        .iter()
+                        .zip(item_tys.iter())
+                        .map(|(item, item_ty)| self.to_pat(item, item_ty))
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            }
+            MatchPattern::Record(record_pat) => {
+                let field_tys = self.record_field_types(ty)?;
+                let record_name = pattern_record_instance(record_pat.record_name, ty, self.arena);
+                if *ty != Type::Record(record_name) {
+                    return Err(exh_internal("record pattern of another record type"));
+                }
+                for (field_name, _) in &record_pat.fields {
+                    if !field_tys.iter().any(|(name, _)| name == field_name) {
+                        return Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!(
+                                "record type '{}' has no field named '{}' in record pattern",
+                                resolve_symbol_name(self.arena, record_name)?,
+                                resolve_symbol_name(self.arena, *field_name)?
+                            ),
+                        });
+                    }
+                }
+                let mut args = Vec::new();
+                for (field_name, field_ty) in &field_tys {
+                    match record_pat
+                        .fields
+                        .iter()
+                        .find(|(name, _)| name == field_name)
+                    {
+                        Some((_, sub)) => args.push(self.to_pat(sub, field_ty)?),
+                        None => args.push(ExhPat::Wild),
+                    }
+                }
+                ExhPat::Ctor(ExhCtor::Product, args)
+            }
+            MatchPattern::Adt(adt_pat) => {
+                if resolve_symbol_name(self.arena, adt_pat.adt_name)? != self.family_name(ty)? {
+                    return Err(exh_internal("enum pattern of another enum type"));
+                }
+                let variants = self.variants(ty)?;
+                let name = resolve_symbol_name(self.arena, adt_pat.variant_name)?.to_string();
+                let payload = variants
+                    .iter()
+                    .find(|(variant, _)| *variant == name)
+                    .map(|(_, payload)| payload.clone())
+                    .ok_or_else(|| exh_internal("unknown variant"))?;
+                if adt_pat.items.len() != payload.len() {
+                    return Err(exh_internal("enum pattern payload arity mismatch"));
+                }
+                let mut args = Vec::new();
+                for (item, item_ty) in adt_pat.items.iter().zip(payload.iter()) {
+                    args.push(match item {
+                        AdtPatternItem::Bind { .. } | AdtPatternItem::Discard => ExhPat::Wild,
+                        AdtPatternItem::Pattern(sub) => self.to_pat(sub, item_ty)?,
+                    });
+                }
+                ExhPat::Ctor(ExhCtor::Variant(name), args)
+            }
+        })
+    }
+
+    fn variants(&self, ty: &Type) -> Result<Vec<(String, Vec<Type>)>, FrontendError> {
+        let family = resolve_match_family_spec(ty, self.arena, self.record_table, self.adt_table)?
+            .ok_or_else(|| exh_internal("enum pattern on non-enum type"))?;
+        Ok(family
+            .variants
+            .into_iter()
+            .map(|variant| (variant.name, variant.payload))
+            .collect())
+    }
+
+    fn family_name(&self, ty: &Type) -> Result<String, FrontendError> {
+        resolve_match_family_spec(ty, self.arena, self.record_table, self.adt_table)?
+            .map(|family| family.family_name)
+            .ok_or_else(|| exh_internal("enum pattern on non-enum type"))
+    }
+
+    fn record_field_types(&self, ty: &Type) -> Result<Vec<(SymbolId, Type)>, FrontendError> {
+        let Type::Record(name) = ty else {
+            return Err(exh_internal("record pattern on non-record type"));
+        };
+        let record = self
+            .record_table
+            .get(name)
+            .ok_or_else(|| exh_internal("unknown record"))?;
+        record
+            .fields
+            .iter()
+            .map(|field| {
+                Ok((
+                    field.name,
+                    canonicalize_member_type(
+                        &field.ty,
+                        self.record_table,
+                        self.adt_table,
+                        self.arena,
+                    )?,
+                ))
+            })
+            .collect()
+    }
+
+    /// The complete constructor set of `ty` with each constructor's
+    /// argument types, or `None` for an infinite or unsplittable domain.
+    fn signature(&self, ty: &Type) -> Result<Option<Vec<(ExhCtor, Vec<Type>)>>, FrontendError> {
+        Ok(match ty {
+            Type::Quad => Some(
+                [QuadVal::N, QuadVal::F, QuadVal::T, QuadVal::S]
+                    .into_iter()
+                    .map(|v| (ExhCtor::Quad(v), Vec::new()))
+                    .collect(),
+            ),
+            Type::Tuple(items) => Some(vec![(ExhCtor::Product, items.clone())]),
+            Type::Record(_) => Some(vec![(
+                ExhCtor::Product,
+                self.record_field_types(ty)?
+                    .into_iter()
+                    .map(|(_, field_ty)| field_ty)
+                    .collect(),
+            )]),
+            Type::Adt(_) | Type::Option(_) | Type::Result(_, _) => Some(
+                self.variants(ty)?
+                    .into_iter()
+                    .map(|(name, payload)| (ExhCtor::Variant(name), payload))
+                    .collect(),
+            ),
+            _ => None,
+        })
+    }
+
+    fn render(&self, ctor: &ExhCtor, ty: &Type, args: &[String]) -> Result<String, FrontendError> {
+        Ok(match ctor {
+            ExhCtor::Quad(v) => format!("{:?}", v),
+            ExhCtor::Int => "_".to_string(),
+            ExhCtor::Product => match ty {
+                Type::Record(name) => {
+                    let fields = self.record_field_types(ty)?;
+                    let mut parts = Vec::new();
+                    for ((field, _), arg) in fields.iter().zip(args.iter()) {
+                        parts.push(format!(
+                            "{}: {}",
+                            resolve_symbol_name(self.arena, *field)?,
+                            arg
+                        ));
+                    }
+                    format!(
+                        "{} {{ {} }}",
+                        resolve_symbol_name(self.arena, nominal_base(self.arena, *name))?,
+                        parts.join(", ")
+                    )
+                }
+                _ => format!("({})", args.join(", ")),
+            },
+            ExhCtor::Variant(name) => {
+                let family = self.family_name(ty)?;
+                if args.is_empty() {
+                    format!("{}::{}", family, name)
+                } else {
+                    format!("{}::{}({})", family, name, args.join(", "))
+                }
+            }
+        })
+    }
+
+    /// Pattern-matrix usefulness of an all-wildcard row against `rows`:
+    /// `Some(witness)` (one rendered pattern per column) when some value is
+    /// matched by no row, `None` when the rows are exhaustive.
+    fn useful(
+        &self,
+        rows: Vec<Vec<ExhPat>>,
+        tys: &[Type],
+    ) -> Result<Option<Vec<String>>, FrontendError> {
+        if tys.is_empty() {
+            return Ok(if rows.is_empty() {
+                Some(Vec::new())
+            } else {
+                None
+            });
+        }
+        // Expand or-patterns in the first column into separate rows.
+        let mut expanded: Vec<Vec<ExhPat>> = Vec::new();
+        for row in rows {
+            exh_expand_or(row, &mut expanded);
+        }
+        let head_ty = &tys[0];
+        let present: Vec<ExhCtor> = {
+            let mut present = Vec::new();
+            for row in &expanded {
+                if let ExhPat::Ctor(ctor, _) = &row[0] {
+                    if !present.contains(ctor) {
+                        present.push(ctor.clone());
+                    }
+                }
+            }
+            present
+        };
+        let signature = self.signature(head_ty)?;
+        let complete = match &signature {
+            Some(sig) if !present.is_empty() => sig.iter().all(|(ctor, _)| present.contains(ctor)),
+            _ => false,
+        };
+        if complete {
+            for (ctor, arg_tys) in signature.expect("complete signature") {
+                let specialized: Vec<Vec<ExhPat>> = expanded
+                    .iter()
+                    .filter_map(|row| exh_specialize(row, &ctor, arg_tys.len()))
+                    .collect();
+                let mut sub_tys = arg_tys.clone();
+                sub_tys.extend_from_slice(&tys[1..]);
+                if let Some(witness) = self.useful(specialized, &sub_tys)? {
+                    let (args, rest) = witness.split_at(arg_tys.len());
+                    let mut out = vec![self.render(&ctor, head_ty, args)?];
+                    out.extend_from_slice(rest);
+                    return Ok(Some(out));
+                }
+            }
+            return Ok(None);
+        }
+        let default_rows: Vec<Vec<ExhPat>> = expanded
+            .iter()
+            .filter(|row| matches!(row[0], ExhPat::Wild))
+            .map(|row| row[1..].to_vec())
+            .collect();
+        let Some(rest) = self.useful(default_rows, &tys[1..])? else {
+            return Ok(None);
+        };
+        let head = match &signature {
+            Some(sig) if !present.is_empty() => {
+                let (ctor, arg_tys) = sig
+                    .iter()
+                    .find(|(ctor, _)| !present.contains(ctor))
+                    .expect("incomplete signature has a missing constructor");
+                let wild_args = vec!["_".to_string(); arg_tys.len()];
+                self.render(ctor, head_ty, &wild_args)?
+            }
+            _ => "_".to_string(),
+        };
+        let mut out = vec![head];
+        out.extend(rest);
+        Ok(Some(out))
+    }
+}
+
+fn exh_internal(what: &str) -> FrontendError {
+    FrontendError {
+        detail: None,
+        pos: 0,
+        message: format!("internal: nested match exhaustiveness: {}", what),
+    }
+}
+
+fn exh_expand_or(row: Vec<ExhPat>, out: &mut Vec<Vec<ExhPat>>) {
+    match &row[0] {
+        ExhPat::Or(alts) => {
+            for alt in alts {
+                let mut new_row = row.clone();
+                new_row[0] = alt.clone();
+                exh_expand_or(new_row, out);
+            }
+        }
+        _ => out.push(row),
+    }
+}
+
+fn exh_specialize(row: &[ExhPat], ctor: &ExhCtor, arity: usize) -> Option<Vec<ExhPat>> {
+    match &row[0] {
+        ExhPat::Wild => {
+            let mut out = vec![ExhPat::Wild; arity];
+            out.extend_from_slice(&row[1..]);
+            Some(out)
+        }
+        ExhPat::Ctor(head, args) if head == ctor => {
+            let mut out = args.clone();
+            out.extend_from_slice(&row[1..]);
+            Some(out)
+        }
+        ExhPat::Ctor(..) => None,
+        ExhPat::Or(_) => unreachable!("or-patterns are expanded before specialization"),
+    }
+}
+
+/// SEP-W6-02: exhaustiveness of a match with a tuple scrutinee or nested
+/// patterns, with no default arm. Guarded arms do not count. Returns the
+/// scrutinee label with no missing entries when exhaustive; otherwise the
+/// non-exhaustive error naming one missing pattern.
+///
+/// Lowering runs the same analysis, because `sm_ir::lower_expr_to_ir` accepts
+/// an expression that was never type-checked.
+#[doc(hidden)]
+pub fn nested_match_exhaustiveness(
+    scrutinee_ty: &Type,
+    patterns: &[(&MatchPattern, Option<ExprId>)],
+    arena: &AstArena,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+) -> Result<Option<(String, Vec<String>)>, FrontendError> {
+    let cx = ExhCx {
+        arena,
+        record_table,
+        adt_table,
+    };
+    let label = match resolve_match_family_spec(scrutinee_ty, arena, record_table, adt_table)? {
+        Some(family) => family.display_label,
+        None => match scrutinee_ty {
+            Type::Tuple(items) => format!("tuple of {} items", items.len()),
+            _ => format!("{:?}", scrutinee_ty),
+        },
+    };
+    let mut rows = Vec::new();
+    for (pat, guard) in patterns {
+        if guard.is_some() {
+            continue;
+        }
+        // `useful` expands or-patterns; the limit covers nested forms only.
+        if pat.is_nested_form() {
+            reject_oversized_or_expansion(pat)?;
+        }
+        rows.push(vec![cx.to_pat(pat, scrutinee_ty)?]);
+    }
+    match cx.useful(rows, core::slice::from_ref(scrutinee_ty))? {
+        None => Ok(Some((label, Vec::new()))),
+        Some(witness) => Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!(
+                "non-exhaustive match for {}; missing pattern: {}",
+                label,
+                witness.join(", ")
+            ),
+        }),
+    }
 }
 
 fn non_exhaustive_match_error(
@@ -20223,9 +20726,110 @@ pub(crate) fn build_adt_pattern_plan(
                     ty: item_ty.clone(),
                 });
             }
+            // SEP-W6-02: a nested sub-pattern is checked against the
+            // payload slot's type; its bindings address the slot's path.
+            AdtPatternItem::Pattern(sub) => {
+                build_match_pattern_plan(sub, item_ty, &path, out, arena, record_table, adt_table)?;
+            }
         }
     }
     Ok(())
+}
+
+/// SEP-W6-02: the most or-free alternatives one nested pattern may expand
+/// into; lowering tests each alternative in turn.
+const MAX_NESTED_OR_ALTERNATIVES: usize = 64;
+
+/// SEP-W6-02: rejects a nested pattern whose or-patterns expand into more
+/// than `MAX_NESTED_OR_ALTERNATIVES` alternatives, so `check` and `compile`
+/// agree instead of lowering running out of registers. Lowering calls this
+/// too, before it expands a pattern that was never type-checked.
+#[doc(hidden)]
+pub fn reject_oversized_or_expansion(pattern: &MatchPattern) -> Result<(), FrontendError> {
+    let count = pattern.or_free_alternative_count();
+    if count > MAX_NESTED_OR_ALTERNATIVES {
+        return Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: format!(
+                "nested pattern expands to {} or-alternatives, more than the limit of {}; split the arm",
+                if count == usize::MAX { "too many".to_string() } else { count.to_string() },
+                MAX_NESTED_OR_ALTERNATIVES
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// SEP-W6-02: a name may be bound once per pattern, at every nesting depth;
+/// each or-alternative is checked on its own and the alternatives must agree
+/// (checked by the plan builder).
+fn reject_repeated_pattern_binding(
+    pattern: &MatchPattern,
+    arena: &AstArena,
+) -> Result<(), FrontendError> {
+    fn walk(
+        pat: &MatchPattern,
+        seen: &mut Vec<SymbolId>,
+        arena: &AstArena,
+    ) -> Result<(), FrontendError> {
+        let note = |name: SymbolId, seen: &mut Vec<SymbolId>| -> Result<(), FrontendError> {
+            if seen.contains(&name) {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "pattern binds '{}' more than once",
+                        resolve_symbol_name(arena, name)?
+                    ),
+                });
+            }
+            seen.push(name);
+            Ok(())
+        };
+        match pat {
+            MatchPattern::Quad(_) | MatchPattern::Wildcard | MatchPattern::IntRange(_) => Ok(()),
+            MatchPattern::Bind { name, .. } => note(*name, seen),
+            MatchPattern::Adt(adt) => {
+                for item in &adt.items {
+                    match item {
+                        AdtPatternItem::Bind { name, .. } => note(*name, seen)?,
+                        AdtPatternItem::Discard => {}
+                        AdtPatternItem::Pattern(sub) => walk(sub, seen, arena)?,
+                    }
+                }
+                Ok(())
+            }
+            MatchPattern::Tuple(items) => {
+                for item in items {
+                    walk(item, seen, arena)?;
+                }
+                Ok(())
+            }
+            MatchPattern::Record(record) => {
+                for (_, sub) in &record.fields {
+                    walk(sub, seen, arena)?;
+                }
+                Ok(())
+            }
+            MatchPattern::Or(alts) => {
+                let before = seen.clone();
+                let mut after_first = None;
+                for alt in alts {
+                    let mut alt_seen = before.clone();
+                    walk(alt, &mut alt_seen, arena)?;
+                    if after_first.is_none() {
+                        after_first = Some(alt_seen);
+                    }
+                }
+                if let Some(first) = after_first {
+                    *seen = first;
+                }
+                Ok(())
+            }
+        }
+    }
+    walk(pattern, &mut Vec::new(), arena)
 }
 
 /// Build a `BindingPlan` from any `MatchPattern`.
@@ -20301,6 +20905,98 @@ pub(crate) fn build_match_pattern_plan(
             record_table,
             adt_table,
         ),
+        // SEP-W6-02: a nested name binding captures the sub-value at `base`.
+        MatchPattern::Bind { name, capture } => {
+            out.push(BindingPlanItem {
+                name: *name,
+                capture: *capture,
+                path: base.clone(),
+                ty: expected_ty.clone(),
+            });
+            Ok(())
+        }
+        // SEP-W6-02: tuple pattern against a tuple type of the same arity.
+        MatchPattern::Tuple(items) => {
+            let Type::Tuple(item_tys) = expected_ty else {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!("tuple pattern requires tuple value, got {:?}", expected_ty),
+                });
+            };
+            if item_tys.len() != items.len() {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "tuple pattern arity mismatch: pattern has {} items, value has {}",
+                        items.len(),
+                        item_tys.len()
+                    ),
+                });
+            }
+            for (idx, (item, item_ty)) in items.iter().zip(item_tys.iter()).enumerate() {
+                build_match_pattern_plan(
+                    item,
+                    item_ty,
+                    &base.tuple_index(idx),
+                    out,
+                    arena,
+                    record_table,
+                    adt_table,
+                )?;
+            }
+            Ok(())
+        }
+        // SEP-W6-02: nested record pattern against its record type.
+        MatchPattern::Record(record_pat) => {
+            let record_name = pattern_record_instance(record_pat.record_name, expected_ty, arena);
+            if *expected_ty != Type::Record(record_name) {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "record pattern '{}' does not match value of type {:?}",
+                        resolve_symbol_name(arena, record_pat.record_name)?,
+                        expected_ty
+                    ),
+                });
+            }
+            let record = record_table.get(&record_name).ok_or(FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!(
+                    "unknown record type '{}' in record pattern",
+                    resolve_symbol_name(arena, record_name)?
+                ),
+            })?;
+            for (field_name, sub) in &record_pat.fields {
+                let field = record
+                    .fields
+                    .iter()
+                    .find(|field| field.name == *field_name)
+                    .ok_or(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "record type '{}' has no field named '{}' in record pattern",
+                            resolve_symbol_name(arena, record_name)?,
+                            resolve_symbol_name(arena, *field_name)?
+                        ),
+                    })?;
+                let field_ty = canonicalize_member_type(&field.ty, record_table, adt_table, arena)?;
+                build_match_pattern_plan(
+                    sub,
+                    &field_ty,
+                    &base.record_field(*field_name),
+                    out,
+                    arena,
+                    record_table,
+                    adt_table,
+                )?;
+            }
+            Ok(())
+        }
         MatchPattern::Or(alts) => {
             if alts.is_empty() {
                 return Err(FrontendError {
@@ -20323,16 +21019,22 @@ pub(crate) fn build_match_pattern_plan(
 
             // SEP-W6-01 P1-A: alternatives must bind the same set of names
             // (in any order) with the same capture modes and the same types.
-            let shape_of = |plan: &BindingPlan| {
+            // SEP-W6-02: an or-pattern inside an alternative lists its name
+            // once per inner alternative; that is one binding. A name that is
+            // really bound twice (`E::A(x, x)`) stays a mismatch.
+            let shape_of = |alt: &MatchPattern, plan: &BindingPlan| {
                 let mut shape: Vec<(u32, CaptureMode)> = plan
                     .items
                     .iter()
                     .map(|it| (it.name.0, it.capture))
                     .collect();
                 shape.sort_by_key(|(name, _)| *name);
+                if reject_repeated_pattern_binding(alt, arena).is_ok() {
+                    shape.dedup();
+                }
                 shape
             };
-            let baseline = shape_of(&first_plan);
+            let baseline = shape_of(&alts[0], &first_plan);
             let mut alt_plans = Vec::new();
 
             for alt in &alts[1..] {
@@ -20348,7 +21050,7 @@ pub(crate) fn build_match_pattern_plan(
                 )?;
                 validate_binding_plan_conflicts(&alt_plan)?;
 
-                if shape_of(&alt_plan) != baseline {
+                if shape_of(alt, &alt_plan) != baseline {
                     return Err(FrontendError {
                         detail: None,
                         pos: 0,

@@ -1,0 +1,17 @@
+fn nested(o: Option(Option(i32))) -> i32 {
+    let Option::Some(Option::Some(o)) = o else return 0 - 1;
+    return o;
+}
+
+fn flat(o: Option(i32)) -> i32 {
+    let Option::Some(o) = o else return 0 - 1;
+    return o * 2;
+}
+
+fn main() {
+    print(to_text(nested(Option::Some(Option::Some(7)))));
+    print(to_text(nested(Option::Some(Option::None))));
+    print(to_text(flat(Option::Some(4))));
+    print(to_text(flat(Option::None)));
+    return;
+}

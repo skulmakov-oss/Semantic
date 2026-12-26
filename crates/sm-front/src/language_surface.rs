@@ -184,10 +184,15 @@ pub const LANGUAGE_FEATURES: &[LanguageFeature] = &[
     },
     LanguageFeature {
         id: "control.let_else.adt_pattern",
-        release_state: ReleaseState::Unsupported,
-        stages: PARSE_REJECTED,
-        probe: "fn f(o: Option(i32)) -> i32 {\n    let Option::Some(x) = o else return 0;\n    return x;\n}\nfn main() {\n    return;\n}\n",
-        negative_probe: None,
+        // SEP-W6-02 (foundation_source_profile_v1_3.md successor candidate):
+        // refutable enum let-else executes; was parse-rejected under 1.2.
+        release_state: ReleaseState::CurrentMainExperimental,
+        stages: EXECUTABLE,
+        probe: "fn f(o: Option(i32)) -> i32 {\n    let Option::Some(x) = o else return 0;\n    return x;\n}\nfn main() {\n    assert(f(Option::Some(3)) == 3);\n    return;\n}\n",
+        negative_probe: Some((
+            "fn f(o: i32) -> i32 {\n    let Option::Some(x) = o else return 0;\n    return x;\n}\nfn main() {\n    return;\n}\n",
+            Stage::Typecheck,
+        )),
         evidence_suite: EVIDENCE,
         surface: SourceSurface::RustLike,
     },
@@ -206,6 +211,21 @@ pub const LANGUAGE_FEATURES: &[LanguageFeature] = &[
         surface: SourceSurface::RustLike,
     },
     LanguageFeature {
+        id: "control.match.nested_pattern",
+        // SEP-W6-02 (foundation_source_profile_v1_3.md successor candidate):
+        // nested enum, record-in-payload and payload literal patterns execute;
+        // a non-exhaustive nested match rejects.
+        release_state: ReleaseState::CurrentMainExperimental,
+        stages: EXECUTABLE,
+        probe: "fn f(o: Option(Option(i32))) -> i32 {\n    let v: i32 = match o {\n        Option::Some(Option::Some(x)) => { x }\n        Option::Some(Option::None) => { 1 }\n        Option::None => { 0 }\n    };\n    return v;\n}\nfn main() {\n    assert(f(Option::Some(Option::Some(5))) == 5);\n    return;\n}\n",
+        negative_probe: Some((
+            "fn f(o: Option(Option(i32))) -> i32 {\n    let v: i32 = match o {\n        Option::Some(Option::Some(x)) => { x }\n        Option::None => { 0 }\n    };\n    return v;\n}\nfn main() {\n    return;\n}\n",
+            Stage::Typecheck,
+        )),
+        evidence_suite: EVIDENCE,
+        surface: SourceSurface::RustLike,
+    },
+    LanguageFeature {
         id: "control.match.or_pattern",
         // SEP-W6-01 P1-A (foundation_source_profile_v1_3.md successor
         // candidate): or-pattern arms execute; inconsistent bindings reject.
@@ -214,6 +234,20 @@ pub const LANGUAGE_FEATURES: &[LanguageFeature] = &[
         probe: "fn f(x: i32) -> i32 {\n    match x {\n        1 | 2 => { return 1; }\n        _ => { return 0; }\n    }\n}\nfn main() {\n    assert(f(2) == 1);\n    assert(f(3) == 0);\n    return;\n}\n",
         negative_probe: Some((
             "fn f(r: Result(i32, i32)) -> i32 {\n    let v: i32 = match r {\n        Result::Ok(a) | Result::Err(b) => { 1 }\n    };\n    return v;\n}\nfn main() {\n    return;\n}\n",
+            Stage::Typecheck,
+        )),
+        evidence_suite: EVIDENCE,
+        surface: SourceSurface::RustLike,
+    },
+    LanguageFeature {
+        id: "control.match.tuple_scrutinee",
+        // SEP-W6-02 (foundation_source_profile_v1_3.md successor candidate):
+        // tuple scrutinee with tuple patterns executes; arity mismatch rejects.
+        release_state: ReleaseState::CurrentMainExperimental,
+        stages: EXECUTABLE,
+        probe: "fn f(a: i32, b: i32) -> i32 {\n    let v: i32 = match (a, b) {\n        (0, y) => { y }\n        (x, _) => { x }\n    };\n    return v;\n}\nfn main() {\n    assert(f(0, 4) == 4);\n    assert(f(2, 4) == 2);\n    return;\n}\n",
+        negative_probe: Some((
+            "fn f(a: i32, b: i32) -> i32 {\n    let v: i32 = match (a, b) {\n        (x, y, z) => { x }\n    };\n    return v;\n}\nfn main() {\n    return;\n}\n",
             Stage::Typecheck,
         )),
         evidence_suite: EVIDENCE,

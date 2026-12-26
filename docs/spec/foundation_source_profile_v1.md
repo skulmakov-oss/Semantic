@@ -35,6 +35,11 @@ into either correct behavior or a clean deterministic rejection):
   the Included executable surface under `1.1` either; this only moves the
   rejection earlier and makes its diagnostic uniform.
 
+Successor notice (SEP-W6-02): the same candidate also specifies nested
+enum, record and tuple patterns, tuple scrutinees and enum let-else (branch
+`evo-w6/02-nested-tuple-patterns`); the bullets here that describe those
+forms as rejected record the 1.2 behavior.
+
 Successor notice (SEP-W6-01): `foundation_source_profile_v1_3.md` is an
 additive successor candidate to this profile. Its three capabilities
 (or-pattern match arms, nonempty `i32`/`u32` integer range match arms, and

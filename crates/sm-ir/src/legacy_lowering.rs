@@ -22,8 +22,8 @@ use sm_front::types::{
     SequenceCollectionFamily, SequenceType,
 };
 use sm_front::{
-    substitute_type_variables, type_check_program_with_generic_calls, CallArg, LoopExpr,
-    TuplePatternItem,
+    nested_match_exhaustiveness, reject_oversized_or_expansion, substitute_type_variables,
+    type_check_program_with_generic_calls, CallArg, LoopExpr, TuplePatternItem,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9490,6 +9490,154 @@ fn lower_stmt(
                 &mut ctx.closure_state,
             )
         }
+        Stmt::LetElsePattern {
+            pattern,
+            value,
+            else_return,
+        } => {
+            // SEP-W6-02: refutable enum let-else. The value is evaluated
+            // once; each or-free alternative of the pattern is tested in
+            // order and a full match stores its bindings into the enclosing
+            // scope; when none matches, the `else return` runs.
+            append_record_update_write_events_from_expr(
+                *value,
+                arena,
+                &mut ctx.ownership_events,
+                &ctx.lowered_locals,
+            )?;
+            let (value_reg, value_ty) = lower_expr(
+                *value,
+                arena,
+                &mut ctx.next_reg,
+                &mut ctx.instrs,
+                env,
+                &mut ctx.loop_stack,
+                fn_table,
+                record_table,
+                adt_table,
+                ret_ty.clone(),
+                &mut ctx.closure_state,
+                &mut ctx.ownership_events,
+                &mut ctx.lowered_locals,
+            )?;
+            let id = alloc_match_expr_id(&mut ctx.next_reg);
+            let base = format!("let_else_pattern_{}", id);
+            let else_label = format!("{}_else", base);
+            let ok_label = format!("{}_ok", base);
+            reject_oversized_or_expansion(pattern)?;
+            let alternatives = nested_or_free_alternatives(pattern);
+            let mut label_seq = 0usize;
+            // Each alternative's tests jump to its own bind block, placed
+            // after the `else return`, so the else payload is lowered with
+            // the locals as they were before the pattern's bindings (a name
+            // the pattern shadows still means the outer binding there, as
+            // the checker's `else_env` has it).
+            let mut alternative_binds: Vec<Vec<(SymbolId, u16, Type)>> = Vec::new();
+            for (k, alternative) in alternatives.iter().enumerate() {
+                if k > 0 {
+                    ctx.instrs.push(IrInstr::Label {
+                        name: format!("{}_alt_{}", base, k),
+                    });
+                }
+                let fail = if k + 1 < alternatives.len() {
+                    format!("{}_alt_{}", base, k + 1)
+                } else {
+                    else_label.clone()
+                };
+                let mut binds = Vec::new();
+                lower_nested_pattern_tests(
+                    alternative,
+                    value_reg,
+                    &value_ty,
+                    &fail,
+                    &base,
+                    &mut label_seq,
+                    &mut binds,
+                    &mut ctx.next_reg,
+                    &mut ctx.instrs,
+                    arena,
+                    record_table,
+                    adt_table,
+                )?;
+                ctx.instrs.push(IrInstr::Jmp {
+                    label: format!("{}_bind_{}", base, k),
+                });
+                alternative_binds.push(binds);
+            }
+            ctx.instrs.push(IrInstr::Label { name: else_label });
+            lower_return_payload(
+                *else_return,
+                &ctx.ensures,
+                ctx.ensures_result_symbol,
+                &ctx.invariants,
+                ctx.invariants_result_symbol,
+                arena,
+                &mut ctx.next_reg,
+                &mut ctx.instrs,
+                env,
+                &mut ctx.loop_stack,
+                fn_table,
+                record_table,
+                adt_table,
+                ret_ty,
+                &mut ctx.closure_state,
+                &mut ctx.ownership_events,
+                &mut ctx.lowered_locals,
+            )?;
+            let mut keys: Vec<(SymbolId, String, Type)> = Vec::new();
+            for (k, binds) in alternative_binds.into_iter().enumerate() {
+                ctx.instrs.push(IrInstr::Label {
+                    name: format!("{}_bind_{}", base, k),
+                });
+                if k == 0 {
+                    for (name, _, ty) in &binds {
+                        keys.push((*name, ctx.lowered_locals.bind(arena, *name)?, ty.clone()));
+                    }
+                }
+                if binds.len() != keys.len() {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: "all or-pattern alternatives must bind the same names with the same capture modes".to_string(),
+                    });
+                }
+                for (name, reg, ty) in binds {
+                    let Some((_, key, key_ty)) =
+                        keys.iter().find(|(key_name, _, _)| *key_name == name)
+                    else {
+                        return Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: "all or-pattern alternatives must bind the same names with the same capture modes".to_string(),
+                        });
+                    };
+                    if *key_ty != ty {
+                        return Err(FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: format!(
+                                "or-pattern binding '{}' must have the same type in every alternative",
+                                resolve_symbol_name(arena, name)?
+                            ),
+                        });
+                    }
+                    ctx.instrs.push(IrInstr::StoreVar {
+                        name: key.clone(),
+                        src: reg,
+                        activation_site: None,
+                        write_site: None,
+                    });
+                }
+                ctx.instrs.push(IrInstr::Jmp {
+                    label: ok_label.clone(),
+                });
+            }
+            ctx.instrs.push(IrInstr::Label { name: ok_label });
+            for (name, _, ty) in keys {
+                env.insert(name, ty);
+            }
+            Ok(())
+        }
         Stmt::LetElseTuple {
             items,
             ty,
@@ -10089,12 +10237,14 @@ fn lower_stmt(
                     | Type::Result(_, _)
                     | Type::I32
                     | Type::U32
+                    // SEP-W6-02: tuple scrutinee.
+                    | Type::Tuple(_)
             ) {
                 return Err(FrontendError {
                     detail: None,
                     pos: 0,
                     message:
-                        "match scrutinee must be quad, enum, Option(T), Result(T, E), i32, or u32"
+                        "match scrutinee must be quad, enum, Option(T), Result(T, E), i32, u32, or tuple"
                             .to_string(),
                 });
             }
@@ -10103,6 +10253,7 @@ fn lower_stmt(
                     &scr_ty,
                     arms.iter().map(|arm| (&arm.pat, arm.guard)),
                     arena,
+                    record_table,
                     adt_table,
                 )? {
                     Some((family_label, missing)) if !missing.is_empty() => {
@@ -10332,27 +10483,36 @@ fn lower_stmt(
                         join_reached |= ctx.jump_to_join_unless_returned(&end_label);
                     }
                 }
-                Type::Adt(_) | Type::Option(_) | Type::Result(_, _) => {
-                    let family = resolve_match_family_for_lowering(&scr_ty, arena, adt_table)?
-                        .expect("sum scrutinee family should resolve");
-                    let scr_tag_reg = alloc(&mut ctx.next_reg)?;
-                    ctx.instrs.push(IrInstr::AdtTag {
-                        dst: scr_tag_reg,
-                        src: scr_reg,
-                        adt_name: family.adt_name.clone(),
-                    });
-                    let resolved_patterns = arms
-                        .iter()
-                        .map(|arm| {
-                            resolve_sum_match_arm_for_lowering(
-                                &arm.pat,
-                                &scr_ty,
-                                arena,
-                                record_table,
-                                adt_table,
-                            )
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
+                Type::Adt(_) | Type::Option(_) | Type::Result(_, _) | Type::Tuple(_) => {
+                    // SEP-W6-02: a tuple scrutinee or any nested pattern form takes the
+                    // nested lowering; every other match emits exactly the pre-W6-02 code.
+                    let nested = matches!(scr_ty, Type::Tuple(_))
+                        || arms.iter().any(|arm| arm.pat.is_nested_form());
+                    let (scr_tag_reg, resolved_patterns) = if nested {
+                        (0, Vec::new())
+                    } else {
+                        let family = resolve_match_family_for_lowering(&scr_ty, arena, adt_table)?
+                            .expect("sum scrutinee family should resolve");
+                        let scr_tag_reg = alloc(&mut ctx.next_reg)?;
+                        ctx.instrs.push(IrInstr::AdtTag {
+                            dst: scr_tag_reg,
+                            src: scr_reg,
+                            adt_name: family.adt_name.clone(),
+                        });
+                        let resolved_patterns = arms
+                            .iter()
+                            .map(|arm| {
+                                resolve_sum_match_arm_for_lowering(
+                                    &arm.pat,
+                                    &scr_ty,
+                                    arena,
+                                    record_table,
+                                    adt_table,
+                                )
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        (scr_tag_reg, resolved_patterns)
+                    };
 
                     for (i, arm) in arms.iter().enumerate() {
                         if i > 0 {
@@ -10365,18 +10525,35 @@ fn lower_stmt(
                         } else {
                             default_label.clone()
                         };
-                        let mut arm_env = lower_sum_match_arm_entry(
-                            &resolved_patterns[i],
-                            scr_reg,
-                            scr_tag_reg,
-                            &arm_labels[i],
-                            &next_label,
-                            &mut ctx.next_reg,
-                            &mut ctx.instrs,
-                            env,
-                            arena,
-                            &mut ctx.lowered_locals,
-                        )?;
+                        let mut arm_env = if nested {
+                            lower_nested_match_arm_entry(
+                                &arm.pat,
+                                scr_reg,
+                                &scr_ty,
+                                &arm_labels[i],
+                                &next_label,
+                                &mut ctx.next_reg,
+                                &mut ctx.instrs,
+                                env,
+                                arena,
+                                record_table,
+                                adt_table,
+                                &mut ctx.lowered_locals,
+                            )?
+                        } else {
+                            lower_sum_match_arm_entry(
+                                &resolved_patterns[i],
+                                scr_reg,
+                                scr_tag_reg,
+                                &arm_labels[i],
+                                &next_label,
+                                &mut ctx.next_reg,
+                                &mut ctx.instrs,
+                                env,
+                                arena,
+                                &mut ctx.lowered_locals,
+                            )?
+                        };
                         // #2056: the guard may name this arm's bindings; prescan it now.
                         if let Some(guard) = arm.guard {
                             append_record_update_write_events_from_expr(
@@ -10716,6 +10893,14 @@ fn lower_value_block_expr(
                     detail: None,
                     pos: 0,
                     message: "block expression body currently does not allow record let-else"
+                        .to_string(),
+                });
+            }
+            Stmt::LetElsePattern { .. } => {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: "block expression body currently does not allow enum let-else"
                         .to_string(),
                 });
             }
@@ -11173,6 +11358,13 @@ fn expect_quad_match_pattern(pat: &MatchPattern) -> Result<QuadVal, FrontendErro
                 message: "wildcard/or/range match pattern lowering is not yet implemented in the IR backend".to_string(),
             })
         }
+        MatchPattern::Tuple(_) | MatchPattern::Record(_) | MatchPattern::Bind { .. } => {
+            Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: "tuple, record or binding pattern requires a tuple or enum scrutinee in lowering".to_string(),
+            })
+        }
     }
 }
 
@@ -11229,6 +11421,13 @@ fn expect_int_match_pattern(
             pos: 0,
             message: "wildcard/or/quad match pattern lowering is not yet implemented in the IR backend".to_string(),
         }),
+        MatchPattern::Tuple(_) | MatchPattern::Record(_) | MatchPattern::Bind { .. } => {
+            Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: "tuple, record or binding pattern requires a tuple or enum scrutinee in lowering".to_string(),
+            })
+        }
     }
 }
 
@@ -11850,12 +12049,506 @@ fn lower_sum_match_arm_entry(
     Ok(arm_env)
 }
 
+/// SEP-W6-02: `pat` with every or-pattern, at any depth, expanded into its
+/// or-free alternatives, left to right (the first alternative of the first
+/// or-pattern varies slowest).
+fn nested_or_free_alternatives(pat: &MatchPattern) -> Vec<MatchPattern> {
+    use sm_front::types::{AdtPatternItem, RecordMatchPattern};
+    fn product(choices: Vec<Vec<MatchPattern>>) -> Vec<Vec<MatchPattern>> {
+        let mut acc: Vec<Vec<MatchPattern>> = vec![Vec::new()];
+        for options in choices {
+            let mut next_acc = Vec::new();
+            for prefix in &acc {
+                for option in &options {
+                    let mut row = prefix.clone();
+                    row.push(option.clone());
+                    next_acc.push(row);
+                }
+            }
+            acc = next_acc;
+        }
+        acc
+    }
+    match pat {
+        MatchPattern::Or(alts) => alts.iter().flat_map(nested_or_free_alternatives).collect(),
+        MatchPattern::Tuple(items) => {
+            product(items.iter().map(nested_or_free_alternatives).collect())
+                .into_iter()
+                .map(MatchPattern::Tuple)
+                .collect()
+        }
+        MatchPattern::Record(record) => product(
+            record
+                .fields
+                .iter()
+                .map(|(_, sub)| nested_or_free_alternatives(sub))
+                .collect(),
+        )
+        .into_iter()
+        .map(|subs| {
+            MatchPattern::Record(RecordMatchPattern {
+                record_name: record.record_name,
+                fields: record
+                    .fields
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .zip(subs)
+                    .collect(),
+            })
+        })
+        .collect(),
+        MatchPattern::Adt(adt) => {
+            let choices: Vec<Vec<MatchPattern>> = adt
+                .items
+                .iter()
+                .map(|item| match item {
+                    AdtPatternItem::Pattern(sub) => nested_or_free_alternatives(sub),
+                    // A placeholder carried through the product unchanged.
+                    _ => vec![MatchPattern::Wildcard],
+                })
+                .collect();
+            product(choices)
+                .into_iter()
+                .map(|subs| {
+                    let mut out = adt.clone();
+                    for (item, sub) in out.items.iter_mut().zip(subs) {
+                        if matches!(item, AdtPatternItem::Pattern(_)) {
+                            *item = AdtPatternItem::Pattern(Box::new(sub));
+                        }
+                    }
+                    MatchPattern::Adt(out)
+                })
+                .collect()
+        }
+        other => vec![other.clone()],
+    }
+}
+
+/// SEP-W6-02: emits the tests of one or-free nested pattern against the
+/// value in `reg` of type `ty`. Control jumps to `fail` as soon as a test
+/// fails and falls through when every test passes. Sub-values are read with
+/// the existing `AdtTag`/`AdtGet`/`TupleGet`/`RecordGet` instructions, a
+/// payload only after its tag test passed; each binding's register and type
+/// are appended to `binds`. No new instruction or opcode is used.
+#[allow(clippy::too_many_arguments)]
+fn lower_nested_pattern_tests(
+    pat: &MatchPattern,
+    reg: u16,
+    ty: &Type,
+    fail: &str,
+    label_base: &str,
+    label_seq: &mut usize,
+    binds: &mut Vec<(SymbolId, u16, Type)>,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+    arena: &AstArena,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+) -> Result<(), FrontendError> {
+    use sm_front::types::AdtPatternItem;
+    let fresh_ok = |seq: &mut usize| {
+        let label = format!("{}_ok_{}", label_base, *seq);
+        *seq += 1;
+        label
+    };
+    match pat {
+        MatchPattern::Wildcard => Ok(()),
+        MatchPattern::Bind { name, .. } => {
+            binds.push((*name, reg, ty.clone()));
+            Ok(())
+        }
+        MatchPattern::Quad(_) | MatchPattern::IntRange(_) => {
+            let ok = fresh_ok(label_seq);
+            lower_scalar_match_test(pat, reg, ty, &ok, next, out)?;
+            out.push(IrInstr::Jmp {
+                label: fail.to_string(),
+            });
+            out.push(IrInstr::Label { name: ok });
+            Ok(())
+        }
+        MatchPattern::Or(_) => Err(FrontendError {
+            detail: None,
+            pos: 0,
+            message: "internal: nested or-pattern must be expanded before lowering its tests"
+                .to_string(),
+        }),
+        MatchPattern::Adt(adt_pat) => {
+            let family =
+                resolve_match_family_for_lowering(ty, arena, adt_table)?.ok_or(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!("enum pattern on non-enum value {:?} in lowering", ty),
+                })?;
+            let pattern_family = resolve_symbol_name(arena, adt_pat.adt_name)?;
+            if pattern_family != family.family_name {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "match arm pattern type '{}' does not match scrutinee {} in lowering",
+                        pattern_family, family.display_label,
+                    ),
+                });
+            }
+            let variant_name = resolve_symbol_name(arena, adt_pat.variant_name)?.to_string();
+            let variant = family
+                .variants
+                .iter()
+                .find(|variant| variant.name == variant_name)
+                .ok_or(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "{} has no variant named '{}' in match lowering",
+                        family.display_label, variant_name
+                    ),
+                })?;
+            if variant.payload.len() != adt_pat.items.len() {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "match pattern '{}::{}' expects {} payload items in lowering, got {}",
+                        family.family_name,
+                        variant_name,
+                        variant.payload.len(),
+                        adt_pat.items.len()
+                    ),
+                });
+            }
+            let tag_reg = alloc(next)?;
+            out.push(IrInstr::AdtTag {
+                dst: tag_reg,
+                src: reg,
+                adt_name: family.adt_name.clone(),
+            });
+            let expected_reg = alloc(next)?;
+            out.push(IrInstr::LoadI32 {
+                dst: expected_reg,
+                val: variant.tag,
+            });
+            let cmp_reg = alloc(next)?;
+            out.push(IrInstr::CmpEq {
+                dst: cmp_reg,
+                lhs: tag_reg,
+                rhs: expected_reg,
+            });
+            let ok = fresh_ok(label_seq);
+            out.push(IrInstr::JmpIf {
+                cond: cmp_reg,
+                label: ok.clone(),
+            });
+            out.push(IrInstr::Jmp {
+                label: fail.to_string(),
+            });
+            out.push(IrInstr::Label { name: ok });
+            for (index, (item, declared_ty)) in
+                adt_pat.items.iter().zip(variant.payload.iter()).enumerate()
+            {
+                if matches!(item, AdtPatternItem::Discard) {
+                    continue;
+                }
+                let payload_ty =
+                    canonicalize_declared_type(declared_ty, record_table, adt_table, arena)?;
+                let sub_reg = alloc(next)?;
+                out.push(IrInstr::AdtGet {
+                    dst: sub_reg,
+                    src: reg,
+                    adt_name: family.adt_name.clone(),
+                    index: u16::try_from(index).map_err(|_| FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: "enum match payload index exceeds v0 limit".to_string(),
+                    })?,
+                });
+                match item {
+                    AdtPatternItem::Bind { name, .. } => binds.push((*name, sub_reg, payload_ty)),
+                    AdtPatternItem::Pattern(sub) => lower_nested_pattern_tests(
+                        sub,
+                        sub_reg,
+                        &payload_ty,
+                        fail,
+                        label_base,
+                        label_seq,
+                        binds,
+                        next,
+                        out,
+                        arena,
+                        record_table,
+                        adt_table,
+                    )?,
+                    AdtPatternItem::Discard => unreachable!("skipped above"),
+                }
+            }
+            Ok(())
+        }
+        MatchPattern::Tuple(items) => {
+            let Type::Tuple(item_tys) = ty else {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!("tuple pattern on non-tuple value {:?} in lowering", ty),
+                });
+            };
+            if items.len() != item_tys.len() {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "tuple pattern arity mismatch in lowering: pattern has {} items, value has {}",
+                        items.len(),
+                        item_tys.len()
+                    ),
+                });
+            }
+            for (index, (item, item_ty)) in items.iter().zip(item_tys.iter()).enumerate() {
+                if matches!(item, MatchPattern::Wildcard) {
+                    continue;
+                }
+                let sub_reg = alloc(next)?;
+                out.push(IrInstr::TupleGet {
+                    dst: sub_reg,
+                    src: reg,
+                    index: u16::try_from(index).map_err(|_| FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: "tuple pattern index exceeds v0 limit".to_string(),
+                    })?,
+                });
+                lower_nested_pattern_tests(
+                    item,
+                    sub_reg,
+                    item_ty,
+                    fail,
+                    label_base,
+                    label_seq,
+                    binds,
+                    next,
+                    out,
+                    arena,
+                    record_table,
+                    adt_table,
+                )?;
+            }
+            Ok(())
+        }
+        MatchPattern::Record(record_pat) => {
+            let record_name = match ty {
+                Type::Record(value)
+                    if sm_front::nominal_generics::nominal_base(arena, *value)
+                        == record_pat.record_name =>
+                {
+                    *value
+                }
+                _ => record_pat.record_name,
+            };
+            if *ty != Type::Record(record_name) {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "record pattern '{}' on value of type {:?} in lowering",
+                        resolve_symbol_name(arena, record_pat.record_name)?,
+                        ty
+                    ),
+                });
+            }
+            let record = record_table.get(&record_name).ok_or(FrontendError {
+                detail: None,
+                pos: 0,
+                message: format!(
+                    "unknown record type '{}' in pattern lowering",
+                    resolve_symbol_name(arena, record_name)?
+                ),
+            })?;
+            for (field_name, sub) in &record_pat.fields {
+                let (index, field) = record
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, field)| field.name == *field_name)
+                    .ok_or(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: format!(
+                            "record type '{}' has no field named '{}' in pattern lowering",
+                            resolve_symbol_name(arena, record_name)?,
+                            resolve_symbol_name(arena, *field_name)?
+                        ),
+                    })?;
+                if matches!(sub, MatchPattern::Wildcard) {
+                    continue;
+                }
+                let field_ty =
+                    canonicalize_declared_type(&field.ty, record_table, adt_table, arena)?;
+                let sub_reg = alloc(next)?;
+                out.push(IrInstr::RecordGet {
+                    dst: sub_reg,
+                    src: reg,
+                    record_name: resolve_symbol_name(arena, record_name)?.to_string(),
+                    index: u16::try_from(index).map_err(|_| FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: "record pattern field index exceeds v0 limit".to_string(),
+                    })?,
+                });
+                lower_nested_pattern_tests(
+                    sub,
+                    sub_reg,
+                    &field_ty,
+                    fail,
+                    label_base,
+                    label_seq,
+                    binds,
+                    next,
+                    out,
+                    arena,
+                    record_table,
+                    adt_table,
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// SEP-W6-02: the nested-pattern counterpart of `lower_sum_match_arm_entry`,
+/// with the same contract: emits the arm's tests (failure jumps to
+/// `next_label`), the arm label and the arm's bindings, and returns the
+/// arm's scope (already pushed on both `env` and `lowered_locals`).
+///
+/// The pattern's or-alternatives, at any depth, are expanded into or-free
+/// alternatives tested left to right; each tests its sub-values top-down
+/// and jumps to the next alternative on the first failed test. Bindings are
+/// bound once into shared lowered locals in the first alternative's order;
+/// every alternative stores its own captures there and joins the arm label,
+/// so the guard and body are emitted, and run, once.
+#[allow(clippy::too_many_arguments)]
+fn lower_nested_match_arm_entry(
+    pat: &MatchPattern,
+    scr_reg: u16,
+    scr_ty: &Type,
+    arm_label: &str,
+    next_label: &str,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+    env: &ScopeEnv,
+    arena: &AstArena,
+    record_table: &RecordTable,
+    adt_table: &AdtTable,
+    lowered_locals: &mut LoweredLocalEnv,
+) -> Result<ScopeEnv, FrontendError> {
+    // Same condition as the checker: a flat arm of a match whose other arms
+    // are nested also lands here and has no limit.
+    if pat.is_nested_form() {
+        reject_oversized_or_expansion(pat)?;
+    }
+    let alternatives = nested_or_free_alternatives(pat);
+    let mut arm_env = env.clone();
+    arm_env.push_scope();
+    lowered_locals.push_scope();
+    let mut keys: Vec<(SymbolId, String, Type)> = Vec::new();
+    let mut label_seq = 0usize;
+    for (k, alternative) in alternatives.iter().enumerate() {
+        if k > 0 {
+            out.push(IrInstr::Label {
+                name: format!("{}_nalt_{}", arm_label, k),
+            });
+        }
+        let fail = if k + 1 < alternatives.len() {
+            format!("{}_nalt_{}", arm_label, k + 1)
+        } else {
+            next_label.to_string()
+        };
+        let mut binds = Vec::new();
+        lower_nested_pattern_tests(
+            alternative,
+            scr_reg,
+            scr_ty,
+            &fail,
+            arm_label,
+            &mut label_seq,
+            &mut binds,
+            next,
+            out,
+            arena,
+            record_table,
+            adt_table,
+        )?;
+        if k == 0 {
+            for (name, _, ty) in &binds {
+                keys.push((*name, lowered_locals.bind(arena, *name)?, ty.clone()));
+            }
+        }
+        if binds.len() != keys.len() {
+            return Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message:
+                    "all or-pattern alternatives must bind the same names with the same capture modes"
+                        .to_string(),
+            });
+        }
+        for (name, reg, ty) in binds {
+            let Some((_, key, key_ty)) = keys.iter().find(|(key_name, _, _)| *key_name == name)
+            else {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message:
+                        "all or-pattern alternatives must bind the same names with the same capture modes"
+                            .to_string(),
+                });
+            };
+            if *key_ty != ty {
+                return Err(FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: format!(
+                        "or-pattern binding '{}' must have the same type in every alternative",
+                        resolve_symbol_name(arena, name)?
+                    ),
+                });
+            }
+            out.push(IrInstr::StoreVar {
+                name: key.clone(),
+                src: reg,
+                activation_site: None,
+                write_site: None,
+            });
+        }
+        out.push(IrInstr::Jmp {
+            label: arm_label.to_string(),
+        });
+    }
+    out.push(IrInstr::Label {
+        name: arm_label.to_string(),
+    });
+    for (name, _, ty) in keys {
+        arm_env.insert(name, ty);
+    }
+    Ok(arm_env)
+}
+
 fn missing_exhaustive_sum_variants<'a>(
     scrutinee_ty: &Type,
     patterns: impl IntoIterator<Item = (&'a MatchPattern, Option<ExprId>)>,
     arena: &AstArena,
+    record_table: &RecordTable,
     adt_table: &AdtTable,
 ) -> Result<Option<(String, Vec<String>)>, FrontendError> {
+    let patterns: Vec<(&'a MatchPattern, Option<ExprId>)> = patterns.into_iter().collect();
+    // SEP-W6-02: same pattern-matrix analysis as the checker, so lowering
+    // stays fail-closed for an expression that bypassed it.
+    if matches!(scrutinee_ty, Type::Tuple(_)) || patterns.iter().any(|(p, _)| p.is_nested_form()) {
+        return nested_match_exhaustiveness(
+            scrutinee_ty,
+            &patterns,
+            arena,
+            record_table,
+            adt_table,
+        );
+    }
     let Some(family) = resolve_match_family_for_lowering(scrutinee_ty, arena, adt_table)? else {
         return Ok(None);
     };
@@ -12387,11 +13080,13 @@ fn lower_loop_expr_stmt(
     lowered_locals: &mut LoweredLocalEnv,
 ) -> Result<(), FrontendError> {
     match arena.stmt(stmt_id) {
-        Stmt::LetElseTuple { .. } | Stmt::LetElseRecord { .. } => Err(FrontendError {
-            detail: None,
-            pos: 0,
-            message: "loop expression body currently does not allow let-else".to_string(),
-        }),
+        Stmt::LetElseTuple { .. } | Stmt::LetElseRecord { .. } | Stmt::LetElsePattern { .. } => {
+            Err(FrontendError {
+                detail: None,
+                pos: 0,
+                message: "loop expression body currently does not allow let-else".to_string(),
+            })
+        }
         Stmt::ForRange { .. } => Err(FrontendError {
             detail: None,
             pos: 0,
@@ -12574,12 +13269,14 @@ fn lower_loop_expr_stmt(
                     | Type::Result(_, _)
                     | Type::I32
                     | Type::U32
+                    // SEP-W6-02: tuple scrutinee.
+                    | Type::Tuple(_)
             ) {
                 return Err(FrontendError {
                     detail: None,
                     pos: 0,
                     message:
-                        "match scrutinee must be quad, enum, Option(T), Result(T, E), i32, or u32"
+                        "match scrutinee must be quad, enum, Option(T), Result(T, E), i32, u32, or tuple"
                             .to_string(),
                 });
             }
@@ -12588,6 +13285,7 @@ fn lower_loop_expr_stmt(
                     &scr_ty,
                     arms.iter().map(|arm| (&arm.pat, arm.guard)),
                     arena,
+                    record_table,
                     adt_table,
                 )? {
                     Some((family_label, missing)) if !missing.is_empty() => {
@@ -12792,27 +13490,36 @@ fn lower_loop_expr_stmt(
                         });
                     }
                 }
-                Type::Adt(_) | Type::Option(_) | Type::Result(_, _) => {
-                    let family = resolve_match_family_for_lowering(&scr_ty, arena, adt_table)?
-                        .expect("sum scrutinee family should resolve");
-                    let scr_tag_reg = alloc(next)?;
-                    out.push(IrInstr::AdtTag {
-                        dst: scr_tag_reg,
-                        src: scr_reg,
-                        adt_name: family.adt_name.clone(),
-                    });
-                    let resolved_patterns = arms
-                        .iter()
-                        .map(|arm| {
-                            resolve_sum_match_arm_for_lowering(
-                                &arm.pat,
-                                &scr_ty,
-                                arena,
-                                record_table,
-                                adt_table,
-                            )
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
+                Type::Adt(_) | Type::Option(_) | Type::Result(_, _) | Type::Tuple(_) => {
+                    // SEP-W6-02: a tuple scrutinee or any nested pattern form takes the
+                    // nested lowering; every other match emits exactly the pre-W6-02 code.
+                    let nested = matches!(scr_ty, Type::Tuple(_))
+                        || arms.iter().any(|arm| arm.pat.is_nested_form());
+                    let (scr_tag_reg, resolved_patterns) = if nested {
+                        (0, Vec::new())
+                    } else {
+                        let family = resolve_match_family_for_lowering(&scr_ty, arena, adt_table)?
+                            .expect("sum scrutinee family should resolve");
+                        let scr_tag_reg = alloc(next)?;
+                        out.push(IrInstr::AdtTag {
+                            dst: scr_tag_reg,
+                            src: scr_reg,
+                            adt_name: family.adt_name.clone(),
+                        });
+                        let resolved_patterns = arms
+                            .iter()
+                            .map(|arm| {
+                                resolve_sum_match_arm_for_lowering(
+                                    &arm.pat,
+                                    &scr_ty,
+                                    arena,
+                                    record_table,
+                                    adt_table,
+                                )
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        (scr_tag_reg, resolved_patterns)
+                    };
 
                     for (i, arm) in arms.iter().enumerate() {
                         if i > 0 {
@@ -12826,18 +13533,35 @@ fn lower_loop_expr_stmt(
                             default_label.clone()
                         };
 
-                        let mut arm_env = lower_sum_match_arm_entry(
-                            &resolved_patterns[i],
-                            scr_reg,
-                            scr_tag_reg,
-                            &arm_labels[i],
-                            &next_label,
-                            next,
-                            out,
-                            env,
-                            arena,
-                            lowered_locals,
-                        )?;
+                        let mut arm_env = if nested {
+                            lower_nested_match_arm_entry(
+                                &arm.pat,
+                                scr_reg,
+                                &scr_ty,
+                                &arm_labels[i],
+                                &next_label,
+                                next,
+                                out,
+                                env,
+                                arena,
+                                record_table,
+                                adt_table,
+                                lowered_locals,
+                            )?
+                        } else {
+                            lower_sum_match_arm_entry(
+                                &resolved_patterns[i],
+                                scr_reg,
+                                scr_tag_reg,
+                                &arm_labels[i],
+                                &next_label,
+                                next,
+                                out,
+                                env,
+                                arena,
+                                lowered_locals,
+                            )?
+                        };
                         // #2056: the guard may name this arm's bindings; prescan it now.
                         if let Some(guard) = arm.guard {
                             append_record_update_write_events_from_expr(
@@ -13032,13 +13756,20 @@ fn lower_match_expr(
     )?;
     if !matches!(
         scr_ty,
-        Type::Quad | Type::Adt(_) | Type::Option(_) | Type::Result(_, _) | Type::I32 | Type::U32
+        Type::Quad
+            | Type::Adt(_)
+            | Type::Option(_)
+            | Type::Result(_, _)
+            | Type::I32
+            | Type::U32
+            // SEP-W6-02: tuple scrutinee.
+            | Type::Tuple(_)
     ) {
         return Err(FrontendError {
             detail: None,
             pos: 0,
             message: format!(
-                "match expression scrutinee must be quad, enum, Option(T), Result(T, E), i32, or u32. Got: {:?}",
+                "match expression scrutinee must be quad, enum, Option(T), Result(T, E), i32, u32, or tuple. Got: {:?}",
                 scr_ty
             ),
         });
@@ -13048,6 +13779,7 @@ fn lower_match_expr(
             &scr_ty,
             match_expr.arms.iter().map(|arm| (&arm.pat, arm.guard)),
             arena,
+            record_table,
             adt_table,
         )? {
             Some((family_label, missing)) if !missing.is_empty() => {
@@ -13278,28 +14010,37 @@ fn lower_match_expr(
                 });
             }
         }
-        Type::Adt(_) | Type::Option(_) | Type::Result(_, _) => {
-            let family = resolve_match_family_for_lowering(&scr_ty, arena, adt_table)?
-                .expect("sum scrutinee family should resolve");
-            let scr_tag_reg = alloc(next)?;
-            out.push(IrInstr::AdtTag {
-                dst: scr_tag_reg,
-                src: scr_reg,
-                adt_name: family.adt_name.clone(),
-            });
-            let resolved_patterns = match_expr
-                .arms
-                .iter()
-                .map(|arm| {
-                    resolve_sum_match_arm_for_lowering(
-                        &arm.pat,
-                        &scr_ty,
-                        arena,
-                        record_table,
-                        adt_table,
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+        Type::Adt(_) | Type::Option(_) | Type::Result(_, _) | Type::Tuple(_) => {
+            // SEP-W6-02: a tuple scrutinee or any nested pattern form takes the
+            // nested lowering; every other match emits exactly the pre-W6-02 code.
+            let nested = matches!(scr_ty, Type::Tuple(_))
+                || match_expr.arms.iter().any(|arm| arm.pat.is_nested_form());
+            let (scr_tag_reg, resolved_patterns) = if nested {
+                (0, Vec::new())
+            } else {
+                let family = resolve_match_family_for_lowering(&scr_ty, arena, adt_table)?
+                    .expect("sum scrutinee family should resolve");
+                let scr_tag_reg = alloc(next)?;
+                out.push(IrInstr::AdtTag {
+                    dst: scr_tag_reg,
+                    src: scr_reg,
+                    adt_name: family.adt_name.clone(),
+                });
+                let resolved_patterns = match_expr
+                    .arms
+                    .iter()
+                    .map(|arm| {
+                        resolve_sum_match_arm_for_lowering(
+                            &arm.pat,
+                            &scr_ty,
+                            arena,
+                            record_table,
+                            adt_table,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                (scr_tag_reg, resolved_patterns)
+            };
 
             for (i, arm) in match_expr.arms.iter().enumerate() {
                 if i > 0 {
@@ -13313,18 +14054,35 @@ fn lower_match_expr(
                     default_label.clone()
                 };
 
-                let mut arm_env = lower_sum_match_arm_entry(
-                    &resolved_patterns[i],
-                    scr_reg,
-                    scr_tag_reg,
-                    &arm_labels[i],
-                    &next_label,
-                    next,
-                    out,
-                    env,
-                    arena,
-                    lowered_locals,
-                )?;
+                let mut arm_env = if nested {
+                    lower_nested_match_arm_entry(
+                        &arm.pat,
+                        scr_reg,
+                        &scr_ty,
+                        &arm_labels[i],
+                        &next_label,
+                        next,
+                        out,
+                        env,
+                        arena,
+                        record_table,
+                        adt_table,
+                        lowered_locals,
+                    )?
+                } else {
+                    lower_sum_match_arm_entry(
+                        &resolved_patterns[i],
+                        scr_reg,
+                        scr_tag_reg,
+                        &arm_labels[i],
+                        &next_label,
+                        next,
+                        out,
+                        env,
+                        arena,
+                        lowered_locals,
+                    )?
+                };
                 // #2053: the guard may name this arm's bindings; prescan it now.
                 if let Some(guard) = arm.guard {
                     append_record_update_write_events_from_expr(
@@ -15057,6 +15815,28 @@ fn append_match_pattern_borrow_events<'p>(
     // every alternative; legacy patterns are their own single alternative.
     let patterns: Vec<&sm_front::types::MatchPattern> =
         patterns.flat_map(match_or_alternatives).collect();
+    // SEP-W6-02: nested pattern forms record their own `ref` captures, at
+    // their full nested paths; the legacy scan below skips them.
+    let nested_patterns: Vec<&sm_front::types::MatchPattern> = patterns
+        .iter()
+        .copied()
+        .filter(|pat| pat.is_nested_form())
+        .collect();
+    let patterns: Vec<&sm_front::types::MatchPattern> = patterns
+        .into_iter()
+        .filter(|pat| !pat.is_nested_form())
+        .collect();
+    let nested_borrowed_dynamic_root = if nested_patterns.is_empty() {
+        false
+    } else {
+        append_nested_pattern_borrow_events(
+            scrutinee,
+            &nested_patterns,
+            arena,
+            ownership_events,
+            lowered_locals,
+        )?
+    };
     let any_arm_borrows_adt_payload = patterns.iter().any(|pat| {
                 matches!(pat, sm_front::types::MatchPattern::Adt(adt_pat) if adt_pat.items.iter().any(|item| {
                     matches!(
@@ -15073,7 +15853,7 @@ fn append_match_pattern_borrow_events<'p>(
     } else {
         None
     };
-    let mut borrowed_dynamic_scrutinee_root = false;
+    let mut borrowed_dynamic_scrutinee_root = nested_borrowed_dynamic_root;
     for pat in patterns {
         if let sm_front::types::MatchPattern::Adt(adt_pat) = pat {
             if let Some(path) = &scrutinee_path {
@@ -15119,6 +15899,113 @@ fn append_match_pattern_borrow_events<'p>(
         // bindings exist.
     }
     Ok(())
+}
+
+/// SEP-W6-02: the access-path suffixes of every `ref` capture in a nested
+/// pattern, relative to the matched value.
+fn nested_pattern_borrow_suffixes(
+    pat: &sm_front::types::MatchPattern,
+    base: &AccessPath,
+    out: &mut Vec<AccessPath>,
+) -> Result<(), FrontendError> {
+    use sm_front::types::{AdtPatternItem, CaptureMode};
+    match pat {
+        MatchPattern::Bind {
+            capture: CaptureMode::Borrow,
+            ..
+        } => out.push(base.clone()),
+        MatchPattern::Bind { .. }
+        | MatchPattern::Wildcard
+        | MatchPattern::Quad(_)
+        | MatchPattern::IntRange(_) => {}
+        MatchPattern::Or(alts) => {
+            for alt in alts {
+                nested_pattern_borrow_suffixes(alt, base, out)?;
+            }
+        }
+        MatchPattern::Tuple(items) => {
+            for (index, item) in items.iter().enumerate() {
+                let index = u16::try_from(index).map_err(|_| FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: "tuple pattern index exceeds v0 limit".to_string(),
+                })?;
+                nested_pattern_borrow_suffixes(item, &base.tuple_index(index), out)?;
+            }
+        }
+        MatchPattern::Record(record) => {
+            for (field, sub) in &record.fields {
+                nested_pattern_borrow_suffixes(sub, &base.field(*field), out)?;
+            }
+        }
+        MatchPattern::Adt(adt) => {
+            for (index, item) in adt.items.iter().enumerate() {
+                let index = u16::try_from(index).map_err(|_| FrontendError {
+                    detail: None,
+                    pos: 0,
+                    message: "enum match payload index exceeds v0 limit".to_string(),
+                })?;
+                let path = base.adt_payload(adt.variant_name, index);
+                match item {
+                    AdtPatternItem::Bind {
+                        capture: CaptureMode::Borrow,
+                        ..
+                    } => out.push(path),
+                    AdtPatternItem::Bind { .. } | AdtPatternItem::Discard => {}
+                    AdtPatternItem::Pattern(sub) => {
+                        nested_pattern_borrow_suffixes(sub, &path, out)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// SEP-W6-02: borrow events for the `ref` captures of nested patterns,
+/// mirroring the legacy ADT payload rule: an exact scrutinee path borrows
+/// each captured sub-path; a dynamic-fallback path borrows its root once.
+/// Returns `true` when it borrowed a dynamic-fallback root, so the legacy
+/// scan of the same match does not borrow it a second time.
+fn append_nested_pattern_borrow_events(
+    scrutinee: ExprId,
+    patterns: &[&sm_front::types::MatchPattern],
+    arena: &AstArena,
+    ownership_events: &mut Vec<OwnershipPathEvent>,
+    lowered_locals: &LoweredLocalEnv,
+) -> Result<bool, FrontendError> {
+    let mut any = Vec::new();
+    for pat in patterns {
+        nested_pattern_borrow_suffixes(pat, &AccessPath::new(String::new()), &mut any)?;
+    }
+    if any.is_empty() {
+        return Ok(false);
+    }
+    let Some(path) = sequence_access_path_from_expr(scrutinee, arena, lowered_locals)? else {
+        return Ok(false);
+    };
+    if path.is_dynamic_fallback() {
+        ownership_events.push(OwnershipPathEvent {
+            kind: OwnershipPathEventKind::Borrow,
+            path: path.as_path().clone(),
+            activation_site: None,
+            write_site: None,
+        });
+        return Ok(true);
+    }
+    for pat in patterns {
+        let mut suffixes = Vec::new();
+        nested_pattern_borrow_suffixes(pat, path.as_path(), &mut suffixes)?;
+        for full in suffixes {
+            ownership_events.push(OwnershipPathEvent {
+                kind: OwnershipPathEventKind::Borrow,
+                path: full,
+                activation_site: None,
+                write_site: None,
+            });
+        }
+    }
+    Ok(false)
 }
 
 #[inline]
@@ -21431,6 +22318,196 @@ mod opt_tests {
                 write_site: Some(WriteSiteId(0)),
             }]
         );
+    }
+
+    #[test]
+    fn w6_02_let_else_pattern_or_binding_type_mismatch_fails_closed() {
+        let src = r#"
+            enum E {
+                A(i32),
+                B(quad),
+            }
+
+            fn f(e: E) -> i32 {
+                let E::A(x) | E::B(x) = e else return 0;
+                return 1;
+            }
+
+            fn main() {
+                return;
+            }
+        "#;
+
+        let program = parse_program(src).expect("program should parse");
+        let fn_table = build_fn_table(&program).expect("function table should build");
+        let record_table = build_record_table(&program).expect("record table should build");
+        let adt_table = build_adt_table(&program).expect("adt table should build");
+        let f_fn = program
+            .functions
+            .iter()
+            .find(|func| program.arena.symbol_name(func.name) == "f")
+            .expect("f fn should exist");
+        let err = lower_function_to_ir_with_tables(
+            f_fn,
+            &program.arena,
+            &fn_table,
+            &record_table,
+            &adt_table,
+            &program.impls,
+            GenericContext::default(),
+        )
+        .expect_err("unchecked lowering must reject mismatched or-pattern binding types");
+        let err_text = format!("{err:?}");
+        assert!(
+            err_text
+                .contains("or-pattern binding 'x' must have the same type in every alternative"),
+            "unexpected error: {err_text}"
+        );
+    }
+
+    /// Lowers `f` of `src` without type-checking the program first.
+    fn w6_02_lower_f_unchecked(src: &str) -> Result<(), String> {
+        let program = parse_program(src).expect("program should parse");
+        let fn_table = build_fn_table(&program).expect("function table should build");
+        let record_table = build_record_table(&program).expect("record table should build");
+        let adt_table = build_adt_table(&program).expect("adt table should build");
+        let f_fn = program
+            .functions
+            .iter()
+            .find(|func| program.arena.symbol_name(func.name) == "f")
+            .expect("f fn should exist");
+        lower_function_to_ir_with_tables(
+            f_fn,
+            &program.arena,
+            &fn_table,
+            &record_table,
+            &adt_table,
+            &program.impls,
+            GenericContext::default(),
+        )
+        .map(|_| ())
+        .map_err(|err| format!("{err:?}"))
+    }
+
+    #[test]
+    fn w6_02_unchecked_legacy_match_keeps_the_variant_check() {
+        let lower = |arms: &str| {
+            w6_02_lower_f_unchecked(&format!(
+                "enum E {{ A(i32, i32), B }} fn f(e: E) -> i32 {{ match e {{ {arms} }} }} fn main() {{ return; }}"
+            ))
+            .unwrap_err()
+        };
+        let legacy = lower("E::A(x, _) => { return x; }");
+        assert!(legacy.contains("missing variants: B"), "{legacy}");
+        let nested = lower("E::A(x, 0) => { return x; } E::A(x, _) => { return x; }");
+        assert!(nested.contains("missing pattern: E::B"), "{nested}");
+    }
+
+    #[test]
+    fn w6_02_unchecked_record_pattern_names_fail_closed() {
+        let source = |arms: &str| {
+            format!(
+                "record Point {{ x: i32, y: i32 }} record Other {{ x: i32, y: i32 }} \
+                 fn f(o: Option(Point)) -> i32 {{ let r: i32 = match o {{ {arms} }}; return r; }} \
+                 fn main() {{ return; }}"
+            )
+        };
+        let unknown_field = "record type 'Point' has no field named 'nonexistent'";
+        for (arms, fragment) in [
+            // Default arm: only the arm's own lowering looks at the pattern.
+            (
+                "Option::Some(Point { nonexistent: _ }) => { 1 } _ => { 0 }",
+                unknown_field,
+            ),
+            (
+                "Option::Some(Point { x: 1, nonexistent: _ }) => { 1 } _ => { 0 }",
+                unknown_field,
+            ),
+            // No default arm: exhaustiveness looks at it first.
+            (
+                "Option::Some(Point { nonexistent: _ }) => { 1 } Option::None => { 0 }",
+                "in record pattern",
+            ),
+            (
+                "Option::Some(Point { nonexistent: 1 }) => { 1 } Option::None => { 0 }",
+                "in record pattern",
+            ),
+            (
+                "Option::Some(Other { x: _ }) => { 1 } Option::None => { 0 }",
+                "record pattern of another record type",
+            ),
+        ] {
+            let err = w6_02_lower_f_unchecked(&source(arms)).expect_err(arms);
+            assert!(err.contains(fragment), "{arms}: {err}");
+        }
+        w6_02_lower_f_unchecked(&source(
+            "Option::Some(Point { x: _, y }) => { y } Option::None => { 0 }",
+        ))
+        .expect("a wildcard on a declared field stays valid");
+    }
+
+    #[test]
+    fn w6_02_unchecked_or_expansion_uses_the_checker_limit() {
+        let tuple = |item: &str, len: usize| vec![item; len].join(", ");
+        let source = |len: usize, body: String| {
+            let ty = tuple("i32", len);
+            format!("fn f(o: Option(({ty}))) -> i32 {{ {body} }} fn main() {{ return; }}")
+        };
+        let bodies = |item: &str, len: usize| {
+            let pat = tuple(item, len);
+            [
+                format!("let r: i32 = match o {{ Option::Some(({pat})) => {{ 1 }} _ => {{ 0 }} }}; return r;"),
+                format!("let r: i32 = match o {{ Option::Some(({pat})) => {{ 1 }} Option::Some(_) => {{ 2 }} Option::None => {{ 0 }} }}; return r;"),
+                format!("match o {{ Option::Some(({pat})) => {{ return 1; }} _ => {{ return 0; }} }}"),
+                format!("let Option::Some(({pat})) = o else return 0; return 1;"),
+            ]
+        };
+        for body in bodies("1 | 2", 6) {
+            w6_02_lower_f_unchecked(&source(6, body.clone())).expect(&body);
+        }
+        // 2^7 is just above the limit. 4^16 would exhaust memory if it were
+        // expanded before being counted, so it must stay after 2^7.
+        for (item, len, count) in [("1 | 2", 7, "128"), ("1 | 2 | 3 | 4", 16, "4294967296")] {
+            for body in bodies(item, len) {
+                let err = w6_02_lower_f_unchecked(&source(len, body.clone())).expect_err(&body);
+                let expected = format!(
+                    "nested pattern expands to {count} or-alternatives, more than the limit of 64"
+                );
+                assert!(err.contains(&expected), "{body}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn w6_02_oversized_pattern_index_is_rejected_not_truncated() {
+        use sm_front::types::{AdtMatchPattern, AdtPatternItem, CaptureMode};
+        // The last item sits at index 65536, which `as u16` would turn into 0.
+        let last = usize::from(u16::MAX) + 1;
+        let name = SymbolId(0);
+        let capture = CaptureMode::Borrow;
+        let mut tuple = vec![MatchPattern::Wildcard; last];
+        tuple.push(MatchPattern::Bind { name, capture });
+        let mut payload = vec![AdtPatternItem::Discard; last];
+        payload.push(AdtPatternItem::Bind { name, capture });
+        let adt = MatchPattern::Adt(AdtMatchPattern {
+            adt_name: name,
+            variant_name: name,
+            items: payload,
+        });
+        for (pat, fragment) in [
+            (
+                MatchPattern::Tuple(tuple),
+                "tuple pattern index exceeds v0 limit",
+            ),
+            (adt, "enum match payload index exceeds v0 limit"),
+        ] {
+            let mut out = Vec::new();
+            let err =
+                nested_pattern_borrow_suffixes(&pat, &AccessPath::new(String::new()), &mut out)
+                    .expect_err(fragment);
+            assert!(err.message.contains(fragment), "{}", err.message);
+            assert!(out.is_empty(), "no truncated path may be recorded");
+        }
     }
 
     #[test]

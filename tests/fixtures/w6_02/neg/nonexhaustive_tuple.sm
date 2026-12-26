@@ -1,0 +1,8 @@
+fn f(a: quad, b: quad) -> i32 {
+    let r: i32 = match (a, b) {
+        (T, _) => { 1 }
+        (_, T) => { 2 }
+    };
+    return r;
+}
+fn main() { print(to_text(f(N, N))); return; }

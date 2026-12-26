@@ -1,0 +1,58 @@
+enum E { A(Option(i32)), B }
+fn stmt_site(e: E) -> i32 {
+    let mut out: i32 = 0;
+    match e {
+        E::A(Option::Some(v)) => { out = v; }
+        E::A(Option::None) => { out = -1; }
+        E::B => { out = -2; }
+    }
+    return out;
+}
+fn expr_site(e: E) -> i32 {
+    let r: i32 = match e {
+        E::A(Option::Some(v)) => { v }
+        _ => { 0 }
+    };
+    return r;
+}
+fn if_let_site(e: E) -> i32 {
+    if let E::A(Option::Some(v)) = e {
+        return v;
+    }
+    return 0;
+}
+fn loop_site(n: i32) -> i32 {
+    let mut i: i32 = 0;
+    let found: i32 = loop {
+        let none: Option(i32) = Option::None;
+        let o: Option(Option(i32)) = if i == n { Option::Some(Option::Some(i)) } else { Option::Some(none) };
+        match o {
+            Option::Some(Option::Some(v)) => { break v * 10; }
+            _ => { i = i + 1; }
+        }
+    };
+    return found;
+}
+fn tuple_stmt(a: i32, b: i32) -> i32 {
+    let mut out: i32 = 0;
+    match (a, b) {
+        (0, y) => { out = y; }
+        (x, 0) => { out = x; }
+        (x, y) => { out = x * y; }
+    }
+    return out;
+}
+fn main() {
+    print(to_text(stmt_site(E::A(Option::Some(3)))));
+    print(to_text(stmt_site(E::A(Option::None))));
+    print(to_text(stmt_site(E::B)));
+    print(to_text(expr_site(E::A(Option::Some(8)))));
+    print(to_text(expr_site(E::B)));
+    print(to_text(if_let_site(E::A(Option::Some(6)))));
+    print(to_text(if_let_site(E::A(Option::None))));
+    print(to_text(loop_site(4)));
+    print(to_text(tuple_stmt(0, 5)));
+    print(to_text(tuple_stmt(4, 0)));
+    print(to_text(tuple_stmt(3, 3)));
+    return;
+}

@@ -1,0 +1,29 @@
+fn g(o: Option(i32)) -> i32 {
+    let r: i32 = match o {
+        Option::Some(1 | 2) => { 1 }
+        Option::Some(3..=9) => { 2 }
+        Option::Some(_) => { 3 }
+        Option::None => { 4 }
+    };
+    return r;
+}
+fn q(o: Option(quad)) -> i32 {
+    let r: i32 = match o {
+        Option::Some(T) => { 1 }
+        Option::Some(F | N) => { 2 }
+        Option::Some(S) => { 3 }
+        Option::None => { 0 }
+    };
+    return r;
+}
+fn main() {
+    print(to_text(g(Option::Some(2))));
+    print(to_text(g(Option::Some(7))));
+    print(to_text(g(Option::Some(10))));
+    print(to_text(g(Option::None)));
+    print(to_text(q(Option::Some(T))));
+    print(to_text(q(Option::Some(N))));
+    print(to_text(q(Option::Some(S))));
+    print(to_text(q(Option::None)));
+    return;
+}

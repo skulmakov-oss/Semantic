@@ -1,0 +1,54 @@
+enum K { P(Option(i32)), Q(i32, Option(quad)), R }
+fn nested(k: K) -> i32 {
+    let r: i32 = match k {
+        K::P(Option::Some(0)) => { 1 }
+        K::P(Option::Some(v)) if v > 5 => { 2 }
+        K::P(Option::Some(v)) => { 3 }
+        K::P(Option::None) => { 4 }
+        K::Q(1 | 2, Option::Some(T)) => { 5 }
+        K::Q(n, Option::Some(_)) => { 6 }
+        K::Q(n, Option::None) => { 7 }
+        K::R => { 8 }
+    };
+    return r;
+}
+fn split(k: K) -> i32 {
+    let r: i32 = match k {
+        K::P(o) => {
+            match o {
+                Option::Some(v) => {
+                    if v == 0 { 1 } else { if v > 5 { 2 } else { 3 } }
+                }
+                Option::None => { 4 }
+            }
+        }
+        K::Q(n, o) => {
+            match o {
+                Option::Some(q) => {
+                    if (n == 1 || n == 2) && q == T { 5 } else { 6 }
+                }
+                Option::None => { 7 }
+            }
+        }
+        K::R => { 8 }
+    };
+    return r;
+}
+fn check(k1: K, k2: K) {
+    let a: i32 = nested(k1);
+    let b: i32 = split(k2);
+    if a == b { print(to_text(a)); } else { print("MISMATCH"); }
+    return;
+}
+fn main() {
+    check(K::P(Option::Some(0)), K::P(Option::Some(0)));
+    check(K::P(Option::Some(9)), K::P(Option::Some(9)));
+    check(K::P(Option::Some(3)), K::P(Option::Some(3)));
+    check(K::P(Option::None), K::P(Option::None));
+    check(K::Q(1, Option::Some(T)), K::Q(1, Option::Some(T)));
+    check(K::Q(2, Option::Some(F)), K::Q(2, Option::Some(F)));
+    check(K::Q(7, Option::Some(T)), K::Q(7, Option::Some(T)));
+    check(K::Q(1, Option::None), K::Q(1, Option::None));
+    check(K::R, K::R);
+    return;
+}

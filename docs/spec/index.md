@@ -18,7 +18,9 @@ Current documents in this bundle:
   source contract candidate and explicit experimental/deferred boundary
 - `foundation_source_profile_v1_3.md` - SEP-W6-01 additive successor candidate
   to Foundation Source 1.2 (or-pattern arms, nonempty `i32`/`u32` range arms,
-  nested tuple `let`); pending OWNER acceptance, live identifier unchanged
+  nested tuple `let`), extended by SEP-W6-02 (nested enum, record and tuple
+  patterns, tuple scrutinees, enum let-else); pending OWNER acceptance, live
+  identifier unchanged
 - `foundation_stdlib_v0.md` - versioned language-owned Standard Library v0
   family index, deterministic semantics, and deferred APIs
 - `compiler_text_v0.md` - SHF-1 compiler-grade UTF-8 byte-inspection text contract

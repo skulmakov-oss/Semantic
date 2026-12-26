@@ -1,0 +1,16 @@
+fn f(r: Result(Option(i32), i32)) -> i32 {
+    let v: i32 = match r {
+        Result::Ok(Option::Some(x)) if x > 10 => { x * 2 }
+        Result::Ok(Option::Some(x)) => { x }
+        Result::Ok(Option::None) => { 0 }
+        Result::Err(e) => { 100 + e }
+    };
+    return v;
+}
+fn main() {
+    print(to_text(f(Result::Ok(Option::Some(20)))));
+    print(to_text(f(Result::Ok(Option::Some(3)))));
+    print(to_text(f(Result::Ok(Option::None))));
+    print(to_text(f(Result::Err(7))));
+    return;
+}

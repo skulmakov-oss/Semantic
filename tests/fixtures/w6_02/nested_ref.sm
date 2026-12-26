@@ -1,0 +1,25 @@
+fn show_twice(o: Option(Option(text))) -> i32 {
+    match o {
+        Option::Some(Option::Some(ref s)) => { print(s); }
+        _ => { print("none"); }
+    }
+    match o {
+        Option::Some(Option::Some(ref s)) => { print(s); }
+        _ => { print("none"); }
+    }
+    return 0;
+}
+fn pair(p: (text, Option(text))) -> text {
+    let r: text = match p {
+        (ref a, Option::Some(ref b)) => { print(b); a }
+        (a, Option::None) => { a }
+    };
+    return r;
+}
+fn main() {
+    let _ = show_twice(Option::Some(Option::Some("hello")));
+    let _ = show_twice(Option::None);
+    print(pair(("x", Option::Some("y"))));
+    print(pair(("z", Option::None)));
+    return;
+}

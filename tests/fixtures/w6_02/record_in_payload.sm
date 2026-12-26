@@ -1,0 +1,18 @@
+record Point { x: i32, y: i32 }
+enum Shape { Dot(Point), Line(Point, Point), Empty }
+fn area(s: Shape) -> i32 {
+    let r: i32 = match s {
+        Shape::Dot(Point { x: 0, y }) => { y }
+        Shape::Dot(Point { x, y }) => { x + y }
+        Shape::Line(Point { x: x1, y: _ }, Point { x: x2, y: _ }) => { x2 - x1 }
+        Shape::Empty => { 0 }
+    };
+    return r;
+}
+fn main() {
+    print(to_text(area(Shape::Dot(Point { x: 0, y: 9 }))));
+    print(to_text(area(Shape::Dot(Point { x: 2, y: 3 }))));
+    print(to_text(area(Shape::Line(Point { x: 1, y: 1 }, Point { x: 6, y: 2 }))));
+    print(to_text(area(Shape::Empty)));
+    return;
+}
