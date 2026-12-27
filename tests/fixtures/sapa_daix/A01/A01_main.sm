@@ -1,0 +1,109 @@
+Import "A01_core.sm"
+
+fn quad_to_int(q: quad) -> i32 {
+    match q { N => { return 0; } F => { return 1; } T => { return 2; } S => { return 3; } _ => { return 0; } }
+}
+
+fn int_to_quad(i: i32) -> quad {
+    match i { 0 => { return N; } 1 => { return F; } 2 => { return T; } 3 => { return S; } _ => { return N; } }
+}
+
+fn unwrap_alg(o: Option(FinAlg)) -> FinAlg {
+    match o {
+        Option::Some(a) => { return a; }
+        Option::None => { assert(false); }
+        _ => { assert(false); }
+    }
+    return FinAlg { name: "", size: 0, not_tbl: [], and_tbl: [], or_tbl: [], des_tbl: [] };
+}
+
+fn fmt_opt(o: Option(i32)) -> text {
+    match o { Option::Some(v) => { return to_text(v); } Option::None => { return "None"; } _ => { return "None"; } }
+}
+
+fn fmt_report(tag: text, r: LawReport) -> text {
+    return tag + ":cl=" + to_text(r.closed)
+        + ",ac=" + to_text(r.and_comm)
+        + ",oc=" + to_text(r.or_comm)
+        + ",aa=" + to_text(r.and_assoc)
+        + ",oa=" + to_text(r.or_assoc)
+        + ",ai=" + to_text(r.and_idem)
+        + ",oi=" + to_text(r.or_idem)
+        + ",di=" + to_text(r.distrib)
+        + ",aid=" + fmt_opt(r.and_id)
+        + ",oid=" + fmt_opt(r.or_id);
+}
+
+fn main() {
+    let q2_not: Closure(i32 -> i32) = (x => 1 - x);
+    let q2_and: Closure((i32, i32) -> i32) = (pair => { let (x, y) = pair; if x < y { x } else { y } });
+    let q2_or: Closure((i32, i32) -> i32) = (pair => { let (x, y) = pair; if x > y { x } else { y } });
+    let q2_des: Closure(i32 -> bool) = (x => x == 1);
+    let q2 = unwrap_alg(alg_from_closures("Q2", 2, q2_not, q2_and, q2_or, q2_des));
+
+    let q3_not: Closure(i32 -> i32) = (x => 2 - x);
+    let q3_des: Closure(i32 -> bool) = (x => x == 2);
+    let q3 = unwrap_alg(alg_from_closures("Q3", 3, q3_not, q2_and, q2_or, q3_des));
+
+    let q4_not: Closure(i32 -> i32) = (x => quad_to_int(qtruth_not(int_to_quad(x))));
+    let q4_and: Closure((i32, i32) -> i32) = (pair => { let (x, y) = pair; quad_to_int(qtruth_and(int_to_quad(x), int_to_quad(y))) });
+    let q4_or: Closure((i32, i32) -> i32) = (pair => { let (x, y) = pair; quad_to_int(qtruth_or(int_to_quad(x), int_to_quad(y))) });
+    let q4_des: Closure(i32 -> bool) = (x => x == 2 || x == 3);
+    let q4 = unwrap_alg(alg_from_closures("Q4", 4, q4_not, q4_and, q4_or, q4_des));
+
+    // Compositional Q8 = Q4 x Q2 (no modification to Q4 or Q2)
+    let q8 = make_product_alg(q4, q2);
+
+    // Non-commutative order-sensitive NC3
+    let nc_not: Closure(i32 -> i32) = (x => (3 - x) % 3);
+    let nc_and: Closure((i32, i32) -> i32) = (pair => { let (x, y) = pair; (x + 2 * y) % 3 });
+    let nc3 = unwrap_alg(alg_from_closures("NC3", 3, nc_not, nc_and, q2_or, q3_des));
+
+    // Arbitrary finite table Q6
+    let mut q6_and: Sequence(i32) = [];
+    let mut q6_or: Sequence(i32) = [];
+    for x in 0..6 {
+        for y in 0..6 {
+            q6_and = push(q6_and, if x < y { x } else { y });
+            q6_or = push(q6_or, if x > y { x } else { y });
+        }
+    }
+    let q6 = unwrap_alg(make_table_alg("Q6", 6, [5, 4, 3, 2, 1, 0], q6_and, q6_or, [false, false, false, false, true, true]));
+
+    // Negative table checks
+    match make_table_alg("BAD1", 2, [1], [0, 0, 0, 1], [0, 1, 1, 1], [false, true]) {
+        Option::None => {} Option::Some(_) => { assert(false); }
+    }
+    match make_table_alg("BAD2", 2, [1, 9], [0, 0, 0, 1], [0, 1, 1, 1], [false, true]) {
+        Option::None => {} Option::Some(_) => { assert(false); }
+    }
+    match alg_and(q8, -1, 0) { Option::None => {} Option::Some(_) => { assert(false); } }
+    match alg_and(q8, 0, 8) { Option::None => {} Option::Some(_) => { assert(false); } }
+
+    let r2 = check_laws(q2);
+    let r3 = check_laws(q3);
+    let r4 = check_laws(q4);
+    let r6 = check_laws(q6);
+    let r8 = check_laws(q8);
+    let rnc = check_laws(nc3);
+
+    assert(r2.closed && r2.and_comm && r2.and_assoc && r2.distrib);
+    assert(r3.closed && r3.and_comm && r3.and_assoc && r3.distrib);
+    assert(r4.closed && r4.and_comm && r4.and_assoc && r4.distrib);
+    assert(r6.closed && r6.and_comm && r6.and_assoc && r6.distrib);
+    assert(r8.closed && r8.and_comm && r8.and_assoc && r8.distrib);
+    assert(rnc.closed && !rnc.and_comm && !rnc.and_assoc);
+
+    let mut des_count: i32 = 0;
+    for d in q8.des_tbl { if d { des_count = des_count + 1; } }
+    assert(des_count == 2);
+
+    print(fmt_report("Q2", r2));
+    print(fmt_report("Q3", r3));
+    print(fmt_report("Q4", r4));
+    print(fmt_report("Q6", r6));
+    print(fmt_report("Q8", r8));
+    print(fmt_report("NC3", rnc));
+    print("Q8_DES=" + to_text(des_count));
+    return;
+}

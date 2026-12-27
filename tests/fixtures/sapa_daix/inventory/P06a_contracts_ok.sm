@@ -1,0 +1,13 @@
+fn bounded_add(a: i32, b: i32) -> i32
+    requires(a >= 0 && b >= 0)
+    ensures(result >= a && result >= b)
+{
+    return a + b;
+}
+
+fn main() {
+    let r = bounded_add(3, 4);
+    assert(r == 7);
+    print("P06a_OK=" + to_text(r));
+    return;
+}

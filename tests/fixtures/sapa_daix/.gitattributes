@@ -1,3 +1,4 @@
 # SAPA-DAIX probes are kept byte-identical to the originals.
 *.sm -text
 *.json text eol=lf
+ORIGINAL_MANIFEST.sha256 -text

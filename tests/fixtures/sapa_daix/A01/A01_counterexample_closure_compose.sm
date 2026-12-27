@@ -1,0 +1,12 @@
+fn compose(f: Closure(i32 -> i32), g: Closure(i32 -> i32)) -> Closure(i32 -> i32) {
+    let h: Closure(i32 -> i32) = (x => f(g(x)));
+    return h;
+}
+
+fn main() {
+    let inc: Closure(i32 -> i32) = (x => x + 1);
+    let dbl: Closure(i32 -> i32) = (x => x * 2);
+    let c: Closure(i32 -> i32) = compose(inc, dbl);
+    assert(c(5) == 11);
+    return;
+}

@@ -1,0 +1,15 @@
+record CK { entity: text, ctx: i32 }
+fn main() {
+    let c: i32 = 256;
+    let mut m: Map(CK, quad) = map_empty();
+    for i in 0..c {
+        m = map_set(m, CK { entity: "Pump", ctx: i }, if i % 2 == 0 { T } else { F });
+    }
+    assert(map_len(m) == c);
+    let mut tcnt: i32 = 0;
+    for i in 0..c {
+        if map_get(m, CK { entity: "Pump", ctx: i }, N) == T { tcnt = tcnt + 1; }
+    }
+    assert(tcnt == c / 2);
+    return;
+}

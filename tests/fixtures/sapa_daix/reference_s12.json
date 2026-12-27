@@ -1,0 +1,1050 @@
+{
+ "source": "SEP-W5 S12 final evidence",
+ "head": "cca75ee3df615dc5958986f8788e7531a99a5dd0",
+ "rows": [
+  {
+   "probe": "A01/A01_core.sm",
+   "compiles": false,
+   "error": "program must define fn main()",
+   "outcome_O0": null,
+   "outcome_O1": null,
+   "steps_O0": null,
+   "steps_O1": null,
+   "contracts": null
+  },
+  {
+   "probe": "A01/A01_counterexample_closure_compose.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 42,
+   "steps_O1": 31,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A01/A01_main.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 124446,
+   "steps_O1": 76332,
+   "contracts": {
+    "proved": 1,
+    "refuted": 1,
+    "unknown": 17
+   }
+  },
+  {
+   "probe": "A01/A01_neg_false_law.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "trap",
+   "outcome_O1": "trap",
+   "steps_O0": 5437,
+   "steps_O1": 3552,
+   "contracts": {
+    "proved": 2,
+    "refuted": 1,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A02/A02_hyperrel.sm",
+   "compiles": false,
+   "error": "program must define fn main()",
+   "outcome_O0": null,
+   "outcome_O1": null,
+   "steps_O0": null,
+   "steps_O1": null,
+   "contracts": null
+  },
+  {
+   "probe": "A02/A02_main.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 3227,
+   "steps_O1": 2791,
+   "contracts": {
+    "proved": 37,
+    "refuted": 1,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A03/A03_main.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 5063,
+   "steps_O1": 4920,
+   "contracts": {
+    "proved": 7,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A04/A04_main.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 3263,
+   "steps_O1": 2814,
+   "contracts": {
+    "proved": 17,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A05/A05_engine.sm",
+   "compiles": false,
+   "error": "program must define fn main()",
+   "outcome_O0": null,
+   "outcome_O1": null,
+   "steps_O0": null,
+   "steps_O1": null,
+   "contracts": null
+  },
+  {
+   "probe": "A05/A05_main.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 134169,
+   "steps_O1": 119873,
+   "contracts": {
+    "proved": 6,
+    "refuted": 0,
+    "unknown": 16
+   }
+  },
+  {
+   "probe": "A05/A05_rules_user.sm",
+   "compiles": false,
+   "error": "program must define fn main()",
+   "outcome_O0": null,
+   "outcome_O1": null,
+   "steps_O0": null,
+   "steps_O1": null,
+   "contracts": null
+  },
+  {
+   "probe": "A06/A06_main.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 10492,
+   "steps_O1": 8751,
+   "contracts": {
+    "proved": 13,
+    "refuted": 2,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A07/A07_dsl_main.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 774,
+   "steps_O1": 640,
+   "contracts": {
+    "proved": 13,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A07/A07_neg_compound_unit.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 1,
+   "steps_O1": 1,
+   "contracts": {
+    "proved": 0,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A07/A07_neg_macro.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 1,
+   "steps_O1": 1,
+   "contracts": {
+    "proved": 0,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A07/A07_neg_priv_escalation.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "capability_denied",
+   "outcome_O1": "capability_denied",
+   "steps_O0": 2,
+   "steps_O1": 2,
+   "contracts": {
+    "proved": 0,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A07/A07_neg_schema_as_type.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 1,
+   "steps_O1": 1,
+   "contracts": {
+    "proved": 0,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A08/A08_flat.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 427,
+   "steps_O1": 370,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A08/A08_main.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 10544,
+   "steps_O1": 9959,
+   "contracts": {
+    "proved": 15,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A08/A08_meaning.sm",
+   "compiles": false,
+   "error": "program must define fn main()",
+   "outcome_O0": null,
+   "outcome_O1": null,
+   "steps_O0": null,
+   "steps_O1": null,
+   "contracts": null
+  },
+  {
+   "probe": "A08/A08_model.sm",
+   "compiles": false,
+   "error": "program must define fn main()",
+   "outcome_O0": null,
+   "outcome_O1": null,
+   "steps_O0": null,
+   "steps_O1": null,
+   "contracts": null
+  },
+  {
+   "probe": "A09/A09_div_zero.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "trap",
+   "outcome_O1": "trap",
+   "steps_O0": 7,
+   "steps_O1": 5,
+   "contracts": {
+    "proved": 0,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A09/A09_empty_pop.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "runtime_error",
+   "outcome_O1": "runtime_error",
+   "steps_O0": 4,
+   "steps_O1": 3,
+   "contracts": {
+    "proved": 0,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A09/A09_i32_wrap.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 43,
+   "steps_O1": 40,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A09/A09_oob_seq.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "runtime_error",
+   "outcome_O1": "runtime_error",
+   "steps_O0": 9,
+   "steps_O1": 8,
+   "contracts": {
+    "proved": 0,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A09/A09_quad_if_neg.sm",
+   "compiles": false,
+   "error": "if condition must be bool; explicit compare is required for quad",
+   "outcome_O0": null,
+   "outcome_O1": null,
+   "steps_O0": null,
+   "steps_O1": null,
+   "contracts": null
+  },
+  {
+   "probe": "A09/A09_quota_frames.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "quota_exceeded",
+   "outcome_O1": "quota_exceeded",
+   "steps_O0": 2807,
+   "steps_O1": 2042,
+   "contracts": {
+    "proved": 0,
+    "refuted": 0,
+    "unknown": 1
+   }
+  },
+  {
+   "probe": "A09/A09_quota_steps.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "quota_exceeded",
+   "outcome_O1": "quota_exceeded",
+   "steps_O0": 5000000,
+   "steps_O1": 5000000,
+   "contracts": {
+    "proved": 0,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A09/A09_u32_overflow.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "trap",
+   "outcome_O1": "trap",
+   "steps_O0": 5,
+   "steps_O1": 4,
+   "contracts": {
+    "proved": 0,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A09/A09_u32_underflow.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "trap",
+   "outcome_O1": "trap",
+   "steps_O0": 5,
+   "steps_O1": 4,
+   "contracts": {
+    "proved": 0,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_alg_n10.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 37288,
+   "steps_O1": 28612,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_alg_n2.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 564,
+   "steps_O1": 468,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_alg_n4.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 3019,
+   "steps_O1": 2392,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_alg_n6.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 8934,
+   "steps_O1": 6956,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_alg_n8.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 19845,
+   "steps_O1": 15312,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_arity_d16.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 781,
+   "steps_O1": 667,
+   "contracts": {
+    "proved": 2,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_arity_d2.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 125,
+   "steps_O1": 109,
+   "contracts": {
+    "proved": 2,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_arity_d32.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 1549,
+   "steps_O1": 1323,
+   "contracts": {
+    "proved": 2,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_arity_d4.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 217,
+   "steps_O1": 187,
+   "contracts": {
+    "proved": 2,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_arity_d8.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 401,
+   "steps_O1": 343,
+   "contracts": {
+    "proved": 2,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_ctx_c16.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 4622,
+   "steps_O1": 4522,
+   "contracts": {
+    "proved": 2,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_ctx_c256.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 113982,
+   "steps_O1": 112442,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 1
+   }
+  },
+  {
+   "probe": "A10/A10_ctx_c4.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 882,
+   "steps_O1": 854,
+   "contracts": {
+    "proved": 2,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_ctx_c64.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 23422,
+   "steps_O1": 23034,
+   "contracts": {
+    "proved": 2,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_depth_d10.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 229,
+   "steps_O1": 166,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_depth_d120.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 2539,
+   "steps_O1": 1816,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_depth_d126.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 2665,
+   "steps_O1": 1906,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_depth_d128.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 2707,
+   "steps_O1": 1936,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "A10/A10_depth_d50.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 1069,
+   "steps_O1": 766,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "daix/B01/B01.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 8024,
+   "steps_O1": 6658,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "daix/B02/B02.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 1916,
+   "steps_O1": 1703,
+   "contracts": {
+    "proved": 8,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "daix/B03/B03.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 924,
+   "steps_O1": 834,
+   "contracts": {
+    "proved": 2,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "daix/B04/B04.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 1398,
+   "steps_O1": 1219,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "daix/B05/B05.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 368,
+   "steps_O1": 342,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "daix/B06/B06.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 2202,
+   "steps_O1": 2087,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "daix/B07/B07.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 992,
+   "steps_O1": 860,
+   "contracts": {
+    "proved": 3,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "daix/B08/B08_bug1_quad_bool_coercion.sm",
+   "compiles": false,
+   "error": "if condition must be bool; explicit compare is required for quad",
+   "outcome_O0": null,
+   "outcome_O1": null,
+   "steps_O0": null,
+   "steps_O1": null,
+   "contracts": null
+  },
+  {
+   "probe": "daix/B08/B08_bug2_missing_enum_arm.sm",
+   "compiles": false,
+   "error": "non-exhaustive match for enum 'Mode'; missing variants: Fault",
+   "outcome_O0": null,
+   "outcome_O1": null,
+   "steps_O0": null,
+   "steps_O1": null,
+   "contracts": null
+  },
+  {
+   "probe": "daix/B08/B08_bug3_oob_index.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "runtime_error",
+   "outcome_O1": "runtime_error",
+   "steps_O0": 9,
+   "steps_O1": 8,
+   "contracts": {
+    "proved": 0,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "daix/B08/B08_bug4_type_mismatch_call.sm",
+   "compiles": false,
+   "error": "arg 0 for 'take_u' has type I32, expected U32",
+   "outcome_O0": null,
+   "outcome_O1": null,
+   "steps_O0": null,
+   "steps_O1": null,
+   "contracts": null
+  },
+  {
+   "probe": "inventory/P01a_indirect_recursive_record_seq.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 115,
+   "steps_O1": 102,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "inventory/P01b_indirect_recursive_adt_seq.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 174,
+   "steps_O1": 164,
+   "contracts": {
+    "proved": 3,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "inventory/P01b_indirect_recursive_adt_seq_fixed.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 180,
+   "steps_O1": 170,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "inventory/P01c_direct_recursive_adt_negative.sm",
+   "compiles": false,
+   "error": "enum declarations currently do not allow recursive payload graph involving 'BadExpr'",
+   "outcome_O0": null,
+   "outcome_O1": null,
+   "steps_O0": null,
+   "steps_O1": null,
+   "contracts": null
+  },
+  {
+   "probe": "inventory/P02a_closure_capture_record_storage.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 111,
+   "steps_O1": 90,
+   "contracts": {
+    "proved": 2,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "inventory/P02b_closure_sequence_dispatch.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 77,
+   "steps_O1": 70,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "inventory/P03a_generic_1param_ok.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 23,
+   "steps_O1": 19,
+   "contracts": {
+    "proved": 2,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "inventory/P03b_generic_2param_negative.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 19,
+   "steps_O1": 14,
+   "contracts": {
+    "proved": 0,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "inventory/P03c_generic_record_negative.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 1,
+   "steps_O1": 1,
+   "contracts": {
+    "proved": 0,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "inventory/P04a_trait_custom_impl_no_call.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 15,
+   "steps_O1": 12,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "inventory/P04b_iterable_record_dispatch.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 126,
+   "steps_O1": 111,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "inventory/P05_quad_all_tables.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 2552,
+   "steps_O1": 2264,
+   "contracts": {
+    "proved": 0,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "inventory/P06a_contracts_ok.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 46,
+   "steps_O1": 36,
+   "contracts": {
+    "proved": 3,
+    "refuted": 1,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "inventory/P06b_contracts_violation_trap.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "trap",
+   "outcome_O1": "trap",
+   "steps_O0": 15,
+   "steps_O1": 13,
+   "contracts": {
+    "proved": 0,
+    "refuted": 1,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "inventory/P06c_contracts_call_in_requires_negative.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 14,
+   "steps_O1": 11,
+   "contracts": {
+    "proved": 1,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "inventory/P07a_structural_map_keys_and_obs.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 374,
+   "steps_O1": 361,
+   "contracts": {
+    "proved": 5,
+    "refuted": 0,
+    "unknown": 0
+   }
+  },
+  {
+   "probe": "inventory/P07b_map_nested_record_key_negative.sm",
+   "compiles": false,
+   "error": "builtin 'map_empty' does not support key record 'Outer'; a Map key record must declare one to eight scalar fields (i32, u32, bool, text, quad) and have depth one",
+   "outcome_O0": null,
+   "outcome_O1": null,
+   "steps_O0": null,
+   "steps_O1": null,
+   "contracts": null
+  },
+  {
+   "probe": "inventory/P08_schema_compile_only.sm",
+   "compiles": true,
+   "error": null,
+   "outcome_O0": "ok",
+   "outcome_O1": "ok",
+   "steps_O0": 3,
+   "steps_O1": 3,
+   "contracts": {
+    "proved": 0,
+    "refuted": 0,
+    "unknown": 0
+   }
+  }
+ ]
+}
