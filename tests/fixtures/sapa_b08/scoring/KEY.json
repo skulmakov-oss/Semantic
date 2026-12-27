@@ -1,0 +1,122 @@
+{
+  "I01": {
+    "run": "original",
+    "bug": 4,
+    "language": "semantic"
+  },
+  "I02": {
+    "run": "original",
+    "bug": 3,
+    "language": "python"
+  },
+  "I03": {
+    "run": "original",
+    "bug": 4,
+    "language": "python"
+  },
+  "I04": {
+    "run": "run_ee943e8c",
+    "bug": 3,
+    "language": "rust"
+  },
+  "I05": {
+    "run": "run_ee943e8c",
+    "bug": 1,
+    "language": "semantic"
+  },
+  "I06": {
+    "run": "original",
+    "bug": 1,
+    "language": "rust"
+  },
+  "I07": {
+    "run": "original",
+    "bug": 1,
+    "language": "python"
+  },
+  "I08": {
+    "run": "original",
+    "bug": 4,
+    "language": "rust"
+  },
+  "I09": {
+    "run": "run_ee943e8c",
+    "bug": 3,
+    "language": "python"
+  },
+  "I10": {
+    "run": "run_ee943e8c",
+    "bug": 4,
+    "language": "python"
+  },
+  "I11": {
+    "run": "run_ee943e8c",
+    "bug": 2,
+    "language": "rust"
+  },
+  "I12": {
+    "run": "run_ee943e8c",
+    "bug": 3,
+    "language": "semantic"
+  },
+  "I13": {
+    "run": "original",
+    "bug": 2,
+    "language": "rust"
+  },
+  "I14": {
+    "run": "run_ee943e8c",
+    "bug": 1,
+    "language": "rust"
+  },
+  "I15": {
+    "run": "original",
+    "bug": 2,
+    "language": "python"
+  },
+  "I16": {
+    "run": "original",
+    "bug": 1,
+    "language": "semantic"
+  },
+  "I17": {
+    "run": "run_ee943e8c",
+    "bug": 4,
+    "language": "rust"
+  },
+  "I18": {
+    "run": "original",
+    "bug": 3,
+    "language": "semantic"
+  },
+  "I19": {
+    "run": "run_ee943e8c",
+    "bug": 2,
+    "language": "semantic"
+  },
+  "I20": {
+    "run": "original",
+    "bug": 2,
+    "language": "semantic"
+  },
+  "I21": {
+    "run": "original",
+    "bug": 3,
+    "language": "rust"
+  },
+  "I22": {
+    "run": "run_ee943e8c",
+    "bug": 4,
+    "language": "semantic"
+  },
+  "I23": {
+    "run": "run_ee943e8c",
+    "bug": 1,
+    "language": "python"
+  },
+  "I24": {
+    "run": "run_ee943e8c",
+    "bug": 2,
+    "language": "python"
+  }
+}
