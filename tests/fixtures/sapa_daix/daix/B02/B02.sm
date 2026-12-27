@@ -1,0 +1,83 @@
+record Entry { key: text, val: u32 }
+
+fn parse_u32_strict(s: text) -> Option(u32) {
+    let n = text_len(s);
+    if n == 0u32 { return Option::None; }
+    let mut acc: u32 = 0u32;
+    let mut i: u32 = 0u32;
+    while i < n {
+        match text_byte_at(s, i) {
+            Option::Some(b) => {
+                if b < 48u32 || b > 57u32 { return Option::None; }
+                let d = b - 48u32;
+                if acc > 429496729u32 { return Option::None; }
+                acc = acc * 10u32 + d;
+            }
+            Option::None => { return Option::None; }
+        }
+        i = i + 1u32;
+    }
+    return Option::Some(acc);
+}
+
+fn parse_line(line: text) -> Result(Entry, text) {
+    match text_find(line, "=") {
+        Option::None => { return Result::Err("no_eq"); }
+        Option::Some(pos) => {
+            if pos == 0u32 { return Result::Err("empty_key"); }
+            let k = match text_slice(line, 0u32, pos) { Option::Some(x) => { x } Option::None => { "" } };
+            let v_txt = match text_slice(line, pos + 1u32, text_len(line)) { Option::Some(x) => { x } Option::None => { "" } };
+            match parse_u32_strict(v_txt) {
+                Option::None => { return Result::Err("bad_num"); }
+                Option::Some(v) => {
+                    if v > 1000u32 { return Result::Err("out_of_range"); }
+                    return Result::Ok(Entry { key: k, val: v });
+                }
+                _ => { return Result::Err("bad_num"); }
+            }
+        }
+        _ => { return Result::Err("no_eq"); }
+    }
+}
+
+fn main() {
+    let lines: Sequence(text) = [
+        "rate=250",
+        "badline",
+        "=10",
+        "rate=abc",
+        "limit=5000",
+        "rate=300",
+        "gain=42",
+    ];
+    let mut seen: Map(text, u32) = map_empty();
+    let mut ok: i32 = 0;
+    let mut e_eq: i32 = 0;
+    let mut e_k: i32 = 0;
+    let mut e_num: i32 = 0;
+    let mut e_rng: i32 = 0;
+    let mut e_dup: i32 = 0;
+
+    for ln in lines {
+        match parse_line(ln) {
+            Result::Ok(ent) => {
+                if map_contains(seen, ent.key) {
+                    e_dup = e_dup + 1;
+                } else {
+                    seen = map_set(seen, ent.key, ent.val);
+                    ok = ok + 1;
+                }
+            }
+            Result::Err(code) => {
+                if code == "no_eq" { e_eq = e_eq + 1; }
+                else if code == "empty_key" { e_k = e_k + 1; }
+                else if code == "bad_num" { e_num = e_num + 1; }
+                else if code == "out_of_range" { e_rng = e_rng + 1; }
+            }
+        }
+    }
+    assert(ok == 2 && e_eq == 1 && e_k == 1 && e_num == 1 && e_rng == 1 && e_dup == 1);
+    print("B02:ok=" + to_text(ok) + ",err_no_eq=" + to_text(e_eq) + ",err_empty_k=" + to_text(e_k)
+        + ",err_bad_num=" + to_text(e_num) + ",err_range=" + to_text(e_rng) + ",err_dup=" + to_text(e_dup));
+    return;
+}

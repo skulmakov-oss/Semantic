@@ -1,0 +1,32 @@
+fn q_name(q: quad) -> text {
+    return to_text(q);
+}
+
+fn main() {
+    let qs: Sequence(quad) = [N, F, T, S];
+    let mut out_and: text = "";
+    let mut out_or: text = "";
+    let mut out_impl: text = "";
+    let mut out_not: text = "";
+    let mut out_qta: text = "";
+    let mut out_qto: text = "";
+    let mut out_qti: text = "";
+    let mut out_qtn: text = "";
+    for a in qs {
+        out_not = out_not + q_name(!a);
+        out_qtn = out_qtn + q_name(qtruth_not(a));
+        for b in qs {
+            out_and = out_and + q_name(a && b);
+            out_or = out_or + q_name(a || b);
+            out_impl = out_impl + q_name(a -> b);
+            out_qta = out_qta + q_name(qtruth_and(a, b));
+            out_qto = out_qto + q_name(qtruth_or(a, b));
+            out_qti = out_qti + q_name(qtruth_impl(a, b));
+        }
+    }
+    print("NOT=" + out_not + "|QTN=" + out_qtn);
+    print("AND=" + out_and + "|QTA=" + out_qta);
+    print("OR=" + out_or + "|QTO=" + out_qto);
+    print("IMPL=" + out_impl + "|QTI=" + out_qti);
+    return;
+}

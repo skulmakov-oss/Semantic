@@ -1,0 +1,10 @@
+fn map_pair<T, U>(x: T, f: Closure(T -> U)) -> U {
+    return f(x);
+}
+
+fn main() {
+    let f: Closure(i32 -> text) = (n => to_text(n));
+    let s = map_pair(1, f);
+    print(s);
+    return;
+}

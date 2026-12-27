@@ -1,0 +1,150 @@
+record Evidence {
+    fact: text,
+    polarity: bool,
+    source: text,
+}
+
+record FactPlanes {
+    pos: Sequence(text),
+    neg: Sequence(text),
+}
+
+fn insert_sorted_unique(xs: Sequence(text), v: text) -> Sequence(text) {
+    for item in xs {
+        if item == v { return xs; }
+    }
+    // Insertion sort by UTF-8 bytes using text_len/text_byte_at
+    let mut out: Sequence(text) = [];
+    let mut placed = false;
+    for item in xs {
+        if !placed && text_lt(v, item) {
+            out = push(out, v);
+            placed = true;
+        }
+        out = push(out, item);
+    }
+    if !placed { out = push(out, v); }
+    return out;
+}
+
+fn text_lt(a: text, b: text) -> bool {
+    let la = text_len(a);
+    let lb = text_len(b);
+    let lim = if la < lb { la } else { lb };
+    let mut i: u32 = 0u32;
+    while i < lim {
+        let ba = match text_byte_at(a, i) { Option::Some(x) => { x } Option::None => { 0u32 } };
+        let bb = match text_byte_at(b, i) { Option::Some(x) => { x } Option::None => { 0u32 } };
+        if ba != bb { return ba < bb; }
+        i = i + 1u32;
+    }
+    return la < lb;
+}
+
+fn remove_item(xs: Sequence(text), v: text) -> Sequence(text) {
+    let mut out: Sequence(text) = [];
+    for item in xs {
+        if item != v { out = push(out, item); }
+    }
+    return out;
+}
+
+fn add_evidence(kb: Map(text, FactPlanes), ev: Evidence) -> Map(text, FactPlanes) {
+    let cur = map_get(kb, ev.fact, FactPlanes { pos: [], neg: [] });
+    let next = if ev.polarity {
+        cur with { pos: insert_sorted_unique(cur.pos, ev.source) }
+    } else {
+        cur with { neg: insert_sorted_unique(cur.neg, ev.source) }
+    };
+    return map_set(kb, ev.fact, next);
+}
+
+fn retract_source(kb: Map(text, FactPlanes), fact: text, source: text) -> Map(text, FactPlanes) {
+    let cur = map_get(kb, fact, FactPlanes { pos: [], neg: [] });
+    let next = FactPlanes {
+        pos: remove_item(cur.pos, source),
+        neg: remove_item(cur.neg, source),
+    };
+    return map_set(kb, fact, next);
+}
+
+fn kb_state(kb: Map(text, FactPlanes), fact: text) -> quad {
+    let p = map_get(kb, fact, FactPlanes { pos: [], neg: [] });
+    let has_t = !is_empty(p.pos);
+    let has_f = !is_empty(p.neg);
+    if has_t && has_f { return S; }
+    if has_t { return T; }
+    if has_f { return F; }
+    return N;
+}
+
+// Designated values for LP / Belnap paraconsistent entailment: D = {T, S}
+fn is_designated_lp(q: quad) -> bool = q == T || q == S;
+
+// Paraconsistent entailment check: does inconsistent KB {p: S, q: F} entail q under LP?
+// Under LP, valuation v(p)=S, v(q)=F satisfies premise p (S in D) and premise !p (qtruth_not(S)=S in D),
+// while conclusion q = F is NOT in D -> countermodel exists -> does NOT entail q!
+fn lp_entails_from_p_and_not_p(q_val: quad) -> bool {
+    let p_val: quad = S;
+    let premises_hold = is_designated_lp(p_val) && is_designated_lp(qtruth_not(p_val));
+    if premises_hold && !is_designated_lp(q_val) {
+        return false;
+    }
+    return true;
+}
+
+// Classical negative control: in classical logic, (p && !p) -> q is vacuously true for all q
+fn classical_explosion(p_true: bool, p_false: bool, q_val: bool) -> bool {
+    let inconsistent = p_true && p_false;
+    if inconsistent { return true; }
+    return q_val;
+}
+
+fn build_from_order(evs: Sequence(Evidence)) -> Map(text, FactPlanes) {
+    let mut kb: Map(text, FactPlanes) = map_empty();
+    for ev in evs {
+        kb = add_evidence(kb, ev);
+    }
+    return kb;
+}
+
+fn main() {
+    let e1 = Evidence { fact: "motor_on", polarity: true, source: "src_A" };
+    let e2 = Evidence { fact: "motor_on", polarity: false, source: "src_B" };
+    let e3 = Evidence { fact: "motor_on", polarity: true, source: "src_C" };
+    let e4 = Evidence { fact: "door_open", polarity: false, source: "src_D" };
+
+    // Merge-order invariance across permutations + duplicate idempotence
+    let kb1 = build_from_order([e1, e2, e3, e4]);
+    let kb2 = build_from_order([e3, e4, e2, e1, e1, e2]);
+    let kb3 = build_from_order([e2, e1, e4, e3]);
+
+    assert(kb_state(kb1, "motor_on") == S);
+    assert(kb_state(kb2, "motor_on") == S);
+    assert(kb_state(kb3, "motor_on") == S);
+    assert(map_get(kb1, "motor_on", FactPlanes { pos: [], neg: [] }) == map_get(kb2, "motor_on", FactPlanes { pos: [], neg: [] }));
+    assert(map_get(kb1, "motor_on", FactPlanes { pos: [], neg: [] }) == map_get(kb3, "motor_on", FactPlanes { pos: [], neg: [] }));
+    assert(kb_state(kb1, "door_open") == F);
+    assert(kb_state(kb1, "unrelated") == N);
+
+    // Paraconsistent non-explosion vs classical explosion negative control
+    assert(!lp_entails_from_p_and_not_p(kb_state(kb1, "door_open")));
+    assert(!lp_entails_from_p_and_not_p(kb_state(kb1, "unrelated")));
+    assert(classical_explosion(true, true, false));
+
+    // Built-in `->` and `qtruth_impl` subtlety verification: T -> T == S (NOT T!)
+    assert((T -> T) == S);
+    assert(qtruth_impl(T, T) == S);
+
+    // Retraction semantics: retracting src_B resolves S -> T!
+    let kb_ret = retract_source(kb1, "motor_on", "src_B");
+    assert(kb_state(kb_ret, "motor_on") == T);
+
+    print("A04_OK:motor=" + to_text(kb_state(kb1, "motor_on"))
+        + ",door=" + to_text(kb_state(kb1, "door_open"))
+        + ",lp_explodes=" + to_text(lp_entails_from_p_and_not_p(F))
+        + ",cls_explodes=" + to_text(classical_explosion(true, true, false))
+        + ",t_impl_t=" + to_text(T -> T)
+        + ",after_retract=" + to_text(kb_state(kb_ret, "motor_on")));
+    return;
+}

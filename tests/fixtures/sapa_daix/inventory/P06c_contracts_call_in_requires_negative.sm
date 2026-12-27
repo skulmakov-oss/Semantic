@@ -1,0 +1,12 @@
+fn is_pos(x: i32) -> bool { return x > 0; }
+
+fn f(x: i32) -> i32
+    requires(is_pos(x))
+{
+    return x;
+}
+
+fn main() {
+    let _ = f(1);
+    return;
+}

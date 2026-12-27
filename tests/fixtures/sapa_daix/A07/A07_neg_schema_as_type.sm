@@ -1,0 +1,3 @@
+schema WireMsg { id: i32 }
+fn handle(m: WireMsg) -> i32 { return m.id; }
+fn main() { return; }

@@ -1,0 +1,9 @@
+api schema SensorEvent version(1) {
+    sensor_id: text,
+    reading: quad,
+}
+
+fn main() {
+    print("P08_OK");
+    return;
+}

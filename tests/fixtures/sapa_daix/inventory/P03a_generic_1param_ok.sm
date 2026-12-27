@@ -1,0 +1,12 @@
+fn id<T>(x: T) -> T {
+    return x;
+}
+
+fn main() {
+    let a = id(42);
+    let b = id("hi");
+    assert(a == 42);
+    assert(b == "hi");
+    print("P03a_OK");
+    return;
+}

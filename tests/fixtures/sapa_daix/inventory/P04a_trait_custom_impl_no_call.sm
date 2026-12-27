@@ -1,0 +1,20 @@
+record Counter {
+    n: i32,
+}
+
+trait Eval {
+    fn eval(self: Self) -> i32;
+}
+
+impl Eval for Counter {
+    fn eval(self: Self) -> i32 {
+        return self.n;
+    }
+}
+
+fn main() {
+    let c = Counter { n: 7 };
+    let v = c.eval();
+    assert(v == 7);
+    return;
+}

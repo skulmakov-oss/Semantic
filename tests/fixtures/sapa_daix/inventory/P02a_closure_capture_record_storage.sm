@@ -1,0 +1,30 @@
+record OpBox {
+    name: text,
+    func: Closure((i32, i32) -> i32),
+}
+
+fn apply_box(b: OpBox, x: i32, y: i32) -> i32 {
+    let f: Closure((i32, i32) -> i32) = b.func;
+    return f((x, y));
+}
+
+fn make_adder(offset: i32) -> Closure(i32 -> i32) {
+    let f: Closure(i32 -> i32) = (x => x + offset);
+    return f;
+}
+
+fn main() {
+    let factor: i32 = 10;
+    let op: Closure((i32, i32) -> i32) = (pair => {
+        let (a, b) = pair;
+        a * factor + b
+    });
+    let bx = OpBox { name: "affine", func: op };
+    let v1 = apply_box(bx, 3, 7);
+    let add5: Closure(i32 -> i32) = make_adder(5);
+    let v2 = add5(v1);
+    assert(v1 == 37);
+    assert(v2 == 42);
+    print("P02a_OK=" + to_text(v1) + "," + to_text(v2));
+    return;
+}

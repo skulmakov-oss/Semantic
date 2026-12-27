@@ -1,0 +1,20 @@
+fn main() {
+    let n: i32 = 10;
+    let mut tbl: Sequence(i32) = [];
+    for x in 0..n {
+        for y in 0..n {
+            tbl = push(tbl, if x < y { x } else { y });
+        }
+    }
+    let mut assoc = true;
+    for x in 0..n {
+        for y in 0..n {
+            let xy = tbl[x * n + y];
+            for z in 0..n {
+                if tbl[xy * n + z] != tbl[x * n + tbl[y * n + z]] { assoc = false; }
+            }
+        }
+    }
+    assert(assoc);
+    return;
+}

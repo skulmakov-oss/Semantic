@@ -1,0 +1,12 @@
+fn main() {
+    let f1: Closure(i32 -> i32) = (x => x + 1);
+    let f2: Closure(i32 -> i32) = (x => x * 2);
+    let ops: Sequence(Closure(i32 -> i32)) = [f1, f2];
+    let mut v: i32 = 5;
+    for op in ops {
+        v = op(v);
+    }
+    assert(v == 12);
+    print("P02b_OK=" + to_text(v));
+    return;
+}

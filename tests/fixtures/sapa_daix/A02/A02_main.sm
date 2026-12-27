@@ -1,0 +1,77 @@
+Import "A02_hyperrel.sm"
+
+fn main() {
+    // 1. Negative checks: duplicate role, arity mismatch, invalid arity
+    let dup = make_hyperedge("bad1", "obs", 2, [
+        RoleVal { role: "agent", entity: "s1" },
+        RoleVal { role: "agent", entity: "s2" },
+    ], T);
+    match dup { Result::Err(m) => { assert(m == "duplicate_role"); } Result::Ok(_) => { assert(false); } }
+
+    let ar_bad = make_hyperedge("bad2", "obs", 3, [
+        RoleVal { role: "agent", entity: "s1" },
+        RoleVal { role: "target", entity: "p1" },
+    ], T);
+    match ar_bad { Result::Err(m) => { assert(m == "arity_mismatch"); } Result::Ok(_) => { assert(false); } }
+
+    // 2. 4-ary hyperedge vs binary graph: (sensor, target, context, method)
+    let e1_res = make_hyperedge("h1", "measures", 4, [
+        RoleVal { role: "sensor", entity: "S1" },
+        RoleVal { role: "target", entity: "PumpA" },
+        RoleVal { role: "context", entity: "Normal" },
+        RoleVal { role: "method", entity: "Thermal" },
+    ], T);
+    let e2_res = make_hyperedge("h2", "governs", 3, [
+        RoleVal { role: "target", entity: "PumpA" },
+        RoleVal { role: "interlock", entity: "ILK1" },
+        RoleVal { role: "zone", entity: "Z1" },
+    ], T);
+    let e3_cyc = make_hyperedge("h3", "cycle", 2, [
+        RoleVal { role: "from", entity: "PumpA" },
+        RoleVal { role: "to", entity: "PumpA" },
+    ], S);
+
+    let mut left_rel: Sequence(HyperEdge) = [];
+    let mut right_rel: Sequence(HyperEdge) = [];
+    match e1_res { Result::Ok(e) => { left_rel = push(left_rel, e); } Result::Err(_) => { assert(false); } }
+    match e2_res { Result::Ok(e) => { right_rel = push(right_rel, e); } Result::Err(_) => { assert(false); } }
+    match e3_cyc {
+        Result::Ok(c) => {
+            // Cyclic hyperedge has same entity in distinct roles
+            assert(role_lookup(c, "from") == role_lookup(c, "to"));
+            let no_ent: Option(text) = Option::None;
+            assert(role_lookup(c, "nonexistent") == no_ent);
+        }
+        Result::Err(_) => { assert(false); }
+    }
+
+    // 3. Natural join over "target" -> 6-ary hyperedge!
+    let joined = natural_join(left_rel, right_rel, "target");
+    assert(len(joined) == 1);
+    assert(len(joined[0].bindings) == 6);
+    assert(joined[0].truth == T);
+
+    // 4. Projection & missing-role negative check
+    match project_edge(joined[0], ["sensor", "interlock", "zone"]) {
+        Result::Ok(p) => {
+            assert(len(p.bindings) == 3);
+            assert(role_lookup(p, "interlock") == Option::Some("ILK1"));
+        }
+        Result::Err(_) => { assert(false); }
+    }
+    match project_edge(joined[0], ["sensor", "missing"]) {
+        Result::Err(m) => { assert(m == "missing_role:missing"); }
+        Result::Ok(_) => { assert(false); }
+    }
+
+    // 5. Dimensions 2, 4, 8 comparison (no hardcoded dimensionality)
+    let d2 = make_dim_edge("d2", 2, 0);
+    let d4 = make_dim_edge("d4", 4, 0);
+    let d8 = make_dim_edge("d8", 8, 0);
+    assert(len(d2.bindings) == 2 && len(d4.bindings) == 4 && len(d8.bindings) == 8);
+    assert(role_lookup(d8, "r7") == Option::Some("e7"));
+
+    print("A02_OK:join_arity=" + to_text(len(joined[0].bindings))
+        + ",dims=" + to_text(len(d2.bindings)) + "/" + to_text(len(d4.bindings)) + "/" + to_text(len(d8.bindings)));
+    return;
+}

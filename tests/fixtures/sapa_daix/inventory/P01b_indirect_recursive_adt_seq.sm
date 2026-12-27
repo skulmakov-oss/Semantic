@@ -1,0 +1,25 @@
+enum Expr {
+    Lit(i32),
+    Add(Sequence(Expr)),
+}
+
+fn eval_expr(e: Expr) -> i32 {
+    match e {
+        Expr::Lit(v) => { return v; }
+        Expr::Add(xs) => {
+            let mut acc: i32 = 0;
+            for x in xs {
+                acc = acc + eval_expr(x);
+            }
+            return acc;
+        }
+    }
+}
+
+fn main() {
+    let e = Expr::Add([Expr::Lit(2), Expr::Add([Expr::Lit(3), Expr::Lit(5)])]);
+    let r = eval_expr(e);
+    assert(r == 10);
+    print("P01b_OK=" + to_text(r));
+    return;
+}

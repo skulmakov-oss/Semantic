@@ -1,0 +1,80 @@
+// Independent module 1: domain model, evidence planes, and Q4/Q8 observation
+record Obs {
+    entity: text,
+    context: text,
+    sensor: text,
+    claim: quad,
+    confidence_hi: bool,
+}
+
+record EvidenceState {
+    truth_srcs: Sequence(text),
+    falsity_srcs: Sequence(text),
+    all_high_conf: bool,
+}
+
+fn text_lt_a8(a: text, b: text) -> bool {
+    let la = text_len(a);
+    let lb = text_len(b);
+    let lim = if la < lb { la } else { lb };
+    let mut i: u32 = 0u32;
+    while i < lim {
+        let ba = match text_byte_at(a, i) { Option::Some(x) => { x } Option::None => { 0u32 } };
+        let bb = match text_byte_at(b, i) { Option::Some(x) => { x } Option::None => { 0u32 } };
+        if ba != bb { return ba < bb; }
+        i = i + 1u32;
+    }
+    return la < lb;
+}
+
+fn sorted_insert_txt(xs: Sequence(text), v: text) -> Sequence(text) {
+    for x in xs { if x == v { return xs; } }
+    let mut out: Sequence(text) = [];
+    let mut placed = false;
+    for x in xs {
+        if !placed && text_lt_a8(v, x) {
+            out = push(out, v);
+            placed = true;
+        }
+        out = push(out, x);
+    }
+    if !placed { out = push(out, v); }
+    return out;
+}
+
+fn merge_obs(cur: EvidenceState, o: Obs) -> EvidenceState {
+    let mut ts = cur.truth_srcs;
+    let mut fs = cur.falsity_srcs;
+    if o.claim == T || o.claim == S { ts = sorted_insert_txt(ts, o.sensor); }
+    if o.claim == F || o.claim == S { fs = sorted_insert_txt(fs, o.sensor); }
+    return EvidenceState {
+        truth_srcs: ts,
+        falsity_srcs: fs,
+        all_high_conf: cur.all_high_conf && o.confidence_hi,
+    };
+}
+
+fn state_to_quad(st: EvidenceState) -> quad {
+    let ht = !is_empty(st.truth_srcs);
+    let hf = !is_empty(st.falsity_srcs);
+    if ht && hf { return S; }
+    if ht { return T; }
+    if hf { return F; }
+    return N;
+}
+
+record EntityCtxKey {
+    entity: text,
+    context: text,
+}
+
+fn aggregate_observations(obs_list: Sequence(Obs)) -> Map(EntityCtxKey, EvidenceState) {
+    let mut m: Map(EntityCtxKey, EvidenceState) = map_empty();
+    let empty_st = EvidenceState { truth_srcs: [], falsity_srcs: [], all_high_conf: true };
+    for o in obs_list {
+        let k = EntityCtxKey { entity: o.entity, context: o.context };
+        let cur = map_get(m, k, empty_st);
+        m = map_set(m, k, merge_obs(cur, o));
+    }
+    return m;
+}

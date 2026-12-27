@@ -1,0 +1,7 @@
+record Box<T> {
+    val: T,
+}
+
+fn main() {
+    return;
+}

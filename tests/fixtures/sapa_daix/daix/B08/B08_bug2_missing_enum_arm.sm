@@ -1,0 +1,8 @@
+enum Mode { Idle, Run, Fault }
+fn code(m: Mode) -> i32 {
+    match m {
+        Mode::Idle => { return 0; }
+        Mode::Run => { return 1; }
+    }
+}
+fn main() { let _ = code(Mode::Fault); return; }

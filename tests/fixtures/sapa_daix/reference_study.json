@@ -1,0 +1,53 @@
+{
+ "source": "SAPA-DAIX study, 2026-12-10, observed stdout",
+ "stdout": {
+  "inventory/P01b_indirect_recursive_adt_seq_fixed.sm": [
+   "P01b_FIXED_OK=10"
+  ],
+  "A02/A02_main.sm": [
+   "A02_OK:join_arity=6,dims=2/4/8"
+  ],
+  "A03/A03_main.sm": [
+   "A03_OK:norm=T,maint=F,miss=N,conf=S,stale=stale_only,comp=T,keys=4"
+  ],
+  "A04/A04_main.sm": [
+   "A04_OK:motor=S,door=F,lp_explodes=false,cls_explodes=true,t_impl_t=S,after_retract=T"
+  ],
+  "A06/A06_main.sm": [
+   "A06_OK:q4q8_rt=true,loss_witness=true,broken_caught=true,hyper_rt=true,formulas=16"
+  ],
+  "A07/A07_dsl_main.sm": [
+   "A07_DSL_OK"
+  ],
+  "A08/A08_main.sm": [
+   "A08_COMP_OK:safe=HALT_CONFLICT|aud=S|T:[S1_tach,]|F:[S2_flow,]|HC=true|q8=RUN_HIGH_CONF/RUN_DEGRADED_CONF"
+  ],
+  "A08/A08_flat.sm": [
+   "A08_FLAT_OK:p1n=S,p1m=F,p2n=T"
+  ],
+  "A09/A09_i32_wrap.sm": [
+   "I32_WRAPPED=-2147483648"
+  ],
+  "daix/B01/B01.sm": [
+   "B01:n=200,sum=9900,min=0,max=99,over80=40"
+  ],
+  "daix/B02/B02.sm": [
+   "B02:ok=2,err_no_eq=1,err_empty_k=1,err_bad_num=1,err_range=1,err_dup=1"
+  ],
+  "daix/B03/B03.sm": [
+   "B03:s1=ARMED,s2=RUNNING,s3=TRIPPED_CONFLICT,s4=LOCKOUT_UNKNOWN,s5=IDLE"
+  ],
+  "daix/B04/B04.sm": [
+   "B04:i32_u=5,txt_u=4,edge_f=2"
+  ],
+  "daix/B05/B05.sm": [
+   "B05:p=S,q=F,inv=true,lp_explodes=false"
+  ],
+  "daix/B06/B06.sm": [
+   "B06:safe=HALT_CONFLICT,maint=STOP,p2=RUN,eq_safe=true,eq_aud=false"
+  ],
+  "daix/B07/B07.sm": [
+   "B07:b1=MAINT_BYPASS,b2=TRIPPED_CONFLICT,b3=IDLE"
+  ]
+ }
+}

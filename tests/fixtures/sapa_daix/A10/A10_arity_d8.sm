@@ -1,0 +1,15 @@
+record RoleVal { role: text, entity: text }
+fn main() {
+    let d: i32 = 8;
+    let mut bs: Sequence(RoleVal) = [];
+    for i in 0..d {
+        bs = push(bs, RoleVal { role: "r" + to_text(i), entity: "e" + to_text(i) });
+    }
+    let mut seen: Map(text, bool) = map_empty();
+    for b in bs {
+        assert(!map_contains(seen, b.role));
+        seen = map_set(seen, b.role, true);
+    }
+    assert(map_len(seen) == d);
+    return;
+}

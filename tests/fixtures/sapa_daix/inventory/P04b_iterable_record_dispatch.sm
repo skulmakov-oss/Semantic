@@ -1,0 +1,27 @@
+record Range3 {
+    start: i32,
+}
+
+trait Iterable {
+    fn next(self: Self, index: i32) -> Option(i32);
+}
+
+impl Iterable for Range3 {
+    fn next(self: Self, index: i32) -> Option(i32) {
+        if index < 3 {
+            return Option::Some(self.start + index);
+        }
+        return Option::None;
+    }
+}
+
+fn main() {
+    let r = Range3 { start: 10 };
+    let mut sum: i32 = 0;
+    for x in r {
+        sum = sum + x;
+    }
+    assert(sum == 33);
+    print("P04b_OK=" + to_text(sum));
+    return;
+}

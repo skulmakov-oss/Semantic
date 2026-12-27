@@ -1,0 +1,6 @@
+fn main() {
+    let xs: Sequence(i32) = [10, 20];
+    let v = xs[5];
+    print(to_text(v));
+    return;
+}

@@ -1,0 +1,9 @@
+fn recurse(n: i32) -> i32 {
+    if n <= 0 { return 0; }
+    return 1 + recurse(n - 1);
+}
+fn main() {
+    let r = recurse(300);
+    assert(r == 300);
+    return;
+}

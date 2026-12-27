@@ -1,0 +1,22 @@
+record Tree {
+    val: i32,
+    children: Sequence(Tree),
+}
+
+fn sum_tree(t: Tree) -> i32 {
+    let mut total: i32 = t.val;
+    for child in t.children {
+        total = total + sum_tree(child);
+    }
+    return total;
+}
+
+fn main() {
+    let leaf1 = Tree { val: 3, children: [] };
+    let leaf2 = Tree { val: 4, children: [] };
+    let root = Tree { val: 10, children: [leaf1, leaf2] };
+    let s = sum_tree(root);
+    assert(s == 17);
+    print("P01a_OK=" + to_text(s));
+    return;
+}

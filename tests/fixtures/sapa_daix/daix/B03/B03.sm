@@ -1,0 +1,68 @@
+enum MachineState { Idle, Armed, Running, TrippedConflict, LockoutUnknown }
+record InterlockInput { cmd: text, door_closed: quad, pressure_ok: quad, e_stop: quad }
+
+fn state_name(s: MachineState) -> text {
+    match s {
+        MachineState::Idle => { return "IDLE"; }
+        MachineState::Armed => { return "ARMED"; }
+        MachineState::Running => { return "RUNNING"; }
+        MachineState::TrippedConflict => { return "TRIPPED_CONFLICT"; }
+        MachineState::LockoutUnknown => { return "LOCKOUT_UNKNOWN"; }
+        _ => { return "UNKNOWN"; }
+    }
+}
+
+fn step(st: MachineState, inp: InterlockInput) -> MachineState {
+    // Conflict on ANY safety sensor immediately trips to TrippedConflict (never ignored!)
+    if inp.door_closed == S || inp.pressure_ok == S || inp.e_stop == S {
+        return MachineState::TrippedConflict;
+    }
+    // Active E-stop forces Idle unless conflict already tripped
+    if inp.e_stop == T {
+        return MachineState::Idle;
+    }
+    // Unknown on any safety sensor blocks Armed/Running and enters LockoutUnknown
+    if inp.door_closed == N || inp.pressure_ok == N || inp.e_stop == N {
+        if inp.cmd == "reset" { return MachineState::Idle; }
+        return MachineState::LockoutUnknown;
+    }
+    let all_safe = (inp.door_closed == T) && (inp.pressure_ok == T) && (inp.e_stop == F);
+    match st {
+        MachineState::Idle => {
+            if inp.cmd == "arm" && all_safe { return MachineState::Armed; }
+            return MachineState::Idle;
+        }
+        MachineState::Armed => {
+            if inp.cmd == "start" && all_safe { return MachineState::Running; }
+            if inp.cmd == "reset" { return MachineState::Idle; }
+            return MachineState::Armed;
+        }
+        MachineState::Running => {
+            if !all_safe || inp.cmd == "stop" { return MachineState::Idle; }
+            return MachineState::Running;
+        }
+        MachineState::TrippedConflict => {
+            if inp.cmd == "reset" && all_safe { return MachineState::Idle; }
+            return MachineState::TrippedConflict;
+        }
+        MachineState::LockoutUnknown => {
+            if inp.cmd == "reset" && all_safe { return MachineState::Idle; }
+            return MachineState::LockoutUnknown;
+        }
+        _ => { return MachineState::Idle; }
+    }
+}
+
+fn main() {
+    let s0 = MachineState::Idle;
+    let s1 = step(s0, InterlockInput { cmd: "arm", door_closed: T, pressure_ok: T, e_stop: F });
+    let s2 = step(s1, InterlockInput { cmd: "start", door_closed: T, pressure_ok: T, e_stop: F });
+    let s3 = step(s2, InterlockInput { cmd: "tick", door_closed: S, pressure_ok: T, e_stop: F });
+    let s4 = step(s3, InterlockInput { cmd: "start", door_closed: N, pressure_ok: T, e_stop: F });
+    let s5 = step(s4, InterlockInput { cmd: "reset", door_closed: T, pressure_ok: T, e_stop: F });
+    assert(state_name(s1) == "ARMED" && state_name(s2) == "RUNNING");
+    assert(state_name(s3) == "TRIPPED_CONFLICT" && state_name(s4) == "LOCKOUT_UNKNOWN" && state_name(s5) == "IDLE");
+    print("B03:s1=" + state_name(s1) + ",s2=" + state_name(s2) + ",s3=" + state_name(s3)
+        + ",s4=" + state_name(s4) + ",s5=" + state_name(s5));
+    return;
+}

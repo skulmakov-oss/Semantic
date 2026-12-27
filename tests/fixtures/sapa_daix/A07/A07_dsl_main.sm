@@ -1,0 +1,112 @@
+// L4 data-driven DSL interpreter with user-registered custom operations (no compiler/core change)
+record DslOp {
+    name: text,
+    arity: i32,
+    fn1: Option(Closure(quad -> quad)),
+    fn2: Option(Closure((quad, quad) -> quad)),
+}
+
+record DslRegistry {
+    ops: Map(text, DslOp),
+}
+
+fn reg_empty() -> DslRegistry {
+    let m: Map(text, DslOp) = map_empty();
+    return DslRegistry { ops: m };
+}
+
+fn reg_unary(r: DslRegistry, name: text, f: Closure(quad -> quad)) -> DslRegistry {
+    let none2: Option(Closure((quad, quad) -> quad)) = Option::None;
+    return DslRegistry {
+        ops: map_set(r.ops, name, DslOp { name, arity: 1, fn1: Option::Some(f), fn2: none2 }),
+    };
+}
+
+fn reg_binary(r: DslRegistry, name: text, f: Closure((quad, quad) -> quad)) -> DslRegistry {
+    let none1: Option(Closure(quad -> quad)) = Option::None;
+    return DslRegistry {
+        ops: map_set(r.ops, name, DslOp { name, arity: 2, fn1: none1, fn2: Option::Some(f) }),
+    };
+}
+
+fn eval_dsl(r: DslRegistry, env: Map(text, quad), prog: Sequence(text), max_ops: i32) -> Result(quad, text) {
+    let mut stk: Sequence(quad) = [];
+    let mut steps: i32 = 0;
+    for tok in prog {
+        steps = steps + 1;
+        if steps > max_ops { return Result::Err("dsl_budget_exceeded"); }
+        if text_starts_with(tok, "$") {
+            if !map_contains(env, tok) { return Result::Err("unknown_var:" + tok); }
+            stk = push(stk, map_get(env, tok, N));
+        } else if map_contains(r.ops, tok) {
+            let dummy = DslOp { name: "", arity: 0, fn1: Option::None, fn2: Option::None };
+            let op = map_get(r.ops, tok, dummy);
+            if op.arity == 1 {
+                if len(stk) < 1 { return Result::Err("stack_underflow:" + tok); }
+                let a = stk[len(stk) - 1];
+                stk = pop(stk);
+                match op.fn1 {
+                    Option::Some(f) => { stk = push(stk, f(a)); }
+                    Option::None => { return Result::Err("bad_op_schema:" + tok); }
+                }
+            } else if op.arity == 2 {
+                if len(stk) < 2 { return Result::Err("stack_underflow:" + tok); }
+                let b = stk[len(stk) - 1];
+                stk = pop(stk);
+                let a = stk[len(stk) - 1];
+                stk = pop(stk);
+                match op.fn2 {
+                    Option::Some(f) => { stk = push(stk, f((a, b))); }
+                    Option::None => { return Result::Err("bad_op_schema:" + tok); }
+                }
+            } else {
+                return Result::Err("unsupported_arity:" + tok);
+            }
+        } else {
+            return Result::Err("unknown_op:" + tok);
+        }
+    }
+    if len(stk) != 1 { return Result::Err("invalid_final_stack"); }
+    return Result::Ok(stk[0]);
+}
+
+fn main() {
+    let mut reg = reg_empty();
+    let f_not: Closure(quad -> quad) = (a => qtruth_not(a));
+    let f_and: Closure((quad, quad) -> quad) = (p => { let (a, b) = p; qtruth_and(a, b) });
+    let f_join: Closure((quad, quad) -> quad) = (p => { let (a, b) = p; a || b });
+    reg = reg_unary(reg, "NOT", f_not);
+    reg = reg_binary(reg, "AND", f_and);
+    reg = reg_binary(reg, "JOIN", f_join);
+
+    // Extend DSL with a brand-new user-defined operator "SAFE_GATE" without editing eval_dsl or compiler!
+    let f_safe: Closure((quad, quad) -> quad) = (p => {
+        let (a, b) = p;
+        if a == S || b == S { S } else if a == N || b == N { N } else { qtruth_and(a, b) }
+    });
+    reg = reg_binary(reg, "SAFE_GATE", f_safe);
+
+    let mut env: Map(text, quad) = map_empty();
+    env = map_set(env, "$s1", T);
+    env = map_set(env, "$s2", F);
+    env = map_set(env, "$s3", N);
+
+    // Positive: ($s1 JOIN $s2) -> S; then S SAFE_GATE $s3 -> S
+    match eval_dsl(reg, env, ["$s1", "$s2", "JOIN", "$s3", "SAFE_GATE"], 20) {
+        Result::Ok(q) => { assert(q == S); }
+        Result::Err(_) => { assert(false); }
+    }
+
+    // Negative 1: unknown op rejected
+    match eval_dsl(reg, env, ["$s1", "BOGUS"], 20) {
+        Result::Err(m) => { assert(m == "unknown_op:BOGUS"); }
+        Result::Ok(_) => { assert(false); }
+    }
+    // Negative 2: budget cap rejected
+    match eval_dsl(reg, env, ["$s1", "$s2", "JOIN"], 2) {
+        Result::Err(m) => { assert(m == "dsl_budget_exceeded"); }
+        Result::Ok(_) => { assert(false); }
+    }
+    print("A07_DSL_OK");
+    return;
+}
