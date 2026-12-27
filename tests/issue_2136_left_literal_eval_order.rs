@@ -206,10 +206,33 @@ fn function_listing(listing: &str, name: &str) -> String {
     out
 }
 
+/// The highest register each function of a disassembly references, in
+/// listing order (`None` for a function that references none).
+fn highest_registers(listing: &str) -> Vec<(String, Option<usize>)> {
+    let mut out: Vec<(String, Option<usize>)> = Vec::new();
+    for line in listing.lines() {
+        if let Some(rest) = line.strip_prefix("fn ") {
+            let name = rest.split(':').next().unwrap_or_default().to_string();
+            out.push((name, None));
+            continue;
+        }
+        let Some((_, highest)) = out.last_mut() else {
+            continue;
+        };
+        for tok in line.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if let Some(n) = tok.strip_prefix('r').and_then(|d| d.parse::<usize>().ok()) {
+                *highest = Some(highest.map_or(n, |h: usize| h.max(n)));
+            }
+        }
+    }
+    out
+}
+
 /// `subject` (unsuffixed left literal) and `reference` (the same program with
 /// the left literal suffixed) behave the same at O0 and O1: same outcome and
-/// Steps without a limit, at the last step and one step before it, and the
-/// same instruction stream up to register numbers. Returns the O0 outcome.
+/// Steps without a limit, at the last step and one step before it, the
+/// same instruction stream up to register numbers, and the same number of
+/// registers in every function. Returns the O0 outcome.
 fn same_as_reference(label: &str, subject: &str, reference: &str) -> Outcome {
     let mut first = None;
     for opt in OPTS {
@@ -233,6 +256,11 @@ fn same_as_reference(label: &str, subject: &str, reference: &str) -> Outcome {
             shape(&da),
             shape(&db),
             "{label} {opt}: instruction order differs from the reference\nsubject:\n{da}\nreference:\n{db}"
+        );
+        assert_eq!(
+            highest_registers(&da),
+            highest_registers(&db),
+            "{label} {opt}: register count differs from the reference\nsubject:\n{da}\nreference:\n{db}"
         );
         if first.is_none() {
             first = Some(oa);
@@ -635,11 +663,7 @@ fn main() {{
             assert_eq!(got.outcome, "ok", "{name} {opt}: {got:?}");
             let listing = disasm(&art);
             let main = function_listing(&listing, "main");
-            let highest = main
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter_map(|tok| tok.strip_prefix('r')?.parse::<usize>().ok())
-                .max()
-                .expect("registers");
+            let highest = highest_registers(&main)[0].1.expect("registers");
             // Without reclamation the records alone would reach r{RECORDS * 5};
             // every one of them is still built.
             assert!(
@@ -683,6 +707,131 @@ fn nested_chain_matches_reference_and_is_linear() {
     };
     let (a, b, c) = (size(4), size(8), size(12));
     assert_eq!(b - a, c - b, "instruction count is not linear: {a} {b} {c}");
+}
+
+/// `let _ = <lit> + f();` repeated `n` times, with `f() -> i64`. Statement
+/// temporaries are not reclaimed (only literal aggregates are, #2120), so the
+/// function's highest register grows with `n`.
+fn repeated(lit: &str, n: usize) -> String {
+    format!(
+        "fn f() -> i64 {{ return 1i64; }}\nfn main() {{\n{}    return;\n}}\n",
+        format!("    let _ = {lit} + f();\n").repeat(n)
+    )
+}
+
+/// The verified-local register budget boundary is the base's for every
+/// number of unary signs: six registers per statement (the literal's four,
+/// the call result and the sum), so 682 statements reach r4091 and pass,
+/// and 683 need r4097 and fail exactly as on the base and as the suffixed
+/// form does. Before R1, `-5` failed from 513 statements and `- -5` from 410.
+#[test]
+fn register_budget_boundary_matches_the_base() {
+    for lit in ["5", "-5", "- -5", "- - -5", "-5i64", "- -5i64"] {
+        for opt in OPTS {
+            let art = build(&repeated(lit, 682), opt, "budget_682");
+            assert_eq!(
+                highest_registers(&disasm(&art)),
+                [("f".to_string(), Some(3)), ("main".to_string(), Some(4091))],
+                "{lit} {opt}"
+            );
+            let got = run(&art, Some(1_000_000));
+            assert_eq!(
+                (got.outcome.as_str(), got.steps),
+                ("ok", 7503),
+                "{lit} {opt}"
+            );
+            let scratch = Scratch::new("budget_683");
+            std::fs::write(scratch.0.join("main.sm"), repeated(lit, 683)).expect("write");
+            let out = smc(
+                &scratch.0,
+                &["compile", "main.sm", "-o", "bad.smc", "--opt-level", opt],
+            );
+            assert!(!out.status.success(), "{lit} {opt}: 683 must fail");
+            assert!(
+                text(&out).contains(
+                    "function 'main': function references register r4097, exceeding the register budget of 4096; requires 4098 register slots"
+                ),
+                "{lit} {opt}: {}",
+                text(&out)
+            );
+            assert!(!scratch.0.join("bad.smc").exists(), "{lit} {opt}");
+        }
+    }
+}
+
+/// Register parity with the suffixed form, one statement, wide and i32 peers.
+#[test]
+fn register_count_matches_the_suffixed_form() {
+    let wide = [
+        "5",
+        "+5",
+        "-5",
+        "- -5",
+        "- - -5",
+        "5000000000",
+        "-5000000000",
+    ];
+    for lit in wide {
+        let main = |l: &str| {
+            format!(
+                "fn f() -> i64 {{ return 1i64; }}\nfn main() {{ let _ = {l} + f(); return; }}\n"
+            )
+        };
+        same_as_reference(
+            &format!("parity_i64_{lit}"),
+            &main(lit),
+            &main(&format!("{lit}i64")),
+        );
+        let art = build(&main(lit), "O0", "parity_pin");
+        assert_eq!(
+            highest_registers(&function_listing(&disasm(&art), "main")),
+            [("main".to_string(), Some(5))],
+            "{lit}: four literal registers, the call and the sum"
+        );
+    }
+    for lit in ["5", "+5", "-5", "- -5", "- - -5"] {
+        let main = |l: &str| {
+            format!("fn f() -> i32 {{ return 1; }}\nfn main() {{ let _ = {l} + f(); return; }}\n")
+        };
+        same_as_reference(
+            &format!("parity_i32_{lit}"),
+            &main(lit),
+            &main(&format!("{lit}i32")),
+        );
+    }
+}
+
+/// Repeated unary signs on the left of a block, `if`, `match` and a `loop`
+/// expression with `if`/`match` inside, two statements in a row each.
+#[test]
+fn negated_literals_before_control_flow_match_the_reference() {
+    let shapes = [
+        ("block", "{ let t = f(); t }"),
+        ("if", "if c { f() } else { 2i64 }"),
+        ("match", "match n { 0 => { f() } _ => { 3i64 } }"),
+        (
+            "loop",
+            "loop { if n > 2 { break f(); } match n { 7 => { n = 0; } _ => { n = n + 1; } } }",
+        ),
+    ];
+    for lit in ["- -5", "- - - -5"] {
+        for (name, rhs) in shapes {
+            let main = |l: &str| {
+                format!(
+                    "fn f() -> i64 {{ return 1i64; }}\n\
+                     fn main() {{ let c = true; let mut n = 0; \
+                     let a = {l} + {rhs}; n = 0; let b = {l} + {rhs}; \
+                     assert(a == b); return; }}\n"
+                )
+            };
+            let outcome = same_as_reference(
+                &format!("signs_{name}_{lit}"),
+                &main(lit),
+                &main(&format!("{lit}i64")),
+            );
+            assert_eq!(outcome.outcome, "ok", "{name} {lit}: {outcome:?}");
+        }
+    }
 }
 
 /// Typing is unchanged: out-of-range literals, mixed families and an

@@ -7013,28 +7013,29 @@ fn lower_expr_with_expected(
             // The left operand is still evaluated first (source_semantics.md,
             // "Deterministic Evaluation Order"). A literal load has no side
             // effect of its own, but it costs Steps, so emitting it after its
-            // peer is observable at a quota boundary. The right operand's type
-            // is only known once it has been lowered, so an unsuffixed left
-            // literal is lowered first against the outer expectation, and if
-            // the right operand then turns out to be a wide integer, the
-            // literal's own instructions are replaced in place by `$int_const`
-            // into the same result register - the shape a suffixed literal
-            // has. That register is allocated before the right operand is
-            // lowered, so a function relowered with reclaimed aggregate
-            // registers (#2120) cannot hand it to the right operand. The
-            // `$int_const` argument registers are allocated afterwards; they
-            // are written and consumed inside the literal's own instructions,
-            // before any instruction of the right operand runs.
-            let left_lit = match int_literal_value(*left, arena) {
-                Some((None, value)) => Some(value),
-                _ => None,
-            };
+            // peer is observable at a quota boundary. The literal's width is
+            // known only once the right operand has been lowered, so:
+            // - the literal's result register is allocated before the right
+            //   operand, so a function relowered with reclaimed aggregate
+            //   registers (#2120) cannot hand it to the right operand;
+            // - the right operand is lowered once;
+            // - the literal is then lowered into its own buffer against the
+            //   right operand's wide family (or the outer expectation), its
+            //   last instruction is redirected to the reserved register and
+            //   the register it allocated for that is given back, and the
+            //   buffer is inserted before the right operand's instructions.
+            // The literal's temporaries are allocated after the right operand
+            // but are written and consumed inside the literal's own
+            // instructions, before any instruction of the right operand runs,
+            // and the literal uses exactly as many registers as it would have
+            // without this reordering.
+            let left_untyped = matches!(int_literal_value(*left, arena), Some((None, _)));
             let right_untyped = matches!(int_literal_value(*right, arena), Some((None, _)));
-            let (lr, lt, rr, rt) = if let (Some(value), false) = (left_lit, right_untyped) {
+            let (lr, lt, rr, rt) = if left_untyped && !right_untyped {
                 let left_start = out.len();
-                let next_before_left = *next;
-                let left_lowered = lower_expr_with_expected(
-                    *left,
+                let lr = alloc(next)?;
+                let (rr, rt) = lower_expr_with_expected(
+                    *right,
                     arena,
                     next,
                     out,
@@ -7048,45 +7049,41 @@ fn lower_expr_with_expected(
                     closure_state,
                     ownership_events,
                     lowered_locals,
-                );
-                // A literal outside i32 cannot be lowered without an integer
-                // family; keep its result register reserved all the same.
-                let (lr, left_lowered) = match left_lowered {
-                    Ok((lr, lt)) => (lr, Ok(lt)),
-                    Err(err) => {
-                        out.truncate(left_start);
-                        *next = next_before_left;
-                        (alloc(next)?, Err(err))
-                    }
+                )?;
+                let left_expected = if matches!(rt, Type::Int(_)) {
+                    Some(rt.clone())
+                } else {
+                    expected
                 };
-                let left_end = out.len();
-                let (rr, rt) = lower_expr_with_expected(
-                    *right,
+                let mut literal = Vec::new();
+                let (result, lt) = lower_expr_with_expected(
+                    *left,
                     arena,
                     next,
-                    out,
+                    &mut literal,
                     env,
                     loop_stack,
                     fn_table,
                     record_table,
                     adt_table,
-                    expected,
+                    left_expected,
                     ret_ty,
                     closure_state,
                     ownership_events,
                     lowered_locals,
                 )?;
-                let lt = match (left_lowered, &rt) {
-                    (Ok(lt), Type::Int(_)) if lt == rt => lt,
-                    (_, Type::Int(kind)) => {
-                        let mut literal = Vec::with_capacity(4);
-                        let (_, lt) =
-                            emit_int_const_to(*kind, value, Some(lr), next, &mut literal)?;
-                        out.splice(left_start..left_end, literal);
-                        lt
-                    }
-                    (left_lowered, _) => left_lowered?,
-                };
+                if result.checked_add(1) != Some(*next)
+                    || !redirect_last_dst(&mut literal, result, lr)
+                {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: "internal: unsuffixed left literal did not end in its own result register"
+                            .to_string(),
+                    });
+                }
+                *next = result;
+                out.splice(left_start..left_start, literal);
                 (lr, lt, rr, rt)
             } else {
                 let (lr, lt) = lower_expr_with_expected(
@@ -24099,18 +24096,6 @@ fn emit_int_const(
     next: &mut u16,
     out: &mut Vec<IrInstr>,
 ) -> Result<(u16, Type), FrontendError> {
-    emit_int_const_to(kind, value, None, next, out)
-}
-
-/// As `emit_int_const`; `dst`, when given, is an already allocated result
-/// register (the argument registers are still allocated here).
-fn emit_int_const_to(
-    kind: IntKind,
-    value: i128,
-    dst: Option<u16>,
-    next: &mut u16,
-    out: &mut Vec<IrInstr>,
-) -> Result<(u16, Type), FrontendError> {
     if !kind.contains(value) {
         return Err(FrontendError {
             detail: None,
@@ -24132,16 +24117,37 @@ fn emit_int_const_to(
         out.push(IrInstr::LoadU32 { dst, val });
         args.push(dst);
     }
-    let dst = match dst {
-        Some(dst) => dst,
-        None => alloc(next)?,
-    };
+    let dst = alloc(next)?;
     out.push(IrInstr::Call {
         dst: Some(dst),
         name: "$int_const".to_string(),
         args,
     });
     Ok((dst, Type::Int(kind)))
+}
+
+/// #2136: makes the last instruction of a lowered literal write `to` instead
+/// of `from`. A literal's result is always written by its last instruction;
+/// `false` (nothing changed) for any other shape.
+fn redirect_last_dst(instrs: &mut [IrInstr], from: u16, to: u16) -> bool {
+    let dst = match instrs.last_mut() {
+        Some(
+            IrInstr::LoadI32 { dst, .. }
+            | IrInstr::LoadU32 { dst, .. }
+            | IrInstr::LoadF64 { dst, .. }
+            | IrInstr::LoadFx { dst, .. }
+            | IrInstr::SubI32 { dst, .. }
+            | IrInstr::SubFx { dst, .. }
+            | IrInstr::SubF64 { dst, .. }
+            | IrInstr::Call { dst: Some(dst), .. },
+        ) => dst,
+        _ => return false,
+    };
+    if *dst != from {
+        return false;
+    }
+    *dst = to;
+    true
 }
 
 #[cfg(test)]
