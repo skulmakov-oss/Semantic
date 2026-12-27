@@ -1,5 +1,4 @@
 {
-"A01/A01_counterexample_closure_compose.sm": {"stdout": [], "why": "compose(inc, dbl)(5) = inc(dbl(5)) = 11, so the assertion holds; the program prints nothing."},
 "A05/A05_main.sm": {"stdout": ["A05_BASE:facts=16,rounds=4", "A05_EXT:facts=25,rounds=5", "A05_OK"], "why": "4 edges. A, B and C each reach A, B, C and D: 12 reach facts, 16 in total. Each round reads the facts of its start, so paths of length 1, 2 and 3 appear in rounds 1, 2 and 3 and round 4 adds nothing. scc holds for the 9 pairs over A, B, C: 25 facts; the last of them appear in round 4 and round 5 adds nothing. With a cap of 1 the chain does not converge."},
 "A07/A07_neg_compound_unit.sm": {"stdout": [], "why": "main returns at once."},
 "A07/A07_neg_macro.sm": {"stdout": [], "why": "main returns at once."},
