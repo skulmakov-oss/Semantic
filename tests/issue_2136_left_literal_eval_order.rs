@@ -30,6 +30,12 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Scratch {
+        // Case names hold operators such as `<<` or `|`, which Windows
+        // refuses in a path, so only ASCII letters and digits are kept.
+        let name: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
         let dir = std::env::temp_dir().join(format!(
             "sm-issue-2136-{}-{}-{}",
             name,
