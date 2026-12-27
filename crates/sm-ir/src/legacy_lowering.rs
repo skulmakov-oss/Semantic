@@ -7008,13 +7008,33 @@ fn lower_expr_with_expected(
                 expected
             };
             // SEP-W4: mirrors the checker - an unsuffixed integer literal
-            // operand adopts the other operand's wide integer family. A literal
-            // left operand is loaded after its peer (literal loads are pure).
-            let left_untyped = matches!(int_literal_value(*left, arena), Some((None, _)));
+            // operand adopts the other operand's wide integer family.
+            //
+            // The left operand is still evaluated first (source_semantics.md,
+            // "Deterministic Evaluation Order"). A literal load has no side
+            // effect of its own, but it costs Steps, so emitting it after its
+            // peer is observable at a quota boundary. The right operand's type
+            // is only known once it has been lowered, so an unsuffixed left
+            // literal is lowered first against the outer expectation, and if
+            // the right operand then turns out to be a wide integer, the
+            // literal's own instructions are replaced in place by `$int_const`
+            // into the same result register - the shape a suffixed literal
+            // has. That register is allocated before the right operand is
+            // lowered, so a function relowered with reclaimed aggregate
+            // registers (#2120) cannot hand it to the right operand. The
+            // `$int_const` argument registers are allocated afterwards; they
+            // are written and consumed inside the literal's own instructions,
+            // before any instruction of the right operand runs.
+            let left_lit = match int_literal_value(*left, arena) {
+                Some((None, value)) => Some(value),
+                _ => None,
+            };
             let right_untyped = matches!(int_literal_value(*right, arena), Some((None, _)));
-            let (lr, lt, rr, rt) = if left_untyped && !right_untyped {
-                let (rr, rt) = lower_expr_with_expected(
-                    *right,
+            let (lr, lt, rr, rt) = if let (Some(value), false) = (left_lit, right_untyped) {
+                let left_start = out.len();
+                let next_before_left = *next;
+                let left_lowered = lower_expr_with_expected(
+                    *left,
                     arena,
                     next,
                     out,
@@ -7028,14 +7048,20 @@ fn lower_expr_with_expected(
                     closure_state,
                     ownership_events,
                     lowered_locals,
-                )?;
-                let left_expected = if matches!(rt, Type::Int(_)) {
-                    Some(rt.clone())
-                } else {
-                    expected
+                );
+                // A literal outside i32 cannot be lowered without an integer
+                // family; keep its result register reserved all the same.
+                let (lr, left_lowered) = match left_lowered {
+                    Ok((lr, lt)) => (lr, Ok(lt)),
+                    Err(err) => {
+                        out.truncate(left_start);
+                        *next = next_before_left;
+                        (alloc(next)?, Err(err))
+                    }
                 };
-                let (lr, lt) = lower_expr_with_expected(
-                    *left,
+                let left_end = out.len();
+                let (rr, rt) = lower_expr_with_expected(
+                    *right,
                     arena,
                     next,
                     out,
@@ -7044,12 +7070,23 @@ fn lower_expr_with_expected(
                     fn_table,
                     record_table,
                     adt_table,
-                    left_expected,
+                    expected,
                     ret_ty,
                     closure_state,
                     ownership_events,
                     lowered_locals,
                 )?;
+                let lt = match (left_lowered, &rt) {
+                    (Ok(lt), Type::Int(_)) if lt == rt => lt,
+                    (_, Type::Int(kind)) => {
+                        let mut literal = Vec::with_capacity(4);
+                        let (_, lt) =
+                            emit_int_const_to(*kind, value, Some(lr), next, &mut literal)?;
+                        out.splice(left_start..left_end, literal);
+                        lt
+                    }
+                    (left_lowered, _) => left_lowered?,
+                };
                 (lr, lt, rr, rt)
             } else {
                 let (lr, lt) = lower_expr_with_expected(
@@ -24062,6 +24099,18 @@ fn emit_int_const(
     next: &mut u16,
     out: &mut Vec<IrInstr>,
 ) -> Result<(u16, Type), FrontendError> {
+    emit_int_const_to(kind, value, None, next, out)
+}
+
+/// As `emit_int_const`; `dst`, when given, is an already allocated result
+/// register (the argument registers are still allocated here).
+fn emit_int_const_to(
+    kind: IntKind,
+    value: i128,
+    dst: Option<u16>,
+    next: &mut u16,
+    out: &mut Vec<IrInstr>,
+) -> Result<(u16, Type), FrontendError> {
     if !kind.contains(value) {
         return Err(FrontendError {
             detail: None,
@@ -24083,7 +24132,10 @@ fn emit_int_const(
         out.push(IrInstr::LoadU32 { dst, val });
         args.push(dst);
     }
-    let dst = alloc(next)?;
+    let dst = match dst {
+        Some(dst) => dst,
+        None => alloc(next)?,
+    };
     out.push(IrInstr::Call {
         dst: Some(dst),
         name: "$int_const".to_string(),
