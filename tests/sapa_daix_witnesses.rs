@@ -10,7 +10,9 @@
 //!
 //! `expected.json` alone proves nothing: every row must agree with S12, and
 //! `study` and `derived` rows must also equal their own file. `snapshot` marks
-//! a result nothing independent confirms; `why` gives the reason.
+//! a result nothing independent confirms; `why` gives the reason. S12 recorded
+//! neither the stderr text of failing runs nor the position of compile errors,
+//! so those parts of `expected.json` are snapshots in every row.
 //!
 //! Every compiling probe is verified and run at O0 and O1. Its output is taken
 //! twice: from the CLI, which stops at the default 100,000 Steps
@@ -21,7 +23,8 @@
 //! compile (`*_neg_*` / `*_negative`). They keep their names and their bytes.
 //!
 //! Nothing is compiled or run before `admit` has accepted the whole fixture:
-//! `observe` takes a `Probe`, and only an admitted fixture hands one out. This
+//! `observe` takes a `Probe`, only an admitted fixture hands one out, and `smc`
+//! compiles a copy written from the admitted bytes, not the files on disk. This
 //! holds for a single filtered test as well.
 
 use serde_json::Value;
@@ -59,6 +62,8 @@ const PINNED: [(&str, &str); 4] = [
 /// The Step limit of the SEP-W5 S12 differential: every probe reaches its own outcome.
 const S12_STEPS: u64 = 5_000_000;
 const METRICS: &str = "{\"schema\":\"semantic.run.metrics/0.1\"";
+const NO_FILE_HOST: &str = "ABI FsRead failure [Unavailable]: \
+    host boundary does not provide this application operation";
 const PRIV_ESCALATION: &str = "A07/A07_neg_priv_escalation.sm";
 
 type Check = Result<(), String>;
@@ -318,12 +323,14 @@ fn inputs() -> Inputs {
 
 struct Admitted {
     rows: Vec<Value>,
+    files: BTreeMap<String, Vec<u8>>,
     refs: References,
 }
 
 /// A probe of an admitted fixture: the only thing `observe` accepts.
 struct Probe<'a> {
     row: &'a Value,
+    files: &'a BTreeMap<String, Vec<u8>>,
 }
 
 /// Sealed files, exact inventory, paths, raw hashes and sources, in that order.
@@ -348,6 +355,7 @@ fn admit(inputs: &Inputs) -> Result<Admitted, String> {
     check_sources(&inputs.rows, &refs)?;
     Ok(Admitted {
         rows: inputs.rows.clone(),
+        files: inputs.files.clone(),
         refs,
     })
 }
@@ -355,8 +363,11 @@ fn admit(inputs: &Inputs) -> Result<Admitted, String> {
 impl Admitted {
     fn probe(&self, id: &str) -> Result<Probe<'_>, String> {
         let row = self.rows.iter().find(|row| probe_id(row) == id);
-        row.map(|row| Probe { row })
-            .ok_or_else(|| format!("'{id}' is not an admitted probe"))
+        row.map(|row| Probe {
+            row,
+            files: &self.files,
+        })
+        .ok_or_else(|| format!("'{id}' is not an admitted probe"))
     }
 }
 
@@ -436,19 +447,27 @@ fn printed(bytes: &[u8]) -> Result<Vec<String>, String> {
 /// Compiles one probe at one level. `Err` holds the failed compiler run.
 fn observe(probe: &Probe, opt: &str, tag: &str) -> Result<Observed, Ran> {
     let id = probe_id(probe.row);
-    let path = root().join(id);
-    let dir = path.parent().unwrap();
-    let art = std::env::temp_dir().join(format!(
-        "sapa_daix_{}_{tag}_{}_{opt}.smc",
+    let (folder, name) = id.rsplit_once('/').unwrap();
+    let work = std::env::temp_dir().join(format!(
+        "sapa_daix_{}_{tag}_{}_{opt}",
         std::process::id(),
         id.replace('/', "_")
     ));
-    let _ = std::fs::remove_file(&art);
-    let name = path.file_name().unwrap().to_str().unwrap();
+    let dir = work.as_path();
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    // The probe and the files it may import, from the admitted bytes.
+    for (other, bytes) in probe.files {
+        if let Some((_, file)) = other.rsplit_once('/').filter(|(f, _)| *f == folder) {
+            std::fs::write(dir.join(file), bytes).unwrap();
+        }
+    }
+    let art = dir.join("probe.smc");
     let file = art.to_str().unwrap();
     let compiled = smc(dir, &["compile", name, "-o", file, "--opt-level", opt]);
     if !compiled.ok() {
         assert!(!art.exists(), "{id} {opt}: a failed build left an artifact");
+        std::fs::remove_dir_all(dir).unwrap();
         return Err(compiled);
     }
 
@@ -468,7 +487,7 @@ fn observe(probe: &Probe, opt: &str, tag: &str) -> Result<Observed, Ran> {
         plain: smc(dir, &["run-smc", file]),
         printed: printed(&bytes),
     };
-    let _ = std::fs::remove_file(&art);
+    std::fs::remove_dir_all(dir).unwrap();
     Ok(observed)
 }
 
@@ -549,9 +568,24 @@ fn check_run(row: &Value, opt: &str, seen: &Observed) -> Result<u64, String> {
         ensure(stderr == strings(&row["stderr"]), || {
             format!("{at}: stderr {stderr:?}")
         })?;
-        ensure(seen.printed.is_err(), || format!("{at}: in process: ok"))?;
+        // The other two routes fail for the same reason. They have no capability
+        // profile, so there the host does not offer the file read at all.
+        let mut cause = stderr.last().cloned().unwrap_or_default();
+        if row["outcome"] == "capability_denied" {
+            cause = NO_FILE_HOST.to_string();
+        }
+        ensure(seen.printed.as_ref() == Err(&cause), || {
+            format!("{at}: in process: {:?}", seen.printed)
+        })?;
         ensure(seen.plain.failed() && seen.plain.stdout.is_empty(), || {
             format!("{at}: plain run: {:?}", seen.plain)
+        })?;
+        // Plain mode stops at its own, lower Step limit.
+        if cause == "quota exceeded: Steps limit=5000000 used=5000001" {
+            cause = "quota exceeded: Steps limit=100000 used=100001".to_string();
+        }
+        ensure(lines(&seen.plain.stderr) == [cause], || {
+            format!("{at}: plain stderr: {:?}", seen.plain.stderr)
         })?;
     }
     metrics["counters"]["steps"]
@@ -705,6 +739,12 @@ fn nothing_runs_unless_the_whole_fixture_is_admitted() {
 
     // An admitted fixture still hands out only its own probes.
     refused(&good, "../w5r_gap04/A01_core.sm", "not an admitted probe");
+
+    // `smc` compiles the admitted bytes, whatever the disk holds by then.
+    let mut fixture = admit(&good).unwrap();
+    let broken = b"not a program".to_vec();
+    fixture.files.insert(id.to_string(), broken);
+    assert!(observe(&fixture.probe(id).unwrap(), "O0", "bytes").is_err());
 
     // Control: the same route does start `smc` for an admitted probe.
     let before = SMC_CALLS.get();
@@ -892,6 +932,17 @@ fn wrong_stdout_and_quota_receipts_with_exit_0_are_rejected() {
     let mut seen = good;
     seen.plain.stderr = std::mem::take(&mut seen.plain.stdout);
     rejected(check_run(&row(printing), "O1", &seen), "stdout");
+
+    // A failing probe must fail for the recorded reason on every route.
+    let trap = "A09/A09_div_zero.sm";
+    let good = observe(&admitted().probe(trap).unwrap(), "O1", "neg").unwrap();
+    check_run(&row(trap), "O1", &good).unwrap();
+    let mut seen = good.clone();
+    seen.printed = Err("other".into());
+    rejected(check_run(&row(trap), "O1", &seen), "in process");
+    let mut seen = good;
+    seen.plain.stderr = "other\n".into();
+    rejected(check_run(&row(trap), "O1", &seen), "plain stderr");
 
     let quota = "A09/A09_quota_steps.sm";
     let mut seen = observe(&admitted().probe(quota).unwrap(), "O1", "neg").unwrap();
