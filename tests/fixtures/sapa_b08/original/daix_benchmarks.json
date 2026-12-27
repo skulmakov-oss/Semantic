@@ -1,0 +1,1452 @@
+{
+  "workloads": {
+    "B01": {
+      "title": "Ordinary data processing (200 deterministic readings summary)",
+      "expected_stdout": "B01:n=200,sum=9900,min=0,max=99,over80=40",
+      "semantic": {
+        "metrics": {
+          "loc": 17,
+          "sloc": 17,
+          "tokens_total": 167,
+          "tokens_plumbing": 79,
+          "tokens_domain": 88,
+          "domain_ratio": 0.527
+        },
+        "src_sha256": "aafc010163e57edb5f9a9d1648c1298d613afda991b9ccb715e6350938cf7ff6",
+        "compile": {
+          "exit": 0,
+          "stdout": "compiled 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\results\\probes\\daix\\B01\\B01.sm' -> 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\workspace\\daix_build\\B01\\B01.smc' (1078 bytes)\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 195.334,
+          "min_ms": 179.877,
+          "max_ms": 296.051,
+          "all_ms": [
+            296.051,
+            197.979,
+            195.334,
+            179.877,
+            193.714
+          ]
+        },
+        "artifact_bytes": 1078,
+        "artifact_sha256": "02a1625d8aee2d4cad5112272fc07cd06f3331d417829f54f422b8dedbc0d80d",
+        "header": "SEMCOD22",
+        "verify": {
+          "exit": 0,
+          "stdout": "verified 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\workspace\\daix_build\\B01\\B01.smc' (1 function(s), header=SEMCOD22, epoch=0.23)\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 56.056,
+          "min_ms": 52.77,
+          "max_ms": 81.042,
+          "all_ms": [
+            65.285,
+            53.596,
+            52.77,
+            56.056,
+            81.042
+          ]
+        },
+        "run_app": {
+          "exit": 0,
+          "stdout": "",
+          "stderr": "{\"schema\":\"semantic.run.metrics/0.1\",\"envelope\":\"verified-local\",\"effective_quotas\":{\"max_steps\":100000,\"max_calls\":16384,\"max_frames\":256,\"max_stack_depth\":256,\"max_effect_calls\":1024},\"phase_reached\":\"execute\",\"execution_started\":true,\"outcome\":\"ok\",\"counters\":{\"steps\":8477,\"calls\":0,\"peak_frames\":1,\"effect_calls\":0},\"quota_exceeded\":null,\"error\":null,\"nondeterministic\":{\"wall_ms\":25.7644}}\n",
+          "n": 5,
+          "median_ms": 93.373,
+          "min_ms": 82.362,
+          "max_ms": 158.31,
+          "all_ms": [
+            158.31,
+            106.212,
+            93.373,
+            84.856,
+            82.362
+          ]
+        },
+        "vm_metrics": {
+          "schema": "semantic.run.metrics/0.1",
+          "envelope": "verified-local",
+          "effective_quotas": {
+            "max_steps": 100000,
+            "max_calls": 16384,
+            "max_frames": 256,
+            "max_stack_depth": 256,
+            "max_effect_calls": 1024
+          },
+          "phase_reached": "execute",
+          "execution_started": true,
+          "outcome": "ok",
+          "counters": {
+            "steps": 8477,
+            "calls": 0,
+            "peak_frames": 1,
+            "effect_calls": 0
+          },
+          "quota_exceeded": null,
+          "error": null,
+          "nondeterministic": {
+            "wall_ms": 25.7644
+          }
+        },
+        "run_obs": {
+          "exit": 0,
+          "stdout": "B01:n=200,sum=9900,min=0,max=99,over80=40\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 55.181,
+          "min_ms": 50.465,
+          "max_ms": 120.537,
+          "all_ms": [
+            120.537,
+            55.181,
+            54.654,
+            56.205,
+            50.465
+          ]
+        },
+        "stdout_match": true
+      },
+      "rust": {
+        "metrics": {
+          "loc": 16,
+          "sloc": 16,
+          "tokens_total": 146,
+          "tokens_plumbing": 70,
+          "tokens_domain": 76,
+          "domain_ratio": 0.521
+        },
+        "src_sha256": "d06ade818decb0eb700f437f788729e9bf50cf98517dd6cdafbeab1363be7ac0",
+        "compile": {
+          "exit": 0,
+          "stdout": "",
+          "stderr": "",
+          "n": 3,
+          "median_ms": 1354.66,
+          "min_ms": 1071.596,
+          "max_ms": 2527.667,
+          "all_ms": [
+            2527.667,
+            1354.66,
+            1071.596
+          ]
+        },
+        "artifact_bytes": 127488,
+        "run": {
+          "exit": 0,
+          "stdout": "B01:n=200,sum=9900,min=0,max=99,over80=40\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 53.865,
+          "min_ms": 39.007,
+          "max_ms": 59.84,
+          "all_ms": [
+            59.84,
+            49.681,
+            54.251,
+            39.007,
+            53.865
+          ]
+        },
+        "stdout_match": true
+      },
+      "python": {
+        "metrics": {
+          "loc": 9,
+          "sloc": 8,
+          "tokens_total": 94,
+          "tokens_plumbing": 38,
+          "tokens_domain": 56,
+          "domain_ratio": 0.596
+        },
+        "src_sha256": "9f3b95da46cf51307b25c98a4990a9a4332fad0f90fb49633fb0df907b647548",
+        "artifact_bytes": 349,
+        "run": {
+          "exit": 0,
+          "stdout": "B01:n=200,sum=9900,min=0,max=99,over80=40\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 141.918,
+          "min_ms": 136.533,
+          "max_ms": 144.641,
+          "all_ms": [
+            136.533,
+            143.51,
+            144.641,
+            141.918,
+            141.568
+          ]
+        },
+        "stdout_match": true
+      }
+    },
+    "B02": {
+      "title": "Parsing and validation of key=u32 config entries with structured errors",
+      "expected_stdout": "B02:ok=2,err_no_eq=1,err_empty_k=1,err_bad_num=1,err_range=1,err_dup=1",
+      "semantic": {
+        "metrics": {
+          "loc": 83,
+          "sloc": 79,
+          "tokens_total": 671,
+          "tokens_plumbing": 404,
+          "tokens_domain": 267,
+          "domain_ratio": 0.398
+        },
+        "src_sha256": "f4ab925d22c1f53ea84fe4819a13985d9efdf8bdf7d2989346b23d328455e8b6",
+        "compile": {
+          "exit": 0,
+          "stdout": "compiled 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\results\\probes\\daix\\B02\\B02.sm' -> 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\workspace\\daix_build\\B02\\B02.smc' (3501 bytes)\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 216.408,
+          "min_ms": 158.086,
+          "max_ms": 1199.463,
+          "all_ms": [
+            1199.463,
+            158.086,
+            175.038,
+            592.947,
+            216.408
+          ]
+        },
+        "artifact_bytes": 3501,
+        "artifact_sha256": "0dd39ab028a63dc15037ec873f653b0190feab94a488c6b3907f6c595efa8dbd",
+        "header": "SEMCOD23",
+        "verify": {
+          "exit": 0,
+          "stdout": "verified 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\workspace\\daix_build\\B02\\B02.smc' (3 function(s), header=SEMCOD23, epoch=0.24)\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 48.184,
+          "min_ms": 39.515,
+          "max_ms": 52.936,
+          "all_ms": [
+            51.065,
+            47.622,
+            48.184,
+            39.515,
+            52.936
+          ]
+        },
+        "run_app": {
+          "exit": 0,
+          "stdout": "",
+          "stderr": "{\"schema\":\"semantic.run.metrics/0.1\",\"envelope\":\"verified-local\",\"effective_quotas\":{\"max_steps\":100000,\"max_calls\":16384,\"max_frames\":256,\"max_stack_depth\":256,\"max_effect_calls\":1024},\"phase_reached\":\"execute\",\"execution_started\":true,\"outcome\":\"ok\",\"counters\":{\"steps\":1871,\"calls\":12,\"peak_frames\":3,\"effect_calls\":0},\"quota_exceeded\":null,\"error\":null,\"nondeterministic\":{\"wall_ms\":10.2554}}\n",
+          "n": 5,
+          "median_ms": 57.423,
+          "min_ms": 45.625,
+          "max_ms": 62.65,
+          "all_ms": [
+            45.625,
+            51.546,
+            62.65,
+            59.943,
+            57.423
+          ]
+        },
+        "vm_metrics": {
+          "schema": "semantic.run.metrics/0.1",
+          "envelope": "verified-local",
+          "effective_quotas": {
+            "max_steps": 100000,
+            "max_calls": 16384,
+            "max_frames": 256,
+            "max_stack_depth": 256,
+            "max_effect_calls": 1024
+          },
+          "phase_reached": "execute",
+          "execution_started": true,
+          "outcome": "ok",
+          "counters": {
+            "steps": 1871,
+            "calls": 12,
+            "peak_frames": 3,
+            "effect_calls": 0
+          },
+          "quota_exceeded": null,
+          "error": null,
+          "nondeterministic": {
+            "wall_ms": 10.2554
+          }
+        },
+        "run_obs": {
+          "exit": 0,
+          "stdout": "B02:ok=2,err_no_eq=1,err_empty_k=1,err_bad_num=1,err_range=1,err_dup=1\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 52.07,
+          "min_ms": 46.706,
+          "max_ms": 55.588,
+          "all_ms": [
+            47.373,
+            52.07,
+            53.053,
+            55.588,
+            46.706
+          ]
+        },
+        "stdout_match": true
+      },
+      "rust": {
+        "metrics": {
+          "loc": 39,
+          "sloc": 35,
+          "tokens_total": 408,
+          "tokens_plumbing": 242,
+          "tokens_domain": 166,
+          "domain_ratio": 0.407
+        },
+        "src_sha256": "62fdadfef324e6d8acc8c379783c356c3f118d8f345e4084f02bae5061ec2829",
+        "compile": {
+          "exit": 0,
+          "stdout": "",
+          "stderr": "",
+          "n": 3,
+          "median_ms": 3594.831,
+          "min_ms": 2637.248,
+          "max_ms": 3956.931,
+          "all_ms": [
+            2637.248,
+            3594.831,
+            3956.931
+          ]
+        },
+        "artifact_bytes": 137728,
+        "run": {
+          "exit": 0,
+          "stdout": "B02:ok=2,err_no_eq=1,err_empty_k=1,err_bad_num=1,err_range=1,err_dup=1\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 37.811,
+          "min_ms": 33.299,
+          "max_ms": 46.593,
+          "all_ms": [
+            46.593,
+            33.299,
+            36.704,
+            37.811,
+            43.292
+          ]
+        },
+        "stdout_match": true
+      },
+      "python": {
+        "metrics": {
+          "loc": 43,
+          "sloc": 39,
+          "tokens_total": 315,
+          "tokens_plumbing": 165,
+          "tokens_domain": 150,
+          "domain_ratio": 0.476
+        },
+        "src_sha256": "5bbf8270292b792abbff2e7f5895d16fbf0296eab24278dedeecfcb1d933a4da",
+        "artifact_bytes": 1547,
+        "run": {
+          "exit": 0,
+          "stdout": "B02:ok=2,err_no_eq=1,err_empty_k=1,err_bad_num=1,err_range=1,err_dup=1\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 252.447,
+          "min_ms": 246.723,
+          "max_ms": 277.123,
+          "all_ms": [
+            270.872,
+            249.926,
+            252.447,
+            277.123,
+            246.723
+          ]
+        },
+        "stdout_match": true
+      }
+    },
+    "B03": {
+      "title": "State machine and simulated industrial interlock (quad safety)",
+      "expected_stdout": "B03:s1=ARMED,s2=RUNNING,s3=TRIPPED_CONFLICT,s4=LOCKOUT_UNKNOWN,s5=IDLE",
+      "semantic": {
+        "metrics": {
+          "loc": 68,
+          "sloc": 62,
+          "tokens_total": 657,
+          "tokens_plumbing": 305,
+          "tokens_domain": 352,
+          "domain_ratio": 0.536
+        },
+        "src_sha256": "efae78656ed6c56f8baa8659464c7143b69b1ae71f37f05ebd0b3529b16fac48",
+        "compile": {
+          "exit": 0,
+          "stdout": "compiled 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\results\\probes\\daix\\B03\\B03.sm' -> 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\workspace\\daix_build\\B03\\B03.smc' (2695 bytes)\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 185.848,
+          "min_ms": 155.672,
+          "max_ms": 1366.006,
+          "all_ms": [
+            1366.006,
+            191.385,
+            185.848,
+            155.672,
+            160.275
+          ]
+        },
+        "artifact_bytes": 2695,
+        "artifact_sha256": "626c3b8517217d7cf4f851f6a994552d51c791f4c598d2b63663ee703fdd4971",
+        "header": "SEMCOD22",
+        "verify": {
+          "exit": 0,
+          "stdout": "verified 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\workspace\\daix_build\\B03\\B03.smc' (3 function(s), header=SEMCOD22, epoch=0.23)\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 42.842,
+          "min_ms": 36.217,
+          "max_ms": 51.021,
+          "all_ms": [
+            36.217,
+            40.425,
+            51.021,
+            42.842,
+            48.702
+          ]
+        },
+        "run_app": {
+          "exit": 0,
+          "stdout": "",
+          "stderr": "{\"schema\":\"semantic.run.metrics/0.1\",\"envelope\":\"verified-local\",\"effective_quotas\":{\"max_steps\":100000,\"max_calls\":16384,\"max_frames\":256,\"max_stack_depth\":256,\"max_effect_calls\":1024},\"phase_reached\":\"execute\",\"execution_started\":true,\"outcome\":\"ok\",\"counters\":{\"steps\":912,\"calls\":15,\"peak_frames\":2,\"effect_calls\":0},\"quota_exceeded\":null,\"error\":null,\"nondeterministic\":{\"wall_ms\":5.4083000000000006}}\n",
+          "n": 5,
+          "median_ms": 49.835,
+          "min_ms": 43.082,
+          "max_ms": 64.008,
+          "all_ms": [
+            49.201,
+            64.008,
+            49.835,
+            53.475,
+            43.082
+          ]
+        },
+        "vm_metrics": {
+          "schema": "semantic.run.metrics/0.1",
+          "envelope": "verified-local",
+          "effective_quotas": {
+            "max_steps": 100000,
+            "max_calls": 16384,
+            "max_frames": 256,
+            "max_stack_depth": 256,
+            "max_effect_calls": 1024
+          },
+          "phase_reached": "execute",
+          "execution_started": true,
+          "outcome": "ok",
+          "counters": {
+            "steps": 912,
+            "calls": 15,
+            "peak_frames": 2,
+            "effect_calls": 0
+          },
+          "quota_exceeded": null,
+          "error": null,
+          "nondeterministic": {
+            "wall_ms": 5.4083000000000006
+          }
+        },
+        "run_obs": {
+          "exit": 0,
+          "stdout": "B03:s1=ARMED,s2=RUNNING,s3=TRIPPED_CONFLICT,s4=LOCKOUT_UNKNOWN,s5=IDLE\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 48.028,
+          "min_ms": 39.929,
+          "max_ms": 53.024,
+          "all_ms": [
+            48.028,
+            40.878,
+            50.354,
+            39.929,
+            53.024
+          ]
+        },
+        "stdout_match": true
+      },
+      "rust": {
+        "metrics": {
+          "loc": 45,
+          "sloc": 38,
+          "tokens_total": 646,
+          "tokens_plumbing": 323,
+          "tokens_domain": 323,
+          "domain_ratio": 0.5
+        },
+        "src_sha256": "675d5f57fdd5267298507bf33ddda74c0e9be686ad1f343f9427ec74e33c85f9",
+        "compile": {
+          "exit": 0,
+          "stdout": "",
+          "stderr": "",
+          "n": 3,
+          "median_ms": 980.522,
+          "min_ms": 871.576,
+          "max_ms": 2656.513,
+          "all_ms": [
+            2656.513,
+            980.522,
+            871.576
+          ]
+        },
+        "artifact_bytes": 128000,
+        "run": {
+          "exit": 0,
+          "stdout": "B03:s1=ARMED,s2=RUNNING,s3=TRIPPED_CONFLICT,s4=LOCKOUT_UNKNOWN,s5=IDLE\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 35.38,
+          "min_ms": 32.882,
+          "max_ms": 39.36,
+          "all_ms": [
+            39.36,
+            34.643,
+            35.38,
+            37.603,
+            32.882
+          ]
+        },
+        "stdout_match": true
+      },
+      "python": {
+        "metrics": {
+          "loc": 49,
+          "sloc": 43,
+          "tokens_total": 454,
+          "tokens_plumbing": 209,
+          "tokens_domain": 245,
+          "domain_ratio": 0.54
+        },
+        "src_sha256": "aba9edd663c16e4c6308438fb96eeb377e10cf19d45a2827712abbb322abab4b",
+        "artifact_bytes": 2116,
+        "run": {
+          "exit": 0,
+          "stdout": "B03:s1=ARMED,s2=RUNNING,s3=TRIPPED_CONFLICT,s4=LOCKOUT_UNKNOWN,s5=IDLE\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 265.163,
+          "min_ms": 216.4,
+          "max_ms": 327.097,
+          "all_ms": [
+            216.4,
+            255.62,
+            327.097,
+            265.163,
+            297.14
+          ]
+        },
+        "stdout_match": true
+      }
+    },
+    "B04": {
+      "title": "Generic relation algorithms (polymorphic dedup, union, filter)",
+      "expected_stdout": "B04:i32_u=5,txt_u=4,edge_f=2",
+      "semantic": {
+        "metrics": {
+          "loc": 48,
+          "sloc": 42,
+          "tokens_total": 540,
+          "tokens_plumbing": 330,
+          "tokens_domain": 210,
+          "domain_ratio": 0.389
+        },
+        "src_sha256": "0336a46e801b50da620cd6460c0340bd36e92f025dc06a47b9c6afe1a7e6f49c",
+        "compile": {
+          "exit": 0,
+          "stdout": "compiled 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\results\\probes\\daix\\B04\\B04.sm' -> 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\workspace\\daix_build\\B04\\B04.smc' (3942 bytes)\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 191.258,
+          "min_ms": 165.995,
+          "max_ms": 1209.416,
+          "all_ms": [
+            1209.416,
+            194.515,
+            167.906,
+            165.995,
+            191.258
+          ]
+        },
+        "artifact_bytes": 3942,
+        "artifact_sha256": "d24918b8e5a8038b0b5791e136e779cafb4c44eda1bea32cb7b20250cb3e88f2",
+        "header": "SEMCOD22",
+        "verify": {
+          "exit": 0,
+          "stdout": "verified 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\workspace\\daix_build\\B04\\B04.smc' (12 function(s), header=SEMCOD22, epoch=0.23)\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 58.324,
+          "min_ms": 44.009,
+          "max_ms": 58.933,
+          "all_ms": [
+            58.437,
+            44.009,
+            57.508,
+            58.324,
+            58.933
+          ]
+        },
+        "run_app": {
+          "exit": 0,
+          "stdout": "",
+          "stderr": "{\"schema\":\"semantic.run.metrics/0.1\",\"envelope\":\"verified-local\",\"effective_quotas\":{\"max_steps\":100000,\"max_calls\":16384,\"max_frames\":256,\"max_stack_depth\":256,\"max_effect_calls\":1024},\"phase_reached\":\"execute\",\"execution_started\":true,\"outcome\":\"ok\",\"counters\":{\"steps\":1373,\"calls\":46,\"peak_frames\":4,\"effect_calls\":0},\"quota_exceeded\":null,\"error\":null,\"nondeterministic\":{\"wall_ms\":8.358600000000001}}\n",
+          "n": 5,
+          "median_ms": 61.275,
+          "min_ms": 56.415,
+          "max_ms": 136.689,
+          "all_ms": [
+            58.031,
+            56.415,
+            136.689,
+            63.801,
+            61.275
+          ]
+        },
+        "vm_metrics": {
+          "schema": "semantic.run.metrics/0.1",
+          "envelope": "verified-local",
+          "effective_quotas": {
+            "max_steps": 100000,
+            "max_calls": 16384,
+            "max_frames": 256,
+            "max_stack_depth": 256,
+            "max_effect_calls": 1024
+          },
+          "phase_reached": "execute",
+          "execution_started": true,
+          "outcome": "ok",
+          "counters": {
+            "steps": 1373,
+            "calls": 46,
+            "peak_frames": 4,
+            "effect_calls": 0
+          },
+          "quota_exceeded": null,
+          "error": null,
+          "nondeterministic": {
+            "wall_ms": 8.358600000000001
+          }
+        },
+        "run_obs": {
+          "exit": 0,
+          "stdout": "B04:i32_u=5,txt_u=4,edge_f=2\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 52.983,
+          "min_ms": 51.847,
+          "max_ms": 60.899,
+          "all_ms": [
+            52.983,
+            52.771,
+            55.892,
+            60.899,
+            51.847
+          ]
+        },
+        "stdout_match": true
+      },
+      "rust": {
+        "metrics": {
+          "loc": 27,
+          "sloc": 23,
+          "tokens_total": 381,
+          "tokens_plumbing": 238,
+          "tokens_domain": 143,
+          "domain_ratio": 0.375
+        },
+        "src_sha256": "b25ab99ce36ec9f7a0a8a2f2b05eeb371e83c650652d7e976da888f8518a8246",
+        "compile": {
+          "exit": 0,
+          "stdout": "",
+          "stderr": "",
+          "n": 3,
+          "median_ms": 2674.788,
+          "min_ms": 1740.652,
+          "max_ms": 3208.834,
+          "all_ms": [
+            1740.652,
+            3208.834,
+            2674.788
+          ]
+        },
+        "artifact_bytes": 130048,
+        "run": {
+          "exit": 0,
+          "stdout": "B04:i32_u=5,txt_u=4,edge_f=2\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 40.546,
+          "min_ms": 36.346,
+          "max_ms": 53.158,
+          "all_ms": [
+            53.158,
+            39.845,
+            36.346,
+            42.121,
+            40.546
+          ]
+        },
+        "stdout_match": true
+      },
+      "python": {
+        "metrics": {
+          "loc": 31,
+          "sloc": 25,
+          "tokens_total": 310,
+          "tokens_plumbing": 182,
+          "tokens_domain": 128,
+          "domain_ratio": 0.413
+        },
+        "src_sha256": "099f0051c6d8d1dd127cfd66706fdfd769cad9bc634baccebbc8493b288ececc",
+        "artifact_bytes": 998,
+        "run": {
+          "exit": 0,
+          "stdout": "B04:i32_u=5,txt_u=4,edge_f=2\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 250.163,
+          "min_ms": 225.444,
+          "max_ms": 272.304,
+          "all_ms": [
+            258.227,
+            272.304,
+            250.163,
+            225.809,
+            225.444
+          ]
+        },
+        "stdout_match": true
+      }
+    },
+    "B05": {
+      "title": "Finite logic and paraconsistent contradiction handling",
+      "expected_stdout": "B05:p=S,q=F,inv=true,lp_explodes=false",
+      "semantic": {
+        "metrics": {
+          "loc": 17,
+          "sloc": 16,
+          "tokens_total": 207,
+          "tokens_plumbing": 98,
+          "tokens_domain": 109,
+          "domain_ratio": 0.527
+        },
+        "src_sha256": "2e19efe674873272b3ec05ac8baabd8b4a45d21b6755b3a753db36013298101c",
+        "compile": {
+          "exit": 0,
+          "stdout": "compiled 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\results\\probes\\daix\\B05\\B05.sm' -> 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\workspace\\daix_build\\B05\\B05.smc' (1014 bytes)\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 156.902,
+          "min_ms": 144.071,
+          "max_ms": 2040.099,
+          "all_ms": [
+            2040.099,
+            191.965,
+            156.902,
+            155.367,
+            144.071
+          ]
+        },
+        "artifact_bytes": 1014,
+        "artifact_sha256": "77042ac09eb3cf2d1c3a810052126d50fcecf66e3c206a87fb1bbbb5e7d1b3ea",
+        "header": "SEMCOD22",
+        "verify": {
+          "exit": 0,
+          "stdout": "verified 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\workspace\\daix_build\\B05\\B05.smc' (3 function(s), header=SEMCOD22, epoch=0.23)\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 37.722,
+          "min_ms": 27.917,
+          "max_ms": 40.528,
+          "all_ms": [
+            37.722,
+            32.437,
+            40.138,
+            40.528,
+            27.917
+          ]
+        },
+        "run_app": {
+          "exit": 0,
+          "stdout": "",
+          "stderr": "{\"schema\":\"semantic.run.metrics/0.1\",\"envelope\":\"verified-local\",\"effective_quotas\":{\"max_steps\":100000,\"max_calls\":16384,\"max_frames\":256,\"max_stack_depth\":256,\"max_effect_calls\":1024},\"phase_reached\":\"execute\",\"execution_started\":true,\"outcome\":\"ok\",\"counters\":{\"steps\":368,\"calls\":6,\"peak_frames\":2,\"effect_calls\":0},\"quota_exceeded\":null,\"error\":null,\"nondeterministic\":{\"wall_ms\":4.2218}}\n",
+          "n": 5,
+          "median_ms": 39.683,
+          "min_ms": 31.38,
+          "max_ms": 100.97,
+          "all_ms": [
+            39.683,
+            32.563,
+            100.97,
+            31.38,
+            44.534
+          ]
+        },
+        "vm_metrics": {
+          "schema": "semantic.run.metrics/0.1",
+          "envelope": "verified-local",
+          "effective_quotas": {
+            "max_steps": 100000,
+            "max_calls": 16384,
+            "max_frames": 256,
+            "max_stack_depth": 256,
+            "max_effect_calls": 1024
+          },
+          "phase_reached": "execute",
+          "execution_started": true,
+          "outcome": "ok",
+          "counters": {
+            "steps": 368,
+            "calls": 6,
+            "peak_frames": 2,
+            "effect_calls": 0
+          },
+          "quota_exceeded": null,
+          "error": null,
+          "nondeterministic": {
+            "wall_ms": 4.2218
+          }
+        },
+        "run_obs": {
+          "exit": 0,
+          "stdout": "B05:p=S,q=F,inv=true,lp_explodes=false\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 36.385,
+          "min_ms": 28.565,
+          "max_ms": 38.677,
+          "all_ms": [
+            38.677,
+            29.828,
+            38.49,
+            28.565,
+            36.385
+          ]
+        },
+        "stdout_match": true
+      },
+      "rust": {
+        "metrics": {
+          "loc": 19,
+          "sloc": 18,
+          "tokens_total": 370,
+          "tokens_plumbing": 198,
+          "tokens_domain": 172,
+          "domain_ratio": 0.465
+        },
+        "src_sha256": "8d9a3ce400e4eff4853ab914929e0da8dee0fd0d398fdb55f42b75ef86ed4aa6",
+        "compile": {
+          "exit": 0,
+          "stdout": "",
+          "stderr": "",
+          "n": 3,
+          "median_ms": 909.224,
+          "min_ms": 783.765,
+          "max_ms": 2008.064,
+          "all_ms": [
+            2008.064,
+            783.765,
+            909.224
+          ]
+        },
+        "artifact_bytes": 126464,
+        "run": {
+          "exit": 0,
+          "stdout": "B05:p=S,q=F,inv=true,lp_explodes=false\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 50.055,
+          "min_ms": 43.279,
+          "max_ms": 64.521,
+          "all_ms": [
+            64.521,
+            49.286,
+            57.219,
+            43.279,
+            50.055
+          ]
+        },
+        "stdout_match": true
+      },
+      "python": {
+        "metrics": {
+          "loc": 24,
+          "sloc": 20,
+          "tokens_total": 253,
+          "tokens_plumbing": 130,
+          "tokens_domain": 123,
+          "domain_ratio": 0.486
+        },
+        "src_sha256": "94a648be2fa32f7b5f3c18ef8f66bf9483b7b17d60889c2d4f56e1a0a4649d8d",
+        "artifact_bytes": 890,
+        "run": {
+          "exit": 0,
+          "stdout": "B05:p=S,q=F,inv=true,lp_explodes=false\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 175.87,
+          "min_ms": 145.922,
+          "max_ms": 234.529,
+          "all_ms": [
+            234.529,
+            211.372,
+            158.06,
+            175.87,
+            145.922
+          ]
+        },
+        "stdout_match": true
+      }
+    },
+    "B06": {
+      "title": "Composed meaning workload (A08: contexts, conflict, provenance, intent equivalence)",
+      "expected_stdout": "B06:safe=HALT_CONFLICT,maint=STOP,p2=RUN,eq_safe=true,eq_aud=false",
+      "semantic": {
+        "metrics": {
+          "loc": 45,
+          "sloc": 42,
+          "tokens_total": 602,
+          "tokens_plumbing": 326,
+          "tokens_domain": 276,
+          "domain_ratio": 0.458
+        },
+        "src_sha256": "8efcb601b8937ac540a2549f6291ed3ab35686b5d2f6877c1509199a26cb0baf",
+        "compile": {
+          "exit": 0,
+          "stdout": "compiled 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\results\\probes\\daix\\B06\\B06.sm' -> 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\workspace\\daix_build\\B06\\B06.smc' (2390 bytes)\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 172.876,
+          "min_ms": 169.323,
+          "max_ms": 470.301,
+          "all_ms": [
+            470.301,
+            172.876,
+            169.323,
+            170.223,
+            185.561
+          ]
+        },
+        "artifact_bytes": 2390,
+        "artifact_sha256": "7d8116acb67222a30d2a030f607f39ae7c1d5f10e4499bc51f43df007f99fa87",
+        "header": "SEMCOD28",
+        "verify": {
+          "exit": 0,
+          "stdout": "verified 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\workspace\\daix_build\\B06\\B06.smc' (3 function(s), header=SEMCOD28, epoch=0.29)\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 43.345,
+          "min_ms": 39.01,
+          "max_ms": 53.308,
+          "all_ms": [
+            39.01,
+            40.483,
+            53.308,
+            50.762,
+            43.345
+          ]
+        },
+        "run_app": {
+          "exit": 0,
+          "stdout": "",
+          "stderr": "{\"schema\":\"semantic.run.metrics/0.1\",\"envelope\":\"verified-local\",\"effective_quotas\":{\"max_steps\":100000,\"max_calls\":16384,\"max_frames\":256,\"max_stack_depth\":256,\"max_effect_calls\":1024},\"phase_reached\":\"execute\",\"execution_started\":true,\"outcome\":\"ok\",\"counters\":{\"steps\":2200,\"calls\":9,\"peak_frames\":2,\"effect_calls\":0},\"quota_exceeded\":null,\"error\":null,\"nondeterministic\":{\"wall_ms\":5.0934}}\n",
+          "n": 5,
+          "median_ms": 59.654,
+          "min_ms": 50.031,
+          "max_ms": 67.032,
+          "all_ms": [
+            67.032,
+            59.654,
+            65.457,
+            50.031,
+            59.449
+          ]
+        },
+        "vm_metrics": {
+          "schema": "semantic.run.metrics/0.1",
+          "envelope": "verified-local",
+          "effective_quotas": {
+            "max_steps": 100000,
+            "max_calls": 16384,
+            "max_frames": 256,
+            "max_stack_depth": 256,
+            "max_effect_calls": 1024
+          },
+          "phase_reached": "execute",
+          "execution_started": true,
+          "outcome": "ok",
+          "counters": {
+            "steps": 2200,
+            "calls": 9,
+            "peak_frames": 2,
+            "effect_calls": 0
+          },
+          "quota_exceeded": null,
+          "error": null,
+          "nondeterministic": {
+            "wall_ms": 5.0934
+          }
+        },
+        "run_obs": {
+          "exit": 0,
+          "stdout": "B06:safe=HALT_CONFLICT,maint=STOP,p2=RUN,eq_safe=true,eq_aud=false\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 42.345,
+          "min_ms": 39.537,
+          "max_ms": 51.407,
+          "all_ms": [
+            42.345,
+            51.407,
+            42.279,
+            50.081,
+            39.537
+          ]
+        },
+        "stdout_match": true
+      },
+      "rust": {
+        "metrics": {
+          "loc": 51,
+          "sloc": 44,
+          "tokens_total": 751,
+          "tokens_plumbing": 414,
+          "tokens_domain": 337,
+          "domain_ratio": 0.449
+        },
+        "src_sha256": "878b5eff9b530340ce2c978c116e845cb1ca91e2402637e821177d80358af261",
+        "compile": {
+          "exit": 0,
+          "stdout": "",
+          "stderr": "warning: associated constant `S` is never used\n --> D:\\Semantic_Research\\SAPA_DAIX_20261210\\results\\probes\\daix\\B06\\B06.rs:6:86\n  |\n5 | impl Quad {\n  | --------- associated constant in this implementation\n6 |     const N: Quad = Quad(0); const F: Quad = Quad(1); const T: Quad = Quad(2); const S: Quad = Quad(3);\n  |                                                                                      ^\n  |\n  = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default\n\nwarning: 1 warning emitted\n\n",
+          "n": 3,
+          "median_ms": 3038.288,
+          "min_ms": 1930.796,
+          "max_ms": 3191.324,
+          "all_ms": [
+            3038.288,
+            1930.796,
+            3191.324
+          ]
+        },
+        "artifact_bytes": 136192,
+        "run": {
+          "exit": 0,
+          "stdout": "B06:safe=HALT_CONFLICT,maint=STOP,p2=RUN,eq_safe=true,eq_aud=false\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 46.204,
+          "min_ms": 38.081,
+          "max_ms": 55.217,
+          "all_ms": [
+            50.399,
+            55.217,
+            40.013,
+            38.081,
+            46.204
+          ]
+        },
+        "stdout_match": true
+      },
+      "python": {
+        "metrics": {
+          "loc": 45,
+          "sloc": 38,
+          "tokens_total": 523,
+          "tokens_plumbing": 288,
+          "tokens_domain": 235,
+          "domain_ratio": 0.449
+        },
+        "src_sha256": "8635386163ec898b5f53d1dd7e4bb491d83060c930ac2884fcee762b8df4a889",
+        "artifact_bytes": 1825,
+        "run": {
+          "exit": 0,
+          "stdout": "B06:safe=HALT_CONFLICT,maint=STOP,p2=RUN,eq_safe=true,eq_aud=false\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 229.562,
+          "min_ms": 214.806,
+          "max_ms": 250.812,
+          "all_ms": [
+            250.812,
+            230.906,
+            229.562,
+            214.806,
+            217.137
+          ]
+        },
+        "stdout_match": true
+      }
+    },
+    "B07": {
+      "title": "Change request on B03: add MaintenanceBypass state with conflict-still-trips invariant",
+      "expected_stdout": "B07:b1=MAINT_BYPASS,b2=TRIPPED_CONFLICT,b3=IDLE",
+      "semantic": {
+        "metrics": {
+          "loc": 77,
+          "sloc": 71,
+          "tokens_total": 806,
+          "tokens_plumbing": 381,
+          "tokens_domain": 425,
+          "domain_ratio": 0.527
+        },
+        "src_sha256": "77c05203849c53f963be322ff32851d1926cc2aefc61531b95b8efc7bae6ad44",
+        "compile": {
+          "exit": 0,
+          "stdout": "compiled 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\results\\probes\\daix\\B07\\B07.sm' -> 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\workspace\\daix_build\\B07\\B07.smc' (3234 bytes)\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 176.651,
+          "min_ms": 156.792,
+          "max_ms": 1571.107,
+          "all_ms": [
+            156.792,
+            1571.107,
+            174.863,
+            182.688,
+            176.651
+          ]
+        },
+        "artifact_bytes": 3234,
+        "artifact_sha256": "b7aaf0e3d5613bb342fdd19843f10069f6f4599fd11f762c77967b04aa42d9c3",
+        "header": "SEMCOD22",
+        "verify": {
+          "exit": 0,
+          "stdout": "verified 'D:\\Semantic_Research\\SAPA_DAIX_20261210\\workspace\\daix_build\\B07\\B07.smc' (3 function(s), header=SEMCOD22, epoch=0.23)\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 43.42,
+          "min_ms": 38.183,
+          "max_ms": 164.787,
+          "all_ms": [
+            164.787,
+            64.028,
+            38.183,
+            39.114,
+            43.42
+          ]
+        },
+        "run_app": {
+          "exit": 0,
+          "stdout": "",
+          "stderr": "{\"schema\":\"semantic.run.metrics/0.1\",\"envelope\":\"verified-local\",\"effective_quotas\":{\"max_steps\":100000,\"max_calls\":16384,\"max_frames\":256,\"max_stack_depth\":256,\"max_effect_calls\":1024},\"phase_reached\":\"execute\",\"execution_started\":true,\"outcome\":\"ok\",\"counters\":{\"steps\":973,\"calls\":19,\"peak_frames\":2,\"effect_calls\":0},\"quota_exceeded\":null,\"error\":null,\"nondeterministic\":{\"wall_ms\":9.7266}}\n",
+          "n": 5,
+          "median_ms": 41.457,
+          "min_ms": 40.155,
+          "max_ms": 49.549,
+          "all_ms": [
+            41.457,
+            48.587,
+            40.155,
+            49.549,
+            40.387
+          ]
+        },
+        "vm_metrics": {
+          "schema": "semantic.run.metrics/0.1",
+          "envelope": "verified-local",
+          "effective_quotas": {
+            "max_steps": 100000,
+            "max_calls": 16384,
+            "max_frames": 256,
+            "max_stack_depth": 256,
+            "max_effect_calls": 1024
+          },
+          "phase_reached": "execute",
+          "execution_started": true,
+          "outcome": "ok",
+          "counters": {
+            "steps": 973,
+            "calls": 19,
+            "peak_frames": 2,
+            "effect_calls": 0
+          },
+          "quota_exceeded": null,
+          "error": null,
+          "nondeterministic": {
+            "wall_ms": 9.7266
+          }
+        },
+        "run_obs": {
+          "exit": 0,
+          "stdout": "B07:b1=MAINT_BYPASS,b2=TRIPPED_CONFLICT,b3=IDLE\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 40.904,
+          "min_ms": 38.512,
+          "max_ms": 46.638,
+          "all_ms": [
+            38.512,
+            40.904,
+            42.796,
+            39.561,
+            46.638
+          ]
+        },
+        "stdout_match": true
+      },
+      "rust": {
+        "metrics": {
+          "loc": 51,
+          "sloc": 44,
+          "tokens_total": 815,
+          "tokens_plumbing": 406,
+          "tokens_domain": 409,
+          "domain_ratio": 0.502
+        },
+        "src_sha256": "4fd2f84429413743bf48cd0f75b51862fd2bc4125dc048ae71e0bdbf07b26acf",
+        "compile": {
+          "exit": 0,
+          "stdout": "",
+          "stderr": "",
+          "n": 3,
+          "median_ms": 934.622,
+          "min_ms": 862.219,
+          "max_ms": 1749.761,
+          "all_ms": [
+            1749.761,
+            934.622,
+            862.219
+          ]
+        },
+        "artifact_bytes": 129024,
+        "run": {
+          "exit": 0,
+          "stdout": "B07:b1=MAINT_BYPASS,b2=TRIPPED_CONFLICT,b3=IDLE\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 45.994,
+          "min_ms": 40.858,
+          "max_ms": 58.906,
+          "all_ms": [
+            53.2,
+            58.906,
+            45.994,
+            41.591,
+            40.858
+          ]
+        },
+        "stdout_match": true
+      },
+      "python": {
+        "metrics": {
+          "loc": 57,
+          "sloc": 51,
+          "tokens_total": 590,
+          "tokens_plumbing": 271,
+          "tokens_domain": 319,
+          "domain_ratio": 0.541
+        },
+        "src_sha256": "cfc4900990582cc25e0265f0507d9300ed83296dc83229bccd5ed252dbd1b2b0",
+        "artifact_bytes": 2679,
+        "run": {
+          "exit": 0,
+          "stdout": "B07:b1=MAINT_BYPASS,b2=TRIPPED_CONFLICT,b3=IDLE\n",
+          "stderr": "",
+          "n": 5,
+          "median_ms": 263.275,
+          "min_ms": 223.119,
+          "max_ms": 319.852,
+          "all_ms": [
+            263.275,
+            260.989,
+            312.803,
+            319.852,
+            223.119
+          ]
+        },
+        "stdout_match": true
+      }
+    }
+  },
+  "b08_seeded_bugs": {
+    "B08_bug1_quad_bool_coercion": {
+      "desc": "Using 4-valued quad/state directly in if condition",
+      "semantic_check": {
+        "exit": 1,
+        "stdout": "{\n  \"schema\": \"semantic.diagnostics\",\n  \"schema_version\": 1,\n  \"status\": \"failed\",\n  \"sources\": [\n    {\n      \"index\": 0,\n      \"path\": \"D:/Semantic_Research/SAPA_DAIX_20261210/results/probes/daix/B08/B08_bug1_quad_bool_coercion.sm\",\n      \"identity\": null\n    }\n  ],\n  \"diagnostics\": [\n    {\n      \"code\": \"E0201\",\n      \"severity\": \"error\",\n      \"family\": \"frontend\",\n      \"message\": \"if condition must be bool; explicit compare is required for quad\",\n      \"source\": 0,\n      \"range\": null,\n      \"related\": [],\n      \"notes\": [],\n      \"fix\": null,\n      \"cause\": null\n    }\n  ],\n  \"summary\": {\n    \"errors\": 1,\n    \"warnings\": 0\n  },\n  \"failure\": null\n}\n",
+        "stderr": "",
+        "n": 1,
+        "median_ms": 81.892,
+        "min_ms": 81.892,
+        "max_ms": 81.892,
+        "all_ms": [
+          81.892
+        ]
+      },
+      "semantic_run": null,
+      "rust_compile": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "error[E0308]: mismatched types\n --> D:\\Semantic_Research\\SAPA_DAIX_20261210\\results\\probes\\daix\\B08\\B08_bug1_quad_bool_coercion.rs:4:8\n  |\n4 |     if sensor { println!(\"ON\"); }\n  |        ^^^^^^ expected `bool`, found `Quad`\n\nerror: aborting due to 1 previous error\n\nFor more information about this error, try `rustc --explain E0308`.\n",
+        "n": 1,
+        "median_ms": 301.56,
+        "min_ms": 301.56,
+        "max_ms": 301.56,
+        "all_ms": [
+          301.56
+        ]
+      },
+      "rust_run": null,
+      "python_run": {
+        "exit": 0,
+        "stdout": "ON_SILENT_BUG\n",
+        "stderr": "",
+        "n": 1,
+        "median_ms": 135.033,
+        "min_ms": 135.033,
+        "max_ms": 135.033,
+        "all_ms": [
+          135.033
+        ]
+      }
+    },
+    "B08_bug2_missing_enum_arm": {
+      "desc": "Omitted enum variant in match / dispatch",
+      "semantic_check": {
+        "exit": 1,
+        "stdout": "{\n  \"schema\": \"semantic.diagnostics\",\n  \"schema_version\": 1,\n  \"status\": \"failed\",\n  \"sources\": [\n    {\n      \"index\": 0,\n      \"path\": \"D:/Semantic_Research/SAPA_DAIX_20261210/results/probes/daix/B08/B08_bug2_missing_enum_arm.sm\",\n      \"identity\": null\n    }\n  ],\n  \"diagnostics\": [\n    {\n      \"code\": \"E0201\",\n      \"severity\": \"error\",\n      \"family\": \"frontend\",\n      \"message\": \"non-exhaustive match for enum 'Mode'; missing variants: Fault\",\n      \"source\": 0,\n      \"range\": null,\n      \"related\": [],\n      \"notes\": [],\n      \"fix\": null,\n      \"cause\": null\n    }\n  ],\n  \"summary\": {\n    \"errors\": 1,\n    \"warnings\": 0\n  },\n  \"failure\": null\n}\n",
+        "stderr": "",
+        "n": 1,
+        "median_ms": 55.245,
+        "min_ms": 55.245,
+        "max_ms": 55.245,
+        "all_ms": [
+          55.245
+        ]
+      },
+      "semantic_run": null,
+      "rust_compile": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "error[E0004]: non-exhaustive patterns: `Mode::Fault` not covered\n --> D:\\Semantic_Research\\SAPA_DAIX_20261210\\results\\probes\\daix\\B08\\B08_bug2_missing_enum_arm.rs:3:11\n  |\n3 |     match m {\n  |           ^ pattern `Mode::Fault` not covered\n  |\nnote: `Mode` defined here\n --> D:\\Semantic_Research\\SAPA_DAIX_20261210\\results\\probes\\daix\\B08\\B08_bug2_missing_enum_arm.rs:1:6\n  |\n1 | enum Mode { Idle, Run, Fault }\n  |      ^^^^              ----- not covered\n  = note: the matched value is of type `Mode`\nhelp: ensure that all possible cases are being handled by adding a match arm with a wildcard pattern or an explicit pattern as shown\n  |\n5 ~         Mode::Run => 1,\n6 ~         Mode::Fault => todo!(),\n  |\n\nerror: aborting due to 1 previous error\n\nFor more information about this error, try `rustc --explain E0004`.\n",
+        "n": 1,
+        "median_ms": 272.438,
+        "min_ms": 272.438,
+        "max_ms": 272.438,
+        "all_ms": [
+          272.438
+        ]
+      },
+      "rust_run": null,
+      "python_run": {
+        "exit": 0,
+        "stdout": "None\n",
+        "stderr": "",
+        "n": 1,
+        "median_ms": 206.196,
+        "min_ms": 206.196,
+        "max_ms": 206.196,
+        "all_ms": [
+          206.196
+        ]
+      }
+    },
+    "B08_bug3_oob_index": {
+      "desc": "Out-of-bounds sequence/array indexing at runtime",
+      "semantic_check": {
+        "exit": 0,
+        "stdout": "{\n  \"schema\": \"semantic.diagnostics\",\n  \"schema_version\": 1,\n  \"status\": \"passed\",\n  \"sources\": [\n    {\n      \"index\": 0,\n      \"path\": \"D:/Semantic_Research/SAPA_DAIX_20261210/results/probes/daix/B08/B08_bug3_oob_index.sm\",\n      \"identity\": null\n    }\n  ],\n  \"diagnostics\": [],\n  \"summary\": {\n    \"errors\": 0,\n    \"warnings\": 0\n  },\n  \"failure\": null\n}\n",
+        "stderr": "",
+        "n": 1,
+        "median_ms": 67.612,
+        "min_ms": 67.612,
+        "max_ms": 67.612,
+        "all_ms": [
+          67.612
+        ]
+      },
+      "semantic_run": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "runtime type mismatch: SEQUENCE_GET index out of bounds: 5\n",
+        "n": 1,
+        "median_ms": 38.074,
+        "min_ms": 38.074,
+        "max_ms": 38.074,
+        "all_ms": [
+          38.074
+        ]
+      },
+      "rust_compile": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "",
+        "n": 1,
+        "median_ms": 840.271,
+        "min_ms": 840.271,
+        "max_ms": 840.271,
+        "all_ms": [
+          840.271
+        ]
+      },
+      "rust_run": {
+        "exit": 101,
+        "stdout": "",
+        "stderr": "\nthread 'main' (36224) panicked at D:\\Semantic_Research\\SAPA_DAIX_20261210\\results\\probes\\daix\\B08\\B08_bug3_oob_index.rs:4:15:\nindex out of bounds: the len is 2 but the index is 5\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+        "n": 1,
+        "median_ms": 64.617,
+        "min_ms": 64.617,
+        "max_ms": 64.617,
+        "all_ms": [
+          64.617
+        ]
+      },
+      "python_run": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "Traceback (most recent call last):\n  File \"D:\\Semantic_Research\\SAPA_DAIX_20261210\\results\\probes\\daix\\B08\\B08_bug3_oob_index.py\", line 2, in <module>\n    v = xs[5]\n        ~~^^^\nIndexError: list index out of range\n",
+        "n": 1,
+        "median_ms": 320.659,
+        "min_ms": 320.659,
+        "max_ms": 320.659,
+        "all_ms": [
+          320.659
+        ]
+      }
+    },
+    "B08_bug4_type_mismatch_call": {
+      "desc": "Passing i32 where u32 is expected",
+      "semantic_check": {
+        "exit": 1,
+        "stdout": "{\n  \"schema\": \"semantic.diagnostics\",\n  \"schema_version\": 1,\n  \"status\": \"failed\",\n  \"sources\": [\n    {\n      \"index\": 0,\n      \"path\": \"D:/Semantic_Research/SAPA_DAIX_20261210/results/probes/daix/B08/B08_bug4_type_mismatch_call.sm\",\n      \"identity\": null\n    }\n  ],\n  \"diagnostics\": [\n    {\n      \"code\": \"E0201\",\n      \"severity\": \"error\",\n      \"family\": \"frontend\",\n      \"message\": \"arg 0 for 'take_u' has type I32, expected U32\",\n      \"source\": 0,\n      \"range\": null,\n      \"related\": [],\n      \"notes\": [],\n      \"fix\": null,\n      \"cause\": null\n    }\n  ],\n  \"summary\": {\n    \"errors\": 1,\n    \"warnings\": 0\n  },\n  \"failure\": null\n}\n",
+        "stderr": "",
+        "n": 1,
+        "median_ms": 74.548,
+        "min_ms": 74.548,
+        "max_ms": 74.548,
+        "all_ms": [
+          74.548
+        ]
+      },
+      "semantic_run": null,
+      "rust_compile": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "error[E0308]: mismatched types\n --> D:\\Semantic_Research\\SAPA_DAIX_20261210\\results\\probes\\daix\\B08\\B08_bug4_type_mismatch_call.rs:4:20\n  |\n4 |     let _ = take_u(a);\n  |             ------ ^ expected `u32`, found `i32`\n  |             |\n  |             arguments to this function are incorrect\n  |\nnote: function defined here\n --> D:\\Semantic_Research\\SAPA_DAIX_20261210\\results\\probes\\daix\\B08\\B08_bug4_type_mismatch_call.rs:1:4\n  |\n1 | fn take_u(x: u32) -> u32 { x + 1 }\n  |    ^^^^^^ ------\nhelp: you can convert an `i32` to a `u32` and panic if the converted value doesn't fit\n  |\n4 |     let _ = take_u(a.try_into().unwrap());\n  |                     ++++++++++++++++++++\n\nerror: aborting due to 1 previous error\n\nFor more information about this error, try `rustc --explain E0308`.\n",
+        "n": 1,
+        "median_ms": 316.797,
+        "min_ms": 316.797,
+        "max_ms": 316.797,
+        "all_ms": [
+          316.797
+        ]
+      },
+      "rust_run": null,
+      "python_run": {
+        "exit": 0,
+        "stdout": "-4\n",
+        "stderr": "",
+        "n": 1,
+        "median_ms": 126.749,
+        "min_ms": 126.749,
+        "max_ms": 126.749,
+        "all_ms": [
+          126.749
+        ]
+      }
+    }
+  }
+}
