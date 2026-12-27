@@ -24091,3 +24091,104 @@ fn emit_int_const(
     });
     Ok((dst, Type::Int(kind)))
 }
+
+#[cfg(test)]
+mod issue_2136_eval_order_tests {
+    use super::*;
+    use sm_front::parse_program;
+
+    /// Lowers `main` without the front-end checker, whose time is exponential
+    /// in the depth of a right-nested literal chain on this base.
+    fn lower_main(src: &str) -> Vec<IrInstr> {
+        let program = parse_program(src).expect("parse");
+        let fn_table = build_fn_table(&program).expect("fn table");
+        let records = build_record_table(&program).expect("records");
+        let adts = build_adt_table(&program).expect("adts");
+        let main = program
+            .functions
+            .iter()
+            .find(|func| program.arena.symbol_name(func.name) == "main")
+            .expect("main");
+        lower_function_to_ir_with_tables(
+            main,
+            &program.arena,
+            &fn_table,
+            &records,
+            &adts,
+            &program.impls,
+            GenericContext::default(),
+        )
+        .expect("lower main")
+        .primary
+        .instrs
+    }
+
+    fn calls(instrs: &[IrInstr]) -> Vec<&str> {
+        instrs
+            .iter()
+            .filter_map(|instr| match instr {
+                IrInstr::Call { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `1 + (1 + (... + f()))`, 300 levels deep with an i64 peer: lowering
+    /// visits each operand once (a second lowering of the right side per
+    /// level would be exponential and never finish), the instruction count is
+    /// exactly linear, and every literal's `$int_const` precedes the call.
+    #[test]
+    fn deep_left_literal_chain_lowers_once() {
+        const DEPTH: usize = 300;
+        let mut expr = "f()".to_string();
+        for _ in 0..DEPTH {
+            expr = format!("1 + ({expr})");
+        }
+        let src = format!(
+            "fn f() -> i64 {{ return 1i64; }}\nfn main() {{ let x = {expr}; let _ = x; return; }}\n"
+        );
+        let handle = std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(move || lower_main(&src))
+            .expect("spawn");
+        let instrs = handle.join().expect("lowering thread");
+        let calls = calls(&instrs);
+        let mut expected = vec!["$int_const"; DEPTH];
+        expected.push("f");
+        expected.extend(vec!["$int_add"; DEPTH]);
+        assert_eq!(calls, expected);
+        // Per level: three `LOAD_U32` and the `$int_const` call, then the add.
+        let loads = instrs
+            .iter()
+            .filter(|instr| matches!(instr, IrInstr::LoadU32 { .. }))
+            .count();
+        assert_eq!(loads, 3 * DEPTH);
+    }
+
+    /// The literal keeps the register it was given before the right operand
+    /// was lowered, and its `$int_const` arguments are fresh registers.
+    #[test]
+    fn left_literal_register_precedes_the_right_operand() {
+        let instrs = lower_main(
+            "fn f() -> i64 { return 1i64; }\nfn main() { let x = 7 + f(); let _ = x; return; }\n",
+        );
+        let pos = |want: &str| {
+            instrs
+                .iter()
+                .position(|instr| matches!(instr, IrInstr::Call { name, .. } if name == want))
+                .expect(want)
+        };
+        let (konst, call, add) = (pos("$int_const"), pos("f"), pos("$int_add"));
+        assert!(konst < call && call < add, "{instrs:?}");
+        let (IrInstr::Call { dst: Some(lit), .. }, IrInstr::Call { dst: Some(rhs), .. }) =
+            (&instrs[konst], &instrs[call])
+        else {
+            panic!("{instrs:?}");
+        };
+        assert!(lit < rhs, "literal r{lit} must be allocated before r{rhs}");
+        let IrInstr::Call { args, .. } = &instrs[add] else {
+            panic!("{instrs:?}");
+        };
+        assert_eq!(args, &vec![*lit, *rhs]);
+    }
+}

@@ -1,0 +1,736 @@
+//! Refs #2136: a binary expression evaluates its left operand before its right
+//! operand (`docs/spec/source_semantics.md`, "Deterministic Evaluation Order"),
+//! also when the left operand is an unsuffixed integer literal that adopts its
+//! peer's integer family (SEP-W4).
+//!
+//! A literal has no side effect of its own. The order is observable through
+//! the Steps quota (a right operand that traps does so one literal load later
+//! or earlier) and through the instruction order of the artifact; nothing else
+//! about it is observable, and these tests claim nothing else.
+//!
+//! The references need no old compiler:
+//! - every case is compared with the same program whose left literal carries
+//!   the peer's suffix (`1i64 + f()`, `1i32 + f()`): a suffixed literal is not
+//!   retyped by its peer, so it is lowered left first. Both programs must have
+//!   the same outcome and Steps at the unbounded limit and at the limits on
+//!   either side of the last step, and the same instruction stream once
+//!   register numbers are erased;
+//! - the reproducer's outcome at every Steps limit and its i32 instruction
+//!   order are pinned directly.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+const OPTS: [&str; 2] = ["O0", "O1"];
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-issue-2136-{}-{}-{}",
+            name,
+            std::process::id(),
+            DIR_COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("root")).expect("create scratch");
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn smc(cwd: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_smc"))
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .expect("run smc")
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .replace("\r\n", "\n")
+}
+
+/// A compiled and verified artifact.
+struct Artifact {
+    scratch: Scratch,
+    hash: String,
+}
+
+/// check -> compile -> verify; panics with the diagnostic on any failure.
+fn build(src: &str, opt: &str, label: &str) -> Artifact {
+    let scratch = Scratch::new(label);
+    let dir = &scratch.0;
+    std::fs::write(dir.join("main.sm"), src).expect("write source");
+    let check = smc(dir, &["check", "main.sm"]);
+    assert!(check.status.success(), "{label} check: {}", text(&check));
+    let compile = smc(
+        dir,
+        &["compile", "main.sm", "-o", "out.smc", "--opt-level", opt],
+    );
+    assert!(
+        compile.status.success(),
+        "{label} {opt} compile: {}",
+        text(&compile)
+    );
+    let verify = smc(dir, &["verify", "out.smc"]);
+    assert!(
+        verify.status.success(),
+        "{label} {opt} verify: {}",
+        text(&verify)
+    );
+    let hash = smc(dir, &["artifact", "hash", "out.smc"]);
+    assert!(hash.status.success(), "{label} hash: {}", text(&hash));
+    let hash = String::from_utf8_lossy(&hash.stdout).trim().to_string();
+    Artifact { scratch, hash }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Outcome {
+    /// `ok`, `trap`, `quota_exceeded`, ... from the run metrics.
+    outcome: String,
+    /// The run's error line, empty on success.
+    error: String,
+    steps: u64,
+}
+
+fn run(art: &Artifact, max_steps: Option<u64>) -> Outcome {
+    let limit = max_steps.map(|n| n.to_string());
+    let mut args = vec![
+        "run-smc",
+        "out.smc",
+        "--expect-sha256",
+        art.hash.as_str(),
+        "--profile",
+        "pure",
+        "--root",
+        "root",
+        "--envelope",
+        "trusted-compiler",
+        "--metrics",
+        "json",
+    ];
+    if let Some(limit) = limit.as_deref() {
+        args.extend_from_slice(&["--max-steps", limit]);
+    }
+    let out = smc(&art.scratch.0, &args);
+    let stderr = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    let line = stderr
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("{\"schema\":\"semantic.run.metrics/0.1\""))
+        .unwrap_or_else(|| panic!("no metrics line: {stderr}"));
+    let metrics: serde_json::Value = serde_json::from_str(line).expect("metrics json");
+    let outcome = metrics["outcome"].as_str().unwrap_or("").to_string();
+    assert_eq!(
+        out.status.success(),
+        outcome == "ok",
+        "exit status disagrees with outcome: {stderr}"
+    );
+    Outcome {
+        outcome,
+        error: metrics["error"].as_str().unwrap_or("").to_string(),
+        steps: metrics["counters"]["steps"].as_u64().expect("steps"),
+    }
+}
+
+/// The artifact's disassembly.
+fn disasm(art: &Artifact) -> String {
+    let out = smc(&art.scratch.0, &["disasm", "out.smc"]);
+    assert!(out.status.success(), "disasm: {}", text(&out));
+    String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+}
+
+/// The disassembly with every register number erased (`r12` -> `r`) and each
+/// function's byte size dropped from its header: the compiler names some
+/// internal locals (`__if_expr_<n>_result`) after the register counter, so a
+/// different register numbering can change the size of the name, not the
+/// instructions or their offsets, which stay compared.
+fn shape(listing: &str) -> String {
+    let listing = listing
+        .lines()
+        .map(|line| match (line.find(": code="), line.find(" bytes,")) {
+            (Some(start), Some(end)) if line.starts_with("fn ") && start < end => {
+                format!("{}: code=_{}", &line[..start], &line[end..])
+            }
+            _ => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut out = String::with_capacity(listing.len());
+    let mut chars = listing.chars().peekable();
+    let mut prev_alnum = false;
+    while let Some(c) = chars.next() {
+        if c == 'r' && !prev_alnum && chars.peek().is_some_and(|d| d.is_ascii_digit()) {
+            out.push('r');
+            while chars.peek().is_some_and(|d| d.is_ascii_digit()) {
+                chars.next();
+            }
+            prev_alnum = true;
+            continue;
+        }
+        prev_alnum = c.is_ascii_alphanumeric() || c == '_';
+        out.push(c);
+    }
+    out
+}
+
+/// The listing of one function, from its header line to the next header.
+fn function_listing(listing: &str, name: &str) -> String {
+    let header = format!("fn {name}: ");
+    let mut lines = listing.lines().skip_while(|l| !l.starts_with(&header));
+    let mut out = String::new();
+    if let Some(first) = lines.next() {
+        out.push_str(first);
+        out.push('\n');
+        for line in lines.take_while(|l| !l.starts_with("fn ")) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    assert!(!out.is_empty(), "no function {name} in:\n{listing}");
+    out
+}
+
+/// `subject` (unsuffixed left literal) and `reference` (the same program with
+/// the left literal suffixed) behave the same at O0 and O1: same outcome and
+/// Steps without a limit, at the last step and one step before it, and the
+/// same instruction stream up to register numbers. Returns the O0 outcome.
+fn same_as_reference(label: &str, subject: &str, reference: &str) -> Outcome {
+    let mut first = None;
+    for opt in OPTS {
+        let a = build(subject, opt, label);
+        let b = build(reference, opt, label);
+        let oa = run(&a, None);
+        let ob = run(&b, None);
+        assert_eq!(oa, ob, "{label} {opt}: outcome differs from the reference");
+        for limit in [oa.steps.saturating_sub(1), oa.steps] {
+            if limit == 0 {
+                continue;
+            }
+            assert_eq!(
+                run(&a, Some(limit)),
+                run(&b, Some(limit)),
+                "{label} {opt}: outcome at --max-steps {limit} differs from the reference"
+            );
+        }
+        let (da, db) = (disasm(&a), disasm(&b));
+        assert_eq!(
+            shape(&da),
+            shape(&db),
+            "{label} {opt}: instruction order differs from the reference\nsubject:\n{da}\nreference:\n{db}"
+        );
+        if first.is_none() {
+            first = Some(oa);
+        }
+    }
+    first.expect("O0 outcome")
+}
+
+const WIDTHS: [&str; 7] = ["i32", "i8", "i16", "i64", "u8", "u16", "u64"];
+
+const REPRODUCER: &str = "fn div(a: i32, b: i32) -> i32 { return a / b; }
+fn main() { let zero = 0; let x = 1 + div(1, zero); let _ = x; return; }
+";
+
+/// The reproducer from #2136 at every Steps limit up to completion and two
+/// past it. Left first means the literal load precedes the call, so the trap
+/// in `div` is reached at step 11 at O0 (as with a suffixed `1i32`) and the
+/// limits 1..=10 end in a Steps quota.
+#[test]
+fn reproducer_outcome_at_every_steps_limit() {
+    let reference = REPRODUCER.replace("let x = 1 +", "let x = 1i32 +");
+    let mut table = Vec::new();
+    for opt in OPTS {
+        let a = build(REPRODUCER, opt, "repro");
+        let b = build(&reference, opt, "repro_ref");
+        let full = run(&a, None);
+        assert_eq!(full.outcome, "trap", "{opt}: {full:?}");
+        assert_eq!(full.error, "runtime trap: DivisionByZero", "{opt}");
+        assert_eq!(full, run(&b, None), "{opt}");
+        for limit in 1..=full.steps + 2 {
+            let got = run(&a, Some(limit));
+            assert_eq!(got, run(&b, Some(limit)), "{opt} --max-steps {limit}");
+            if limit < full.steps {
+                assert_eq!(got.outcome, "quota_exceeded", "{opt} {limit}");
+                assert_eq!(
+                    got.error,
+                    format!("quota exceeded: Steps limit={limit} used={}", limit + 1),
+                    "{opt} {limit}"
+                );
+            } else {
+                assert_eq!(got, full, "{opt} --max-steps {limit}");
+            }
+        }
+        table.push((opt, full.steps));
+    }
+    assert_eq!(table, [("O0", 11), ("O1", 8)], "{table:?}");
+}
+
+/// The reproducer's `main` at O0, instruction for instruction: the left
+/// literal (`r1`) is loaded before the call's arguments and the call.
+#[test]
+fn reproducer_instruction_order_is_pinned() {
+    let art = build(REPRODUCER, "O0", "repro_disasm");
+    let listing = disasm(&art);
+    assert_eq!(
+        function_listing(&listing, "main"),
+        "fn main: code=116 bytes, strings=3, debug=0
+  0000: LOAD_I32 r0, 0
+  0007: STORE_VAR s0, r0
+  000c: LOAD_I32 r1, 1
+  0013: LOAD_I32 r2, 1
+  001a: LOAD_VAR r3, s0
+  001f: CALL dst?1 r4 fn#1 argc=2
+  002b: ADD_I32 r5, r1, r4
+  0032: STORE_VAR s2, r5
+  0037: LOAD_VAR r6, s2
+  003c: RET
+",
+        "{listing}"
+    );
+}
+
+/// Every integer width, a trapping and a returning right operand.
+#[test]
+fn every_width_matches_the_suffixed_reference() {
+    for w in WIDTHS {
+        let prelude = format!(
+            "fn d(a: {w}, b: {w}) -> {w} {{ return a / b; }}\nfn f() -> {w} {{ return 2{w}; }}\n"
+        );
+        for (name, body) in [
+            (
+                "trap",
+                format!("let z: {w} = 0{w}; let x = L + d(1{w}, z); let _ = x;"),
+            ),
+            ("value", "let x = L + f(); assert(x == 3W);".replace('W', w)),
+        ] {
+            let main = |lit: &str| {
+                format!(
+                    "{prelude}fn main() {{ {} return; }}\n",
+                    body.replace('L', lit)
+                )
+            };
+            let outcome =
+                same_as_reference(&format!("{w}_{name}"), &main("1"), &main(&format!("1{w}")));
+            let expected = if name == "trap" { "trap" } else { "ok" };
+            assert_eq!(outcome.outcome, expected, "{w} {name}: {outcome:?}");
+        }
+    }
+}
+
+/// `1 + u32_value` is still rejected: an unsuffixed literal is i32 and does
+/// not adopt u32.
+#[test]
+fn u32_peer_is_still_rejected() {
+    let scratch = Scratch::new("u32");
+    std::fs::write(
+        scratch.0.join("main.sm"),
+        "fn f() -> u32 { return 2u32; }\nfn main() { let x = 1 + f(); let _ = x; return; }\n",
+    )
+    .expect("write");
+    for cmd in [
+        vec!["check", "main.sm"],
+        vec!["compile", "main.sm", "-o", "bad.smc"],
+    ] {
+        let out = smc(&scratch.0, &cmd);
+        assert!(!out.status.success(), "{}: must reject", cmd[0]);
+        assert!(
+            text(&out).contains(
+                "arithmetic operands must belong to the same admitted family; got I32 and U32"
+            ),
+            "{}: {}",
+            cmd[0],
+            text(&out)
+        );
+    }
+    assert!(!scratch.0.join("bad.smc").exists());
+}
+
+/// Every binary operator the integer families accept, including `>`/`>=`,
+/// whose wide-integer lowering swaps the arguments of `$int_lt`/`$int_le`.
+#[test]
+fn every_operator_matches_the_suffixed_reference() {
+    let ops = [
+        "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "<", "<=", ">", ">=", "==", "!=",
+    ];
+    for w in ["i32", "i64", "u8"] {
+        for op in ops {
+            // The right operand traps, so its Steps expose the order.
+            let main = |lit: &str| {
+                format!(
+                    "fn d(a: {w}, b: {w}) -> {w} {{ return a / b; }}\n\
+                     fn main() {{ let z: {w} = 0{w}; let x = {lit} {op} d(1{w}, z); let _ = x; return; }}\n"
+                )
+            };
+            same_as_reference(&format!("{w}_op_{op}"), &main("1"), &main(&format!("1{w}")));
+            // A right operand that returns, so the operator itself runs.
+            let main = |lit: &str| {
+                format!(
+                    "fn f() -> {w} {{ return 1{w}; }}\n\
+                     fn main() {{ let x = {lit} {op} f(); let _ = x; return; }}\n"
+                )
+            };
+            same_as_reference(
+                &format!("{w}_op_{op}_value"),
+                &main("3"),
+                &main(&format!("3{w}")),
+            );
+        }
+    }
+}
+
+/// Left literal forms: plain, negated, `+`, hexadecimal, outside i32 with a
+/// wide peer, and the minimum and maximum of each family. The i32 minimum has
+/// no literal spelling (`-2147483648` and `-2147483648i32` are both rejected
+/// by the front end), so the i32 maximum stands alone.
+#[test]
+fn literal_forms_match_the_suffixed_reference() {
+    let mut cases: Vec<(&str, String)> = vec![
+        ("i32", "-5".into()),
+        ("i32", "+5".into()),
+        ("i32", "0x10".into()),
+        ("i32", "2147483647".into()),
+        ("i64", "-5".into()),
+        ("i64", "+5".into()),
+        ("i64", "- -5".into()),
+        ("i64", "0x10".into()),
+        ("i64", "5000000000".into()),
+        ("i64", "-5000000000".into()),
+        ("u64", "5000000000".into()),
+    ];
+    for (w, lo, hi) in [
+        ("i8", "-128", "127"),
+        ("i16", "-32768", "32767"),
+        ("i64", "-9223372036854775808", "9223372036854775807"),
+        ("u8", "0", "255"),
+        ("u16", "0", "65535"),
+        ("u64", "0", "18446744073709551615"),
+    ] {
+        cases.push((w, lo.into()));
+        cases.push((w, hi.into()));
+    }
+    for (w, lit) in cases {
+        let main = |l: &str| {
+            format!(
+                "fn d(a: {w}, b: {w}) -> {w} {{ return a / b; }}\n\
+                 fn main() {{ let z: {w} = 0{w}; let x = {l} == d(1{w}, z); let _ = x; return; }}\n"
+            )
+        };
+        // `- -5` suffixes the innermost literal.
+        let suffixed = format!("{lit}{w}");
+        let outcome = same_as_reference(&format!("{w}_lit_{lit}"), &main(&lit), &main(&suffixed));
+        assert_eq!(outcome.error, "runtime trap: DivisionByZero", "{w} {lit}");
+    }
+}
+
+/// Right operands that trap in different ways.
+#[test]
+fn trapping_right_operands_match_the_suffixed_reference() {
+    for (name, prelude, rhs, error) in [
+        (
+            "div_zero",
+            "fn d(a: i64, b: i64) -> i64 { return a / b; }",
+            "d(1i64, 0i64)",
+            "runtime trap: DivisionByZero",
+        ),
+        (
+            "overflow",
+            "fn f(a: i8) -> i8 { return a + 127i8; }",
+            "f(1i8)",
+            "runtime trap: ArithmeticOverflow",
+        ),
+        (
+            "failed_as",
+            "fn f(a: i32) -> i8 { return a as i8; }",
+            "f(300)",
+            "runtime trap: ArithmeticOverflow",
+        ),
+        (
+            "assert_in_call",
+            "fn f() -> i64 { assert(false); return 2i64; }",
+            "f()",
+            "assertion failed",
+        ),
+        (
+            "i32_div_zero_in_call",
+            "fn f(a: i32) -> i32 { return 1 / (a - a); }",
+            "f(7)",
+            "runtime trap: DivisionByZero",
+        ),
+    ] {
+        let w = if prelude.contains("-> i8") {
+            "i8"
+        } else if prelude.contains("-> i32") {
+            "i32"
+        } else {
+            "i64"
+        };
+        let main = |lit: &str| {
+            format!("{prelude}\nfn main() {{ let x = {lit} + {rhs}; let _ = x; return; }}\n")
+        };
+        let outcome = same_as_reference(name, &main("1"), &main(&format!("1{w}")));
+        assert_eq!(outcome.error, error, "{name}");
+    }
+}
+
+/// Right operands of different shapes, each one trapping.
+#[test]
+fn right_operand_shapes_match_the_suffixed_reference() {
+    let prelude = "fn d(a: i64, b: i64) -> i64 { return a / b; }\n\
+                   fn spin(n: i64) -> i64 { let mut i = 0i64; while i < n { i = i + 1i64; } return i / (n - n); }\n";
+    for (name, setup, rhs) in [
+        ("call", "", "d(1i64, z)"),
+        ("nested", "", "(2 + d(1i64, z))"),
+        ("nested_deep", "", "(2 + (3 * (4 - d(1i64, z))))"),
+        ("if", "let c = true;", "if c { d(1i64, z) } else { 3i64 }"),
+        (
+            "match",
+            "let c = 1;",
+            "match c { 1 => { d(1i64, z) } _ => { 3i64 } }",
+        ),
+        ("block", "", "{ let t = d(1i64, z); t }"),
+        ("loop_in_called_fn", "", "spin(3i64)"),
+        (
+            "closure_body",
+            "let g: Closure(i64 -> i64) = (v => v / z);",
+            "g(1i64)",
+        ),
+    ] {
+        let main = |lit: &str| {
+            format!(
+                "{prelude}fn main() {{ let z: i64 = 0i64; {setup} let x = {lit} + {rhs}; let _ = x; return; }}\n"
+            )
+        };
+        let outcome = same_as_reference(name, &main("1"), &main("1i64"));
+        assert_eq!(outcome.error, "runtime trap: DivisionByZero", "{name}");
+    }
+}
+
+/// A left literal in a contract clause (`requires` and `ensures`). An
+/// `ensures` clause cannot pass `result` to a call on this base (both forms
+/// fail to compile with "unknown variable 'result'"), so the `ensures` case
+/// reads `result` directly and is compared by instruction order.
+#[test]
+fn contract_clauses_match_the_suffixed_reference() {
+    for (name, clause, arg) in [
+        ("requires", "requires(1 < d(a, 0i64))", "5i64"),
+        ("ensures", "ensures(1 + result > 6i64)", "5i64"),
+        ("requires_fails", "requires(1 < a)", "0i64"),
+    ] {
+        let main = |lit: &str| {
+            let clause = clause.replacen('1', lit, 1);
+            format!(
+                "fn d(a: i64, b: i64) -> i64 {{ return a / b; }}\n\
+                 fn f(a: i64) -> i64 {clause} {{ return a; }}\n\
+                 fn main() {{ let x = f({arg}); let _ = x; return; }}\n"
+            )
+        };
+        let outcome = same_as_reference(name, &main("1"), &main("1i64"));
+        assert_eq!(outcome.outcome, "trap", "{name}: {outcome:?}");
+    }
+}
+
+/// Control: two calls, each observable. This path already lowered left
+/// first; the left call's trap wins and both results combine in order.
+#[test]
+fn two_calls_evaluate_left_first() {
+    let src = "fn d(a: i64, b: i64) -> i64 { return a / b; }
+fn ok(a: i64) -> i64 { assert(a == 1i64); return a; }
+fn main() { let x = d(1i64, 0i64) + ok(2i64); let _ = x; return; }
+";
+    for opt in OPTS {
+        let got = run(&build(src, opt, "two_calls"), None);
+        assert_eq!(got.error, "runtime trap: DivisionByZero", "{opt}: {got:?}");
+    }
+    let src = "fn f() -> i64 { return 40i64; }
+fn g() -> i64 { return 2i64; }
+fn main() { let x = f() - g(); assert(x == 38i64); return; }
+";
+    for opt in OPTS {
+        let got = run(&build(src, opt, "two_calls_value"), None);
+        assert_eq!(got.outcome, "ok", "{opt}: {got:?}");
+    }
+}
+
+/// Unchanged paths: a literal on the right, two literals, and measured
+/// operands keep lowering in source order.
+#[test]
+fn unaffected_forms_keep_source_order() {
+    for (name, subject, reference) in [
+        (
+            "literal_right",
+            "fn d(a: i64, b: i64) -> i64 { return a / b; }\nfn main() { let x = d(1i64, 0i64) + 1; let _ = x; return; }\n",
+            "fn d(a: i64, b: i64) -> i64 { return a / b; }\nfn main() { let x = d(1i64, 0i64) + 1i64; let _ = x; return; }\n",
+        ),
+        (
+            "two_literals",
+            "fn main() { let x = 1 + 2; assert(x == 3); return; }\n",
+            "fn main() { let x = 1i32 + 2i32; assert(x == 3); return; }\n",
+        ),
+        (
+            "measured_i32_factor",
+            "fn d(a: i32[m], b: i32) -> i32[m] { return a / b; }\nfn main() { let m: i32[m] = 3; let x = 2 * d(m, 0); let _ = x; return; }\n",
+            "fn d(a: i32[m], b: i32) -> i32[m] { return a / b; }\nfn main() { let m: i32[m] = 3; let x = 2i32 * d(m, 0); let _ = x; return; }\n",
+        ),
+    ] {
+        same_as_reference(name, subject, reference);
+    }
+}
+
+/// #2120 relowering: a function over the verified-local register budget is
+/// lowered again with reclaimed literal-aggregate registers, which moves the
+/// register counter back after each literal-only aggregate. The left literal's
+/// result register must survive the right operand `s3([1, 2, 3])`, whose
+/// aggregate registers are reclaimed.
+///
+/// `big` holds `RECORDS` four-field literal records: the first lowering needs
+/// five registers per record (`RECORDS * 5` > the budget), so the function
+/// compiles only through the second lowering. Its highest register is pinned
+/// below the budget to prove that this is the lowering taken.
+#[test]
+fn relowered_function_keeps_the_left_literal() {
+    const BUDGET: usize = 4096;
+    const RECORDS: usize = 900;
+    const { assert!(RECORDS * 5 > BUDGET) };
+    let big: Vec<String> = (0..RECORDS)
+        .map(|i| format!("R {{ a: {i}, b: 1, c: 2, d: 3 }}"))
+        .collect();
+    for (name, lit, expected) in [
+        ("plain", "7", "13i64"),
+        ("negated", "-7", "-1i64"),
+        ("outside_i32", "5000000000", "5000000006i64"),
+    ] {
+        let src = format!(
+            "record R {{ a: i32, b: i32, c: i32, d: i32 }}
+fn s3(xs: Sequence(i64)) -> i64 {{ return xs[0] + xs[1] + xs[2]; }}
+fn main() {{
+    let big: Sequence(R) = [{}];
+    assert(len(big) == {RECORDS});
+    let x = {lit} + s3([1, 2, 3]);
+    assert(x == {expected});
+    return;
+}}
+",
+            big.join(", ")
+        );
+        let reference = src.replace(&format!("let x = {lit} +"), &format!("let x = {lit}i64 +"));
+        for opt in OPTS {
+            let art = build(&src, opt, &format!("relower_{name}"));
+            let got = run(&art, Some(1_000_000));
+            assert_eq!(got.outcome, "ok", "{name} {opt}: {got:?}");
+            let listing = disasm(&art);
+            let main = function_listing(&listing, "main");
+            let highest = main
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter_map(|tok| tok.strip_prefix('r')?.parse::<usize>().ok())
+                .max()
+                .expect("registers");
+            // Without reclamation the records alone would reach r{RECORDS * 5};
+            // every one of them is still built.
+            assert!(
+                highest < BUDGET,
+                "{name} {opt}: r{highest} - not the reclaimed lowering"
+            );
+            assert_eq!(main.matches("MAKE_RECORD").count(), RECORDS, "{name} {opt}");
+            let refart = build(&reference, opt, &format!("relower_{name}_ref"));
+            assert_eq!(got, run(&refart, Some(1_000_000)), "{name} {opt}");
+            assert_eq!(
+                shape(&main),
+                shape(&function_listing(&disasm(&refart), "main")),
+                "{name} {opt}"
+            );
+        }
+    }
+}
+
+/// A right-nested chain matches its suffixed reference and its instruction
+/// count grows linearly with depth. The depth stays small because `smc check`
+/// itself takes time exponential in the depth of such a chain on this base
+/// (a separate front-end issue, reported with #2136); lowering alone is shown
+/// linear at depth 300 by the unit test `deep_left_literal_chain_lowers_once`
+/// in `crates/sm-ir/src/legacy_lowering.rs`, which bypasses the checker.
+#[test]
+fn nested_chain_matches_reference_and_is_linear() {
+    let chain = |depth: usize, lit: &str| {
+        let mut expr = "f()".to_string();
+        for _ in 0..depth {
+            expr = format!("{lit} + ({expr})");
+        }
+        format!(
+            "fn f() -> i64 {{ return 1i64; }}\nfn main() {{ let x = {expr}; assert(x == {}i64); return; }}\n",
+            depth + 1
+        )
+    };
+    same_as_reference("chain_12", &chain(12, "1"), &chain(12, "1i64"));
+    let size = |depth: usize| {
+        let art = build(&chain(depth, "1"), "O0", "chain_size");
+        function_listing(&disasm(&art), "main").lines().count()
+    };
+    let (a, b, c) = (size(4), size(8), size(12));
+    assert_eq!(b - a, c - b, "instruction count is not linear: {a} {b} {c}");
+}
+
+/// Typing is unchanged: out-of-range literals, mixed families and an
+/// out-of-i32 literal without an integer peer are rejected as before.
+#[test]
+fn negative_typing_is_unchanged() {
+    for (name, src, fragment) in [
+        (
+            "out_of_range",
+            "fn f() -> i8 { return 2i8; }\nfn main() { let x = 300 + f(); let _ = x; return; }\n",
+            "integer literal 300 is out of range for i8 (-128..=127)",
+        ),
+        (
+            "out_of_range_negative",
+            "fn f() -> u8 { return 2u8; }\nfn main() { let x = -1 + f(); let _ = x; return; }\n",
+            "out of range for u8",
+        ),
+        (
+            "mixed_families",
+            "fn f() -> i64 { return 2i64; }\nfn g() -> i8 { return 1i8; }\nfn main() { let x = g() + f(); let _ = x; return; }\n",
+            "arithmetic operands must belong to the same admitted family; got Int(I8) and Int(I64)",
+        ),
+        (
+            "outside_i32_no_context",
+            "fn f() -> i32 { return 2; }\nfn main() { let x = 5000000000 + f(); let _ = x; return; }\n",
+            "integer literal 5000000000 does not fit i32; give it an integer type",
+        ),
+        (
+            "fx_peer",
+            "fn f() -> fx { return 2.0fx; }\nfn main() { let x = 1 + f(); let _ = x; return; }\n",
+            "got I32 and Fx (implicit conversions are not supported)",
+        ),
+    ] {
+        let scratch = Scratch::new(name);
+        std::fs::write(scratch.0.join("main.sm"), src).expect("write");
+        for cmd in [
+            vec!["check", "main.sm"],
+            vec!["compile", "main.sm", "-o", "bad.smc"],
+        ] {
+            let out = smc(&scratch.0, &cmd);
+            assert!(!out.status.success(), "{name} {}: must reject", cmd[0]);
+            assert!(
+                text(&out).contains(fragment),
+                "{name} {}: {}",
+                cmd[0],
+                text(&out)
+            );
+        }
+        assert!(!scratch.0.join("bad.smc").exists(), "{name}");
+    }
+}
