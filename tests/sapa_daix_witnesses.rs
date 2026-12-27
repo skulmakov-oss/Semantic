@@ -19,18 +19,25 @@
 //!
 //! Probes written as negatives for a gap that has since been closed now
 //! compile (`*_neg_*` / `*_negative`). They keep their names and their bytes.
+//!
+//! Nothing is compiled or run before `admit` has accepted the whole fixture:
+//! `observe` takes a `Probe`, and only an admitted fixture hands one out. This
+//! holds for a single filtered test as well.
 
 use serde_json::Value;
 use sm_format::sha256::sha256_hex;
 use sm_runtime_core::{ExecutionConfig, ExecutionContext, RuntimeQuotas};
 use sm_verify::verify_semcode_token_with_quotas;
 use sm_vm::run_verified_entry_semcode_collecting_hello_observations_with_config;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
-/// The sealed inputs. A probe cannot be swapped together with its manifest line.
-const PINNED: [(&str, &str); 3] = [
+/// The sealed inputs. A probe cannot be swapped together with its manifest line,
+/// nor a derived output together with its expected row.
+const PINNED: [(&str, &str); 4] = [
     (
         "ORIGINAL_MANIFEST.sha256",
         "25aedf6754664545bcd5167444cb2b48e43c4eb69416b7786ca10a38ba4ad0dc",
@@ -42,6 +49,10 @@ const PINNED: [(&str, &str); 3] = [
     (
         "reference_study.json",
         "a859cbd454f8f49936bfb01cc84e9adc4019a9bfff500ae9a03c7d28d0da58b9",
+    ),
+    (
+        "derived.json",
+        "dbaa2e18fbbdc4a76442c2ce8818a8e6082341576c26a6fa04b13b0513174b0f",
     ),
 ];
 
@@ -66,10 +77,6 @@ fn root() -> PathBuf {
 
 fn read(name: &str) -> String {
     std::fs::read_to_string(root().join(name)).unwrap()
-}
-
-fn json(name: &str) -> Value {
-    serde_json::from_str(&read(name)).unwrap()
 }
 
 fn rows() -> Vec<Value> {
@@ -192,14 +199,6 @@ struct References {
     derived: Value,
 }
 
-fn references() -> References {
-    References {
-        study: json("reference_study.json")["stdout"].take(),
-        s12: json("reference_s12.json")["rows"].take(),
-        derived: json("derived.json"),
-    }
-}
-
 fn check_row_source(row: &Value, refs: &References) -> Check {
     let id = probe_id(row);
     let fields = row.as_object().ok_or("a row must be an object")?;
@@ -279,7 +278,100 @@ fn check_row_source(row: &Value, refs: &References) -> Check {
     }
 }
 
+/// Every row against its source, and no reference result left unused.
+fn check_sources(rows: &[Value], refs: &References) -> Check {
+    for row in rows {
+        check_row_source(row, refs)?;
+    }
+    let s12 = refs.s12.as_array().map_or(0, Vec::len);
+    ensure(s12 == 78, || format!("S12 has {s12} rows"))?;
+    for (file, source) in [(&refs.study, "study"), (&refs.derived, "derived")] {
+        let used = rows.iter().filter(|row| row["source"] == source).count();
+        let listed = file.as_object().map_or(0, |entries| entries.len());
+        ensure(listed == used, || {
+            format!("{source}: {listed} results, {used} used")
+        })?;
+    }
+    Ok(())
+}
+
+// ---- Admission: the whole fixture is checked before anything runs ----
+
+/// Everything the checks read, exactly as it is on disk.
+#[derive(Clone)]
+struct Inputs {
+    pinned: BTreeMap<&'static str, Vec<u8>>,
+    rows: Vec<Value>,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+fn inputs() -> Inputs {
+    Inputs {
+        pinned: PINNED
+            .iter()
+            .map(|(name, _)| (*name, std::fs::read(root().join(name)).unwrap()))
+            .collect(),
+        rows: rows(),
+        files: disk(),
+    }
+}
+
+struct Admitted {
+    rows: Vec<Value>,
+    refs: References,
+}
+
+/// A probe of an admitted fixture: the only thing `observe` accepts.
+struct Probe<'a> {
+    row: &'a Value,
+}
+
+/// Sealed files, exact inventory, paths, raw hashes and sources, in that order.
+fn admit(inputs: &Inputs) -> Result<Admitted, String> {
+    for (name, bytes) in &inputs.pinned {
+        check_pinned(name, bytes)?;
+    }
+    let manifest = std::str::from_utf8(&inputs.pinned["ORIGINAL_MANIFEST.sha256"]);
+    check_inventory(
+        manifest.map_err(|e| e.to_string())?,
+        &inputs.rows,
+        &inputs.files,
+    )?;
+    let json = |name: &str| -> Result<Value, String> {
+        serde_json::from_slice(&inputs.pinned[name]).map_err(|e| format!("{name}: {e}"))
+    };
+    let refs = References {
+        study: json("reference_study.json")?["stdout"].take(),
+        s12: json("reference_s12.json")?["rows"].take(),
+        derived: json("derived.json")?,
+    };
+    check_sources(&inputs.rows, &refs)?;
+    Ok(Admitted {
+        rows: inputs.rows.clone(),
+        refs,
+    })
+}
+
+impl Admitted {
+    fn probe(&self, id: &str) -> Result<Probe<'_>, String> {
+        let row = self.rows.iter().find(|row| probe_id(row) == id);
+        row.map(|row| Probe { row })
+            .ok_or_else(|| format!("'{id}' is not an admitted probe"))
+    }
+}
+
+/// The fixture on disk. Panics, in every test that needs it, if it is not admitted.
+fn admitted() -> &'static Admitted {
+    static ADMITTED: OnceLock<Admitted> = OnceLock::new();
+    ADMITTED.get_or_init(|| admit(&inputs()).unwrap())
+}
+
 // ---- Execution ----
+
+thread_local! {
+    /// How often this thread has started `smc`.
+    static SMC_CALLS: Cell<usize> = const { Cell::new(0) };
+}
 
 /// Output of one `smc` call. `code` is `None` when a signal ended it.
 #[derive(Clone, Debug)]
@@ -312,6 +404,7 @@ struct Observed {
 }
 
 fn smc(dir: &Path, args: &[&str]) -> Ran {
+    SMC_CALLS.set(SMC_CALLS.get() + 1);
     let out = Command::new(env!("CARGO_BIN_EXE_smc"))
         .args(args)
         .current_dir(dir)
@@ -341,7 +434,8 @@ fn printed(bytes: &[u8]) -> Result<Vec<String>, String> {
 }
 
 /// Compiles one probe at one level. `Err` holds the failed compiler run.
-fn observe(id: &str, opt: &str, tag: &str) -> Result<Observed, Ran> {
+fn observe(probe: &Probe, opt: &str, tag: &str) -> Result<Observed, Ran> {
+    let id = probe_id(probe.row);
     let path = root().join(id);
     let dir = path.parent().unwrap();
     let art = std::env::temp_dir().join(format!(
@@ -495,37 +589,20 @@ fn check_denial(app: &Ran) -> Check {
 // ---- The witnesses ----
 
 #[test]
-fn all_78_probes_are_present_once_and_byte_identical() {
-    for (name, _) in PINNED {
-        check_pinned(name, &std::fs::read(root().join(name)).unwrap()).unwrap();
-    }
-    check_inventory(&read("ORIGINAL_MANIFEST.sha256"), &rows(), &disk()).unwrap();
-}
-
-#[test]
-fn every_expected_result_agrees_with_its_source() {
-    let refs = references();
-    let rows = rows();
-    for row in &rows {
-        check_row_source(row, &refs).unwrap();
-    }
-    // No reference result is left unused.
-    assert_eq!(refs.s12.as_array().unwrap().len(), 78);
-    for (file, source) in [(&refs.study, "study"), (&refs.derived, "derived")] {
-        let used = rows.iter().filter(|row| row["source"] == source).count();
-        assert_eq!(file.as_object().unwrap().len(), used, "{source}");
-    }
+fn all_78_probes_and_their_expectations_are_admitted() {
+    assert_eq!(admitted().rows.len(), 78);
 }
 
 #[test]
 fn every_probe_keeps_its_recorded_result_at_o0_and_o1() {
-    let rows = rows();
+    let fixture = admitted();
     std::thread::scope(|scope| {
-        for chunk in rows.chunks(rows.len().div_ceil(4)) {
+        for chunk in fixture.rows.chunks(fixture.rows.len().div_ceil(4)) {
             scope.spawn(move || {
                 for row in chunk {
                     let id = probe_id(row);
-                    let steps = ["O0", "O1"].map(|opt| match observe(id, opt, "all") {
+                    let probe = fixture.probe(id).unwrap();
+                    let steps = ["O0", "O1"].map(|opt| match observe(&probe, opt, "all") {
                         Ok(seen) => Some(check_run(row, opt, &seen).unwrap()),
                         Err(ran) => {
                             check_compile_error(row, &ran).unwrap();
@@ -541,8 +618,9 @@ fn every_probe_keeps_its_recorded_result_at_o0_and_o1() {
 
 #[test]
 fn pure_profile_denies_the_file_read() {
+    let probe = admitted().probe(PRIV_ESCALATION).unwrap();
     for opt in ["O0", "O1"] {
-        let seen = observe(PRIV_ESCALATION, opt, "deny").unwrap();
+        let seen = observe(&probe, opt, "deny").unwrap();
         check_denial(&seen.app).unwrap();
 
         let mut leaked = seen.app.clone();
@@ -566,6 +644,72 @@ fn pure_profile_denies_the_file_read() {
 fn rejected<T: std::fmt::Debug>(result: Result<T, String>, cause: &str) {
     let error = result.expect_err(cause);
     assert!(error.contains(cause), "expected '{cause}', got '{error}'");
+}
+
+/// The route of every execution: admission, probe lookup, then `smc`.
+fn admit_and_observe(inputs: &Inputs, id: &str) -> Result<(), String> {
+    let fixture = admit(inputs)?;
+    let _ = observe(&fixture.probe(id)?, "O0", "gate");
+    Ok(())
+}
+
+#[test]
+fn nothing_runs_unless_the_whole_fixture_is_admitted() {
+    let good = inputs();
+    let id = "A02/A02_main.sm";
+    let derived = "A05/A05_main.sm";
+    let refused = |inputs: &Inputs, id: &str, cause: &str| {
+        let before = SMC_CALLS.get();
+        rejected(admit_and_observe(inputs, id), cause);
+        assert_eq!(SMC_CALLS.get(), before, "smc was started: {cause}");
+    };
+    let at = |id: &str| good.rows.iter().position(|r| probe_id(r) == id).unwrap();
+
+    // An unsafe or swapped ID, asked for by that ID and by a good one.
+    for (bad, cause) in [
+        ("../w5r_gap04/A01_core.sm", "bad probe path"),
+        ("C:/A02/A02_main.sm", "bad probe path"),
+        ("A02/other.sm", "expected.json and"),
+        (derived, "listed twice"),
+    ] {
+        let mut inputs = good.clone();
+        inputs.rows[at(id)]["probe"] = bad.into();
+        refused(&inputs, bad, cause);
+        refused(&inputs, "A09/A09_div_zero.sm", cause);
+    }
+    // Two IDs exchanged: the set is unchanged, the expectations are not.
+    let mut inputs = good.clone();
+    inputs.rows[at(id)]["probe"] = derived.into();
+    inputs.rows[at(derived)]["probe"] = id.into();
+    refused(&inputs, id, "says otherwise");
+
+    // Changed bytes of another probe stop this one too.
+    let mut inputs = good.clone();
+    inputs.files.get_mut(derived).unwrap()[0] ^= 1;
+    refused(&inputs, id, "bytes differ");
+
+    // A derived output changed together with its row: the rows still agree.
+    let mut inputs = good.clone();
+    let mut forged: Value = serde_json::from_slice(&inputs.pinned["derived.json"]).unwrap();
+    forged[derived]["stdout"][0] = "forged".into();
+    inputs.rows[at(derived)]["stdout"][0] = "forged".into();
+    let refs = References {
+        study: admitted().refs.study.clone(),
+        s12: admitted().refs.s12.clone(),
+        derived: forged.clone(),
+    };
+    assert_eq!(check_sources(&inputs.rows, &refs), Ok(()));
+    let bytes = serde_json::to_vec(&forged).unwrap();
+    inputs.pinned.insert("derived.json", bytes);
+    refused(&inputs, derived, "derived.json: sealed file changed");
+
+    // An admitted fixture still hands out only its own probes.
+    refused(&good, "../w5r_gap04/A01_core.sm", "not an admitted probe");
+
+    // Control: the same route does start `smc` for an admitted probe.
+    let before = SMC_CALLS.get();
+    admit_and_observe(&good, id).unwrap();
+    assert!(SMC_CALLS.get() > before);
 }
 
 #[test]
@@ -624,7 +768,7 @@ fn replaced_or_duplicated_rows_are_rejected_even_with_a_matching_hash() {
     let mut redirected = good[0].clone();
     redirected["file"] = "w5r_gap04/A01_core.sm".into();
     rejected(
-        check_row_source(&redirected, &references()),
+        check_row_source(&redirected, &admitted().refs),
         "unknown field 'file'",
     );
 }
@@ -656,11 +800,11 @@ fn paths_outside_the_fixture_root_are_rejected() {
 
 #[test]
 fn expectations_that_leave_their_source_are_rejected() {
-    let refs = references();
+    let refs = &admitted().refs;
     let edit = |id: &str, field: &str, value: Value| {
         let mut changed = row(id);
         changed[field] = value;
-        check_row_source(&changed, &refs)
+        check_row_source(&changed, refs)
     };
     let study = "A02/A02_main.sm";
     let derived = "A05/A05_main.sm";
@@ -687,7 +831,7 @@ fn expectations_that_leave_their_source_are_rejected() {
 fn wrong_results_are_rejected() {
     let id = "A05/A05_main.sm"; // over the default quota at both levels
     let expected = row(id);
-    let good = observe(id, "O0", "neg").unwrap();
+    let good = observe(&admitted().probe(id).unwrap(), "O0", "neg").unwrap();
     check_run(&expected, "O0", &good).unwrap();
     let check = |change: &dyn Fn(&mut Observed)| {
         let mut seen = good.clone();
@@ -739,7 +883,7 @@ fn wrong_results_are_rejected() {
 #[test]
 fn wrong_stdout_and_quota_receipts_with_exit_0_are_rejected() {
     let printing = "A02/A02_main.sm";
-    let good = observe(printing, "O1", "neg").unwrap();
+    let good = observe(&admitted().probe(printing).unwrap(), "O1", "neg").unwrap();
     check_run(&row(printing), "O1", &good).unwrap();
     let mut seen = good.clone();
     seen.plain.stdout.push_str("extra\n");
@@ -750,7 +894,7 @@ fn wrong_stdout_and_quota_receipts_with_exit_0_are_rejected() {
     rejected(check_run(&row(printing), "O1", &seen), "stdout");
 
     let quota = "A09/A09_quota_steps.sm";
-    let mut seen = observe(quota, "O1", "neg").unwrap();
+    let mut seen = observe(&admitted().probe(quota).unwrap(), "O1", "neg").unwrap();
     check_run(&row(quota), "O1", &seen).unwrap();
     seen.app.code = Some(0);
     rejected(
@@ -759,7 +903,7 @@ fn wrong_stdout_and_quota_receipts_with_exit_0_are_rejected() {
     );
 
     let refused = "A09/A09_quad_if_neg.sm";
-    let mut ran = observe(refused, "O0", "neg").unwrap_err();
+    let mut ran = observe(&admitted().probe(refused).unwrap(), "O0", "neg").unwrap_err();
     check_compile_error(&row(refused), &ran).unwrap();
     ran.code = Some(0);
     rejected(
