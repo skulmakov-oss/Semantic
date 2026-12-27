@@ -1,0 +1,1 @@
+fn main() { let x: u32 = 4294967295u32; let _ = x + 1u32; return; }

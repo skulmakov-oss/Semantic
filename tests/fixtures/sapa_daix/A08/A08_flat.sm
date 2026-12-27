@@ -1,0 +1,21 @@
+// Flat host-style monolithic encoding of the same A08 workload (no reusable abstractions/modules)
+fn main() {
+    // Hardcoded parallel sequences instead of typed Map(EntityCtxKey, EvidenceState) & modular intent interpreters
+    let ents: Sequence(text) = ["Pump1", "Pump1", "Pump1", "Pump2"];
+    let ctxs: Sequence(text) = ["normal", "normal", "maintenance", "normal"];
+    let srcs: Sequence(text) = ["S1_tach", "S2_flow", "S_lock", "S3_tach"];
+    let vals: Sequence(quad) = [T, F, F, T];
+
+    let mut p1_norm: quad = N;
+    let mut p1_maint: quad = N;
+    let mut p2_norm: quad = N;
+    for i in 0..len(ents) {
+        if ents[i] == "Pump1" && ctxs[i] == "normal" { p1_norm = p1_norm || vals[i]; }
+        if ents[i] == "Pump1" && ctxs[i] == "maintenance" { p1_maint = p1_maint || vals[i]; }
+        if ents[i] == "Pump2" && ctxs[i] == "normal" { p2_norm = p2_norm || vals[i]; }
+    }
+    assert(p1_norm == S && p1_maint == F && p2_norm == T);
+    let _ = srcs;
+    print("A08_FLAT_OK:p1n=" + to_text(p1_norm) + ",p1m=" + to_text(p1_maint) + ",p2n=" + to_text(p2_norm));
+    return;
+}

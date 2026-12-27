@@ -1,0 +1,1 @@
+fn main() { let s: Sequence(i32) = [1, 2]; let _ = s[5]; return; }

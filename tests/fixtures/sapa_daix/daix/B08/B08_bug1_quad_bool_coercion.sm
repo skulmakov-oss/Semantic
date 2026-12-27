@@ -1,0 +1,5 @@
+fn main() {
+    let sensor: quad = S;
+    if sensor { print("ON"); }
+    return;
+}

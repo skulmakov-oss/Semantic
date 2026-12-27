@@ -1,0 +1,9 @@
+record Inner { x: i32 }
+record Outer { a: Inner }
+
+fn main() {
+    let mut m: Map(Outer, i32) = map_empty();
+    m = map_set(m, Outer { a: Inner { x: 1 } }, 10);
+    assert(map_get(m, Outer { a: Inner { x: 1 } }, 0) == 10);
+    return;
+}

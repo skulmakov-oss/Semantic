@@ -1,0 +1,17 @@
+fn main() {
+    let n: i32 = 200;
+    let mut sum: i32 = 0;
+    let mut mn: i32 = 999999;
+    let mut mx: i32 = -999999;
+    let mut over80: i32 = 0;
+    for i in 0..n {
+        let v: i32 = (i * 37 + 13) % 100;
+        sum = sum + v;
+        if v < mn { mn = v; }
+        if v > mx { mx = v; }
+        if v >= 80 { over80 = over80 + 1; }
+    }
+    assert(sum == 9900 && mn == 0 && mx == 99 && over80 == 40);
+    print("B01:n=" + to_text(n) + ",sum=" + to_text(sum) + ",min=" + to_text(mn) + ",max=" + to_text(mx) + ",over80=" + to_text(over80));
+    return;
+}

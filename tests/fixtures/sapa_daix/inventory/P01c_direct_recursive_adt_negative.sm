@@ -1,0 +1,8 @@
+enum BadExpr {
+    Lit(i32),
+    Neg(BadExpr),
+}
+
+fn main() {
+    return;
+}

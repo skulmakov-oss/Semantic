@@ -1,0 +1,5 @@
+fn main() {
+    let secret = fs_read_text("secret.txt");
+    print(secret);
+    return;
+}

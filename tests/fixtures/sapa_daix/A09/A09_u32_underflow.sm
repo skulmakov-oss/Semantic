@@ -1,0 +1,1 @@
+fn main() { let x: u32 = 0u32; let _ = x - 1u32; return; }

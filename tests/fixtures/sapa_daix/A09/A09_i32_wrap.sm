@@ -1,0 +1,7 @@
+fn main() {
+    let m: i32 = 2147483647;
+    let w: i32 = m + 1;
+    assert(w == -2147483647 - 1);
+    print("I32_WRAPPED=" + to_text(w));
+    return;
+}

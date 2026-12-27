@@ -1,0 +1,48 @@
+record Edge { src: text, dst: text, weight: i32 }
+
+fn empty_like<T>(xs: Sequence(T)) -> Sequence(T) {
+    let _ = xs;
+    return [];
+}
+
+fn contains_by<T>(xs: Sequence(T), v: T, eq: Closure((T, T) -> bool)) -> bool {
+    for x in xs { if eq((x, v)) { return true; } }
+    return false;
+}
+
+fn union_unique<T>(a: Sequence(T), b: Sequence(T), eq: Closure((T, T) -> bool)) -> Sequence(T) {
+    let mut out = empty_like(a);
+    for x in a {
+        if !contains_by(out, x, eq) { out = push(out, x); }
+    }
+    for y in b {
+        if !contains_by(out, y, eq) { out = push(out, y); }
+    }
+    return out;
+}
+
+fn filter_by<T>(xs: Sequence(T), pred: Closure(T -> bool)) -> Sequence(T) {
+    let mut out = empty_like(xs);
+    for x in xs {
+        if pred(x) { out = push(out, x); }
+    }
+    return out;
+}
+
+fn main() {
+    let eq_i: Closure((i32, i32) -> bool) = (p => { let (a, b) = p; a == b });
+    let eq_t: Closure((text, text) -> bool) = (p => { let (a, b) = p; a == b });
+    let heavy: Closure(Edge -> bool) = (e => e.weight >= 5);
+
+    let iu = union_unique([1, 2, 3, 2], [3, 4, 5], eq_i);
+    let tu = union_unique(["a", "b", "a"], ["b", "c", "d"], eq_t);
+    let edges: Sequence(Edge) = [
+        Edge { src: "A", dst: "B", weight: 10 },
+        Edge { src: "B", dst: "C", weight: 2 },
+        Edge { src: "C", dst: "D", weight: 7 },
+    ];
+    let fe = filter_by(edges, heavy);
+    assert(len(iu) == 5 && len(tu) == 4 && len(fe) == 2);
+    print("B04:i32_u=" + to_text(len(iu)) + ",txt_u=" + to_text(len(tu)) + ",edge_f=" + to_text(len(fe)));
+    return;
+}

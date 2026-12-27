@@ -1,0 +1,181 @@
+// 1. Q4 <-> Q8 (Q4 x Q2) embedding and lossy projection
+record Q8Val {
+    q: quad,
+    high_conf: bool,
+}
+
+fn embed_q4_to_q8(q: quad) -> Q8Val = Q8Val { q, high_conf: true };
+fn proj_q8_to_q4(v: Q8Val) -> quad = v.q;
+
+fn q8_and(a: Q8Val, b: Q8Val) -> Q8Val = Q8Val {
+    q: qtruth_and(a.q, b.q),
+    high_conf: a.high_conf && b.high_conf,
+};
+
+// Negative broken mapping: collapses S -> F (MUST fail homomorphism check!)
+fn broken_q8_to_q4(v: Q8Val) -> quad {
+    if v.q == S { return F; }
+    return v.q;
+}
+
+// 2. HyperRelation <-> Reified Binary Incidence Graph (bijective on domain)
+record RolePair { role: text, entity: text }
+record HyperRec { id: text, rel: text, roles: Sequence(RolePair) }
+record IncEdge { src: text, label: text, dst: text }
+
+fn hyper_to_incidence(h: HyperRec) -> Sequence(IncEdge) {
+    let mut es: Sequence(IncEdge) = [IncEdge { src: h.id, label: "__rel__", dst: h.rel }];
+    for r in h.roles {
+        es = push(es, IncEdge { src: h.id, label: r.role, dst: r.entity });
+    }
+    return es;
+}
+
+fn incidence_to_hyper(es: Sequence(IncEdge)) -> Result(HyperRec, text) {
+    if is_empty(es) { return Result::Err("empty"); }
+    let hid = es[0].src;
+    let mut rel = "";
+    let mut roles: Sequence(RolePair) = [];
+    for e in es {
+        if e.src != hid { return Result::Err("mixed_id"); }
+        if e.label == "__rel__" {
+            rel = e.dst;
+        } else {
+            roles = push(roles, RolePair { role: e.label, entity: e.dst });
+        }
+    }
+    if rel == "" { return Result::Err("missing_rel"); }
+    return Result::Ok(HyperRec { id: hid, rel, roles });
+}
+
+// 3. Symbolic Formula ADT (indirect recursive via Sequence) <-> Postfix token stream
+enum Formula {
+    Const(quad),
+    Not(Sequence(Formula)),
+    And(Sequence(Formula)),
+}
+
+fn eval_formula(f: Formula) -> quad {
+    match f {
+        Formula::Const(q) => { return q; }
+        Formula::Not(xs) => {
+            assert(len(xs) == 1);
+            return qtruth_not(eval_formula(xs[0]));
+        }
+        Formula::And(xs) => {
+            assert(len(xs) == 2);
+            return qtruth_and(eval_formula(xs[0]), eval_formula(xs[1]));
+        }
+        _ => { return N; }
+    }
+}
+
+fn formula_to_postfix(f: Formula) -> Sequence(text) {
+    match f {
+        Formula::Const(q) => { return [to_text(q)]; }
+        Formula::Not(xs) => {
+            let mut out = formula_to_postfix(xs[0]);
+            out = push(out, "NOT");
+            return out;
+        }
+        Formula::And(xs) => {
+            let mut out = formula_to_postfix(xs[0]);
+            let rhs = formula_to_postfix(xs[1]);
+            for tok in rhs { out = push(out, tok); }
+            out = push(out, "AND");
+            return out;
+        }
+        _ => { return []; }
+    }
+}
+
+fn eval_postfix(toks: Sequence(text)) -> Result(quad, text) {
+    let mut stk: Sequence(quad) = [];
+    for tok in toks {
+        if tok == "N" { stk = push(stk, N); }
+        else if tok == "F" { stk = push(stk, F); }
+        else if tok == "T" { stk = push(stk, T); }
+        else if tok == "S" { stk = push(stk, S); }
+        else if tok == "NOT" {
+            if len(stk) < 1 { return Result::Err("underflow_not"); }
+            let a = stk[len(stk) - 1];
+            stk = pop(stk);
+            stk = push(stk, qtruth_not(a));
+        } else if tok == "AND" {
+            if len(stk) < 2 { return Result::Err("underflow_and"); }
+            let b = stk[len(stk) - 1];
+            stk = pop(stk);
+            let a = stk[len(stk) - 1];
+            stk = pop(stk);
+            stk = push(stk, qtruth_and(a, b));
+        } else {
+            return Result::Err("unknown_tok:" + tok);
+        }
+    }
+    if len(stk) != 1 { return Result::Err("bad_stack"); }
+    return Result::Ok(stk[0]);
+}
+
+fn main() {
+    let qs: Sequence(quad) = [N, F, T, S];
+    // 1a. Round-trip proj(embed(q)) == q and homomorphism check
+    for a in qs {
+        assert(proj_q8_to_q4(embed_q4_to_q8(a)) == a);
+        for b in qs {
+            let lhs = proj_q8_to_q4(q8_and(embed_q4_to_q8(a), embed_q4_to_q8(b)));
+            let rhs = qtruth_and(a, b);
+            assert(lhs == rhs);
+        }
+    }
+    // 1b. Documented information loss: proj is non-injective on high_conf bit
+    let v_hi = Q8Val { q: T, high_conf: true };
+    let v_lo = Q8Val { q: T, high_conf: false };
+    assert(v_hi != v_lo && proj_q8_to_q4(v_hi) == proj_q8_to_q4(v_lo));
+
+    // 1c. Negative mapping check: broken_q8_to_q4 violates homomorphism on (S, T)
+    let mut broken_detected = false;
+    for a in qs {
+        for b in qs {
+            let lhs = broken_q8_to_q4(q8_and(embed_q4_to_q8(a), embed_q4_to_q8(b)));
+            let rhs = qtruth_and(broken_q8_to_q4(embed_q4_to_q8(a)), broken_q8_to_q4(embed_q4_to_q8(b)));
+            // Also check round-trip failure on S
+            if broken_q8_to_q4(embed_q4_to_q8(a)) != a || lhs != rhs {
+                broken_detected = true;
+            }
+        }
+    }
+    assert(broken_detected);
+
+    // 2. HyperRelation <-> Reified Incidence Graph round-trip
+    let h = HyperRec {
+        id: "h42",
+        rel: "observes",
+        roles: [
+            RolePair { role: "sensor", entity: "S1" },
+            RolePair { role: "machine", entity: "M3" },
+            RolePair { role: "context", entity: "Prod" },
+        ],
+    };
+    let inc = hyper_to_incidence(h);
+    match incidence_to_hyper(inc) {
+        Result::Ok(h2) => { assert(h2 == h); }
+        Result::Err(_) => { assert(false); }
+    }
+
+    // 3. Symbolic Formula ADT <-> Postfix preserves semantics across all 16 (a,b) pairs
+    let mut checked_formulas: i32 = 0;
+    for a in qs {
+        for b in qs {
+            let f = Formula::And([Formula::Not([Formula::Const(a)]), Formula::Const(b)]);
+            let direct = eval_formula(f);
+            let pf = formula_to_postfix(f);
+            match eval_postfix(pf) {
+                Result::Ok(res) => { assert(res == direct); checked_formulas = checked_formulas + 1; }
+                Result::Err(_) => { assert(false); }
+            }
+        }
+    }
+    assert(checked_formulas == 16);
+    print("A06_OK:q4q8_rt=true,loss_witness=true,broken_caught=true,hyper_rt=true,formulas=" + to_text(checked_formulas));
+    return;
+}

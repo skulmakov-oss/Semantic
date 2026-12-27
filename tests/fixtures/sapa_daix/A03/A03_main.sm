@@ -1,0 +1,133 @@
+record CtxKey {
+    entity: text,
+    context: text,
+    intent: text,
+}
+
+record CtxEntry {
+    val: quad,
+    priority: i32,
+    timestamp: i32,
+    source: text,
+}
+
+record LookupOutcome {
+    state: quad,
+    status: text,
+    provenance: Sequence(text),
+}
+
+fn resolve_entries(entries: Sequence(CtxEntry), min_time: i32) -> LookupOutcome {
+    let mut best_prio: i32 = -1;
+    let mut best: Sequence(CtxEntry) = [];
+    let mut saw_stale = false;
+
+    for e in entries {
+        if e.timestamp < min_time {
+            saw_stale = true;
+        } else {
+            if e.priority > best_prio {
+                best_prio = e.priority;
+                best = [e];
+            } else if e.priority == best_prio {
+                best = push(best, e);
+            }
+        }
+    }
+
+    if is_empty(best) {
+        if saw_stale {
+            return LookupOutcome { state: N, status: "stale_only", provenance: [] };
+        }
+        return LookupOutcome { state: N, status: "missing", provenance: [] };
+    }
+
+    let mut acc: quad = N;
+    let mut prov: Sequence(text) = [];
+    for e in best {
+        // Knowledge-lattice join (|| on quad!) accumulates T and F into S without erasure
+        acc = acc || e.val;
+        prov = push(prov, e.source);
+    }
+    let st = if acc == S { "conflict" } else { "resolved" };
+    return LookupOutcome { state: acc, status: st, provenance: prov };
+}
+
+fn lookup_with_fallback(
+    store: Map(CtxKey, Sequence(CtxEntry)),
+    entity: text,
+    contexts: Sequence(text),
+    intent: text,
+    min_time: i32
+) -> LookupOutcome {
+    for ctx in contexts {
+        let k = CtxKey { entity, context: ctx, intent };
+        if map_contains(store, k) {
+            let empty_entries: Sequence(CtxEntry) = [];
+            let entries = map_get(store, k, empty_entries);
+            let out = resolve_entries(entries, min_time);
+            if out.status != "missing" {
+                return out;
+            }
+        }
+    }
+    return LookupOutcome { state: N, status: "missing", provenance: [] };
+}
+
+fn main() {
+    let mut store: Map(CtxKey, Sequence(CtxEntry)) = map_empty();
+
+    let k_norm = CtxKey { entity: "Valve4", context: "normal", intent: "safety" };
+    let k_maint = CtxKey { entity: "Valve4", context: "maintenance", intent: "safety" };
+    let k_conf = CtxKey { entity: "Valve4", context: "dual_sensor", intent: "safety" };
+    let k_stale = CtxKey { entity: "Valve4", context: "legacy", intent: "safety" };
+
+    store = map_set(store, k_norm, [
+        CtxEntry { val: T, priority: 10, timestamp: 100, source: "PLC_A" },
+    ]);
+    store = map_set(store, k_maint, [
+        CtxEntry { val: F, priority: 10, timestamp: 105, source: "MAINT_LOCK" },
+    ]);
+    store = map_set(store, k_conf, [
+        CtxEntry { val: T, priority: 10, timestamp: 110, source: "S_OPTICAL" },
+        CtxEntry { val: F, priority: 10, timestamp: 110, source: "S_HALL" },
+    ]);
+    store = map_set(store, k_stale, [
+        CtxEntry { val: T, priority: 20, timestamp: 50, source: "OLD_LOG" },
+    ]);
+
+    // Same entity, distinct contexts -> isolated values
+    let o_norm = lookup_with_fallback(store, "Valve4", ["normal"], "safety", 90);
+    let o_maint = lookup_with_fallback(store, "Valve4", ["maintenance"], "safety", 90);
+    assert(o_norm.state == T && o_maint.state == F);
+
+    // Missing context -> N (NOT F!)
+    let o_miss = lookup_with_fallback(store, "Valve4", ["unknown_ctx"], "safety", 90);
+    assert(o_miss.state == N && o_miss.state != F && o_miss.status == "missing");
+
+    // Equal-priority conflict -> S with both provenances
+    let o_conf = lookup_with_fallback(store, "Valve4", ["dual_sensor"], "safety", 90);
+    assert(o_conf.state == S && o_conf.status == "conflict" && len(o_conf.provenance) == 2);
+
+    // Stale timestamp -> rejected (N, stale_only)
+    let o_stale = lookup_with_fallback(store, "Valve4", ["legacy"], "safety", 90);
+    assert(o_stale.state == N && o_stale.status == "stale_only");
+
+    // Context composition: child ("override_empty") falls back to parent ("normal")
+    let o_comp = lookup_with_fallback(store, "Valve4", ["override_empty", "normal"], "safety", 90);
+    assert(o_comp.state == T && o_comp.provenance[0] == "PLC_A");
+
+    // Verify native SEMCOD28 map observation on CtxKey
+    assert(map_len(store) == 4);
+    let ks = map_keys(store);
+    assert(len(ks) == 4);
+
+    print("A03_OK:norm=" + to_text(o_norm.state)
+        + ",maint=" + to_text(o_maint.state)
+        + ",miss=" + to_text(o_miss.state)
+        + ",conf=" + to_text(o_conf.state)
+        + ",stale=" + o_stale.status
+        + ",comp=" + to_text(o_comp.state)
+        + ",keys=" + to_text(len(ks)));
+    return;
+}

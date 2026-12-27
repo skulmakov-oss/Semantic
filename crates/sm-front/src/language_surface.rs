@@ -324,9 +324,8 @@ pub const LANGUAGE_FEATURES: &[LanguageFeature] = &[
     },
     LanguageFeature {
         id: "operator.try",
-        // SEP-EVO-W1-D / HOLD-1: bounded `let v = e?;` on a local candidate
-        // branch, not on `main`; hence draft-only, not current-main.
-        release_state: ReleaseState::DraftOnly,
+        // SEP-EVO-W1-D / HOLD-1: bounded `let v = e?;`, merged in #2137.
+        release_state: ReleaseState::CurrentMainExperimental,
         stages: EXECUTABLE,
         probe: "fn f() -> Result(i32, i32) {\n    let r: Result(i32, i32) = Result::Ok(1);\n    let v: i32 = r?;\n    return Result::Ok(v);\n}\nfn main() {\n    return;\n}\n",
         negative_probe: Some((

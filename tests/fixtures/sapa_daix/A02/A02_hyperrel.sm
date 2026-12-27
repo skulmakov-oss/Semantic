@@ -1,0 +1,99 @@
+record RoleVal {
+    role: text,
+    entity: text,
+}
+
+record HyperEdge {
+    id: text,
+    rel: text,
+    bindings: Sequence(RoleVal),
+    truth: quad,
+}
+
+fn has_duplicate_roles(bs: Sequence(RoleVal)) -> bool {
+    let mut seen: Map(text, bool) = map_empty();
+    for b in bs {
+        if map_contains(seen, b.role) { return true; }
+        seen = map_set(seen, b.role, true);
+    }
+    return false;
+}
+
+fn make_hyperedge(id: text, rel: text, expected_arity: i32, bs: Sequence(RoleVal), truth: quad) -> Result(HyperEdge, text) {
+    if expected_arity <= 0 { return Result::Err("invalid_arity"); }
+    if len(bs) != expected_arity { return Result::Err("arity_mismatch"); }
+    if has_duplicate_roles(bs) { return Result::Err("duplicate_role"); }
+    return Result::Ok(HyperEdge { id, rel, bindings: bs, truth });
+}
+
+fn role_lookup(e: HyperEdge, role: text) -> Option(text) {
+    for b in e.bindings {
+        if b.role == role { return Option::Some(b.entity); }
+    }
+    return Option::None;
+}
+
+fn project_edge(e: HyperEdge, keep_roles: Sequence(text)) -> Result(HyperEdge, text) {
+    let mut out: Sequence(RoleVal) = [];
+    for r in keep_roles {
+        match role_lookup(e, r) {
+            Option::Some(ent) => { out = push(out, RoleVal { role: r, entity: ent }); }
+            Option::None => { return Result::Err("missing_role:" + r); }
+        }
+    }
+    if has_duplicate_roles(out) { return Result::Err("duplicate_projection_role"); }
+    return Result::Ok(HyperEdge { id: e.id + "_proj", rel: e.rel, bindings: out, truth: e.truth });
+}
+
+fn natural_join(left: Sequence(HyperEdge), right: Sequence(HyperEdge), join_role: text) -> Sequence(HyperEdge) {
+    let mut out: Sequence(HyperEdge) = [];
+    for l in left {
+        match role_lookup(l, join_role) {
+            Option::Some(lv) => {
+                for r in right {
+                    match role_lookup(r, join_role) {
+                        Option::Some(rv) => {
+                            if lv == rv {
+                                let mut merged: Sequence(RoleVal) = l.bindings;
+                                let mut conflict = false;
+                                for rb in r.bindings {
+                                    match role_lookup(l, rb.role) {
+                                        Option::Some(existing) => {
+                                            if existing != rb.entity { conflict = true; }
+                                        }
+                                        Option::None => {
+                                            merged = push(merged, rb);
+                                        }
+                                    }
+                                }
+                                if !conflict {
+                                    out = push(out, HyperEdge {
+                                        id: l.id + "+" + r.id,
+                                        rel: l.rel + "_join_" + r.rel,
+                                        bindings: merged,
+                                        truth: qtruth_and(l.truth, r.truth),
+                                    });
+                                }
+                            }
+                        }
+                        Option::None => {}
+                    }
+                }
+            }
+            Option::None => {}
+        }
+    }
+    return out;
+}
+
+fn make_dim_edge(id: text, dim: i32, base: i32) -> HyperEdge {
+    let mut bs: Sequence(RoleVal) = [];
+    for i in 0..dim {
+        bs = push(bs, RoleVal { role: "r" + to_text(i), entity: "e" + to_text(base + i) });
+    }
+    match make_hyperedge(id, "dim" + to_text(dim), dim, bs, T) {
+        Result::Ok(e) => { return e; }
+        Result::Err(_) => { assert(false); }
+    }
+    return HyperEdge { id: "", rel: "", bindings: [], truth: N };
+}

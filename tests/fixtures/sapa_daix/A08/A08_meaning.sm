@@ -1,0 +1,89 @@
+Import "A08_model.sm"
+
+// Independent module 2: Hyperrelation view + User-defined rule + Intent-relative meaning equivalence (~_I)
+record SensorHyperEdge {
+    entity: text,
+    context: text,
+    derived_status: quad,
+    provenance_count: i32,
+}
+
+record PolicyRule {
+    name: text,
+    apply: Closure(EvidenceState -> text),
+}
+
+// Representation 1: EvidenceState map; Representation 2: SensorHyperEdge sequence
+fn project_to_hyper(store: Map(EntityCtxKey, EvidenceState)) -> Sequence(SensorHyperEdge) {
+    let ks = map_keys(store);
+    let empty_st = EvidenceState { truth_srcs: [], falsity_srcs: [], all_high_conf: true };
+    let mut out: Sequence(SensorHyperEdge) = [];
+    for k in ks {
+        let st = map_get(store, k, empty_st);
+        out = push(out, SensorHyperEdge {
+            entity: k.entity,
+            context: k.context,
+            derived_status: state_to_quad(st),
+            provenance_count: len(st.truth_srcs) + len(st.falsity_srcs),
+        });
+    }
+    return out;
+}
+
+// Intent-relative interpretation I(repr, entity, context) -> canonical meaning token
+// Intent "safety_interlock": cares ONLY about determinate quad state (T => RUN, F => STOP, N => HOLD_UNKNOWN, S => HALT_CONFLICT)
+// Intent "audit_provenance": cares about quad state + exact sorted provenance sources + confidence!
+fn interpret_store(store: Map(EntityCtxKey, EvidenceState), entity: text, ctx: text, intent: text) -> text {
+    let empty_st = EvidenceState { truth_srcs: [], falsity_srcs: [], all_high_conf: true };
+    let k = EntityCtxKey { entity, context: ctx };
+    let st = map_get(store, k, empty_st);
+    let q = state_to_quad(st);
+    if intent == "safety_interlock" {
+        match q {
+            T => { return "RUN"; }
+            F => { return "STOP"; }
+            N => { return "HOLD_UNKNOWN"; }
+            S => { return "HALT_CONFLICT"; }
+            _ => { return "HOLD_UNKNOWN"; }
+        }
+    }
+    // Audit intent preserves full provenance + confidence
+    let mut s = to_text(q) + "|T:[";
+    for x in st.truth_srcs { s = s + x + ","; }
+    s = s + "]|F:[";
+    for x in st.falsity_srcs { s = s + x + ","; }
+    s = s + "]|HC=" + to_text(st.all_high_conf);
+    return s;
+}
+
+fn interpret_hyper(hs: Sequence(SensorHyperEdge), entity: text, ctx: text, intent: text) -> text {
+    let mut q: quad = N;
+    let mut pcnt: i32 = 0;
+    for h in hs {
+        if h.entity == entity && h.context == ctx {
+            q = h.derived_status;
+            pcnt = h.provenance_count;
+        }
+    }
+    if intent == "safety_interlock" {
+        match q {
+            T => { return "RUN"; }
+            F => { return "STOP"; }
+            N => { return "HOLD_UNKNOWN"; }
+            S => { return "HALT_CONFLICT"; }
+            _ => { return "HOLD_UNKNOWN"; }
+        }
+    }
+    // Notice: HyperEdge representation lost individual source names & confidence -> cannot match audit_provenance!
+    return to_text(q) + "|PCNT=" + to_text(pcnt);
+}
+
+fn equiv_under_intent(
+    s1: Map(EntityCtxKey, EvidenceState),
+    s2: Map(EntityCtxKey, EvidenceState),
+    entity: text,
+    ctx: text,
+    intent: text
+) -> bool {
+    return interpret_store(s1, entity, ctx, intent) == interpret_store(s2, entity, ctx, intent);
+}

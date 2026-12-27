@@ -1,0 +1,45 @@
+record CK { ent: text, ctx: text }
+record Obs { ent: text, ctx: text, src: text, q: quad, hi: bool }
+record St { q: quad, cnt: i32, hi: bool }
+
+fn agg(xs: Sequence(Obs)) -> Map(CK, St) {
+    let mut m: Map(CK, St) = map_empty();
+    let empty_st = St { q: N, cnt: 0, hi: true };
+    for o in xs {
+        let k = CK { ent: o.ent, ctx: o.ctx };
+        let c = map_get(m, k, empty_st);
+        m = map_set(m, k, St { q: c.q || o.q, cnt: c.cnt + 1, hi: c.hi && o.hi });
+    }
+    return m;
+}
+
+fn interp(m: Map(CK, St), ent: text, ctx: text, intent: text) -> text {
+    let empty_st = St { q: N, cnt: 0, hi: true };
+    let st = map_get(m, CK { ent, ctx }, empty_st);
+    if intent == "safety" {
+        match st.q {
+            T => { return "RUN"; } F => { return "STOP"; }
+            N => { return "HOLD"; } S => { return "HALT_CONFLICT"; }
+            _ => { return "HOLD"; }
+        }
+    }
+    return to_text(st.q) + "|" + to_text(st.cnt) + "|" + to_text(st.hi);
+}
+
+fn main() {
+    let m1 = agg([
+        Obs { ent: "P1", ctx: "norm", src: "S1", q: T, hi: true },
+        Obs { ent: "P1", ctx: "norm", src: "S2", q: F, hi: true },
+        Obs { ent: "P1", ctx: "maint", src: "SL", q: F, hi: true },
+        Obs { ent: "P2", ctx: "norm", src: "S3", q: T, hi: true },
+    ]);
+    let m2 = agg([Obs { ent: "P2", ctx: "norm", src: "S9", q: T, hi: false }]);
+    let s_p1 = interp(m1, "P1", "norm", "safety");
+    let s_m1 = interp(m1, "P1", "maint", "safety");
+    let s_p2 = interp(m1, "P2", "norm", "safety");
+    let eq_safe = interp(m1, "P2", "norm", "safety") == interp(m2, "P2", "norm", "safety");
+    let eq_aud = interp(m1, "P2", "norm", "audit") == interp(m2, "P2", "norm", "audit");
+    assert(s_p1 == "HALT_CONFLICT" && s_m1 == "STOP" && s_p2 == "RUN" && eq_safe && !eq_aud);
+    print("B06:safe=" + s_p1 + ",maint=" + s_m1 + ",p2=" + s_p2 + ",eq_safe=" + to_text(eq_safe) + ",eq_aud=" + to_text(eq_aud));
+    return;
+}

@@ -1,0 +1,17 @@
+fn merge_all(xs: Sequence(quad)) -> quad {
+    let mut acc: quad = N;
+    for x in xs { acc = acc || x; }
+    return acc;
+}
+fn lp_des(q: quad) -> bool = q == T || q == S;
+fn main() {
+    let p1 = merge_all([T, F, T]);
+    let p2 = merge_all([F, T, F]);
+    let q = merge_all([F]);
+    let inv = p1 == p2 && p1 == S;
+    // LP paraconsistent check: p=S, qtruth_not(p)=S are both designated, yet q=F is not designated
+    let lp_explodes = !(lp_des(p1) && lp_des(qtruth_not(p1)) && !lp_des(q));
+    assert(inv && !lp_explodes && q == F);
+    print("B05:p=" + to_text(p1) + ",q=" + to_text(q) + ",inv=" + to_text(inv) + ",lp_explodes=" + to_text(lp_explodes));
+    return;
+}

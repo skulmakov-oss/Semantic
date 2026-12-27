@@ -1,0 +1,64 @@
+Import "A08_meaning.sm"
+
+fn main() {
+    // Production sensor status scenario (synthetic, no actuators):
+    // Pump1 in "normal": S1 says running (T), S2 says stopped (F) -> Conflict S!
+    // Pump1 in "maintenance": S_LOCK says stopped (F) -> Isolated F!
+    // Pump2 in "normal": S3 says running (T) -> T!
+    let o1 = Obs { entity: "Pump1", context: "normal", sensor: "S1_tach", claim: T, confidence_hi: true };
+    let o2 = Obs { entity: "Pump1", context: "normal", sensor: "S2_flow", claim: F, confidence_hi: true };
+    let o3 = Obs { entity: "Pump1", context: "maintenance", sensor: "S_lock", claim: F, confidence_hi: true };
+    let o4 = Obs { entity: "Pump2", context: "normal", sensor: "S3_tach", claim: T, confidence_hi: true };
+
+    // Order-invariance replay across 3 shuffled permutations!
+    let st_a = aggregate_observations([o1, o2, o3, o4]);
+    let st_b = aggregate_observations([o4, o2, o1, o3]);
+    let st_c = aggregate_observations([o3, o1, o4, o2, o2]);
+
+    // Exact canonical interpretation identical across all permutations for BOTH intents
+    let p1_norm_safe_a = interpret_store(st_a, "Pump1", "normal", "safety_interlock");
+    let p1_norm_safe_b = interpret_store(st_b, "Pump1", "normal", "safety_interlock");
+    let p1_norm_aud_a = interpret_store(st_a, "Pump1", "normal", "audit_provenance");
+    let p1_norm_aud_c = interpret_store(st_c, "Pump1", "normal", "audit_provenance");
+    assert(p1_norm_safe_a == "HALT_CONFLICT");
+    assert(p1_norm_safe_a == p1_norm_safe_b);
+    assert(p1_norm_aud_a == p1_norm_aud_c);
+
+    // Contradiction localization: Pump1 conflict in "normal" does NOT pollute "maintenance" or Pump2!
+    assert(interpret_store(st_a, "Pump1", "maintenance", "safety_interlock") == "STOP");
+    assert(interpret_store(st_a, "Pump2", "normal", "safety_interlock") == "RUN");
+    assert(interpret_store(st_a, "Pump3", "normal", "safety_interlock") == "HOLD_UNKNOWN");
+
+    // Representation transform equivalence under safety_interlock, non-equivalence under audit_provenance!
+    let hyp = project_to_hyper(st_a);
+    assert(interpret_store(st_a, "Pump1", "normal", "safety_interlock") == interpret_hyper(hyp, "Pump1", "normal", "safety_interlock"));
+    assert(interpret_store(st_a, "Pump1", "normal", "audit_provenance") != interpret_hyper(hyp, "Pump1", "normal", "audit_provenance"));
+
+    // Meaning equivalence ~_I counterexample: two stores with different sensors/confidence
+    // are equivalent under safety_interlock (~_{safety}) but NOT under audit_provenance (!~_{audit})!
+    let st_alt = aggregate_observations([
+        Obs { entity: "Pump2", context: "normal", sensor: "S9_backup", claim: T, confidence_hi: false },
+    ]);
+    assert(equiv_under_intent(st_a, st_alt, "Pump2", "normal", "safety_interlock"));
+    assert(!equiv_under_intent(st_a, st_alt, "Pump2", "normal", "audit_provenance"));
+
+    // Independent extension (new Q8 confidence-aware policy rule without editing A08_model or A08_meaning!)
+    let q8_rule = PolicyRule {
+        name: "q8_strict",
+        apply: (st => {
+            let q = state_to_quad(st);
+            if q == T && st.all_high_conf { "RUN_HIGH_CONF" }
+            else if q == T { "RUN_DEGRADED_CONF" }
+            else if q == S { "HALT_CONFLICT" }
+            else { "HOLD" }
+        }),
+    };
+    let rule_fn: Closure(EvidenceState -> text) = q8_rule.apply;
+    let empty_st = EvidenceState { truth_srcs: [], falsity_srcs: [], all_high_conf: true };
+    let p2_orig = rule_fn(map_get(st_a, EntityCtxKey { entity: "Pump2", context: "normal" }, empty_st));
+    let p2_alt = rule_fn(map_get(st_alt, EntityCtxKey { entity: "Pump2", context: "normal" }, empty_st));
+    assert(p2_orig == "RUN_HIGH_CONF" && p2_alt == "RUN_DEGRADED_CONF");
+
+    print("A08_COMP_OK:safe=" + p1_norm_safe_a + "|aud=" + p1_norm_aud_a + "|q8=" + p2_orig + "/" + p2_alt);
+    return;
+}

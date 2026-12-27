@@ -1,0 +1,10 @@
+fn step(n: i32, f: Closure(i32 -> i32)) -> i32 {
+    if n <= 0 { return 0; }
+    return f(step(n - 1, f));
+}
+fn main() {
+    let inc: Closure(i32 -> i32) = (x => x + 1);
+    let r = step(10, inc);
+    assert(r == 10);
+    return;
+}
