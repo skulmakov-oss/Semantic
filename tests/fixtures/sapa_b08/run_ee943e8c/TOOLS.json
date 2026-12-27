@@ -1,0 +1,31 @@
+{
+  "note": "Supplement written after the run. MANIFEST.json versions.smc holds the output of 'smc --version', which this smc does not accept; the same binary's 'smc version --json' is recorded here. No task command was repeated.",
+  "smc_sha256": "2e5df9278444b2696863b83ee45b74c5afa5f0a3ee4d0b0046a9def8af2ec3dc",
+  "smc_version_json": {
+    "schema_version": "semantic-version-v1",
+    "toolchain_version": "0.1.0",
+    "source_fingerprint": "3b9ee5f082250330",
+    "source_hash": "3b9ee5f082250330",
+    "enabled_features": [
+      "DEBUG_SYMBOLS",
+      "PROFILE_LOGOS",
+      "PROFILE_RUST",
+      "STD"
+    ],
+    "semcode_format": {
+      "magic": "SEMCOD22",
+      "epoch": 0,
+      "revision": 23
+    },
+    "verifier_profile": "verifier-canonical-v1",
+    "runtime_profile": "deterministic-v1",
+    "stdlib_version": "semantic-stdlib-v1",
+    "signing": "unsigned"
+  },
+  "build_command": "cargo build --locked --release --bin smc",
+  "built_from_commit": "ee943e8c5db2f8f20ca7f03faa2a8d6302f44f98",
+  "driver": "run_b08.py",
+  "driver_sha256": "c56f68817c041c2c23ee048e557244e72fabd100cd3c96b5d488405bad7acd8c",
+  "driver_invocation": "python3 -I run_b08.py <repo_root> target/release/smc tests/fixtures/sapa_b08/run_ee943e8c ee943e8c5db2f8f20ca7f03faa2a8d6302f44f98",
+  "python_traceback_path": "Python prints the absolute path of the temporary run directory (/tmp/sapa_b08_*) in tracebacks; it is a throwaway directory, not a user path."
+}

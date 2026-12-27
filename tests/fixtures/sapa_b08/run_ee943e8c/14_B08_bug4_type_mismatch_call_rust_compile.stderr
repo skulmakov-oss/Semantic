@@ -1,0 +1,21 @@
+error[E0308]: mismatched types
+ --> B08_bug4_type_mismatch_call.rs:4:20
+  |
+4 |     let _ = take_u(a);
+  |             ------ ^ expected `u32`, found `i32`
+  |             |
+  |             arguments to this function are incorrect
+  |
+note: function defined here
+ --> B08_bug4_type_mismatch_call.rs:1:4
+  |
+1 | fn take_u(x: u32) -> u32 { x + 1 }
+  |    ^^^^^^ ------
+help: you can convert an `i32` to a `u32` and panic if the converted value doesn't fit
+  |
+4 |     let _ = take_u(a.try_into().unwrap());
+  |                     ++++++++++++++++++++
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0308`.

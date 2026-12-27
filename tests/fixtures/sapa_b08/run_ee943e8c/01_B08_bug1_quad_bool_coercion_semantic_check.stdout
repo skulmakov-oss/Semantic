@@ -1,0 +1,42 @@
+{
+  "schema": "semantic.diagnostics",
+  "schema_version": 1,
+  "status": "failed",
+  "sources": [
+    {
+      "index": 0,
+      "path": "B08_bug1_quad_bool_coercion.sm",
+      "identity": null
+    }
+  ],
+  "diagnostics": [
+    {
+      "code": "E0201",
+      "severity": "error",
+      "family": "frontend",
+      "message": "if condition must be bool; explicit compare is required for quad",
+      "source": 0,
+      "range": {
+        "start": {
+          "offset": 47,
+          "line": 3,
+          "column": 8
+        },
+        "end": {
+          "offset": 53,
+          "line": 3,
+          "column": 14
+        }
+      },
+      "related": [],
+      "notes": [],
+      "fix": null,
+      "cause": null
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0
+  },
+  "failure": null
+}
