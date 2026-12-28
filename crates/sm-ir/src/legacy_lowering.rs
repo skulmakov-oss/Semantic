@@ -1125,10 +1125,7 @@ fn lower_function_to_ir_with_tables(
     // load) named after a string the function already holds where one is free.
     let mut slot_candidates = BTreeMap::new();
     for function in std::iter::once(&shared.primary).chain(shared.lifted.iter()) {
-        slot_candidates.insert(
-            function.name.clone(),
-            spill_slot_candidates(&function.instrs),
-        );
+        slot_candidates.insert(function.name.clone(), spill_slot_candidates(function));
     }
     let (spilled, _, _, _, spilled_fits) = mode(
         reclaim_primary,
@@ -1279,28 +1276,33 @@ fn replayable_wide_literal(instrs: &[IrInstr], result: u16, floor: u16) -> bool 
 /// of it uses. A local slot named after one adds no string to the function's
 /// table; calls resolve callees by name, never through the frame's locals.
 ///
-/// Only calls that O1 keeps count: `StructuralCleanup` deletes every
-/// instruction after a `Ret` or `Jmp` up to the next `Label`
-/// (`passes::cleanup::remove_unreachable_until_label`), and it is the only O1
-/// step that deletes a call. A name whose only calls lie there leaves the
-/// table at O1, so a slot named after it would add a string.
-fn spill_slot_candidates(instrs: &[IrInstr]) -> Vec<String> {
+/// Only calls that the O1 passes keep count: a name whose only calls O1
+/// deletes (unreachable code) leaves the table at O1, so a slot named after
+/// it would add a string there. The calls are read from a copy of the
+/// function after the existing O1 pipeline (`passes::run_default_opt_passes`);
+/// O0 keeps every call, so the same names are interned at O0 too. If the
+/// pipeline refuses the copy, no name is offered.
+fn spill_slot_candidates(function: &IrFunction) -> Vec<String> {
     let mut locals = BTreeSet::new();
+    for instr in &function.instrs {
+        if let IrInstr::StoreVar { name, .. } | IrInstr::LoadVar { name, .. } = instr {
+            locals.insert(name.clone());
+        }
+    }
+    let mut optimized = vec![function.clone()];
+    if crate::passes::run_default_opt_passes(&mut optimized).is_err() {
+        return Vec::new();
+    }
     let mut callees = BTreeSet::new();
-    let mut unreachable = false;
-    for instr in instrs {
+    for instr in optimized.iter().flat_map(|f| f.instrs.iter()) {
         match instr {
-            IrInstr::Label { .. } => unreachable = false,
             IrInstr::StoreVar { name, .. } | IrInstr::LoadVar { name, .. } => {
                 locals.insert(name.clone());
             }
-            IrInstr::Call { name, .. } if !unreachable => {
+            IrInstr::Call { name, .. } => {
                 callees.insert(name.clone());
             }
             _ => {}
-        }
-        if !unreachable && matches!(instr, IrInstr::Ret { .. } | IrInstr::Jmp { .. }) {
-            unreachable = true;
         }
     }
     callees.difference(&locals).cloned().collect()
@@ -25010,7 +25012,7 @@ mod issue_2136_spill_shape_tests {
     #[test]
     fn slot_names_come_only_from_calls_o1_keeps() {
         let jmp = IrInstr::Jmp {
-            label: "L".to_string(),
+            label: "B".to_string(),
         };
         let instrs = vec![
             call("live"),
@@ -25034,8 +25036,14 @@ mod issue_2136_spill_shape_tests {
             label("D"),
             call("after_label"),
         ];
+        let function = IrFunction {
+            name: "main".to_string(),
+            instrs,
+            ownership_events: Vec::new(),
+            params: Vec::new(),
+        };
         assert_eq!(
-            spill_slot_candidates(&instrs),
+            spill_slot_candidates(&function),
             vec![
                 "after_label".to_string(),
                 "both".to_string(),
