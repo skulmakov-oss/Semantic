@@ -24987,6 +24987,115 @@ mod issue_2136_spill_shape_tests {
         assert!(!replayable_wide_literal(&[], 13, 10));
     }
 
+    fn load(dst: u16, val: u32) -> IrInstr {
+        IrInstr::LoadU32 { dst, val }
+    }
+
+    fn int_const(dst: u16, args: Vec<u16>) -> IrInstr {
+        IrInstr::Call {
+            dst: Some(dst),
+            name: "$int_const".to_string(),
+            args,
+        }
+    }
+
+    /// Replay is allowed for exactly what `emit_int_const` writes: three
+    /// `LoadU32` into `floor`, `floor + 1`, `floor + 2`, then the call on those
+    /// registers in that order into `floor + 3 == result`. Each shape below
+    /// was accepted by the looser guard of `5f315b5` (review probe); none of
+    /// them is produced by the lowering, and none may be replayed.
+    #[test]
+    fn replay_requires_the_exact_producer_shape() {
+        // The producer's own output, for every wide kind, is accepted.
+        for kind in IntKind::ALL {
+            let mut next = 10;
+            let mut out = Vec::new();
+            let (result, _) = emit_int_const(kind, 1, &mut next, &mut out).expect("in range");
+            assert_eq!(result, 13);
+            assert!(replayable_wide_literal(&out, result, 10), "{kind:?}");
+        }
+        let canonical = vec![
+            load(10, 4),
+            load(11, 0),
+            load(12, 7),
+            int_const(13, vec![10, 11, 12]),
+        ];
+        assert!(replayable_wide_literal(&canonical, 13, 10));
+        let malformed: [(&str, Vec<IrInstr>); 7] = [
+            (
+                "a load removed: the call reads a register nothing wrote",
+                vec![load(10, 4), load(12, 7), int_const(13, vec![10, 11, 12])],
+            ),
+            (
+                "one register loaded twice",
+                vec![
+                    load(10, 4),
+                    load(10, 4),
+                    load(11, 0),
+                    load(12, 7),
+                    int_const(13, vec![10, 11, 12]),
+                ],
+            ),
+            (
+                "a fourth load",
+                vec![
+                    load(10, 4),
+                    load(11, 0),
+                    load(12, 7),
+                    load(12, 9),
+                    int_const(13, vec![10, 11, 12]),
+                ],
+            ),
+            (
+                "another load family",
+                vec![
+                    IrInstr::LoadI32 { dst: 10, val: 4 },
+                    load(11, 0),
+                    load(12, 7),
+                    int_const(13, vec![10, 11, 12]),
+                ],
+            ),
+            (
+                "arguments permuted",
+                vec![
+                    load(10, 4),
+                    load(11, 0),
+                    load(12, 7),
+                    int_const(13, vec![12, 10, 11]),
+                ],
+            ),
+            (
+                "one load and a one-argument call",
+                vec![load(12, 7), int_const(13, vec![12])],
+            ),
+            (
+                "the call reads a register no load wrote",
+                vec![load(10, 4), load(11, 0), int_const(13, vec![10, 11, 12])],
+            ),
+        ];
+        for (name, instrs) in &malformed {
+            assert!(!replayable_wide_literal(instrs, 13, 10), "{name}");
+        }
+        // Loads out of order, or not starting at the floor.
+        let swapped = vec![
+            load(11, 0),
+            load(10, 4),
+            load(12, 7),
+            int_const(13, vec![10, 11, 12]),
+        ];
+        assert!(!replayable_wide_literal(&swapped, 13, 10));
+        assert!(!replayable_wide_literal(&canonical, 13, 9));
+        // Register arithmetic is checked: no wrap at the top of the range.
+        let top = u16::MAX - 2;
+        let wrapped = vec![
+            load(top, 4),
+            load(top + 1, 0),
+            load(top + 2, 7),
+            int_const(0, vec![top, top + 1, top + 2]),
+        ];
+        assert!(!replayable_wide_literal(&wrapped, 0, top));
+    }
+
     #[test]
     fn only_i32_constants_are_reloaded() {
         let one = [IrInstr::LoadI32 { dst: 7, val: 5 }];

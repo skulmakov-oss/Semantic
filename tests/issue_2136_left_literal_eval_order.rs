@@ -1690,7 +1690,8 @@ fn block_right_operand_reloads_a_constant_without_a_name() {
 /// reclaimed. `aggregate_program` is the generator; `SHARE_CASES` pins, at the
 /// base's K - 1, K and K + 1, the base's outcome (accepted with that many
 /// strings in `main` and those Steps, or rejected with the base's register
-/// diagnostic) and the Steps here.
+/// diagnostic) and the Steps here. The variant `suffixed` (`1i32 + ...`) is
+/// not a control: a suffixed left literal takes the same held-literal path.
 fn aggregate_program(fam: &str, var: &str, depth: usize, k: usize) -> String {
     let fill = |n: usize| -> Vec<String> { (0..n).map(|i| (100 + i).to_string()).collect() };
     let strs = |xs: &[&str]| -> Vec<String> { xs.iter().map(|x| x.to_string()).collect() };
@@ -1866,10 +1867,28 @@ fn fnv1a64(text: &str) -> u64 {
 /// An aggregate whose operand registers are reclaimed reserves its result
 /// register before its operands, so the result is never one of them. The one
 /// exception is by design: the outermost literal-only aggregate under held
-/// left literals is formed in place, its result written into its first
-/// operand register (read before the write, `2f689472` and earlier routes do
-/// the same). So a result register may equal the first operand and no other.
+/// left literals is formed in place, its result written into its lowest
+/// operand register, the one evaluated first (the VM reads every operand
+/// before it writes the result; `2f689472` and earlier routes do the same).
+/// That operand need not be listed first (a record written in reverse of its
+/// declaration order lists it last) and may repeat (shared constants). So a
+/// result register may equal the lowest operand register and no other.
 fn assert_no_result_alias(listing: &str, label: &str) {
+    for (line, dst, items) in aggregate_lines(listing) {
+        if items.contains(&dst) {
+            let lowest = *items.iter().min().expect("operands");
+            assert_eq!(
+                dst, lowest,
+                "{label}: result register aliases an operand that is not the lowest: {line}"
+            );
+        }
+    }
+}
+
+/// Every `MAKE_SEQUENCE` / `MAKE_RECORD` line with its result register and
+/// operand registers, in listing order.
+fn aggregate_lines(listing: &str) -> Vec<(String, u32, Vec<u32>)> {
+    let mut out = Vec::new();
     for line in listing.lines() {
         let line = line.trim();
         let Some(at) = line
@@ -1879,21 +1898,21 @@ fn assert_no_result_alias(listing: &str, label: &str) {
             continue;
         };
         let rest = &line[at..];
-        let dst: String = rest[rest.find(" r").expect("dst") + 2..]
+        let dst: u32 = rest[rest.find(" r").expect("dst") + 2..]
             .chars()
             .take_while(char::is_ascii_digit)
-            .collect();
-        let dst = format!("r{dst}");
-        let items: Vec<&str> = rest[rest.find('[').expect("items")..]
+            .collect::<String>()
+            .parse()
+            .expect("dst register");
+        let items: Vec<u32> = rest[rest.find('[').expect("items")..]
             .trim_matches(|c| c == '[' || c == ']')
             .split(", ")
+            .filter(|r| !r.is_empty())
+            .map(|r| r.trim_start_matches('r').parse().expect("operand register"))
             .collect();
-        let aliased = items.iter().any(|r| *r == dst);
-        assert!(
-            !aliased || items.first() == Some(&dst.as_str()),
-            "{label}: result register aliases an operand other than the first: {line}"
-        );
+        out.push((line.to_string(), dst, items));
     }
+    out
 }
 
 type ShareCase = (
@@ -2184,3 +2203,435 @@ static SHARE_CASES: [ShareCase; 190] = [
     ("recseq", "dup", 5, "O0", 4093, 0xf0abc103ab9009c6, [P::Ok(3, 8212, 8214), P::Ok(3, 8214, 8217), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
     ("recseq", "dup", 5, "O1", 4093, 0xf0abc103ab9009c6, [P::Ok(3, 8210, 8212), P::Ok(3, 8212, 8215), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
 ];
+
+// ---------------------------------------------------------------------------
+// Review 2026-12-28 (P1, P2b): a held left literal over a one-register block.
+//
+// `1 + { 2 }` in a function with no call: the literal is held in `lr` and the
+// block's first instruction loads into `lr` too, so the spilled literal can
+// neither be reloaded (its register is overwritten), take a slot (no callee
+// name) nor be replayed (not a wide literal). `5f315b5` stopped there with an
+// internal error. Such a literal is now lowered held: the function is lowered
+// again from scratch without it in the spill set. All expectations below are
+// pinned from `ccb73432` (base) on these exact sources (FNV-1a 64 of all the
+// sources of a test is pinned too). `1i32 + { 2 }` is not a control: a
+// suffixed left literal takes the same held path and failed the same way.
+// The controls are `1 + 2i32` (no block), `{ 2 } + 1` (no held literal) and
+// `1 + { 2i64 }` (a wide literal, which replays).
+// ---------------------------------------------------------------------------
+
+/// `prelude` (lines indented by four), then `n` pads and `stmt`, either live
+/// or under `if false`.
+fn block_program(prelude: &str, dead: bool, n: usize, stmt: &str) -> String {
+    if dead {
+        let pads = "        let _ = 0;\n".repeat(n);
+        format!(
+            "fn main() {{\n{prelude}    if false {{\n        return;\n{pads}        {stmt}\n    }}\n    return;\n}}\n"
+        )
+    } else {
+        let pads = "    let _ = 0;\n".repeat(n);
+        format!("fn main() {{\n{prelude}{pads}    {stmt}\n    return;\n}}\n")
+    }
+}
+
+/// The base's register diagnostic for `main` at register `r`.
+fn assert_base_register_refusal(src: &str, opt: &str, label: &str, r: u32) {
+    let (ok, diagnostic) = compile_outcome(src, opt, label);
+    assert!(!ok, "{label} {opt} must be rejected");
+    assert!(
+        diagnostic.contains(
+            "compiled artifact exceeds the verified-local register budget of 4096 registers per function"
+        ),
+        "{label} {opt}: {diagnostic}"
+    );
+    let line = format!(
+        "function 'main': function references register r{r}, exceeding the register budget of 4096; requires {} register slots",
+        r + 1
+    );
+    assert!(diagnostic.contains(&line), "{label} {opt}: {diagnostic}");
+    assert!(
+        !diagnostic.contains("internal"),
+        "{label} {opt}: {diagnostic}"
+    );
+}
+
+const BLOCK_STMTS: [&str; 3] = [
+    "let _ = 1 + { 2 };",
+    "let _ = 1 + { 2i32 };",
+    "let _ = 1i32 + { 2 };",
+];
+
+/// The 34 points where `5f315b5` gave the internal error and the base gives
+/// its register diagnostic: live at N = 4095..4098 (O0 and O1), r = N + 2;
+/// dead at O0, N = 4094..4098, r = N + 3.
+#[test]
+fn held_literal_over_one_register_block_refuses_like_the_base() {
+    let mut points = Vec::new();
+    for stmt in BLOCK_STMTS {
+        for opt in OPTS {
+            for n in 4095..=4098u32 {
+                points.push((stmt, false, opt, n, n + 2));
+            }
+        }
+    }
+    for stmt in &BLOCK_STMTS[..2] {
+        for n in 4094..=4098u32 {
+            points.push((*stmt, true, "O0", n, n + 3));
+        }
+    }
+    assert_eq!(points.len(), 34);
+    let sources: String = points
+        .iter()
+        .map(|&(stmt, dead, _, n, _)| block_program("", dead, n as usize, stmt))
+        .collect();
+    assert_eq!(fnv1a64(&sources), 0x596f_fd83_379a_634b);
+    for (stmt, dead, opt, n, r) in points {
+        let src = block_program("", dead, n as usize, stmt);
+        assert_base_register_refusal(&src, opt, &format!("p1_refuse_{dead}_{n}"), r);
+    }
+}
+
+/// The 10 points where the base admits the dead block at O1 (O1 removes it)
+/// and `5f315b5` gave the internal error: 4 Steps, no call, one frame.
+#[test]
+fn dead_one_register_block_is_admitted_at_o1_like_the_base() {
+    let points: Vec<(&str, usize)> = BLOCK_STMTS[..2]
+        .iter()
+        .flat_map(|stmt| (4094..=4098).map(move |n| (*stmt, n)))
+        .collect();
+    let sources: String = points
+        .iter()
+        .map(|&(stmt, n)| block_program("", true, n, stmt))
+        .collect();
+    assert_eq!(fnv1a64(&sources), 0xc4d5_5499_b0a4_f7a3);
+    for (stmt, n) in points {
+        let label = format!("p1_dead_{n}");
+        let art = build(&block_program("", true, n, stmt), "O1", &label);
+        assert_steps_threshold(&art, &label, 4, "ok");
+        let free = run(&art, None);
+        assert_eq!((free.calls, free.peak_frames), (0, 1), "{label}");
+    }
+}
+
+/// Live, non-commutative expressions before a dead `1 + { 2 }` that needs
+/// the second lowering. At O1 the base accepts and the values are checked by
+/// `assert` (a wrong value or a swapped operand order traps), the right
+/// expected value passes, the wrong one traps at the base's step; at O0 the
+/// base's register diagnostic. `5f315b5` gave the internal error at all of
+/// these points except the shift, which needs no second lowering here and is
+/// kept as a value check.
+#[test]
+fn live_values_beside_a_relowered_dead_block_match_the_base() {
+    // (prelude, outcome, error, O1 Steps, O0 register at N = 4092, at 4094)
+    let cases: [(&str, &str, &str, u64, [u32; 2]); 9] = [
+        (
+            "    assert(100 - { 2 } == 98);\n",
+            "ok",
+            "",
+            10,
+            [4100, 4102],
+        ),
+        (
+            "    assert(100 - { 2 } == -98);\n",
+            "trap",
+            "assertion failed",
+            8,
+            [4102, 4104],
+        ),
+        (
+            "    assert(100 / { 2 } == 50);\n",
+            "ok",
+            "",
+            10,
+            [4100, 4102],
+        ),
+        (
+            "    assert(100 / { 2 } == 0);\n",
+            "trap",
+            "assertion failed",
+            6,
+            [4100, 4102],
+        ),
+        (
+            "    assert((1 << { 2 }) == 4);\n",
+            "ok",
+            "",
+            10,
+            [4100, 4102],
+        ),
+        (
+            "    assert((1 << { 2 }) == 2);\n",
+            "trap",
+            "assertion failed",
+            6,
+            [4100, 4102],
+        ),
+        ("    assert(1 < { 2 });\n", "ok", "", 8, [4098, 4100]),
+        (
+            "    assert(2 < { 1 });\n",
+            "trap",
+            "assertion failed",
+            4,
+            [4098, 4100],
+        ),
+        (
+            "    let z: i32 = 0;\n    let _ = 100 / { z };\n",
+            "trap",
+            "runtime trap: DivisionByZero",
+            4,
+            [4099, 4101],
+        ),
+    ];
+    let stmt = "let _ = 1 + { 2 };";
+    let sources: String = cases
+        .iter()
+        .flat_map(|c| [4092, 4094].map(|n| block_program(c.0, true, n, stmt)))
+        .collect();
+    assert_eq!(fnv1a64(&sources), 0xc587_4182_d942_afbb);
+    for (i, (prelude, outcome, error, steps, regs)) in cases.into_iter().enumerate() {
+        for (n, r) in [4092, 4094].into_iter().zip(regs) {
+            let label = format!("p1_values_{i}_{n}");
+            let src = block_program(prelude, true, n, stmt);
+            let art = build(&src, "O1", &label);
+            assert_steps_threshold(&art, &label, steps, outcome);
+            let free = run(&art, None);
+            assert_eq!(
+                (free.error.as_str(), free.calls, free.peak_frames),
+                (error, 0, 1),
+                "{label}"
+            );
+            assert_base_register_refusal(&src, "O0", &label, r);
+        }
+    }
+}
+
+/// The same non-commutative operators live at the register edge: the base's
+/// last accepted N with its Steps (the `assert` checks the value), the next
+/// N with the base's diagnostic, and N = 4095, where `5f315b5` gave the
+/// internal error for all but the shift.
+#[test]
+fn non_commutative_values_at_the_live_register_edge_match_the_base() {
+    // (statement, accepted N, outcome, error, Steps O0, O1, refused N and r)
+    let cases: [(&str, usize, &str, &str, [u64; 2], [(usize, u32); 2]); 5] = [
+        (
+            "assert(100 - { 2 } == 98);",
+            4091,
+            "ok",
+            "",
+            [4098, 4098],
+            [(4092, 4096), (4095, 4099)],
+        ),
+        (
+            "assert(100 / { 2 } == 50);",
+            4091,
+            "ok",
+            "",
+            [4098, 4098],
+            [(4092, 4096), (4095, 4099)],
+        ),
+        (
+            "assert((1 << { 2 }) == 4);",
+            4091,
+            "ok",
+            "",
+            [4098, 4098],
+            [(4092, 4096), (4095, 4099)],
+        ),
+        (
+            "assert(1 < { 2 });",
+            4093,
+            "ok",
+            "",
+            [4098, 4098],
+            [(4094, 4096), (4095, 4097)],
+        ),
+        (
+            "let z: i32 = 0;\n    let _ = 100 / { z };",
+            4092,
+            "trap",
+            "runtime trap: DivisionByZero",
+            [4097, 4096],
+            [(4093, 4096), (4095, 4098)],
+        ),
+    ];
+    let sources: String = cases
+        .iter()
+        .flat_map(|c| [c.1, c.5[0].0, c.5[1].0].map(|n| block_program("", false, n, c.0)))
+        .collect();
+    assert_eq!(fnv1a64(&sources), 0x015a_e92a_49dd_e920);
+    for (i, (stmt, n, outcome, error, steps, refused)) in cases.into_iter().enumerate() {
+        for (opt, steps) in OPTS.iter().zip(steps) {
+            let label = format!("p1_edge_{i}");
+            let art = build(&block_program("", false, n, stmt), opt, &label);
+            assert_steps_threshold(&art, &format!("{label} {opt}"), steps, outcome);
+            let free = run(&art, None);
+            assert_eq!(
+                (free.error.as_str(), free.calls, free.peak_frames),
+                (error, 0, 1),
+                "{label} {opt}"
+            );
+            for (n, r) in refused {
+                let src = block_program("", false, n, stmt);
+                assert_base_register_refusal(&src, opt, &format!("{label}_{n}"), r);
+            }
+        }
+    }
+}
+
+/// Controls that never needed the second lowering keep the base's edge.
+#[test]
+fn block_controls_keep_the_base_edge() {
+    // (statement, accepted N, Steps at O0 and O1, refused N, r)
+    let cases: [(&str, usize, u64, usize, u32); 3] = [
+        ("let _ = 1 + 2i32;", 4093, 4097, 4094, 4096),
+        ("assert({ 2 } + 1 == 3);", 4091, 4098, 4092, 4096),
+        ("assert(1 + { 2i64 } == 3i64);", 4082, 4098, 4083, 4096),
+    ];
+    let wide_dead = block_program("", true, 4098, cases[2].0);
+    let sources: String = cases
+        .iter()
+        .flat_map(|c| [c.1, c.3].map(|n| block_program("", false, n, c.0)))
+        .chain(std::iter::once(wide_dead.clone()))
+        .collect();
+    assert_eq!(fnv1a64(&sources), 0x795b_c034_5a30_dc36);
+    for (i, (stmt, n, steps, refused, r)) in cases.into_iter().enumerate() {
+        for opt in OPTS {
+            let label = format!("p1_control_{i}");
+            let art = build(&block_program("", false, n, stmt), opt, &label);
+            assert_steps_threshold(&art, &format!("{label} {opt}"), steps, "ok");
+            let src = block_program("", false, refused, stmt);
+            assert_base_register_refusal(&src, opt, &label, r);
+        }
+    }
+    let art = build(&wide_dead, "O1", "p1_control_wide_dead");
+    assert_steps_threshold(&art, "p1_control_wide_dead", 4, "ok");
+}
+
+/// `1 + (2 + fs(AGG))`, the aggregate formed in place under the held
+/// literals: records whose fields are written in reverse of their declaration
+/// order (`recrev`, `recrev3`) and a sequence whose repeated constants share
+/// the result register (`seqrep`). Same generator as the review harness.
+fn alias_program(fam: &str, var: &str, k: usize) -> String {
+    let fill: Vec<String> = (0..k - 4).map(|i| (100 + i).to_string()).collect();
+    let dup = var == "dup";
+    let (decl, fs, val, call) = match fam {
+        "recrev" => {
+            let head = if dup {
+                ["0", "0", "0"]
+            } else {
+                ["10", "11", "12"]
+            };
+            let mut xs: Vec<String> = head.iter().map(|x| x.to_string()).collect();
+            xs.extend(fill);
+            xs.push("7".to_string());
+            let (x, y) = if dup { (0, 0) } else { (5, 4) };
+            let h: Vec<i64> = head.iter().map(|v| v.parse().expect("int")).collect();
+            (
+                "record R {\n    s: Sequence(i32),\n    x: i32,\n    y: i32,\n}\n\n".to_string(),
+                format!(
+                    "fn fs(r: R) -> i32 {{\n    let ys = r.s;\n    return ys[0] + ys[1] * 3 + ys[2] * 5 + ys[{}] * 7 + r.x * 11 + r.y * 13;\n}}\n\n",
+                    k - 1
+                ),
+                h[0] + h[1] * 3 + h[2] * 5 + 49 + x * 11 + y * 13,
+                format!("fs(R {{ y: {y}, x: {x}, s: [{}] }})", xs.join(", ")),
+            )
+        }
+        "recrev3" => {
+            let (x, y, z) = if dup { (0, 0, 0) } else { (5, 4, 3) };
+            let mut xs: Vec<String> = ["10", "11", "12"].iter().map(|x| x.to_string()).collect();
+            xs.extend(fill);
+            xs.push("7".to_string());
+            (
+                "record Tr {\n    x: i32,\n    y: i32,\n    z: i32,\n}\n\n".to_string(),
+                format!(
+                    "fn fs(t: Tr, s: Sequence(i32)) -> i32 {{\n    return t.x * 11 + t.y * 13 + t.z * 17 + s[{}];\n}}\n\n",
+                    k - 1
+                ),
+                x * 11 + y * 13 + z * 17 + 7,
+                format!("fs(Tr {{ z: {z}, y: {y}, x: {x} }}, [{}])", xs.join(", ")),
+            )
+        }
+        "seqrep" => {
+            let head = if dup {
+                ["0", "9", "0", "0"]
+            } else {
+                ["8", "9", "10", "11"]
+            };
+            let mut xs: Vec<String> = head.iter().map(|x| x.to_string()).collect();
+            xs.extend(fill.into_iter().take(k - 5));
+            xs.push("7".to_string());
+            let h: Vec<i64> = head.iter().map(|v| v.parse().expect("int")).collect();
+            (
+                String::new(),
+                format!(
+                    "fn fs(s: Sequence(i32)) -> i32 {{\n    return s[0] + s[1] * 3 + s[2] * 5 + s[3] * 7 + s[{}] * 11;\n}}\n\n",
+                    k - 1
+                ),
+                h[0] + h[1] * 3 + h[2] * 5 + h[3] * 7 + 77,
+                format!("fs([{}])", xs.join(", ")),
+            )
+        }
+        _ => unreachable!("family {fam}"),
+    };
+    format!(
+        "{decl}{fs}fn main() {{\n    assert(1 + (2 + ({call})) == {});\n    return;\n}}\n",
+        val + 3
+    )
+}
+
+/// An aggregate's result register may be one of its operands only when the
+/// aggregate is formed in place, and then only its lowest operand register,
+/// wherever that operand stands (a record written in reverse declaration
+/// order lists it last) and however often it repeats (shared constants).
+/// Values are checked by the weighted sums in `fs`; Steps are pinned (the
+/// base's, plus the owner-approved reload for distinct literals); K + 1 gets
+/// the base's register diagnostic.
+#[test]
+fn in_place_aggregates_alias_only_their_lowest_operand() {
+    // (family, variant, base K, Steps at K for O0 and O1, reversed, repeated)
+    let cases: [(&str, &str, usize, [u64; 2], bool, bool); 4] = [
+        ("recrev", "dup", 4092, [8233, 8226], true, false),
+        ("recrev", "distinct", 4092, [8234, 8227], true, false),
+        ("recrev3", "dup", 4094, [8224, 8220], true, false),
+        ("seqrep", "dup", 4095, [8229, 8224], false, true),
+    ];
+    let sources: String = cases
+        .iter()
+        .flat_map(|c| [c.2, c.2 + 1].map(|k| alias_program(c.0, c.1, k)))
+        .collect();
+    assert_eq!(fnv1a64(&sources), 0x320b_fa0c_b2b9_6579);
+    for (fam, var, k, steps, reversed, repeated) in cases {
+        for (opt, steps) in OPTS.iter().zip(steps) {
+            let label = format!("alias_{fam}_{var}");
+            let art = build(&alias_program(fam, var, k), opt, &label);
+            assert_steps_threshold(&art, &format!("{label} {opt}"), steps, "ok");
+            let listing = disasm(&art);
+            assert_no_result_alias(&listing, &format!("{label} {opt}"));
+            let aliased: Vec<_> = aggregate_lines(&listing)
+                .into_iter()
+                .filter(|(_, dst, items)| items.contains(dst))
+                .collect();
+            assert!(!aliased.is_empty(), "{label} {opt}: no in-place aggregate");
+            if reversed {
+                assert!(
+                    aliased
+                        .iter()
+                        .any(|(_, dst, items)| items.first() != Some(dst)),
+                    "{label} {opt}: lowest operand is not listed first"
+                );
+            }
+            if repeated {
+                assert!(
+                    aliased.iter().any(|(_, dst, items)| items
+                        .iter()
+                        .filter(|r| *r == dst)
+                        .count()
+                        > 1),
+                    "{label} {opt}: result register is not repeated"
+                );
+            }
+            let src = alias_program(fam, var, k + 1);
+            assert_base_register_refusal(&src, opt, &format!("{label}_k1"), 4096);
+        }
+    }
+}
