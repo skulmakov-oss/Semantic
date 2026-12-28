@@ -117,6 +117,9 @@ struct Outcome {
     /// The run's error line, empty on success.
     error: String,
     steps: u64,
+    /// Calls and peak frames from the run metrics.
+    calls: u64,
+    peak_frames: u64,
 }
 
 fn run(art: &Artifact, max_steps: Option<u64>) -> Outcome {
@@ -156,6 +159,10 @@ fn run(art: &Artifact, max_steps: Option<u64>) -> Outcome {
         outcome,
         error: metrics["error"].as_str().unwrap_or("").to_string(),
         steps: metrics["counters"]["steps"].as_u64().expect("steps"),
+        calls: metrics["counters"]["calls"].as_u64().expect("calls"),
+        peak_frames: metrics["counters"]["peak_frames"]
+            .as_u64()
+            .expect("peak_frames"),
     }
 }
 
@@ -1050,7 +1057,10 @@ fn trap_before_the_aggregate_at_the_budget_edge() {
     for (opt, steps) in OPTS.iter().zip([12u64, 9]) {
         let art = build(&src, opt, "trap_edge");
         assert_steps_threshold(&art, &format!("trap_edge {opt}"), steps, "trap");
-        assert_eq!(run(&art, None).error, "runtime trap: DivisionByZero");
+        let free = run(&art, None);
+        assert_eq!(free.error, "runtime trap: DivisionByZero");
+        // `ccb73432` traps with 1 call and 2 frames as well.
+        assert_eq!((free.calls, free.peak_frames), (1, 2), "trap_edge {opt}");
     }
 }
 
@@ -1372,7 +1382,9 @@ fn trap_with_replayed_wide_literals_held() {
         let art = build(&src, opt, "replay_trap");
         assert_eq!(function_strings(&art, "main"), 256, "replay_trap {opt}");
         assert_steps_threshold(&art, &format!("replay_trap {opt}"), steps, "trap");
-        assert_eq!(run(&art, None).error, "runtime trap: DivisionByZero");
+        let free = run(&art, None);
+        assert_eq!(free.error, "runtime trap: DivisionByZero");
+        assert_eq!((free.calls, free.peak_frames), (1, 2), "replay_trap {opt}");
     }
 }
 
@@ -1666,3 +1678,509 @@ fn block_right_operand_reloads_a_constant_without_a_name() {
         }
     }
 }
+
+/// #2136 share budget (review 2026-12-28): literal-only aggregates under held
+/// left literals may let equal constant operands share a register, at most
+/// `held - 1` of them live at once. Route E spent that budget in an earlier
+/// inner aggregate whose operand registers are reclaimed before the next
+/// sibling is lowered, so the peak-setting sibling got fewer shares than the
+/// base order needed and peaked one or two registers higher: `2f689472`
+/// rejects 46 points of the families below that `ccb73432` accepts. The
+/// budget is now given back when an aggregate's operand registers are
+/// reclaimed. `aggregate_program` is the generator; `SHARE_CASES` pins, at the
+/// base's K - 1, K and K + 1, the base's outcome (accepted with that many
+/// strings in `main` and those Steps, or rejected with the base's register
+/// diagnostic) and the Steps here.
+fn aggregate_program(fam: &str, var: &str, depth: usize, k: usize) -> String {
+    let fill = |n: usize| -> Vec<String> { (0..n).map(|i| (100 + i).to_string()).collect() };
+    let strs = |xs: &[&str]| -> Vec<String> { xs.iter().map(|x| x.to_string()).collect() };
+    let join = |xs: &[String]| xs.join(", ");
+    let sfx = if var == "suffixed" { "i32" } else { "" };
+    let wrap = |call: String, sfx: &str| {
+        let mut e = call;
+        for v in (1..=depth).rev() {
+            e = format!("{v}{sfx} + ({e})");
+        }
+        e
+    };
+    let want = (1..=depth).sum::<usize>() + 7;
+    let main = |e: String, sfx: &str| {
+        format!("fn main() {{\n    assert({e} == {want}{sfx});\n    return;\n}}\n")
+    };
+    let seq2 = |idx: usize| {
+        format!(
+            "fn fs(xs: Sequence(Sequence(i32))) -> i32 {{\n    let ys = xs[{idx}];\n    return ys[{}];\n}}\n\n",
+            k - 1
+        )
+    };
+    // The big operand: three head items, distinct fill, then 7.
+    let big = |head: &[&str]| -> Vec<String> {
+        let mut v = strs(head);
+        v.extend(fill(k - 4));
+        v.push("7".to_string());
+        v
+    };
+    let dup_head: &[&str] = &["0", "9", "0"];
+    match fam {
+        "S2" => {
+            let (first, second) = match var {
+                "nodup" => (strs(&["0", "9", "8"]), big(&["10", "11", "12"])),
+                "lastdup" => (strs(&["0", "9", "8"]), big(dup_head)),
+                _ => (strs(dup_head), big(dup_head)),
+            };
+            let call = format!("fs([[{}], [{}]])", join(&first), join(&second));
+            format!("{}{}", seq2(1), main(wrap(call, sfx), sfx))
+        }
+        "rec2" => {
+            let (a, b) = if var == "dup" {
+                (strs(dup_head), big(dup_head))
+            } else {
+                (strs(&["0", "9", "8"]), big(&["10", "11", "12"]))
+            };
+            format!(
+                "record P {{\n    a: Sequence(i32),\n    b: Sequence(i32),\n}}\n\nfn fs(p: P) -> i32 {{\n    let ys = p.b;\n    return ys[{}];\n}}\n\n{}",
+                k - 1,
+                main(wrap(format!("fs(P {{ a: [{}], b: [{}] }})", join(&a), join(&b)), ""), "")
+            )
+        }
+        "seqrec" => {
+            let mut items: Vec<String> = if var == "dup" {
+                vec!["Q { a: 0, b: 9 }".to_string(); k - 1]
+            } else {
+                (0..k - 1)
+                    .map(|i| format!("Q {{ a: {}, b: {} }}", 100 + 2 * i, 101 + 2 * i))
+                    .collect()
+            };
+            items.push(
+                if var == "dup" {
+                    "Q { a: 0, b: 7 }"
+                } else {
+                    "Q { a: 8, b: 7 }"
+                }
+                .to_string(),
+            );
+            format!(
+                "record Q {{\n    a: i32,\n    b: i32,\n}}\n\nfn fs(xs: Sequence(Q)) -> i32 {{\n    let q = xs[{}];\n    return q.b;\n}}\n\n{}",
+                k - 1,
+                main(wrap(format!("fs([{}])", join(&items)), ""), "")
+            )
+        }
+        "nest3" => {
+            let (a, b, c) = if var == "dup" {
+                (strs(dup_head), strs(dup_head), big(dup_head))
+            } else {
+                (
+                    strs(&["0", "9", "8"]),
+                    strs(&["20", "21", "22"]),
+                    big(&["10", "11", "12"]),
+                )
+            };
+            format!(
+                "fn fs(xs: Sequence(Sequence(Sequence(i32)))) -> i32 {{\n    let ys = xs[1];\n    let zs = ys[1];\n    return zs[{}];\n}}\n\n{}",
+                k - 1,
+                main(
+                    wrap(format!("fs([[[{}]], [[{}], [{}]]])", join(&a), join(&b), join(&c)), ""),
+                    ""
+                )
+            )
+        }
+        "mixrec" => {
+            let (x, y, z, a) = if var == "distinct" {
+                ("1", "2", "3", strs(&["0", "9", "8"]))
+            } else {
+                ("0", "0", "0", strs(dup_head))
+            };
+            let head: &[&str] = if var == "distinct" {
+                &["10", "11", "12"]
+            } else {
+                dup_head
+            };
+            let s = |xs: Vec<String>| -> Vec<String> {
+                xs.into_iter().map(|x| format!("{x}{sfx}")).collect()
+            };
+            let call = format!(
+                "fs(M {{ x: {x}{sfx}, a: [{}], y: {y}{sfx}, b: [{}], z: {z}{sfx} }})",
+                join(&s(a)),
+                join(&s(big(head)))
+            );
+            format!(
+                "record M {{\n    x: i32,\n    a: Sequence(i32),\n    y: i32,\n    b: Sequence(i32),\n    z: i32,\n}}\n\nfn fs(m: M) -> i32 {{\n    let ys = m.b;\n    return ys[{}];\n}}\n\n{}",
+                k - 1,
+                main(wrap(call, sfx), sfx)
+            )
+        }
+        "recseq" => {
+            let (qa, qb, head) = if var == "distinct" {
+                ("1", "2", &["10", "11", "12"][..])
+            } else {
+                ("0", "0", dup_head)
+            };
+            format!(
+                "record Q {{\n    a: i32,\n    b: i32,\n}}\n\nrecord R {{\n    q: Q,\n    s: Sequence(i32),\n}}\n\nfn fs(r: R) -> i32 {{\n    let ys = r.s;\n    return ys[{}];\n}}\n\n{}",
+                k - 1,
+                main(
+                    wrap(format!("fs(R {{ q: Q {{ a: {qa}, b: {qb} }}, s: [{}] }})", join(&big(head))), ""),
+                    ""
+                )
+            )
+        }
+        "empty" => {
+            if var == "empty_first" {
+                let call = format!("fs([[], [{}]])", join(&big(dup_head)));
+                format!("{}{}", seq2(1), main(wrap(call, ""), ""))
+            } else {
+                let call = format!("fs([[0, 0], [], [{}]])", join(&big(dup_head)));
+                format!("{}{}", seq2(2), main(wrap(call, ""), ""))
+            }
+        }
+        "deepmix" => {
+            let (a, head) = if var == "distinct" {
+                (strs(&["0", "9", "8"]), &["10", "11", "12"][..])
+            } else {
+                (strs(dup_head), dup_head)
+            };
+            let call = format!(
+                "fs([P {{ a: [{}], b: [0] }}, P {{ a: [{}], b: [{}] }}])",
+                join(&a),
+                join(&a),
+                join(&big(head))
+            );
+            format!(
+                "record P {{\n    a: Sequence(i32),\n    b: Sequence(i32),\n}}\n\nfn fs(ps: Sequence(P)) -> i32 {{\n    let p = ps[1];\n    let ys = p.b;\n    return ys[{}];\n}}\n\n{}",
+                k - 1,
+                main(wrap(call, ""), "")
+            )
+        }
+        other => panic!("unknown family {other}"),
+    }
+}
+
+/// FNV-1a 64 of a generated program, pinned in `SHARE_CASES` so the tests
+/// compile exactly the programs that were measured against `ccb73432`.
+fn fnv1a64(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// An aggregate whose operand registers are reclaimed reserves its result
+/// register before its operands, so the result is never one of them. The one
+/// exception is by design: the outermost literal-only aggregate under held
+/// left literals is formed in place, its result written into its first
+/// operand register (read before the write, `2f689472` and earlier routes do
+/// the same). So a result register may equal the first operand and no other.
+fn assert_no_result_alias(listing: &str, label: &str) {
+    for line in listing.lines() {
+        let line = line.trim();
+        let Some(at) = line
+            .find("MAKE_SEQUENCE r")
+            .or_else(|| line.find("MAKE_RECORD r"))
+        else {
+            continue;
+        };
+        let rest = &line[at..];
+        let dst: String = rest[rest.find(" r").expect("dst") + 2..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        let dst = format!("r{dst}");
+        let items: Vec<&str> = rest[rest.find('[').expect("items")..]
+            .trim_matches(|c| c == '[' || c == ']')
+            .split(", ")
+            .collect();
+        let aliased = items.iter().any(|r| *r == dst);
+        assert!(
+            !aliased || items.first() == Some(&dst.as_str()),
+            "{label}: result register aliases an operand other than the first: {line}"
+        );
+    }
+}
+
+type ShareCase = (
+    &'static str,
+    &'static str,
+    usize,
+    &'static str,
+    usize,
+    u64,
+    [P; 3],
+);
+
+fn check_share_cases(cases: &[ShareCase]) {
+    for &(fam, var, depth, opt, base_k, fnv, ref expected) in cases {
+        assert_eq!(
+            fnv1a64(&aggregate_program(fam, var, depth, base_k)),
+            fnv,
+            "{fam} {var} {depth}: generator differs from the measured program"
+        );
+        for (k, want) in [base_k - 1, base_k, base_k + 1].into_iter().zip(expected) {
+            let label = format!("share_{fam}_{var}_{depth}_{k}");
+            let src = aggregate_program(fam, var, depth, k);
+            match *want {
+                P::Ok(strings, base_steps, steps) => {
+                    let art = build(&src, opt, &label);
+                    assert_eq!(function_strings(&art, "main"), strings, "{label} {opt}");
+                    // Sharing changes register numbers only; the extra Steps
+                    // are the approved constant reloads (one each).
+                    assert!(
+                        steps >= base_steps && steps - base_steps <= depth as u64,
+                        "{label} {opt}"
+                    );
+                    assert_steps_threshold(&art, &format!("{label} {opt}"), steps, "ok");
+                    let free = run(&art, None);
+                    assert_eq!((free.calls, free.peak_frames), (1, 2), "{label} {opt}");
+                    assert_no_result_alias(&disasm(&art), &format!("{label} {opt}"));
+                }
+                P::Rej(fragment) => {
+                    let (ok, diagnostic) = compile_outcome(&src, opt, &label);
+                    assert!(!ok, "{label} {opt} must stay rejected");
+                    assert!(diagnostic.contains(fragment), "{label} {opt}: {diagnostic}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn share_budget_sequence_of_two_sequences_matches_the_base() {
+    check_share_cases(&SHARE_CASES[..SHARE_S2_END]);
+}
+
+#[test]
+fn share_budget_records_and_nested_sequences_match_the_base() {
+    check_share_cases(&SHARE_CASES[SHARE_S2_END..SHARE_EXT_END]);
+}
+
+#[test]
+fn share_budget_mixed_aggregates_match_the_base() {
+    check_share_cases(&SHARE_CASES[SHARE_EXT_END..]);
+}
+
+/// A user local spelled exactly like the callee (`g`, not `g_local`): the
+/// local is lowered under its own slot name, so the spill slot named after
+/// the callee never touches it. `ccb73432` accepts K = 4091 (8227/8226 Steps,
+/// 5 strings in `main`, 2 stores) and rejects K = 4092.
+#[test]
+fn spill_slot_never_touches_a_user_local_named_like_the_callee() {
+    let program = |k: usize| {
+        format!(
+            "fn g(xs: Sequence(i32)) -> i64 {{ if xs[{}] == 7 {{ return 7i64; }} return 0i64; }}\n\
+             fn main() {{\n    let g: i64 = 5i64;\n    let x = 1 + (2 + g([{}]));\n    assert(x == 10i64);\n    assert(g == 5i64);\n    return;\n}}\n",
+            k - 1,
+            distinct(k)
+        )
+    };
+    for (opt, base) in OPTS.iter().zip([8227u64, 8226]) {
+        let art = build(&program(4091), opt, "local_g");
+        assert_eq!(function_strings(&art, "main"), 5, "local_g {opt}");
+        assert_steps_threshold(&art, &format!("local_g {opt}"), base + 2, "ok");
+        let free = run(&art, None);
+        assert_eq!((free.calls, free.peak_frames), (1, 2), "local_g {opt}");
+        let (ok, diagnostic) = compile_outcome(&program(4092), opt, "local_g_4092");
+        assert!(!ok, "local_g {opt} K=4092 must stay rejected");
+        assert!(
+            diagnostic.contains("register r4096, exceeding the register budget of 4096; requires 4097 register slots"),
+            "local_g {opt}: {diagnostic}"
+        );
+    }
+}
+
+/// (family, variant, depth, opt, `ccb73432` K, FNV-1a 64 of the program at
+/// that K, outcome at K - 1, K, K + 1: accepted with that many strings in
+/// `main`, the base's Steps and the Steps here, or rejected with the base's
+/// register diagnostic). `2f689472` rejects 46 of the accepted points.
+const SHARE_S2_END: usize = 40;
+const SHARE_EXT_END: usize = 100;
+#[rustfmt::skip]
+static SHARE_CASES: [ShareCase; 190] = [
+    ("S2", "dup", 1, "O0", 4093, 0xc70a1daa4a523b4a, [P::Ok(1, 8211, 8211), P::Ok(1, 8213, 8213), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "dup", 1, "O1", 4093, 0xc70a1daa4a523b4a, [P::Ok(1, 8209, 8209), P::Ok(1, 8211, 8211), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "dup", 2, "O0", 4093, 0xd3a42d657247f9f1, [P::Ok(1, 8213, 8213), P::Ok(1, 8215, 8215), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "dup", 2, "O1", 4093, 0xd3a42d657247f9f1, [P::Ok(1, 8211, 8211), P::Ok(1, 8213, 8213), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "dup", 3, "O0", 4093, 0x2b311c8252a20097, [P::Ok(1, 8215, 8215), P::Ok(1, 8217, 8218), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "dup", 3, "O1", 4093, 0x2b311c8252a20097, [P::Ok(1, 8213, 8213), P::Ok(1, 8215, 8216), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "dup", 4, "O0", 4093, 0x6795a08f7f724f2d, [P::Ok(1, 8217, 8218), P::Ok(1, 8219, 8221), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "dup", 4, "O1", 4093, 0x6795a08f7f724f2d, [P::Ok(1, 8215, 8216), P::Ok(1, 8217, 8219), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "dup", 5, "O0", 4093, 0x56725f3f621cb692, [P::Ok(1, 8219, 8221), P::Ok(1, 8221, 8224), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "dup", 5, "O1", 4093, 0x56725f3f621cb692, [P::Ok(1, 8217, 8219), P::Ok(1, 8219, 8222), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "lastdup", 1, "O0", 4093, 0x3c2d3337cfcc1ac2, [P::Ok(1, 8211, 8211), P::Ok(1, 8213, 8213), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "lastdup", 1, "O1", 4093, 0x3c2d3337cfcc1ac2, [P::Ok(1, 8209, 8209), P::Ok(1, 8211, 8211), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "lastdup", 2, "O0", 4093, 0xbfcd780b7718ac59, [P::Ok(1, 8213, 8213), P::Ok(1, 8215, 8215), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "lastdup", 2, "O1", 4093, 0xbfcd780b7718ac59, [P::Ok(1, 8211, 8211), P::Ok(1, 8213, 8213), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "lastdup", 3, "O0", 4093, 0xfb6dbed2899bfb6f, [P::Ok(1, 8215, 8215), P::Ok(1, 8217, 8218), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "lastdup", 3, "O1", 4093, 0xfb6dbed2899bfb6f, [P::Ok(1, 8213, 8213), P::Ok(1, 8215, 8216), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "lastdup", 4, "O0", 4093, 0x91062a3722e4d6f5, [P::Ok(1, 8217, 8218), P::Ok(1, 8219, 8221), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "lastdup", 4, "O1", 4093, 0x91062a3722e4d6f5, [P::Ok(1, 8215, 8216), P::Ok(1, 8217, 8219), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "lastdup", 5, "O0", 4093, 0x528f19c42b34edba, [P::Ok(1, 8219, 8221), P::Ok(1, 8221, 8224), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "lastdup", 5, "O1", 4093, 0x528f19c42b34edba, [P::Ok(1, 8217, 8219), P::Ok(1, 8219, 8222), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "nodup", 1, "O0", 4093, 0x87343f113cddae17, [P::Ok(1, 8211, 8211), P::Ok(1, 8213, 8213), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "nodup", 1, "O1", 4093, 0x87343f113cddae17, [P::Ok(1, 8209, 8209), P::Ok(1, 8211, 8211), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "nodup", 2, "O0", 4093, 0x9a98ef2d58fd6be6, [P::Ok(1, 8213, 8213), P::Ok(1, 8215, 8216), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "nodup", 2, "O1", 4093, 0x9a98ef2d58fd6be6, [P::Ok(1, 8211, 8211), P::Ok(1, 8213, 8214), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "nodup", 3, "O0", 4093, 0x5a5c80c1012efa52, [P::Ok(1, 8215, 8216), P::Ok(1, 8217, 8219), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "nodup", 3, "O1", 4093, 0x5a5c80c1012efa52, [P::Ok(1, 8213, 8214), P::Ok(1, 8215, 8217), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "nodup", 4, "O0", 4093, 0xcdda98cb11895c08, [P::Ok(1, 8217, 8219), P::Ok(1, 8219, 8222), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "nodup", 4, "O1", 4093, 0xcdda98cb11895c08, [P::Ok(1, 8215, 8217), P::Ok(1, 8217, 8220), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "nodup", 5, "O0", 4093, 0x769d8c073290639d, [P::Ok(1, 8219, 8222), P::Ok(1, 8221, 8225), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "nodup", 5, "O1", 4093, 0x769d8c073290639d, [P::Ok(1, 8217, 8220), P::Ok(1, 8219, 8223), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "suffixed", 1, "O0", 4093, 0xa08da2d289b73896, [P::Ok(1, 8211, 8211), P::Ok(1, 8213, 8213), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "suffixed", 1, "O1", 4093, 0xa08da2d289b73896, [P::Ok(1, 8209, 8209), P::Ok(1, 8211, 8211), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "suffixed", 2, "O0", 4093, 0x071ea586dac6b007, [P::Ok(1, 8213, 8213), P::Ok(1, 8215, 8215), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "suffixed", 2, "O1", 4093, 0x071ea586dac6b007, [P::Ok(1, 8211, 8211), P::Ok(1, 8213, 8213), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "suffixed", 3, "O0", 4093, 0x2337070e6892c1a5, [P::Ok(1, 8215, 8215), P::Ok(1, 8217, 8218), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "suffixed", 3, "O1", 4093, 0x2337070e6892c1a5, [P::Ok(1, 8213, 8213), P::Ok(1, 8215, 8216), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "suffixed", 4, "O0", 4093, 0x09facb6d60251efd, [P::Ok(1, 8217, 8218), P::Ok(1, 8219, 8221), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "suffixed", 4, "O1", 4093, 0x09facb6d60251efd, [P::Ok(1, 8215, 8216), P::Ok(1, 8217, 8219), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "suffixed", 5, "O0", 4093, 0xb78791d15de834f2, [P::Ok(1, 8219, 8221), P::Ok(1, 8221, 8224), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("S2", "suffixed", 5, "O1", 4093, 0xb78791d15de834f2, [P::Ok(1, 8217, 8219), P::Ok(1, 8219, 8222), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "dup", 1, "O0", 4091, 0x700581065d9b1404, [P::Ok(1, 8223, 8223), P::Ok(1, 8225, 8225), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "dup", 1, "O1", 4091, 0x700581065d9b1404, [P::Ok(1, 8220, 8220), P::Ok(1, 8222, 8222), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "dup", 2, "O0", 4091, 0x4aa718ccb7c1c271, [P::Ok(1, 8225, 8225), P::Ok(1, 8227, 8227), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "dup", 2, "O1", 4091, 0x4aa718ccb7c1c271, [P::Ok(1, 8222, 8222), P::Ok(1, 8224, 8224), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "dup", 3, "O0", 4091, 0x9cf6a182d9419e4b, [P::Ok(1, 8227, 8227), P::Ok(1, 8229, 8230), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "dup", 3, "O1", 4091, 0x9cf6a182d9419e4b, [P::Ok(1, 8224, 8224), P::Ok(1, 8226, 8227), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "dup", 4, "O0", 4091, 0x0cd01f7b3a42fbab, [P::Ok(1, 8229, 8230), P::Ok(1, 8231, 8233), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "dup", 4, "O1", 4091, 0x0cd01f7b3a42fbab, [P::Ok(1, 8226, 8227), P::Ok(1, 8228, 8230), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "dup", 5, "O0", 4091, 0x0580ac55cfd4ca60, [P::Ok(1, 8231, 8233), P::Ok(1, 8233, 8236), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "dup", 5, "O1", 4091, 0x0580ac55cfd4ca60, [P::Ok(1, 8228, 8230), P::Ok(1, 8230, 8233), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "nodup", 1, "O0", 4091, 0x34086f80f7ca5a61, [P::Ok(1, 8223, 8223), P::Ok(1, 8225, 8225), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "nodup", 1, "O1", 4091, 0x34086f80f7ca5a61, [P::Ok(1, 8220, 8220), P::Ok(1, 8222, 8222), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "nodup", 2, "O0", 4091, 0xa8195dd2a7e8de14, [P::Ok(1, 8225, 8225), P::Ok(1, 8227, 8228), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "nodup", 2, "O1", 4091, 0xa8195dd2a7e8de14, [P::Ok(1, 8222, 8222), P::Ok(1, 8224, 8225), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "nodup", 3, "O0", 4091, 0xacbccd65d656af54, [P::Ok(1, 8227, 8228), P::Ok(1, 8229, 8231), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "nodup", 3, "O1", 4091, 0xacbccd65d656af54, [P::Ok(1, 8224, 8225), P::Ok(1, 8226, 8228), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "nodup", 4, "O0", 4091, 0x7d1d8d566e72a40e, [P::Ok(1, 8229, 8231), P::Ok(1, 8231, 8234), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "nodup", 4, "O1", 4091, 0x7d1d8d566e72a40e, [P::Ok(1, 8226, 8228), P::Ok(1, 8228, 8231), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "nodup", 5, "O0", 4091, 0x2eca0d762cd1416b, [P::Ok(1, 8231, 8234), P::Ok(1, 8233, 8237), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("nest3", "nodup", 5, "O1", 4091, 0x2eca0d762cd1416b, [P::Ok(1, 8228, 8231), P::Ok(1, 8230, 8234), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "dup", 1, "O0", 4093, 0x8185791487e72702, [P::Ok(2, 8208, 8208), P::Ok(2, 8210, 8210), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "dup", 1, "O1", 4093, 0x8185791487e72702, [P::Ok(2, 8206, 8206), P::Ok(2, 8208, 8208), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "dup", 2, "O0", 4093, 0x8162c5128171084f, [P::Ok(2, 8210, 8210), P::Ok(2, 8212, 8212), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "dup", 2, "O1", 4093, 0x8162c5128171084f, [P::Ok(2, 8208, 8208), P::Ok(2, 8210, 8210), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "dup", 3, "O0", 4093, 0xa1900861ecac4be3, [P::Ok(2, 8212, 8212), P::Ok(2, 8214, 8215), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "dup", 3, "O1", 4093, 0xa1900861ecac4be3, [P::Ok(2, 8210, 8210), P::Ok(2, 8212, 8213), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "dup", 4, "O0", 4093, 0xfafcac2012179253, [P::Ok(2, 8214, 8215), P::Ok(2, 8216, 8218), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "dup", 4, "O1", 4093, 0xfafcac2012179253, [P::Ok(2, 8212, 8213), P::Ok(2, 8214, 8216), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "dup", 5, "O0", 4093, 0x4db2222a63246a2e, [P::Ok(2, 8216, 8218), P::Ok(2, 8218, 8221), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "dup", 5, "O1", 4093, 0x4db2222a63246a2e, [P::Ok(2, 8214, 8216), P::Ok(2, 8216, 8219), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "nodup", 1, "O0", 4093, 0xef5a6c713b425195, [P::Ok(2, 8208, 8208), P::Ok(2, 8210, 8210), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "nodup", 1, "O1", 4093, 0xef5a6c713b425195, [P::Ok(2, 8206, 8206), P::Ok(2, 8208, 8208), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "nodup", 2, "O0", 4093, 0xa65b86097dfe7bca, [P::Ok(2, 8210, 8210), P::Ok(2, 8212, 8213), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "nodup", 2, "O1", 4093, 0xa65b86097dfe7bca, [P::Ok(2, 8208, 8208), P::Ok(2, 8210, 8211), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "nodup", 3, "O0", 4093, 0x57463f4b787fef44, [P::Ok(2, 8212, 8213), P::Ok(2, 8214, 8216), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "nodup", 3, "O1", 4093, 0x57463f4b787fef44, [P::Ok(2, 8210, 8211), P::Ok(2, 8212, 8214), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "nodup", 4, "O0", 4093, 0xcc62f7074ed5c908, [P::Ok(2, 8214, 8216), P::Ok(2, 8216, 8219), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "nodup", 4, "O1", 4093, 0xcc62f7074ed5c908, [P::Ok(2, 8212, 8214), P::Ok(2, 8214, 8217), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "nodup", 5, "O0", 4093, 0x484c638e9da4da83, [P::Ok(2, 8216, 8219), P::Ok(2, 8218, 8222), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("rec2", "nodup", 5, "O1", 4093, 0x484c638e9da4da83, [P::Ok(2, 8214, 8217), P::Ok(2, 8216, 8220), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "dup", 1, "O0", 4093, 0xf996c4ca3b5896ba, [P::Ok(2, 16384, 16384), P::Ok(2, 16388, 16388), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "dup", 1, "O1", 4093, 0xf996c4ca3b5896ba, [P::Ok(2, 16382, 16382), P::Ok(2, 16386, 16386), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "dup", 2, "O0", 4093, 0x91e43a324b16885d, [P::Ok(2, 16386, 16386), P::Ok(2, 16390, 16391), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "dup", 2, "O1", 4093, 0x91e43a324b16885d, [P::Ok(2, 16384, 16384), P::Ok(2, 16388, 16389), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "dup", 3, "O0", 4093, 0x134f2f785a7b2981, [P::Ok(2, 16388, 16389), P::Ok(2, 16392, 16394), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "dup", 3, "O1", 4093, 0x134f2f785a7b2981, [P::Ok(2, 16386, 16387), P::Ok(2, 16390, 16392), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "dup", 4, "O0", 4093, 0xb0baf569f5334b73, [P::Ok(2, 16390, 16392), P::Ok(2, 16394, 16397), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "dup", 4, "O1", 4093, 0xb0baf569f5334b73, [P::Ok(2, 16388, 16390), P::Ok(2, 16392, 16395), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "dup", 5, "O0", 4093, 0x74e627999173788e, [P::Ok(2, 16392, 16395), P::Ok(2, 16396, 16400), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "dup", 5, "O1", 4093, 0x74e627999173788e, [P::Ok(2, 16390, 16393), P::Ok(2, 16394, 16398), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "nodup", 1, "O0", 4093, 0x13d1c1d6f5a17c1a, [P::Ok(2, 16384, 16384), P::Ok(2, 16388, 16388), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "nodup", 1, "O1", 4093, 0x13d1c1d6f5a17c1a, [P::Ok(2, 16382, 16382), P::Ok(2, 16386, 16386), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "nodup", 2, "O0", 4093, 0xe4db4f052296b419, [P::Ok(2, 16386, 16386), P::Ok(2, 16390, 16391), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "nodup", 2, "O1", 4093, 0xe4db4f052296b419, [P::Ok(2, 16384, 16384), P::Ok(2, 16388, 16389), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "nodup", 3, "O0", 4093, 0x4141e0b5de608d7d, [P::Ok(2, 16388, 16389), P::Ok(2, 16392, 16394), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "nodup", 3, "O1", 4093, 0x4141e0b5de608d7d, [P::Ok(2, 16386, 16387), P::Ok(2, 16390, 16392), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "nodup", 4, "O0", 4093, 0x86c949464bf07bf3, [P::Ok(2, 16390, 16392), P::Ok(2, 16394, 16397), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "nodup", 4, "O1", 4093, 0x86c949464bf07bf3, [P::Ok(2, 16388, 16390), P::Ok(2, 16392, 16395), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "nodup", 5, "O0", 4093, 0xcafdfa0a89a19fee, [P::Ok(2, 16392, 16395), P::Ok(2, 16396, 16400), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("seqrec", "nodup", 5, "O1", 4093, 0xcafdfa0a89a19fee, [P::Ok(2, 16390, 16393), P::Ok(2, 16394, 16398), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "distinct", 1, "O0", 4091, 0xcf2435eafde547da, [P::Ok(2, 8222, 8222), P::Ok(2, 8224, 8224), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "distinct", 1, "O1", 4091, 0xcf2435eafde547da, [P::Ok(2, 8219, 8219), P::Ok(2, 8221, 8221), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "distinct", 2, "O0", 4091, 0xa8ad95bce99e7731, [P::Ok(2, 8224, 8224), P::Ok(2, 8226, 8227), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "distinct", 2, "O1", 4091, 0xa8ad95bce99e7731, [P::Ok(2, 8221, 8221), P::Ok(2, 8223, 8224), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "distinct", 3, "O0", 4091, 0x6968da228e5ad7a5, [P::Ok(2, 8226, 8227), P::Ok(2, 8228, 8230), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "distinct", 3, "O1", 4091, 0x6968da228e5ad7a5, [P::Ok(2, 8223, 8224), P::Ok(2, 8225, 8227), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "distinct", 4, "O0", 4091, 0xa1e6a6220e990b83, [P::Ok(2, 8228, 8230), P::Ok(2, 8230, 8233), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "distinct", 4, "O1", 4091, 0xa1e6a6220e990b83, [P::Ok(2, 8225, 8227), P::Ok(2, 8227, 8230), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "distinct", 5, "O0", 4091, 0x126639d49e4fa616, [P::Ok(2, 8230, 8233), P::Ok(2, 8232, 8236), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "distinct", 5, "O1", 4091, 0x126639d49e4fa616, [P::Ok(2, 8227, 8230), P::Ok(2, 8229, 8233), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "dup", 1, "O0", 4091, 0xd7d4e7fcd6601cfd, [P::Ok(2, 8222, 8222), P::Ok(2, 8224, 8224), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "dup", 1, "O1", 4091, 0xd7d4e7fcd6601cfd, [P::Ok(2, 8219, 8219), P::Ok(2, 8221, 8221), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "dup", 2, "O0", 4091, 0xd06f8aaf7bb10df0, [P::Ok(2, 8224, 8224), P::Ok(2, 8226, 8226), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "dup", 2, "O1", 4091, 0xd06f8aaf7bb10df0, [P::Ok(2, 8221, 8221), P::Ok(2, 8223, 8223), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "dup", 3, "O0", 4091, 0x15b6de9efdc00f52, [P::Ok(2, 8226, 8226), P::Ok(2, 8228, 8229), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "dup", 3, "O1", 4091, 0x15b6de9efdc00f52, [P::Ok(2, 8223, 8223), P::Ok(2, 8225, 8226), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "dup", 4, "O0", 4091, 0x910eb4cd0cc5ce08, [P::Ok(2, 8228, 8229), P::Ok(2, 8230, 8232), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "dup", 4, "O1", 4091, 0x910eb4cd0cc5ce08, [P::Ok(2, 8225, 8226), P::Ok(2, 8227, 8229), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "dup", 5, "O0", 4091, 0xbe4e49e495af7d8b, [P::Ok(2, 8230, 8232), P::Ok(2, 8232, 8235), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("deepmix", "dup", 5, "O1", 4091, 0xbe4e49e495af7d8b, [P::Ok(2, 8227, 8229), P::Ok(2, 8229, 8232), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_first", 1, "O0", 4093, 0xac52435a8be8fbbf, [P::Ok(1, 8205, 8205), P::Ok(1, 8207, 8207), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_first", 1, "O1", 4093, 0xac52435a8be8fbbf, [P::Ok(1, 8203, 8203), P::Ok(1, 8205, 8205), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_first", 2, "O0", 4093, 0xc6fede4ec402eaba, [P::Ok(1, 8207, 8207), P::Ok(1, 8209, 8209), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_first", 2, "O1", 4093, 0xc6fede4ec402eaba, [P::Ok(1, 8205, 8205), P::Ok(1, 8207, 8207), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_first", 3, "O0", 4093, 0x1ef7505a0cc8043e, [P::Ok(1, 8209, 8209), P::Ok(1, 8211, 8212), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_first", 3, "O1", 4093, 0x1ef7505a0cc8043e, [P::Ok(1, 8207, 8207), P::Ok(1, 8209, 8210), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_first", 4, "O0", 4093, 0xe68d6842e09de4a0, [P::Ok(1, 8211, 8212), P::Ok(1, 8213, 8215), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_first", 4, "O1", 4093, 0xe68d6842e09de4a0, [P::Ok(1, 8209, 8210), P::Ok(1, 8211, 8213), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_first", 5, "O0", 4093, 0xb575301e288259f5, [P::Ok(1, 8213, 8215), P::Ok(1, 8215, 8218), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_first", 5, "O1", 4093, 0xb575301e288259f5, [P::Ok(1, 8211, 8213), P::Ok(1, 8213, 8216), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_mid", 1, "O0", 4092, 0xaf0d249226801a20, [P::Ok(1, 8209, 8209), P::Ok(1, 8211, 8211), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_mid", 1, "O1", 4092, 0xaf0d249226801a20, [P::Ok(1, 8207, 8207), P::Ok(1, 8209, 8209), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_mid", 2, "O0", 4092, 0x2421975cd0416139, [P::Ok(1, 8211, 8211), P::Ok(1, 8213, 8213), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_mid", 2, "O1", 4092, 0x2421975cd0416139, [P::Ok(1, 8209, 8209), P::Ok(1, 8211, 8211), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_mid", 3, "O0", 4092, 0xaf25b8aac7350513, [P::Ok(1, 8213, 8213), P::Ok(1, 8215, 8216), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_mid", 3, "O1", 4092, 0xaf25b8aac7350513, [P::Ok(1, 8211, 8211), P::Ok(1, 8213, 8214), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_mid", 4, "O0", 4092, 0xb659ee6630ef29af, [P::Ok(1, 8215, 8216), P::Ok(1, 8217, 8219), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_mid", 4, "O1", 4092, 0xb659ee6630ef29af, [P::Ok(1, 8213, 8214), P::Ok(1, 8215, 8217), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_mid", 5, "O0", 4092, 0xa70c6630b8317b64, [P::Ok(1, 8217, 8219), P::Ok(1, 8219, 8222), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("empty", "empty_mid", 5, "O1", 4092, 0xa70c6630b8317b64, [P::Ok(1, 8215, 8217), P::Ok(1, 8217, 8220), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "distinct", 1, "O0", 4091, 0x4a3cbba60b1098d5, [P::Ok(2, 8207, 8207), P::Ok(2, 8209, 8209), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "distinct", 1, "O1", 4091, 0x4a3cbba60b1098d5, [P::Ok(2, 8205, 8205), P::Ok(2, 8207, 8207), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "distinct", 2, "O0", 4091, 0x8923c21d8f26b374, [P::Ok(2, 8209, 8209), P::Ok(2, 8211, 8212), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "distinct", 2, "O1", 4091, 0x8923c21d8f26b374, [P::Ok(2, 8207, 8207), P::Ok(2, 8209, 8210), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "distinct", 3, "O0", 4091, 0x4224de422f801b08, [P::Ok(2, 8211, 8212), P::Ok(2, 8213, 8215), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "distinct", 3, "O1", 4091, 0x4224de422f801b08, [P::Ok(2, 8209, 8210), P::Ok(2, 8211, 8213), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "distinct", 4, "O0", 4091, 0x376e0a438ecfa072, [P::Ok(2, 8213, 8215), P::Ok(2, 8215, 8218), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "distinct", 4, "O1", 4091, 0x376e0a438ecfa072, [P::Ok(2, 8211, 8213), P::Ok(2, 8213, 8216), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "distinct", 5, "O0", 4091, 0xbc6ea427db852ce7, [P::Ok(2, 8215, 8218), P::Ok(2, 8217, 8221), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "distinct", 5, "O1", 4091, 0xbc6ea427db852ce7, [P::Ok(2, 8213, 8216), P::Ok(2, 8215, 8219), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "dup", 1, "O0", 4091, 0x4ca88a401f7a13ac, [P::Ok(2, 8207, 8207), P::Ok(2, 8209, 8209), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "dup", 1, "O1", 4091, 0x4ca88a401f7a13ac, [P::Ok(2, 8205, 8205), P::Ok(2, 8207, 8207), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "dup", 2, "O0", 4091, 0x70761809c0f3533b, [P::Ok(2, 8209, 8209), P::Ok(2, 8211, 8211), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "dup", 2, "O1", 4091, 0x70761809c0f3533b, [P::Ok(2, 8207, 8207), P::Ok(2, 8209, 8209), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "dup", 3, "O0", 4091, 0x97e3adcae4afa239, [P::Ok(2, 8211, 8211), P::Ok(2, 8213, 8213), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "dup", 3, "O1", 4091, 0x97e3adcae4afa239, [P::Ok(2, 8209, 8209), P::Ok(2, 8211, 8211), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "dup", 4, "O0", 4091, 0x78e38fa1b06fc043, [P::Ok(2, 8213, 8213), P::Ok(2, 8215, 8216), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "dup", 4, "O1", 4091, 0x78e38fa1b06fc043, [P::Ok(2, 8211, 8211), P::Ok(2, 8213, 8214), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "dup", 5, "O0", 4091, 0x76536bb76032b888, [P::Ok(2, 8215, 8216), P::Ok(2, 8217, 8219), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "dup", 5, "O1", 4091, 0x76536bb76032b888, [P::Ok(2, 8213, 8214), P::Ok(2, 8215, 8217), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "suffixed", 1, "O0", 4091, 0xeff628bbb6938638, [P::Ok(2, 8207, 8207), P::Ok(2, 8209, 8209), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "suffixed", 1, "O1", 4091, 0xeff628bbb6938638, [P::Ok(2, 8205, 8205), P::Ok(2, 8207, 8207), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "suffixed", 2, "O0", 4091, 0x5e1edce3a59d9937, [P::Ok(2, 8209, 8209), P::Ok(2, 8211, 8211), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "suffixed", 2, "O1", 4091, 0x5e1edce3a59d9937, [P::Ok(2, 8207, 8207), P::Ok(2, 8209, 8209), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "suffixed", 3, "O0", 4091, 0x67259508be2972b5, [P::Ok(2, 8211, 8211), P::Ok(2, 8213, 8213), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "suffixed", 3, "O1", 4091, 0x67259508be2972b5, [P::Ok(2, 8209, 8209), P::Ok(2, 8211, 8211), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "suffixed", 4, "O0", 4091, 0x55196b02dcdbd157, [P::Ok(2, 8213, 8213), P::Ok(2, 8215, 8216), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "suffixed", 4, "O1", 4091, 0x55196b02dcdbd157, [P::Ok(2, 8211, 8211), P::Ok(2, 8213, 8214), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "suffixed", 5, "O0", 4091, 0xf2fa5ba8597b16d8, [P::Ok(2, 8215, 8216), P::Ok(2, 8217, 8219), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("mixrec", "suffixed", 5, "O1", 4091, 0xf2fa5ba8597b16d8, [P::Ok(2, 8213, 8214), P::Ok(2, 8215, 8217), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "distinct", 1, "O0", 4093, 0x17678084e3905d90, [P::Ok(3, 8204, 8204), P::Ok(3, 8206, 8206), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "distinct", 1, "O1", 4093, 0x17678084e3905d90, [P::Ok(3, 8202, 8202), P::Ok(3, 8204, 8204), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "distinct", 2, "O0", 4093, 0x3572736312d3d6f9, [P::Ok(3, 8206, 8206), P::Ok(3, 8208, 8209), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "distinct", 2, "O1", 4093, 0x3572736312d3d6f9, [P::Ok(3, 8204, 8204), P::Ok(3, 8206, 8207), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "distinct", 3, "O0", 4093, 0xfa825144effccd69, [P::Ok(3, 8208, 8209), P::Ok(3, 8210, 8212), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "distinct", 3, "O1", 4093, 0xfa825144effccd69, [P::Ok(3, 8206, 8207), P::Ok(3, 8208, 8210), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "distinct", 4, "O0", 4093, 0xc4546c3ef3f7b0ad, [P::Ok(3, 8210, 8212), P::Ok(3, 8212, 8215), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "distinct", 4, "O1", 4093, 0xc4546c3ef3f7b0ad, [P::Ok(3, 8208, 8210), P::Ok(3, 8210, 8213), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "distinct", 5, "O0", 4093, 0xcf682193db61ac70, [P::Ok(3, 8212, 8215), P::Ok(3, 8214, 8218), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "distinct", 5, "O1", 4093, 0xcf682193db61ac70, [P::Ok(3, 8210, 8213), P::Ok(3, 8212, 8216), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "dup", 1, "O0", 4093, 0xa2b27b0916c47efa, [P::Ok(3, 8204, 8204), P::Ok(3, 8206, 8206), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "dup", 1, "O1", 4093, 0xa2b27b0916c47efa, [P::Ok(3, 8202, 8202), P::Ok(3, 8204, 8204), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "dup", 2, "O0", 4093, 0xe61cd963579e3ff1, [P::Ok(3, 8206, 8206), P::Ok(3, 8208, 8208), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "dup", 2, "O1", 4093, 0xe61cd963579e3ff1, [P::Ok(3, 8204, 8204), P::Ok(3, 8206, 8206), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "dup", 3, "O0", 4093, 0xded2c97fb3256f2d, [P::Ok(3, 8208, 8208), P::Ok(3, 8210, 8211), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "dup", 3, "O1", 4093, 0xded2c97fb3256f2d, [P::Ok(3, 8206, 8206), P::Ok(3, 8208, 8209), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "dup", 4, "O0", 4093, 0xea667b6724721137, [P::Ok(3, 8210, 8211), P::Ok(3, 8212, 8214), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "dup", 4, "O1", 4093, 0xea667b6724721137, [P::Ok(3, 8208, 8209), P::Ok(3, 8210, 8212), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "dup", 5, "O0", 4093, 0xf0abc103ab9009c6, [P::Ok(3, 8212, 8214), P::Ok(3, 8214, 8217), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+    ("recseq", "dup", 5, "O1", 4093, 0xf0abc103ab9009c6, [P::Ok(3, 8210, 8212), P::Ok(3, 8212, 8215), P::Rej("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots")]),
+];
