@@ -1278,18 +1278,29 @@ fn replayable_wide_literal(instrs: &[IrInstr], result: u16, floor: u16) -> bool 
 /// #2136 route C: callee names this function already interns that no local
 /// of it uses. A local slot named after one adds no string to the function's
 /// table; calls resolve callees by name, never through the frame's locals.
+///
+/// Only calls that O1 keeps count: `StructuralCleanup` deletes every
+/// instruction after a `Ret` or `Jmp` up to the next `Label`
+/// (`passes::cleanup::remove_unreachable_until_label`), and it is the only O1
+/// step that deletes a call. A name whose only calls lie there leaves the
+/// table at O1, so a slot named after it would add a string.
 fn spill_slot_candidates(instrs: &[IrInstr]) -> Vec<String> {
     let mut locals = BTreeSet::new();
     let mut callees = BTreeSet::new();
+    let mut unreachable = false;
     for instr in instrs {
         match instr {
+            IrInstr::Label { .. } => unreachable = false,
             IrInstr::StoreVar { name, .. } | IrInstr::LoadVar { name, .. } => {
                 locals.insert(name.clone());
             }
-            IrInstr::Call { name, .. } => {
+            IrInstr::Call { name, .. } if !unreachable => {
                 callees.insert(name.clone());
             }
             _ => {}
+        }
+        if !unreachable && matches!(instr, IrInstr::Ret { .. } | IrInstr::Jmp { .. }) {
+            unreachable = true;
         }
     }
     callees.difference(&locals).cloned().collect()
@@ -7532,10 +7543,11 @@ fn lower_expr_with_expected(
                 // load to that register, which O1's `StructuralCleanup` would
                 // merge with this one.
                 let reload_target = rr;
-                let starts_with_load_to_target = matches!(
-                    out.get(left_start).and_then(constant_load),
-                    Some((_, _, dst)) if dst == reload_target
-                );
+                let right_first_load = out
+                    .get(left_start)
+                    .and_then(constant_load)
+                    .map(|(_, _, dst)| dst);
+                let starts_with_load_to_target = right_first_load == Some(reload_target);
                 let mut reload = if spill && !starts_with_load_to_target {
                     rematerialized_constant(&literal, lr)
                 } else {
@@ -7561,11 +7573,37 @@ fn lower_expr_with_expected(
                     if spill_slot.is_none() {
                         if replayable_wide_literal(&literal_unredirected, result, result_floor) {
                             replay = Some(literal_unredirected);
-                        } else {
-                            // Neither a constant nor a wide literal: not
-                            // produced by the lowering today; kept from D.
-                            spill_slot =
-                                Some(format!("__left_literal_spill_{}", inner_names.len()));
+                        } else if rematerialized_constant(&literal, lr).is_some() {
+                            // A constant whose first load could not go to the
+                            // right operand's result register (the right
+                            // operand starts with a load to it, which O1
+                            // would merge). Its first load goes to another
+                            // register that is free before the right operand
+                            // and not the target of its first load: `lr`, or
+                            // the one after it. Both are below the right
+                            // operand's peak, so no register is added.
+                            let target = if right_first_load != Some(lr) {
+                                Some(lr)
+                            } else {
+                                lr.checked_add(1)
+                            }
+                            .filter(|t| *t < right_peak);
+                            if let Some(target) = target {
+                                if target == lr || redirect_last_dst(&mut literal, lr, target) {
+                                    reload = rematerialized_constant(&literal, target);
+                                }
+                            }
+                        }
+                        if reload.is_none() && replay.is_none() {
+                            // Unreachable for the literals the lowering
+                            // produces (a constant reloads, a wide literal
+                            // replays); never invent a string.
+                            return Err(FrontendError {
+                                detail: None,
+                                pos: 0,
+                                message: "internal: spilled left literal has no slot name, reload or replay"
+                                    .to_string(),
+                            });
                         }
                     }
                 }
@@ -24845,5 +24883,164 @@ mod issue_2136_eval_order_tests {
             panic!("{instrs:?}");
         };
         assert_eq!(args, &vec![*lit, *rhs]);
+    }
+}
+
+/// #2136 route E: the shapes a spilled left literal may take, and the slot
+/// names that may be reused. Anything else must be refused, never given a
+/// new string.
+#[cfg(test)]
+mod issue_2136_spill_shape_tests {
+    use super::*;
+
+    fn wide(floor: u16) -> Vec<IrInstr> {
+        let mut instrs: Vec<IrInstr> = (0..3)
+            .map(|i| IrInstr::LoadU32 {
+                dst: floor + i,
+                val: u32::from(i) + 4,
+            })
+            .collect();
+        instrs.push(IrInstr::Call {
+            dst: Some(floor + 3),
+            name: "$int_const".to_string(),
+            args: vec![floor, floor + 1, floor + 2],
+        });
+        instrs
+    }
+
+    #[test]
+    fn only_the_lowered_wide_literal_shape_is_replayed() {
+        assert!(replayable_wide_literal(&wide(10), 13, 10));
+        // Loads below the floor would rewrite a register live across the
+        // right operand.
+        assert!(!replayable_wide_literal(&wide(10), 13, 11));
+        // Any other callee, result register or extra instruction is refused.
+        let mut other = wide(10);
+        if let Some(IrInstr::Call { name, .. }) = other.last_mut() {
+            *name = "$int_neg".to_string();
+        }
+        assert!(!replayable_wide_literal(&other, 13, 10));
+        assert!(!replayable_wide_literal(&wide(10), 12, 10));
+        let mut no_dst = wide(10);
+        if let Some(IrInstr::Call { dst, .. }) = no_dst.last_mut() {
+            *dst = None;
+        }
+        assert!(!replayable_wide_literal(&no_dst, 13, 10));
+        let mut extra = wide(10);
+        extra.insert(
+            1,
+            IrInstr::SubI32 {
+                dst: 11,
+                lhs: 10,
+                rhs: 10,
+            },
+        );
+        assert!(!replayable_wide_literal(&extra, 13, 10));
+        let mut far_arg = wide(10);
+        if let Some(IrInstr::Call { args, .. }) = far_arg.last_mut() {
+            args[0] = 2;
+        }
+        assert!(!replayable_wide_literal(&far_arg, 13, 10));
+        assert!(!replayable_wide_literal(&wide(10)[3..], 13, 10));
+        assert!(!replayable_wide_literal(&[], 13, 10));
+    }
+
+    #[test]
+    fn only_i32_constants_are_reloaded() {
+        let one = [IrInstr::LoadI32 { dst: 7, val: 5 }];
+        assert!(matches!(
+            rematerialized_constant(&one, 7),
+            Some(IrInstr::LoadI32 { dst: 7, val: 5 })
+        ));
+        assert!(rematerialized_constant(&one, 8).is_none());
+        // `- -5`, folded.
+        let negated = [
+            IrInstr::LoadI32 { dst: 20, val: 5 },
+            IrInstr::LoadI32 { dst: 21, val: 0 },
+            IrInstr::SubI32 {
+                dst: 22,
+                lhs: 21,
+                rhs: 20,
+            },
+            IrInstr::LoadI32 { dst: 23, val: 0 },
+            IrInstr::SubI32 {
+                dst: 7,
+                lhs: 23,
+                rhs: 22,
+            },
+        ];
+        assert!(matches!(
+            rematerialized_constant(&negated, 7),
+            Some(IrInstr::LoadI32 { dst: 7, val: 5 })
+        ));
+        // An fx negation, a call or a wide literal is not an i32 constant.
+        let fx = [
+            IrInstr::LoadFx { dst: 20, val: 5 },
+            IrInstr::LoadFx { dst: 21, val: 0 },
+            IrInstr::SubFx {
+                dst: 7,
+                lhs: 21,
+                rhs: 20,
+            },
+        ];
+        assert!(rematerialized_constant(&fx, 7).is_none());
+        assert!(rematerialized_constant(&wide(4), 7).is_none());
+        let call = [IrInstr::Call {
+            dst: Some(7),
+            name: "f".to_string(),
+            args: vec![],
+        }];
+        assert!(rematerialized_constant(&call, 7).is_none());
+    }
+
+    fn call(name: &str) -> IrInstr {
+        IrInstr::Call {
+            dst: Some(0),
+            name: name.to_string(),
+            args: vec![],
+        }
+    }
+
+    fn label(name: &str) -> IrInstr {
+        IrInstr::Label {
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn slot_names_come_only_from_calls_o1_keeps() {
+        let jmp = IrInstr::Jmp {
+            label: "L".to_string(),
+        };
+        let instrs = vec![
+            call("live"),
+            IrInstr::Ret { src: None },
+            call("dead_after_ret"),
+            call("both"),
+            label("A"),
+            call("both"),
+            jmp,
+            call("dead_after_jmp"),
+            label("B"),
+            IrInstr::StoreVar {
+                name: "local".to_string(),
+                src: 0,
+                activation_site: None,
+                write_site: None,
+            },
+            call("local"),
+            label("C"),
+            IrInstr::Ret { src: None },
+            label("D"),
+            call("after_label"),
+        ];
+        assert_eq!(
+            spill_slot_candidates(&instrs),
+            vec![
+                "after_label".to_string(),
+                "both".to_string(),
+                "live".to_string()
+            ]
+        );
     }
 }

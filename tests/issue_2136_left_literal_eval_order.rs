@@ -1375,3 +1375,294 @@ fn trap_with_replayed_wide_literals_held() {
         assert_eq!(run(&art, None).error, "runtime trap: DivisionByZero");
     }
 }
+
+/// #2136 E correction: a callee that is called only in code O1 deletes (after
+/// a `return` or `break` up to the next label) leaves the string table at
+/// O1, so its name must never become a slot. Each program holds a wide-literal
+/// chain over an i64 sequence with the function at the base's string count;
+/// `dead_call_program` is the generator, `DEAD_CALL_CASES` the expected
+/// outcome at the base's K - 1, K and K + 1 (pinned from `ccb73432`: accepted
+/// with that many strings in the function and those Steps, or rejected with
+/// the base's register diagnostic), and this lowering's Steps.
+fn dead_call_program(variant: &str, s: usize, depth: usize, pads: usize, k: usize) -> String {
+    let mut items: Vec<String> = (0..k - 1).map(|i| format!("{}i64", 10 + i)).collect();
+    items.push("7i64".to_string());
+    let mut e = format!("[{}][{}]", items.join(", "), k - 1);
+    for v in (1..=depth).rev() {
+        e = format!("{v} + ({e})");
+    }
+    let x = format!("{}i64", (1..=depth).sum::<usize>() + 7);
+    let lets: String = (0..s)
+        .map(|i| format!("    let v{i}: i32 = {i};\n"))
+        .collect();
+    let pad: String = (0..pads).map(|_| "    let _ = 0;\n").collect();
+    let g = "fn g() -> i32 {\n    return 1;\n}\n";
+    let dead = "    if false {\n        return;\n        let _ = g();\n    }\n";
+    let tail = format!("    let x = {e};\n    assert(x == {x});\n    return;\n}}\n");
+    match variant {
+        "dead_true" => format!(
+            "{g}fn main() {{\n{lets}{pad}{}{tail}",
+            dead.replace("if false", "if true")
+        ),
+        "dead" => format!("{g}fn main() {{\n{lets}{pad}{dead}{tail}"),
+        "live_dead" => format!("{g}fn main() {{\n{lets}{pad}{dead}    let _ = g();\n{tail}"),
+        "multi" => format!(
+            "{g}fn h() -> i32 {{\n    return 2;\n}}\nfn main() {{\n{lets}{pad}    if false {{\n        return;\n        let _ = g();\n        let _ = h();\n        let _ = g();\n    }}\n    let _ = h();\n{tail}"
+        ),
+        "nested" => format!(
+            "{g}fn main() {{\n{lets}{pad}    if false {{\n        if true {{\n            return;\n            let _ = g();\n        }}\n    }}\n{tail}"
+        ),
+        "loop" => format!(
+            "{g}fn main() {{\n{lets}{pad}{dead}    let mut i: i32 = 0;\n    while i < 2 {{\n        let x = {e};\n        assert(x == {x});\n        i = i + 1;\n    }}\n    return;\n}}\n"
+        ),
+        "closure" => format!(
+            "{g}fn main() {{\n{lets}{pad}{dead}    let c: Closure(i32 -> i32) = (y => g() + y);\n    assert(c(0) == 1);\n{tail}"
+        ),
+        "early" => format!(
+            "{g}fn h(c: bool) -> i64 {{\n{lets}{pad}    if c {{\n        return 0i64;\n        let _ = g();\n    }}\n    let x = {e};\n    return x;\n}}\nfn main() {{\n    assert(h(false) == {x});\n    return;\n}}\n"
+        ),
+        "recursion" => format!(
+            "{g}fn r(n: i32) -> i64 {{\n{lets}{pad}    if n > 0 {{\n        return r(n - 1);\n        let _ = g();\n    }}\n    let x = {e};\n    return x;\n}}\nfn main() {{\n    assert(r(1) == {x});\n    return;\n}}\n"
+        ),
+        "shadow" => format!(
+            "{g}fn main() {{\n{lets}{pad}{dead}    let g: i32 = 5;\n    let x = {e};\n    assert(x == {x});\n    assert(g == 5);\n    return;\n}}\n"
+        ),
+        other => panic!("unknown variant {other}"),
+    }
+}
+
+/// An expected outcome: accepted with (strings in the literal's function,
+/// `ccb73432` Steps, Steps here), or rejected with the base's diagnostic.
+#[derive(Clone, Copy, Debug)]
+enum P {
+    Ok(usize, u64, u64),
+    Rej(&'static str),
+}
+
+/// (variant, named locals, literals, pads, opt, `ccb73432` K, outcome at
+/// K - 1, K, K + 1). Route E (d960014b) rejected 54 of these points that the
+/// base accepts (257 strings), added one string at `dead_true` 252/4/1 O1,
+/// and gave the string-limit diagnostic where the base gives the register one.
+/// One dead-call case: see `DEAD_CALL_CASES`.
+type DeadCallCase = (
+    &'static str,
+    usize,
+    usize,
+    usize,
+    &'static str,
+    usize,
+    [P; 3],
+);
+
+#[rustfmt::skip]
+static DEAD_CALL_CASES: [DeadCallCase; 117] = [
+    ("closure", 251, 4, 0, "O1", 959, [P::Ok(256, 5340, 5340), P::Ok(256, 5345, 5353), P::Rej("register r4099, exceeding")]),
+    ("closure", 251, 4, 1, "O1", 958, [P::Ok(256, 5336, 5336), P::Ok(256, 5341, 5341), P::Rej("register r4096, exceeding")]),
+    ("closure", 251, 4, 2, "O1", 958, [P::Ok(256, 5337, 5337), P::Ok(256, 5342, 5344), P::Rej("register r4097, exceeding")]),
+    ("closure", 251, 4, 3, "O1", 958, [P::Ok(256, 5338, 5338), P::Ok(256, 5343, 5347), P::Rej("register r4098, exceeding")]),
+    ("closure", 251, 5, 0, "O1", 959, [P::Ok(256, 5345, 5345), P::Ok(256, 5350, 5362), P::Rej("register r4099, exceeding")]),
+    ("closure", 251, 5, 1, "O1", 958, [P::Ok(256, 5341, 5341), P::Ok(256, 5346, 5348), P::Rej("register r4096, exceeding")]),
+    ("closure", 251, 5, 2, "O1", 958, [P::Ok(256, 5342, 5342), P::Ok(256, 5347, 5351), P::Rej("register r4097, exceeding")]),
+    ("closure", 251, 5, 3, "O1", 958, [P::Ok(256, 5343, 5343), P::Ok(256, 5348, 5356), P::Rej("register r4098, exceeding")]),
+    ("closure", 251, 6, 0, "O1", 959, [P::Ok(256, 5350, 5352), P::Ok(256, 5355, 5371), P::Rej("register r4099, exceeding")]),
+    ("closure", 251, 6, 1, "O1", 958, [P::Ok(256, 5346, 5346), P::Ok(256, 5351, 5355), P::Rej("register r4096, exceeding")]),
+    ("closure", 251, 6, 2, "O1", 958, [P::Ok(256, 5347, 5347), P::Ok(256, 5352, 5360), P::Rej("register r4097, exceeding")]),
+    ("closure", 251, 6, 3, "O1", 958, [P::Ok(256, 5348, 5348), P::Ok(256, 5353, 5365), P::Rej("register r4098, exceeding")]),
+    ("dead", 253, 4, 0, "O1", 960, [P::Ok(256, 5336, 5336), P::Ok(256, 5341, 5349), P::Rej("register r4099, exceeding")]),
+    ("dead", 253, 4, 1, "O1", 959, [P::Ok(256, 5332, 5332), P::Ok(256, 5337, 5337), P::Rej("register r4096, exceeding")]),
+    ("dead", 253, 4, 2, "O1", 959, [P::Ok(256, 5333, 5333), P::Ok(256, 5338, 5340), P::Rej("register r4097, exceeding")]),
+    ("dead", 253, 4, 3, "O1", 959, [P::Ok(256, 5334, 5334), P::Ok(256, 5339, 5343), P::Rej("register r4098, exceeding")]),
+    ("dead", 253, 5, 0, "O1", 960, [P::Ok(256, 5341, 5341), P::Ok(256, 5346, 5358), P::Rej("register r4099, exceeding")]),
+    ("dead", 253, 5, 1, "O1", 959, [P::Ok(256, 5337, 5337), P::Ok(256, 5342, 5344), P::Rej("register r4096, exceeding")]),
+    ("dead", 253, 5, 2, "O1", 959, [P::Ok(256, 5338, 5338), P::Ok(256, 5343, 5347), P::Rej("register r4097, exceeding")]),
+    ("dead", 253, 5, 3, "O1", 959, [P::Ok(256, 5339, 5339), P::Ok(256, 5344, 5352), P::Rej("register r4098, exceeding")]),
+    ("dead", 253, 6, 0, "O1", 960, [P::Ok(256, 5346, 5348), P::Ok(256, 5351, 5367), P::Rej("register r4099, exceeding")]),
+    ("dead", 253, 6, 1, "O1", 959, [P::Ok(256, 5342, 5342), P::Ok(256, 5347, 5351), P::Rej("register r4096, exceeding")]),
+    ("dead", 253, 6, 2, "O1", 959, [P::Ok(256, 5343, 5343), P::Ok(256, 5348, 5356), P::Rej("register r4097, exceeding")]),
+    ("dead", 253, 6, 3, "O1", 959, [P::Ok(256, 5344, 5344), P::Ok(256, 5349, 5361), P::Rej("register r4098, exceeding")]),
+    ("dead_true", 252, 4, 1, "O1", 960, [P::Ok(255, 508, 508), P::Ok(255, 508, 508), P::Rej("register r4099, exceeding")]),
+    ("dead_true", 253, 4, 0, "O1", 960, [P::Ok(256, 509, 509), P::Ok(256, 509, 509), P::Rej("register r4099, exceeding")]),
+    ("dead_true", 253, 4, 1, "O1", 959, [P::Ok(256, 510, 510), P::Ok(256, 510, 510), P::Rej("register r4096, exceeding")]),
+    ("dead_true", 253, 4, 2, "O1", 959, [P::Ok(256, 511, 511), P::Ok(256, 511, 511), P::Rej("register r4097, exceeding")]),
+    ("dead_true", 253, 4, 3, "O1", 959, [P::Ok(256, 512, 512), P::Ok(256, 512, 512), P::Rej("register r4098, exceeding")]),
+    ("dead_true", 253, 5, 0, "O1", 960, [P::Ok(256, 509, 509), P::Ok(256, 509, 509), P::Rej("register r4099, exceeding")]),
+    ("dead_true", 253, 5, 1, "O1", 959, [P::Ok(256, 510, 510), P::Ok(256, 510, 510), P::Rej("register r4096, exceeding")]),
+    ("dead_true", 253, 5, 2, "O1", 959, [P::Ok(256, 511, 511), P::Ok(256, 511, 511), P::Rej("register r4097, exceeding")]),
+    ("dead_true", 253, 5, 3, "O1", 959, [P::Ok(256, 512, 512), P::Ok(256, 512, 512), P::Rej("register r4098, exceeding")]),
+    ("dead_true", 253, 6, 0, "O1", 960, [P::Ok(256, 509, 509), P::Ok(256, 509, 509), P::Rej("register r4099, exceeding")]),
+    ("dead_true", 253, 6, 1, "O1", 959, [P::Ok(256, 510, 510), P::Ok(256, 510, 510), P::Rej("register r4096, exceeding")]),
+    ("dead_true", 253, 6, 2, "O1", 959, [P::Ok(256, 511, 511), P::Ok(256, 511, 511), P::Rej("register r4097, exceeding")]),
+    ("dead_true", 253, 6, 3, "O1", 959, [P::Ok(256, 512, 512), P::Ok(256, 512, 512), P::Rej("register r4098, exceeding")]),
+    ("early", 252, 4, 0, "O1", 959, [P::Ok(256, 5332, 5332), P::Ok(256, 5337, 5345), P::Rej("register r4099, exceeding")]),
+    ("early", 252, 4, 1, "O1", 958, [P::Ok(256, 5328, 5328), P::Ok(256, 5333, 5333), P::Rej("register r4096, exceeding")]),
+    ("early", 252, 4, 2, "O1", 958, [P::Ok(256, 5329, 5329), P::Ok(256, 5334, 5336), P::Rej("register r4097, exceeding")]),
+    ("early", 252, 4, 3, "O1", 958, [P::Ok(256, 5330, 5330), P::Ok(256, 5335, 5339), P::Rej("register r4098, exceeding")]),
+    ("early", 252, 5, 0, "O1", 959, [P::Ok(256, 5337, 5337), P::Ok(256, 5342, 5354), P::Rej("register r4099, exceeding")]),
+    ("early", 252, 5, 1, "O1", 958, [P::Ok(256, 5333, 5333), P::Ok(256, 5338, 5340), P::Rej("register r4096, exceeding")]),
+    ("early", 252, 5, 2, "O1", 958, [P::Ok(256, 5334, 5334), P::Ok(256, 5339, 5343), P::Rej("register r4097, exceeding")]),
+    ("early", 252, 5, 3, "O1", 958, [P::Ok(256, 5335, 5335), P::Ok(256, 5340, 5348), P::Rej("register r4098, exceeding")]),
+    ("early", 252, 6, 0, "O1", 959, [P::Ok(256, 5342, 5344), P::Ok(256, 5347, 5363), P::Rej("register r4099, exceeding")]),
+    ("early", 252, 6, 1, "O1", 958, [P::Ok(256, 5338, 5338), P::Ok(256, 5343, 5347), P::Rej("register r4096, exceeding")]),
+    ("early", 252, 6, 2, "O1", 958, [P::Ok(256, 5339, 5339), P::Ok(256, 5344, 5352), P::Rej("register r4097, exceeding")]),
+    ("early", 252, 6, 3, "O1", 958, [P::Ok(256, 5340, 5340), P::Ok(256, 5345, 5357), P::Rej("register r4098, exceeding")]),
+    ("live_dead", 252, 4, 0, "O0", 960, [P::Ok(256, 5338, 5338), P::Ok(256, 5343, 5349), P::Rej("register r4099, exceeding")]),
+    ("live_dead", 252, 4, 0, "O1", 960, [P::Ok(256, 5337, 5337), P::Ok(256, 5342, 5348), P::Rej("register r4099, exceeding")]),
+    ("live_dead", 252, 4, 1, "O0", 959, [P::Ok(256, 5334, 5334), P::Ok(256, 5339, 5339), P::Rej("register r4096, exceeding")]),
+    ("live_dead", 252, 4, 1, "O1", 959, [P::Ok(256, 5333, 5333), P::Ok(256, 5338, 5338), P::Rej("register r4096, exceeding")]),
+    ("live_dead", 252, 4, 2, "O0", 959, [P::Ok(256, 5335, 5335), P::Ok(256, 5340, 5342), P::Rej("register r4097, exceeding")]),
+    ("live_dead", 252, 4, 2, "O1", 959, [P::Ok(256, 5334, 5334), P::Ok(256, 5339, 5341), P::Rej("register r4097, exceeding")]),
+    ("live_dead", 252, 4, 3, "O0", 959, [P::Ok(256, 5336, 5336), P::Ok(256, 5341, 5345), P::Rej("register r4098, exceeding")]),
+    ("live_dead", 252, 4, 3, "O1", 959, [P::Ok(256, 5335, 5335), P::Ok(256, 5340, 5344), P::Rej("register r4098, exceeding")]),
+    ("loop", 252, 4, 0, "O1", 959, [P::Ok(256, 10175, 10175), P::Ok(256, 10185, 10193), P::Rej("register r4098, exceeding")]),
+    ("loop", 252, 4, 1, "O1", 959, [P::Ok(256, 10176, 10176), P::Ok(256, 10186, 10202), P::Rej("register r4099, exceeding")]),
+    ("loop", 252, 4, 2, "O1", 958, [P::Ok(256, 10167, 10167), P::Ok(256, 10177, 10177), P::Rej("register r4096, exceeding")]),
+    ("loop", 252, 4, 3, "O1", 958, [P::Ok(256, 10168, 10168), P::Ok(256, 10178, 10182), P::Rej("register r4097, exceeding")]),
+    ("loop", 252, 5, 0, "O1", 959, [P::Ok(256, 10185, 10185), P::Ok(256, 10195, 10211), P::Rej("register r4098, exceeding")]),
+    ("loop", 252, 5, 1, "O1", 959, [P::Ok(256, 10186, 10186), P::Ok(256, 10196, 10220), P::Rej("register r4099, exceeding")]),
+    ("loop", 252, 5, 2, "O1", 958, [P::Ok(256, 10177, 10177), P::Ok(256, 10187, 10191), P::Rej("register r4096, exceeding")]),
+    ("loop", 252, 5, 3, "O1", 958, [P::Ok(256, 10178, 10178), P::Ok(256, 10188, 10196), P::Rej("register r4097, exceeding")]),
+    ("loop", 252, 6, 0, "O1", 959, [P::Ok(256, 10195, 10195), P::Ok(256, 10205, 10229), P::Rej("register r4098, exceeding")]),
+    ("loop", 252, 6, 1, "O1", 959, [P::Ok(256, 10196, 10200), P::Ok(256, 10206, 10238), P::Rej("register r4099, exceeding")]),
+    ("loop", 252, 6, 2, "O1", 958, [P::Ok(256, 10187, 10187), P::Ok(256, 10197, 10205), P::Rej("register r4096, exceeding")]),
+    ("loop", 252, 6, 3, "O1", 958, [P::Ok(256, 10188, 10188), P::Ok(256, 10198, 10214), P::Rej("register r4097, exceeding")]),
+    ("multi", 252, 4, 0, "O1", 959, [P::Ok(256, 5332, 5332), P::Ok(256, 5337, 5339), P::Rej("register r4097, exceeding")]),
+    ("multi", 252, 4, 1, "O1", 959, [P::Ok(256, 5333, 5333), P::Ok(256, 5338, 5342), P::Rej("register r4098, exceeding")]),
+    ("multi", 252, 4, 2, "O1", 959, [P::Ok(256, 5334, 5334), P::Ok(256, 5339, 5345), P::Rej("register r4099, exceeding")]),
+    ("multi", 252, 4, 3, "O1", 958, [P::Ok(256, 5330, 5330), P::Ok(256, 5335, 5335), P::Rej("register r4096, exceeding")]),
+    ("multi", 252, 5, 0, "O1", 959, [P::Ok(256, 5337, 5337), P::Ok(256, 5342, 5346), P::Rej("register r4097, exceeding")]),
+    ("multi", 252, 5, 1, "O1", 959, [P::Ok(256, 5338, 5338), P::Ok(256, 5343, 5349), P::Rej("register r4098, exceeding")]),
+    ("multi", 252, 5, 2, "O1", 959, [P::Ok(256, 5339, 5339), P::Ok(256, 5344, 5354), P::Rej("register r4099, exceeding")]),
+    ("multi", 252, 5, 3, "O1", 958, [P::Ok(256, 5335, 5335), P::Ok(256, 5340, 5342), P::Rej("register r4096, exceeding")]),
+    ("multi", 252, 6, 0, "O1", 959, [P::Ok(256, 5342, 5342), P::Ok(256, 5347, 5353), P::Rej("register r4097, exceeding")]),
+    ("multi", 252, 6, 1, "O1", 959, [P::Ok(256, 5343, 5343), P::Ok(256, 5348, 5358), P::Rej("register r4098, exceeding")]),
+    ("multi", 252, 6, 2, "O1", 959, [P::Ok(256, 5344, 5346), P::Ok(256, 5349, 5363), P::Rej("register r4099, exceeding")]),
+    ("multi", 252, 6, 3, "O1", 958, [P::Ok(256, 5340, 5340), P::Ok(256, 5345, 5349), P::Rej("register r4096, exceeding")]),
+    ("nested", 253, 4, 0, "O1", 959, [P::Ok(256, 5331, 5331), P::Ok(256, 5336, 5336), P::Rej("register r4096, exceeding")]),
+    ("nested", 253, 4, 1, "O1", 959, [P::Ok(256, 5332, 5332), P::Ok(256, 5337, 5339), P::Rej("register r4097, exceeding")]),
+    ("nested", 253, 4, 2, "O1", 959, [P::Ok(256, 5333, 5333), P::Ok(256, 5338, 5342), P::Rej("register r4098, exceeding")]),
+    ("nested", 253, 4, 3, "O1", 959, [P::Ok(256, 5334, 5334), P::Ok(256, 5339, 5347), P::Rej("register r4099, exceeding")]),
+    ("nested", 253, 5, 0, "O1", 959, [P::Ok(256, 5336, 5336), P::Ok(256, 5341, 5343), P::Rej("register r4096, exceeding")]),
+    ("nested", 253, 5, 1, "O1", 959, [P::Ok(256, 5337, 5337), P::Ok(256, 5342, 5346), P::Rej("register r4097, exceeding")]),
+    ("nested", 253, 5, 2, "O1", 959, [P::Ok(256, 5338, 5338), P::Ok(256, 5343, 5351), P::Rej("register r4098, exceeding")]),
+    ("nested", 253, 5, 3, "O1", 959, [P::Ok(256, 5339, 5339), P::Ok(256, 5344, 5356), P::Rej("register r4099, exceeding")]),
+    ("nested", 253, 6, 0, "O1", 959, [P::Ok(256, 5341, 5341), P::Ok(256, 5346, 5350), P::Rej("register r4096, exceeding")]),
+    ("nested", 253, 6, 1, "O1", 959, [P::Ok(256, 5342, 5342), P::Ok(256, 5347, 5355), P::Rej("register r4097, exceeding")]),
+    ("nested", 253, 6, 2, "O1", 959, [P::Ok(256, 5343, 5343), P::Ok(256, 5348, 5360), P::Rej("register r4098, exceeding")]),
+    ("nested", 253, 6, 3, "O1", 959, [P::Ok(256, 5344, 5346), P::Ok(256, 5349, 5365), P::Rej("register r4099, exceeding")]),
+    ("recursion", 251, 4, 0, "O1", 958, [P::Ok(256, 5837, 5837), P::Ok(256, 5842, 5842), P::Rej("register r4096, exceeding")]),
+    ("recursion", 251, 4, 1, "O1", 958, [P::Ok(256, 5839, 5839), P::Ok(256, 5844, 5846), P::Rej("register r4097, exceeding")]),
+    ("recursion", 251, 4, 2, "O1", 958, [P::Ok(256, 5841, 5841), P::Ok(256, 5846, 5850), P::Rej("register r4098, exceeding")]),
+    ("recursion", 251, 4, 3, "O1", 958, [P::Ok(256, 5843, 5843), P::Ok(256, 5848, 5854), P::Rej("register r4099, exceeding")]),
+    ("recursion", 251, 5, 0, "O1", 958, [P::Ok(256, 5842, 5842), P::Ok(256, 5847, 5849), P::Rej("register r4096, exceeding")]),
+    ("recursion", 251, 5, 1, "O1", 958, [P::Ok(256, 5844, 5844), P::Ok(256, 5849, 5853), P::Rej("register r4097, exceeding")]),
+    ("recursion", 251, 5, 2, "O1", 958, [P::Ok(256, 5846, 5846), P::Ok(256, 5851, 5857), P::Rej("register r4098, exceeding")]),
+    ("recursion", 251, 5, 3, "O1", 958, [P::Ok(256, 5848, 5848), P::Ok(256, 5853, 5863), P::Rej("register r4099, exceeding")]),
+    ("recursion", 251, 6, 0, "O1", 958, [P::Ok(256, 5847, 5847), P::Ok(256, 5852, 5856), P::Rej("register r4096, exceeding")]),
+    ("recursion", 251, 6, 1, "O1", 958, [P::Ok(256, 5849, 5849), P::Ok(256, 5854, 5860), P::Rej("register r4097, exceeding")]),
+    ("recursion", 251, 6, 2, "O1", 958, [P::Ok(256, 5851, 5851), P::Ok(256, 5856, 5866), P::Rej("register r4098, exceeding")]),
+    ("recursion", 251, 6, 3, "O1", 958, [P::Ok(256, 5853, 5855), P::Ok(256, 5858, 5872), P::Rej("register r4099, exceeding")]),
+    ("shadow", 252, 4, 0, "O1", 960, [P::Ok(256, 5340, 5340), P::Ok(256, 5345, 5353), P::Rej("register r4099, exceeding")]),
+    ("shadow", 252, 4, 1, "O1", 959, [P::Ok(256, 5336, 5336), P::Ok(256, 5341, 5341), P::Rej("register r4096, exceeding")]),
+    ("shadow", 252, 4, 2, "O1", 959, [P::Ok(256, 5337, 5337), P::Ok(256, 5342, 5344), P::Rej("register r4097, exceeding")]),
+    ("shadow", 252, 4, 3, "O1", 959, [P::Ok(256, 5338, 5338), P::Ok(256, 5343, 5347), P::Rej("register r4098, exceeding")]),
+    ("shadow", 252, 5, 0, "O1", 960, [P::Ok(256, 5345, 5345), P::Ok(256, 5350, 5362), P::Rej("register r4099, exceeding")]),
+    ("shadow", 252, 5, 1, "O1", 959, [P::Ok(256, 5341, 5341), P::Ok(256, 5346, 5348), P::Rej("register r4096, exceeding")]),
+    ("shadow", 252, 5, 2, "O1", 959, [P::Ok(256, 5342, 5342), P::Ok(256, 5347, 5351), P::Rej("register r4097, exceeding")]),
+    ("shadow", 252, 5, 3, "O1", 959, [P::Ok(256, 5343, 5343), P::Ok(256, 5348, 5356), P::Rej("register r4098, exceeding")]),
+    ("shadow", 252, 6, 0, "O1", 960, [P::Ok(256, 5350, 5352), P::Ok(256, 5355, 5371), P::Rej("register r4099, exceeding")]),
+    ("shadow", 252, 6, 1, "O1", 959, [P::Ok(256, 5346, 5346), P::Ok(256, 5351, 5355), P::Rej("register r4096, exceeding")]),
+    ("shadow", 252, 6, 2, "O1", 959, [P::Ok(256, 5347, 5347), P::Ok(256, 5352, 5360), P::Rej("register r4097, exceeding")]),
+    ("shadow", 252, 6, 3, "O1", 959, [P::Ok(256, 5348, 5348), P::Ok(256, 5353, 5365), P::Rej("register r4098, exceeding")]),
+];
+
+#[test]
+fn names_of_calls_o1_deletes_are_never_slots() {
+    for &(variant, s, depth, pads, opt, base_k, expected) in DEAD_CALL_CASES.iter() {
+        let function = match variant {
+            "early" => "h",
+            "recursion" => "r",
+            _ => "main",
+        };
+        for (k, want) in [base_k - 1, base_k, base_k + 1].into_iter().zip(expected) {
+            let label = format!("deadcall_{variant}_{s}_{depth}_{pads}_{k}");
+            let src = dead_call_program(variant, s, depth, pads, k);
+            match want {
+                P::Ok(strings, base_steps, steps) => {
+                    let art = build(&src, opt, &label);
+                    assert_eq!(function_strings(&art, function), strings, "{label} {opt}");
+                    // Only the approved costs: a slot (store + load), a
+                    // replayed wide literal (four instructions), per run.
+                    assert!(steps >= base_steps, "{label} {opt}");
+                    assert_steps_threshold(&art, &format!("{label} {opt}"), steps, "ok");
+                }
+                P::Rej(fragment) => {
+                    let (ok, diagnostic) = compile_outcome(&src, opt, &label);
+                    assert!(!ok, "{label} {opt} must stay rejected");
+                    assert!(diagnostic.contains(fragment), "{label} {opt}: {diagnostic}");
+                }
+            }
+        }
+    }
+}
+
+/// A block right operand whose result register is the first one its
+/// aggregate writes: a held constant cannot be loaded first into that
+/// register (O1 would merge the two loads). With no free name it is loaded
+/// first into another free register and reloaded after the block (+1 per
+/// constant); it never gets a new slot name and never fails internally. The
+/// base's K + 1 diagnostic is kept. (named locals, literals, items, pads,
+/// `ccb73432` K, its Steps, Steps here at O0 and O1.)
+#[test]
+fn block_right_operand_reloads_a_constant_without_a_name() {
+    let cases: [(usize, usize, &str, usize, usize, u64, u64); 4] = [
+        (0, 2, "distinct", 0, 4095, 8202, 8203),
+        (0, 4, "distinct", 1, 4094, 8205, 8208),
+        (254, 3, "distinct", 0, 3841, 8204, 8206),
+        (0, 3, "zeros", 0, 4095, 8204, 8204),
+    ];
+    for (s, depth, mode, pads, base_k, base_steps, steps) in cases {
+        for k in [base_k, base_k + 1] {
+            let mut items: Vec<String> = (0..k - 1)
+                .map(|i| {
+                    if mode == "zeros" {
+                        "0".to_string()
+                    } else {
+                        (10 + i).to_string()
+                    }
+                })
+                .collect();
+            items.push("7".to_string());
+            let mut e = format!(
+                "{{\n        let _ = [{}];\n        3\n    }}",
+                items.join(", ")
+            );
+            for v in (1..=depth).rev() {
+                e = format!("{v} + ({e})");
+            }
+            let lets: String = (0..s)
+                .map(|i| format!("    let v{i}: i32 = {i};\n"))
+                .collect();
+            let pad: String = (0..pads).map(|_| "    let _ = 0;\n").collect();
+            let src = format!(
+                "fn main() {{\n{lets}{pad}    let x = {e};\n    assert(x == {});\n    return;\n}}\n",
+                (1..=depth).sum::<usize>() + 3
+            );
+            for opt in OPTS {
+                let label = format!("block_rhs_{s}_{depth}_{mode}_{pads}_{k}");
+                if k == base_k {
+                    let art = build(&src, opt, &label);
+                    assert_eq!(function_strings(&art, "main"), s + 1, "{label} {opt}");
+                    assert!(steps >= base_steps);
+                    assert_steps_threshold(&art, &format!("{label} {opt}"), steps, "ok");
+                } else {
+                    let (ok, diagnostic) = compile_outcome(&src, opt, &label);
+                    assert!(!ok, "{label} {opt} must stay rejected");
+                    assert!(
+                        diagnostic.contains("function references register r4096, exceeding the register budget of 4096; requires 4097 register slots"),
+                        "{label} {opt}: {diagnostic}"
+                    );
+                }
+            }
+        }
+    }
+}
