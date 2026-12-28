@@ -28,20 +28,25 @@ const OPTS: [&str; 2] = ["O0", "O1"];
 
 struct Scratch(PathBuf);
 
+/// Case names hold operators such as `<<`, `/` or `|`, which Windows refuses
+/// in a path and `/` would turn into a parent directory, so only ASCII
+/// letters and digits are kept.
+fn scratch_dir_name(label: &str) -> String {
+    let label: String = label
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!(
+        "sm-issue-2136-{}-{}-{}",
+        label,
+        std::process::id(),
+        DIR_COUNTER.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
 impl Scratch {
     fn new(name: &str) -> Scratch {
-        // Case names hold operators such as `<<` or `|`, which Windows
-        // refuses in a path, so only ASCII letters and digits are kept.
-        let name: String = name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
-        let dir = std::env::temp_dir().join(format!(
-            "sm-issue-2136-{}-{}-{}",
-            name,
-            std::process::id(),
-            DIR_COUNTER.fetch_add(1, Ordering::SeqCst)
-        ));
+        let dir = std::env::temp_dir().join(scratch_dir_name(name));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("root")).expect("create scratch");
         Scratch(dir)
@@ -887,5 +892,486 @@ fn negative_typing_is_unchanged() {
             );
         }
         assert!(!scratch.0.join("bad.smc").exists(), "{name}");
+    }
+}
+
+/// A compile that is expected to fail: its exit status and diagnostic.
+fn compile_outcome(src: &str, opt: &str, label: &str) -> (bool, String) {
+    let scratch = Scratch::new(label);
+    let dir = &scratch.0;
+    std::fs::write(dir.join("main.sm"), src).expect("write source");
+    let out = smc(
+        dir,
+        &["compile", "main.sm", "-o", "out.smc", "--opt-level", opt],
+    );
+    (out.status.success(), text(&out))
+}
+
+/// The `strings=` count `artifact inspect` reports for one function.
+fn function_strings(art: &Artifact, name: &str) -> usize {
+    let out = smc(&art.scratch.0, &["artifact", "inspect", "out.smc"]);
+    assert!(out.status.success(), "inspect: {}", text(&out));
+    let listing = text(&out);
+    let prefix = format!("- fn {name} (");
+    let line = listing
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("no fn {name} in {listing}"));
+    let at = line.find("strings=").expect("strings field") + "strings=".len();
+    line[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .expect("strings count")
+}
+
+const SEQ_F: &str = "fn f(xs: Sequence(i32)) -> i32 { return xs[LAST]; }\n";
+
+/// `k` items: `k - 1` zeros, then 7.
+fn zeros(k: usize) -> String {
+    let mut items = vec!["0".to_string(); k - 1];
+    items.push("7".to_string());
+    items.join(", ")
+}
+
+/// `k` pairwise distinct items, none equal to a left literal of the tests.
+fn distinct(k: usize) -> String {
+    let mut items: Vec<String> = (0..k - 1).map(|i| (10 + i).to_string()).collect();
+    items.push("7".to_string());
+    items.join(", ")
+}
+
+fn held_literal_program(expr: &str, expect: &str, items: &str, k: usize, lets: usize) -> String {
+    let lets: String = (0..lets)
+        .map(|i| format!("    let v{i}: i32 = {i};\n"))
+        .collect();
+    format!(
+        "{}fn main() {{\n{lets}    let x = {};\n    assert(x == {expect});\n    return;\n}}\n",
+        SEQ_F.replace("LAST", &(k - 1).to_string()),
+        expr.replace("ITEMS", items)
+    )
+}
+
+/// The last step and the step before it: the outcome at the unbounded limit,
+/// and a Steps quota one step earlier.
+fn assert_steps_threshold(art: &Artifact, label: &str, steps: u64, outcome: &str) {
+    let free = run(art, None);
+    assert_eq!(
+        (free.outcome.as_str(), free.steps),
+        (outcome, steps),
+        "{label}"
+    );
+    assert_eq!(run(art, Some(steps)).outcome, outcome, "{label} at {steps}");
+    assert_eq!(
+        run(art, Some(steps - 1)).outcome,
+        "quota_exceeded",
+        "{label} at {}",
+        steps - 1
+    );
+}
+
+/// The register budget edge with held left literals over duplicate items:
+/// `ccb73432` accepts K = 4095 and rejects 4096, and so does this lowering,
+/// with the base's Steps exactly (pinned from `ccb73432`) and no added
+/// string. The literals are still loaded before their right operand.
+#[test]
+fn budget_edge_with_held_literals_keeps_the_base_steps() {
+    // (expression, value, ccb73432 Steps at K = 4095 for O0 and O1)
+    let cases = [
+        ("1 + f([ITEMS])", "8", [8205u64, 8204]),
+        ("1 + (2 + f([ITEMS]))", "10", [8207, 8206]),
+        ("1 + (2 + (3 + f([ITEMS])))", "13", [8209, 8208]),
+        ("1 + (2 + (3 + (4 + f([ITEMS]))))", "17", [8211, 8210]),
+    ];
+    for (expr, value, base_steps) in cases {
+        for (opt, steps) in OPTS.iter().zip(base_steps) {
+            let label = format!("edge_{value}");
+            let src = held_literal_program(expr, value, &zeros(4095), 4095, 0);
+            let art = build(&src, opt, &label);
+            assert_steps_threshold(&art, &format!("{label} {opt}"), steps, "ok");
+            assert_eq!(function_strings(&art, "main"), 2, "{label} {opt} strings");
+            let listing = disasm(&art);
+            let main = function_listing(&listing, "main");
+            assert!(!main.contains("STORE_VAR") || main.matches("STORE_VAR").count() == 1);
+            let src = held_literal_program(expr, value, &zeros(4096), 4096, 0);
+            let (ok, diagnostic) = compile_outcome(&src, opt, &format!("{label}_4096"));
+            assert!(!ok, "{label} {opt} K=4096 must stay rejected");
+            assert!(
+                diagnostic.contains("exceeding the register budget of 4096"),
+                "{label} {opt}: {diagnostic}"
+            );
+        }
+    }
+}
+
+/// The two shapes that ran out of strings with a spill slot: three held
+/// literals with the function at 256 strings, and a right operand with no
+/// call at 256 strings. Both are accepted at the base's K with its Steps.
+#[test]
+fn string_limit_edge_adds_no_string() {
+    // 254 named locals + `x` + `f` = 256 strings; base K = 3841.
+    let triple = held_literal_program("1 + (2 + (3 + f([ITEMS])))", "13", &zeros(3841), 3841, 254);
+    // 255 named locals + `x` = 256 strings, no call; base K = 3840.
+    let no_call_items = zeros(3840);
+    let lets: String = (0..255)
+        .map(|i| format!("    let v{i}: i32 = {i};\n"))
+        .collect();
+    let no_call = format!(
+        "fn main() {{\n{lets}    let x = 1 + (2 + [{no_call_items}][3839]);\n    assert(x == 10);\n    return;\n}}\n"
+    );
+    for (label, src, base_steps) in [
+        ("triple_256", triple, [8209u64, 8208]),
+        ("no_call_256", no_call, [8203, 8203]),
+    ] {
+        for (opt, steps) in OPTS.iter().zip(base_steps) {
+            let art = build(&src, opt, label);
+            assert_eq!(function_strings(&art, "main"), 256, "{label} {opt}");
+            assert_steps_threshold(&art, &format!("{label} {opt}"), steps, "ok");
+        }
+    }
+}
+
+/// A right operand that traps before the aggregate: the two left literals
+/// are now loaded first, so the trap comes two Steps later than on
+/// `ccb73432` (10 and 7 Steps there). That is the order correction itself;
+/// nothing else is added at the budget edge.
+#[test]
+fn trap_before_the_aggregate_at_the_budget_edge() {
+    let k = 4091;
+    let src = format!(
+        "fn d(a: i32, b: i32) -> i32 {{ return a / b; }}\n\
+         fn f2(a: i32, xs: Sequence(i32)) -> i32 {{ return a + xs[{}]; }}\n\
+         fn main() {{\n    let zero: i32 = 0;\n    let x = 1 + (2 + f2(d(1, zero), [{}]));\n    let _ = x;\n    return;\n}}\n",
+        k - 1,
+        zeros(k)
+    );
+    for (opt, steps) in OPTS.iter().zip([12u64, 9]) {
+        let art = build(&src, opt, "trap_edge");
+        assert_steps_threshold(&art, &format!("trap_edge {opt}"), steps, "trap");
+        assert_eq!(run(&art, None).error, "runtime trap: DivisionByZero");
+    }
+}
+
+/// The lower bound: with K pairwise distinct items, none equal to a held
+/// literal, the K items and the held literals are all live when the sequence
+/// is formed, so with the base's instructions it needs K + held registers
+/// (4096 + 1 at K = 4095 for two literals). Keeping K = 4095 costs one more
+/// instruction per literal beyond the first: the constant is loaded again
+/// after the right operand. Pinned against `ccb73432` (8207/8206, 8209/8208).
+#[test]
+fn distinct_items_pay_one_step_per_extra_held_literal() {
+    let cases = [
+        ("1 + (2 + f([ITEMS]))", "10", [8207u64, 8206], 1u64),
+        ("1 + (2 + (3 + f([ITEMS])))", "13", [8209, 8208], 2),
+    ];
+    for (expr, value, base_steps, extra) in cases {
+        for (opt, base) in OPTS.iter().zip(base_steps) {
+            let label = format!("distinct_{value}");
+            let src = held_literal_program(expr, value, &distinct(4095), 4095, 0);
+            let art = build(&src, opt, &label);
+            assert_steps_threshold(&art, &format!("{label} {opt}"), base + extra, "ok");
+            assert_eq!(function_strings(&art, "main"), 2, "{label} {opt}");
+        }
+    }
+}
+
+/// A wide literal cannot be loaded again in one instruction, so it waits in
+/// a local slot named after a callee the function already calls: one store
+/// and one load, no new string. A user local spelled like that callee is a
+/// different slot and keeps its value. `ccb73432` accepts this program up to
+/// K = 4091 with 8227/8226 Steps and 3 stores.
+#[test]
+fn spill_slot_never_touches_a_user_local() {
+    let k = 4091;
+    let src = format!(
+        "fn g(xs: Sequence(i32)) -> i64 {{ if xs[{}] == 7 {{ return 7i64; }} return 0i64; }}\n\
+         fn main() {{\n    let g_local: i64 = 5i64;\n    let x = 1 + (2 + g([{}]));\n    assert(x == 10i64);\n    assert(g_local == 5i64);\n    return;\n}}\n",
+        k - 1,
+        distinct(k)
+    );
+    for (opt, base) in OPTS.iter().zip([8227u64, 8226]) {
+        let art = build(&src, opt, "wide_slot");
+        assert_steps_threshold(&art, &format!("wide_slot {opt}"), base + 2, "ok");
+        assert_eq!(function_strings(&art, "main"), 5, "wide_slot {opt}");
+        let listing = disasm(&art);
+        let main = function_listing(&listing, "main");
+        assert_eq!(main.matches("STORE_VAR").count(), 3, "wide_slot {opt}");
+    }
+    let src = src
+        .replace(&format!("xs[{}]", k - 1), &format!("xs[{k}]"))
+        .replace(
+            &format!("[{}]", distinct(k)),
+            &format!("[{}]", distinct(k + 1)),
+        );
+    for opt in OPTS {
+        let (ok, _) = compile_outcome(&src, opt, "wide_slot_4092");
+        assert!(!ok, "wide_slot {opt} K=4092 must stay rejected");
+    }
+}
+
+/// Scratch directories are created directly in the temporary directory and
+/// removed with it, whatever the case label holds.
+#[test]
+fn scratch_directory_names_are_portable() {
+    for label in [
+        "i32_op_<<",
+        "u8_op_/",
+        "i64_op_|",
+        "a:b*c?\"d<e>f\\g",
+        "con",
+        "..",
+    ] {
+        let name = scratch_dir_name(label);
+        assert!(
+            name.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "{label} -> {name}"
+        );
+        let scratch = Scratch::new(label);
+        let path = scratch.0.clone();
+        assert_eq!(
+            path.parent(),
+            Some(std::env::temp_dir().as_path()),
+            "{label}"
+        );
+        assert!(path.join("root").is_dir());
+        drop(scratch);
+        assert!(!path.exists(), "{label} left {path:?}");
+    }
+}
+
+/// #2136 E: a function at 256 strings whose held wide literals need more
+/// slots than it has free callee names. `ccb73432` accepts each form up to
+/// `base_k` with exactly 256 strings in `main`; route D rejected 13 of these
+/// 20 forms at `base_k` with 257 strings. Each form: 253 (no call) or 252
+/// (call) named i32 locals, `pads` statements `let _ = 0;`, and
+/// `1 + (2 + (... + inner))` with `depth` unsuffixed literals over i64.
+fn w256_program(
+    depth: usize,
+    call: bool,
+    pads: usize,
+    k: usize,
+    lits: &[&str],
+    expect: &str,
+) -> String {
+    let lets_n = if call { 252 } else { 253 };
+    let mut src = String::new();
+    if call {
+        src.push_str(&format!(
+            "fn g(xs: Sequence(i32)) -> i64 {{ if xs[{}] == 7 {{ return 7i64; }} return 0i64; }}\n",
+            k - 1
+        ));
+    }
+    src.push_str("fn main() {\n");
+    for i in 0..lets_n {
+        src.push_str(&format!("    let v{i}: i32 = {i};\n"));
+    }
+    for _ in 0..pads {
+        src.push_str("    let _ = 0;\n");
+    }
+    let mut expr = if call {
+        format!("g([{}])", distinct(k))
+    } else {
+        let mut items: Vec<String> = (0..k - 1).map(|i| format!("{}i64", 10 + i)).collect();
+        items.push("7i64".to_string());
+        format!("[{}][{}]", items.join(", "), k - 1)
+    };
+    assert_eq!(lits.len(), depth);
+    for lit in lits.iter().rev() {
+        expr = format!("{lit} + ({expr})");
+    }
+    src.push_str(&format!(
+        "    let x = {expr};\n    assert(x == {expect});\n    return;\n}}\n"
+    ));
+    src
+}
+
+/// (depth, call, pads, ccb73432 K, Steps at K for O0 and O1 with this
+/// lowering). `ccb73432` Steps at the same K, for comparison: no call
+/// 5338 5339 5340 5336 / 5343 5344 5345 5341 / 5348 5349 5350 5346 (O0 = O1);
+/// call d5 8238/8237 8237/8236 8236/8235 8235/8234, d6 8243/8242 8242/8241
+/// 8241/8240 8240/8239. The difference is 2 per slot (store, load) and 4 per
+/// replayed wide literal (three `LOAD_U32` and the `$int_const` call).
+const W256_FORMS: [(usize, bool, usize, usize, [u64; 2]); 20] = [
+    (4, false, 0, 960, [5340, 5340]),
+    (4, false, 1, 960, [5343, 5343]),
+    (4, false, 2, 960, [5348, 5348]),
+    (4, false, 3, 959, [5336, 5336]),
+    (5, false, 0, 960, [5347, 5347]),
+    (5, false, 1, 960, [5352, 5352]),
+    (5, false, 2, 960, [5357, 5357]),
+    (5, false, 3, 959, [5343, 5343]),
+    (6, false, 0, 960, [5356, 5356]),
+    (6, false, 1, 960, [5361, 5361]),
+    (6, false, 2, 960, [5366, 5366]),
+    (6, false, 3, 959, [5350, 5350]),
+    (5, true, 0, 3843, [8248, 8247]),
+    (5, true, 1, 3842, [8247, 8246]),
+    (5, true, 2, 3841, [8246, 8245]),
+    (5, true, 3, 3840, [8245, 8244]),
+    (6, true, 0, 3843, [8257, 8256]),
+    (6, true, 1, 3842, [8256, 8255]),
+    (6, true, 2, 3841, [8255, 8254]),
+    (6, true, 3, 3840, [8254, 8253]),
+];
+
+const W256_LITS: [&str; 6] = ["1", "2", "3", "4", "5", "6"];
+
+fn w256_expect(depth: usize) -> String {
+    format!("{}i64", (1..=depth).sum::<usize>() + 7)
+}
+
+/// Every W256 form is accepted at the base's K with 256 strings in `main`,
+/// computes its value, and is rejected at K + 1 like the base.
+#[test]
+fn wide_literals_at_256_strings_keep_the_base_boundary() {
+    for (depth, call, pads, base_k, steps) in W256_FORMS {
+        let label = format!(
+            "w256_d{depth}_{}_p{pads}",
+            if call { "call" } else { "nocall" }
+        );
+        let lits = &W256_LITS[..depth];
+        let expect = w256_expect(depth);
+        for opt in OPTS {
+            let src = w256_program(depth, call, pads, base_k, lits, &expect);
+            let (ok, diagnostic) = compile_outcome(&src, opt, &label);
+            assert!(
+                ok,
+                "{label} {opt} K={base_k} must be accepted: {diagnostic}"
+            );
+            let art = build(&src, opt, &label);
+            assert_eq!(function_strings(&art, "main"), 256, "{label} {opt}");
+            assert_steps_threshold(
+                &art,
+                &format!("{label} {opt}"),
+                steps[usize::from(opt == "O1")],
+                "ok",
+            );
+            let src = w256_program(depth, call, pads, base_k + 1, lits, &expect);
+            let (ok, _) = compile_outcome(&src, opt, &format!("{label}_k1"));
+            assert!(!ok, "{label} {opt} K={} must stay rejected", base_k + 1);
+        }
+    }
+}
+
+/// A no-call W256 shape (253 named locals, two `let _ = 0;`) with other
+/// literals and item widths: the replayed `$int_const` reproduces the exact
+/// bit pattern, extrema and negative values included (the program asserts
+/// the sum). Accepted at the base's K = 960 with 256 strings; the base runs
+/// 5340 Steps (5348 for six literals), this lowering 8 more.
+#[test]
+fn replayed_wide_literals_keep_value_sign_and_width() {
+    let cases: [(&str, &[&str], &str, &str, u64); 7] = [
+        (
+            "i64",
+            &["9223372036854775807", "-9223372036854775808", "-1", "3"],
+            "8i64",
+            "distinct",
+            5348,
+        ),
+        (
+            "i64",
+            &["-9223372036854775807", "-1", "-2", "-3"],
+            "-9223372036854775806i64",
+            "distinct",
+            5348,
+        ),
+        (
+            "i64",
+            &[
+                "9223372036854775807",
+                "-9223372036854775808",
+                "-1",
+                "3",
+                "-4",
+                "5",
+            ],
+            "9i64",
+            "distinct",
+            5356,
+        ),
+        (
+            "u64",
+            &["18446744073709551600", "1", "2", "3"],
+            "18446744073709551613u64",
+            "zeros",
+            5348,
+        ),
+        ("i8", &["1", "2", "3", "4"], "17i8", "zeros", 5348),
+        (
+            "i16",
+            &["-32768", "1", "2", "3"],
+            "-32755i16",
+            "zeros",
+            5348,
+        ),
+        ("i64", &["1", "2", "3", "4"], "17i64", "mixed", 5348),
+    ];
+    for (i, (suf, lits, expect, mode, steps)) in cases.into_iter().enumerate() {
+        let pads = if lits.len() == 6 { 0 } else { 2 };
+        for k in [960usize, 961] {
+            let mut items: Vec<String> = (0..k - 1)
+                .map(|j| match mode {
+                    "distinct" => format!("{}{suf}", 10 + j),
+                    "zeros" => format!("0{suf}"),
+                    _ if j % 2 == 1 => format!("0{suf}"),
+                    _ => format!("{}{suf}", 10 + j),
+                })
+                .collect();
+            items.push(format!("7{suf}"));
+            let mut expr = format!("[{}][{}]", items.join(", "), k - 1);
+            for lit in lits.iter().rev() {
+                expr = format!("{lit} + ({expr})");
+            }
+            let mut src = String::from("fn main() {\n");
+            for v in 0..253 {
+                src.push_str(&format!("    let v{v}: i32 = {v};\n"));
+            }
+            for _ in 0..pads {
+                src.push_str("    let _ = 0;\n");
+            }
+            src.push_str(&format!(
+                "    let x = {expr};\n    assert(x == {expect});\n    return;\n}}\n"
+            ));
+            for opt in OPTS {
+                let label = format!("replay_value_{i}");
+                if k == 961 {
+                    let (ok, _) = compile_outcome(&src, opt, &label);
+                    assert!(!ok, "{label} {opt} K=961 must stay rejected");
+                    continue;
+                }
+                let art = build(&src, opt, &label);
+                assert_eq!(function_strings(&art, "main"), 256, "{label} {opt}");
+                assert_steps_threshold(&art, &format!("{label} {opt}"), steps, "ok");
+            }
+        }
+    }
+}
+
+/// A right operand that traps with replayed and slotted wide literals held:
+/// the five literals are evaluated before the call (20 Steps, plus 3 slot
+/// stores), nothing after the trap runs, and Calls and Frames are those of
+/// the base (1 call, 2 frames). `ccb73432` traps after 8210/8208 Steps.
+#[test]
+fn trap_with_replayed_wide_literals_held() {
+    let k = 3843;
+    let mut src = format!(
+        "fn g(xs: Sequence(i32)) -> i64 {{ let z: i64 = 0i64; if xs[{}] == 7 {{ return 7i64 / z; }} return 0i64; }}\nfn main() {{\n",
+        k - 1
+    );
+    for v in 0..252 {
+        src.push_str(&format!("    let v{v}: i32 = {v};\n"));
+    }
+    src.push_str(&format!(
+        "    let x = 1 + (2 + (3 + (4 + (5 + (g([{}]))))));\n    let _ = x;\n    return;\n}}\n",
+        distinct(k)
+    ));
+    for (opt, steps) in OPTS.iter().zip([8233u64, 8231]) {
+        let art = build(&src, opt, "replay_trap");
+        assert_eq!(function_strings(&art, "main"), 256, "replay_trap {opt}");
+        assert_steps_threshold(&art, &format!("replay_trap {opt}"), steps, "trap");
+        assert_eq!(run(&art, None).error, "runtime trap: DivisionByZero");
     }
 }
