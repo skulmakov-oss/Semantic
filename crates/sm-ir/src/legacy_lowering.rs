@@ -909,6 +909,7 @@ pub fn lower_expr_to_ir(
         share_budget: 0,
         spill_left_literals: BTreeSet::new(),
         spill_requests: BTreeSet::new(),
+        unspillable_left_literals: BTreeSet::new(),
         spill_used_names: Vec::new(),
         spill_slot_candidates: BTreeMap::new(),
         spill_slot_names: Vec::new(),
@@ -1064,7 +1065,7 @@ fn lower_function_to_ir_with_tables(
             generics,
         )
     };
-    let (bundle, allocated, lifted_over_budget, _, _) = mode(
+    let (bundle, allocated, lifted_over_budget, _, _, _) = mode(
         false,
         BTreeSet::new(),
         false,
@@ -1076,7 +1077,7 @@ fn lower_function_to_ir_with_tables(
         return Ok(bundle);
     }
     let reclaim_primary = allocated > VERIFIED_LOCAL_REGISTER_BUDGET;
-    let (bundle, _, _, spill_requests, _) = mode(
+    let (bundle, _, _, spill_requests, _, _) = mode(
         reclaim_primary,
         lifted_over_budget.clone(),
         false,
@@ -1091,7 +1092,7 @@ fn lower_function_to_ir_with_tables(
     // where unsuffixed left literals were held. A function the order
     // `ccb73432` used (left literal after its right operand) did not fit
     // stays rejected; that lowering is only measured, never emitted.
-    let (_, _, _, _, base_order_fits) = mode(
+    let (_, _, _, _, base_order_fits, _) = mode(
         reclaim_primary,
         lifted_over_budget.clone(),
         false,
@@ -1102,7 +1103,7 @@ fn lower_function_to_ir_with_tables(
     // First, equal constant operands of literal-only aggregates share
     // registers: the same instructions in the same order, so Steps and
     // strings do not change.
-    let (shared, _, _, still_over, shared_fits) = mode(
+    let (shared, _, _, still_over, shared_fits, _) = mode(
         reclaim_primary,
         lifted_over_budget.clone(),
         true,
@@ -1127,14 +1128,38 @@ fn lower_function_to_ir_with_tables(
     for function in std::iter::once(&shared.primary).chain(shared.lifted.iter()) {
         slot_candidates.insert(function.name.clone(), spill_slot_candidates(function));
     }
-    let (spilled, _, _, _, spilled_fits) = mode(
-        reclaim_primary,
-        lifted_over_budget,
-        true,
-        false,
-        still_over,
-        slot_candidates,
-    )?;
+    // A literal that can give up its register in none of these ways (no
+    // reload, no free name, not a wide literal) is lowered held instead: the
+    // whole function is lowered again, from scratch, without that literal in
+    // the spill set. A lowering that reports such a literal is never emitted.
+    // Each retry removes at least one literal from a finite set, so there are
+    // at most `still_over.len()` retries; with an empty set nothing is
+    // spilled and nothing can be reported.
+    let mut spill_set = still_over;
+    let (spilled, spilled_fits) = loop {
+        let (spilled, _, _, _, spilled_fits, unspillable) = mode(
+            reclaim_primary,
+            lifted_over_budget.clone(),
+            true,
+            false,
+            spill_set.clone(),
+            slot_candidates.clone(),
+        )?;
+        if unspillable.is_empty() {
+            break (spilled, spilled_fits);
+        }
+        let before = spill_set.len();
+        spill_set.retain(|id| !unspillable.contains(id));
+        if spill_set.len() == before {
+            // Only a spilled literal can be reported, so this cannot happen;
+            // refuse rather than loop or emit the reporting lowering.
+            return Err(CompilePipelineError::from(FrontendError {
+                detail: None,
+                pos: 0,
+                message: "internal: unspillable left literal outside the spill set".to_string(),
+            }));
+        }
+    };
     Ok(if spilled_fits && !base_order_fits {
         bundle
     } else {
@@ -1247,6 +1272,28 @@ fn share_constant_operand(
     }
 }
 
+/// #2136: where an aggregate's result register may be one of its operands.
+/// Only an aggregate formed in place (the outermost literal-only aggregate
+/// under held left literals) writes its result into an operand register, and
+/// then only into the lowest one, `reclaim_from`, wherever that operand sits
+/// in declaration order (a record literal may list its fields in another
+/// order) and however often it repeats (shared constants). The VM reads every
+/// operand before it writes the result. Any other aggregate's result is never
+/// one of its operands.
+fn debug_assert_aggregate_dst(dst: u16, items: &[u16], in_place: bool) {
+    if in_place {
+        debug_assert!(
+            items.iter().all(|r| *r >= dst),
+            "in-place aggregate result r{dst} must be its lowest operand register: {items:?}"
+        );
+    } else {
+        debug_assert!(
+            !items.contains(&dst),
+            "aggregate result r{dst} must not be one of its operands: {items:?}"
+        );
+    }
+}
+
 /// #2136: gives back the share budget a literal-only aggregate spent once its
 /// operand registers are reclaimed. Called only right after `*next` is reset
 /// to `reclaim_from`, never on an early exit: from here on no register at or
@@ -1283,24 +1330,31 @@ fn release_reclaimed_shares(
 /// into `result`. Evaluating it again yields the same value, writes only those
 /// registers and touches no local, ownership event or effect.
 fn replayable_wide_literal(instrs: &[IrInstr], result: u16, floor: u16) -> bool {
-    let Some((
-        IrInstr::Call {
-            dst: Some(dst),
-            name,
-            args,
-        },
-        loads,
-    )) = instrs.split_last()
+    // Exactly what `emit_int_const` produces: three `LoadU32` into `floor`,
+    // `floor + 1`, `floor + 2`, then the `$int_const` call on those three
+    // registers in that order, writing `floor + 3`, which is `result`.
+    let (Some(second), Some(third), Some(call_dst)) = (
+        floor.checked_add(1),
+        floor.checked_add(2),
+        floor.checked_add(3),
+    ) else {
+        return false;
+    };
+    let [IrInstr::LoadU32 { dst: a, .. }, IrInstr::LoadU32 { dst: b, .. }, IrInstr::LoadU32 { dst: c, .. }, IrInstr::Call {
+        dst: Some(dst),
+        name,
+        args,
+    }] = instrs
     else {
         return false;
     };
-    *dst == result
+    *a == floor
+        && *b == second
+        && *c == third
+        && *dst == call_dst
+        && *dst == result
         && name == "$int_const"
-        && !loads.is_empty()
-        && loads.iter().all(
-            |instr| matches!(constant_load(instr), Some((_, _, d)) if d >= floor && d < result),
-        )
-        && args.iter().all(|a| *a >= floor && *a < result)
+        && args.as_slice() == [floor, second, third]
 }
 
 /// #2136 route C: callee names this function already interns that no local
@@ -1362,6 +1416,7 @@ fn lower_function_to_ir_with_tables_mode(
         BTreeSet<String>,
         BTreeSet<ExprId>,
         bool,
+        BTreeSet<ExprId>,
     ),
     CompilePipelineError,
 > {
@@ -1553,6 +1608,7 @@ fn lower_function_to_ir_with_tables_mode(
 
     let allocated = ctx.next_reg;
     let spill_requests = std::mem::take(&mut ctx.closure_state.spill_requests);
+    let unspillable = std::mem::take(&mut ctx.closure_state.unspillable_left_literals);
     Ok((
         LoweredFunctionBundle {
             primary: IrFunction {
@@ -1567,6 +1623,7 @@ fn lower_function_to_ir_with_tables_mode(
         lifted_over_budget,
         spill_requests,
         peaks_fit,
+        unspillable,
     ))
 }
 
@@ -5264,6 +5321,7 @@ fn lower_expr_with_expected(
                 None if in_place => reclaim_from,
                 None => alloc(next)?,
             };
+            debug_assert_aggregate_dst(dst, &item_regs, in_place);
             out.push(IrInstr::MakeSequence {
                 dst,
                 items: item_regs,
@@ -5522,6 +5580,7 @@ fn lower_expr_with_expected(
                 None if in_place => reclaim_from,
                 None => alloc(next)?,
             };
+            debug_assert_aggregate_dst(dst, &ordered_regs, in_place);
             out.push(IrInstr::MakeRecord {
                 dst,
                 name: resolve_symbol_name(arena, literal_name)?.to_string(),
@@ -7630,15 +7689,14 @@ fn lower_expr_with_expected(
                             }
                         }
                         if reload.is_none() && replay.is_none() {
-                            // Unreachable for the literals the lowering
-                            // produces (a constant reloads, a wide literal
-                            // replays); never invent a string.
-                            return Err(FrontendError {
-                                detail: None,
-                                pos: 0,
-                                message: "internal: spilled left literal has no slot name, reload or replay"
-                                    .to_string(),
-                            });
+                            // No way to give up the register (for example a
+                            // one-register right operand that starts with a
+                            // load to `lr`, and no callee name). Report the
+                            // literal: this lowering is discarded and the
+                            // function is lowered again with the literal held,
+                            // from a clean state. The instructions below only
+                            // let this pass finish; they are never emitted.
+                            closure_state.unspillable_left_literals.insert(*left);
                         }
                     }
                 }
@@ -16048,6 +16106,11 @@ struct ClosureLoweringState<'a> {
     /// #2136 route C: left literals a re-lowering pass found held at a point
     /// whose register peak exceeded the budget, outermost first.
     spill_requests: BTreeSet<ExprId>,
+    /// #2136: spilled left literals that could give up their register in no
+    /// way (no reload, no free slot name, not a wide literal). A lowering that
+    /// reports one is discarded and the function is lowered again without
+    /// them in the spill set (see `lower_function_to_ir_with_tables`).
+    unspillable_left_literals: BTreeSet<ExprId>,
     /// #2136 route C: number of spilled left literals live at this point;
     /// names the slot so nested spills never share one.
     /// #2136 E: one set per spilled left literal whose right operand is
@@ -16126,6 +16189,7 @@ impl<'a> LoweringCtx<'a> {
                 share_budget: 0,
                 spill_left_literals: BTreeSet::new(),
                 spill_requests: BTreeSet::new(),
+                unspillable_left_literals: BTreeSet::new(),
                 spill_used_names: Vec::new(),
                 spill_slot_candidates: BTreeMap::new(),
                 spill_slot_names: Vec::new(),
@@ -24502,6 +24566,7 @@ mod pb05_ir_safety_tests {
                 share_budget: 0,
                 spill_left_literals: BTreeSet::new(),
                 spill_requests: BTreeSet::new(),
+                unspillable_left_literals: BTreeSet::new(),
                 spill_used_names: Vec::new(),
                 spill_slot_candidates: BTreeMap::new(),
                 spill_slot_names: Vec::new(),
