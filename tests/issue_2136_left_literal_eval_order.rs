@@ -2405,6 +2405,16 @@ fn live_values_beside_a_relowered_dead_block_match_the_base() {
     }
 }
 
+/// (statement, accepted N, outcome, error, Steps O0 and O1, refused N and r).
+type EdgeCase = (
+    &'static str,
+    usize,
+    &'static str,
+    &'static str,
+    [u64; 2],
+    [(usize, u32); 2],
+);
+
 /// The same non-commutative operators live at the register edge: the base's
 /// last accepted N with its Steps (the `assert` checks the value), the next
 /// N with the base's diagnostic, and N = 4095, where `5f315b5` gave the
@@ -2412,7 +2422,7 @@ fn live_values_beside_a_relowered_dead_block_match_the_base() {
 #[test]
 fn non_commutative_values_at_the_live_register_edge_match_the_base() {
     // (statement, accepted N, outcome, error, Steps O0, O1, refused N and r)
-    let cases: [(&str, usize, &str, &str, [u64; 2], [(usize, u32); 2]); 5] = [
+    let cases: [EdgeCase; 5] = [
         (
             "assert(100 - { 2 } == 98);",
             4091,
@@ -2579,6 +2589,9 @@ fn alias_program(fam: &str, var: &str, k: usize) -> String {
     )
 }
 
+/// (family, variant, base K, Steps at K for O0 and O1, reversed, repeated).
+type AliasCase = (&'static str, &'static str, usize, [u64; 2], bool, bool);
+
 /// An aggregate's result register may be one of its operands only when the
 /// aggregate is formed in place, and then only its lowest operand register,
 /// wherever that operand stands (a record written in reverse declaration
@@ -2589,7 +2602,7 @@ fn alias_program(fam: &str, var: &str, k: usize) -> String {
 #[test]
 fn in_place_aggregates_alias_only_their_lowest_operand() {
     // (family, variant, base K, Steps at K for O0 and O1, reversed, repeated)
-    let cases: [(&str, &str, usize, [u64; 2], bool, bool); 4] = [
+    let cases: [AliasCase; 4] = [
         ("recrev", "dup", 4092, [8233, 8226], true, false),
         ("recrev", "distinct", 4092, [8234, 8227], true, false),
         ("recrev3", "dup", 4094, [8224, 8220], true, false),
