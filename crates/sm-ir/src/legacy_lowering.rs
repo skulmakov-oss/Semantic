@@ -1247,6 +1247,37 @@ fn share_constant_operand(
     }
 }
 
+/// #2136: gives back the share budget a literal-only aggregate spent once its
+/// operand registers are reclaimed. Called only right after `*next` is reset
+/// to `reclaim_from`, never on an early exit: from here on no register at or
+/// above `reclaim_from` is live, and every register a share inside this
+/// aggregate wrote (`share_constant_operand` shares only within one
+/// aggregate's own operands, which are all allocated at or above
+/// `reclaim_from`) is one of them. The aggregate's result `dst` was reserved
+/// below `reclaim_from`, so it is never one of the reclaimed operands.
+///
+/// Invariant (with `B = held - 1`, set by the innermost in-place aggregate):
+/// at every point, `share_budget` plus the number of live shared operand
+/// registers equals `B`. A share decrements the budget while its register is
+/// live; this call adds back exactly the shares whose registers just died
+/// (those made in this aggregate and in its already finished inner ones, which
+/// were given back when those inner ones were reclaimed). So at every register
+/// peak at most `B` operand registers are shared, as in the in-place aggregate
+/// itself, and an earlier sibling's reclaimed shares no longer reduce what a
+/// later, peak-setting sibling may share.
+fn release_reclaimed_shares(
+    closure_state: &mut ClosureLoweringState<'_>,
+    budget_at_entry: usize,
+    dst: u16,
+    reclaim_from: u16,
+) {
+    debug_assert!(
+        dst < reclaim_from,
+        "aggregate result must not be a reclaimed operand"
+    );
+    closure_state.share_budget = budget_at_entry;
+}
+
 /// #2136 E: a wide integer literal as lowered: constant loads of its
 /// arguments into registers at or above `floor`, then one `$int_const` call
 /// into `result`. Evaluating it again yields the same value, writes only those
@@ -5240,6 +5271,7 @@ fn lower_expr_with_expected(
             closure_state.register_peak = closure_state.register_peak.max(*next);
             if reserved_dst.is_some() {
                 *next = reclaim_from;
+                release_reclaimed_shares(closure_state, budget_outer, dst, reclaim_from);
             } else if in_place {
                 *next = reclaim_from + 1;
             }
@@ -5499,6 +5531,7 @@ fn lower_expr_with_expected(
             closure_state.register_peak = closure_state.register_peak.max(*next);
             if reserved_dst.is_some() {
                 *next = reclaim_from;
+                release_reclaimed_shares(closure_state, budget_outer, dst, reclaim_from);
             } else if in_place {
                 *next = reclaim_from + 1;
             }
@@ -7616,6 +7649,10 @@ fn lower_expr_with_expected(
                 if let Some(parent) = closure_state.spill_used_names.last_mut() {
                     parent.extend(taken);
                 }
+                // Each arm splices the literal in front of the right
+                // operand's instructions; that moves them (`Vec::splice`), so
+                // nested held literals cost time proportional to depth times
+                // size. The emitted instruction count stays linear.
                 let lr = match (reload, spill_slot, replay) {
                     (Some(mut reload), _, _) => {
                         out.splice(left_start..left_start, literal);
@@ -24832,6 +24869,9 @@ mod issue_2136_eval_order_tests {
     /// visits each operand once (a second lowering of the right side per
     /// level would be exponential and never finish), the instruction count is
     /// exactly linear, and every literal's `$int_const` precedes the call.
+    /// Only the instruction count is linear: each held literal is spliced in
+    /// front of its right operand's instructions, which moves them, so the
+    /// lowering time grows with depth times size (quadratic in depth here).
     #[test]
     fn deep_left_literal_chain_lowers_once() {
         const DEPTH: usize = 300;
