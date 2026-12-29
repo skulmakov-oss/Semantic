@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -72,6 +73,9 @@ if mode == "plant":
         for n in ("p10.sm", "p10.base.O0.smc", "p10.cand.O0.smc"):
             with open(os.path.join(d, n), "wb") as f: f.write(b"planted")
     write(b"A"); sys.exit(0)
+if mode == "junction_out":
+    import _winapi
+    _winapi.CreateJunction(cfg["junction_target"], os.path.abspath(out)); sys.exit(0)
 if mode == "mutate_fixture":
     p = cfg["fixture_file"]
     with open(p, "ab") as f: f.write(b"//x")
@@ -283,7 +287,8 @@ class CompileOneBoundary(unittest.TestCase):
         self.assertEqual(r["status"], "error:exit_2")
 
     def test_arguments_are_passed_without_a_shell(self):
-        name = "a b;$(echo x)&|.sm"
+        # Spaces and shell metacharacters that both Windows and POSIX allow in a file name.
+        name = "a b; $(echo x) & ^%PATH%! 'q' `id` {c}=[d] #e.sm"
         (self.f.work / name).write_text("fn main() { return; }\n")
         self.f.config(mode="ok:A", log=str(self.f.log))
         try:
@@ -291,7 +296,10 @@ class CompileOneBoundary(unittest.TestCase):
         finally:
             del os.environ["FAKE_CONFIG"]
         self.assertEqual(r["status"], "ok")
-        self.assertEqual(self.f.calls()[0]["argv"][:2], ["compile", name])
+        calls = self.f.calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["argv"], ["compile", name, "-o", "q.out", "--opt-level", "O0"])
+        self.assertEqual(sorted(p.name for p in self.f.work.iterdir()), sorted(["p.sm", name, "q.out"]))
 
 
 def write_fixture(root: Path, ids, contents=None, meta=True):
@@ -574,7 +582,7 @@ class RealFixture(unittest.TestCase):
         self.assertEqual(out["counts"].get("identical"), mains)
         self.assertEqual(out["counts"].get("baseline_does_not_compile"), 78 - mains)
         self.assertTrue(out["ok"])
-        self.assertEqual(out["script_revision"], "R2")
+        self.assertEqual(out["script_revision"], "R3")
         self.assertEqual({p: sha(b) for p, b in o0.load_fixture(self.fx).items()}, before)
 
 
@@ -631,6 +639,325 @@ class Cli(unittest.TestCase):
         result = json.loads(out.read_text(encoding="utf-8"))
         self.assertEqual(result["counts"], {"error": 78})
         self.assertFalse(result["ok"])
+
+
+# R3: Windows reparse points (junctions), safe cleanup, malformed records.
+
+IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+
+
+class FakeStat:
+    """A real stat result that additionally reports a Windows junction (reparse point)."""
+
+    def __init__(self, real):
+        self._real = real
+        self.st_file_attributes = getattr(real, "st_file_attributes", 0) | o0.FILE_ATTRIBUTE_REPARSE_POINT
+        self.st_reparse_tag = IO_REPARSE_TAG_MOUNT_POINT
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def junction_metadata(*paths):
+    """Patch o0.lstat so that the given paths look like Windows junctions (standard library only)."""
+    marked = {os.path.normcase(os.path.abspath(p)) for p in paths}
+    real = os.lstat
+
+    def fake_lstat(path):
+        st = real(path)
+        return FakeStat(st) if os.path.normcase(os.path.abspath(path)) in marked else st
+    return mock.patch.object(o0, "lstat", fake_lstat)
+
+
+def can_junction() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import _winapi
+    except ImportError:
+        return False
+    return hasattr(_winapi, "CreateJunction")
+
+
+class LinkDetection(unittest.TestCase):
+    def test_is_link_matrix(self):
+        tmp = Path(tempfile.mkdtemp(prefix="o0_isl_"))
+        try:
+            (tmp / "f").write_bytes(b"x")
+            (tmp / "d").mkdir()
+            self.assertFalse(o0.is_link(os.lstat(tmp / "f")))
+            self.assertFalse(o0.is_link(os.lstat(tmp / "d")))
+            self.assertTrue(o0.is_link(FakeStat(os.lstat(tmp / "d"))))
+            self.assertTrue(o0.is_link(FakeStat(os.lstat(tmp / "f"))))
+            only_tag = FakeStat(os.lstat(tmp / "d"))
+            only_tag.st_file_attributes = 0
+            self.assertTrue(o0.is_link(only_tag))
+            only_attr = FakeStat(os.lstat(tmp / "d"))
+            only_attr.st_reparse_tag = 0
+            self.assertTrue(o0.is_link(only_attr))
+            if can_symlink(tmp):
+                os.symlink(tmp / "f", tmp / "l")
+                self.assertTrue(o0.is_link(os.lstat(tmp / "l")))
+        finally:
+            shutil.rmtree(tmp)
+
+
+class JunctionMock(unittest.TestCase):
+    """Windows junction metadata imitated on any platform; the bytes behind it are identical."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="o0_jm_"))
+        self.ids = [f"G{i // 10}/p{i:02d}.sm" for i in range(78)]
+        write_fixture(self.root, self.ids)
+        self.pins = pins_of(self.root)
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def code(self, *paths, root=None):
+        with junction_metadata(*paths):
+            with self.assertRaises(o0.InputError) as cm:
+                o0.verify_fixture(root or self.root, self.pins)
+        return cm.exception.code
+
+    def test_control_without_junction_passes(self):
+        with junction_metadata():
+            self.assertEqual(len(o0.verify_fixture(self.root, self.pins)), 78)
+
+    def test_probe_directory_as_junction_with_identical_bytes_is_rejected(self):
+        self.assertEqual(self.code(self.root / "G0"), "E_LINK")
+
+    def test_empty_junction_inside_fixture_is_rejected(self):
+        (self.root / "G0" / "J").mkdir()
+        self.assertEqual(self.code(self.root / "G0" / "J"), "E_LINK")
+
+    def test_probe_file_as_reparse_point_is_rejected(self):
+        self.assertEqual(self.code(self.root / "G3" / "p35.sm"), "E_LINK")
+
+    def test_list_file_as_reparse_point_is_rejected(self):
+        self.assertEqual(self.code(self.root / "expected.json"), "E_LINK")
+
+    def test_fixture_root_as_junction_is_rejected(self):
+        self.assertEqual(self.code(self.root), "E_LINK")
+
+    def test_repository_path_component_as_junction_is_rejected(self):
+        repo = Path(tempfile.mkdtemp(prefix="o0_jrepo_"))
+        try:
+            shutil.copytree(self.root, repo / o0.FIXTURE)
+            for comp in ("tests", "tests/fixtures", "tests/fixtures/sapa_daix"):
+                with junction_metadata(repo / comp):
+                    with self.assertRaises(o0.InputError, msg=comp) as cm:
+                        o0.run(repo, [sys.executable], [sys.executable], self.pins,
+                               lambda *a: self.fail("compiled through a junction"))
+                self.assertEqual(cm.exception.code, "E_LINK", comp)
+        finally:
+            shutil.rmtree(repo)
+
+    def test_artifact_as_reparse_point_is_error(self):
+        f = Fake()
+        try:
+            with junction_metadata(f.work / "p.out"):
+                r = f.compile("ok:A")
+            self.assertEqual(r["status"], "error:reparse_artifact")
+            self.assertEqual(o0.verdict(r, r), "error")
+        finally:
+            f.close()
+
+    def test_copied_input_turned_into_reparse_point_is_error(self):
+        f = Fake()
+        try:
+            files = o0.load_fixture(self.root, self.pins)
+            real_compile_one = o0.compile_one
+
+            def compile_one(smc, workdir, src, out):
+                rec = real_compile_one(smc, workdir, src, out)
+                compile_one.patch = junction_metadata(Path(workdir) / src)
+                compile_one.patch.start()
+                return rec
+            os.environ["FAKE_CONFIG"] = json.dumps({"mode": "ok:A"})
+            try:
+                with mock.patch.object(o0, "compile_one", compile_one):
+                    rec = o0.compile_isolated(f.cmd, files, "G0/p00.sm", "x")
+            finally:
+                compile_one.patch.stop()
+                del os.environ["FAKE_CONFIG"]
+            self.assertEqual(rec["status"], "error:input_mutated")
+        finally:
+            f.close()
+
+    def test_cleanup_does_not_enter_a_junction(self):
+        target = Path(tempfile.mkdtemp(prefix="o0_jt_"))
+        try:
+            (target / "keep.txt").write_bytes(b"outside")
+            work = self.root / "work"
+            shutil.copytree(target, work / "J")
+            with junction_metadata(work / "J"):
+                with self.assertRaises(OSError):
+                    o0.remove_tree(work)
+            self.assertTrue((work / "J" / "keep.txt").exists())
+            self.assertTrue((target / "keep.txt").exists())
+        finally:
+            shutil.rmtree(target)
+
+    def test_cleanup_does_not_follow_a_symlink(self):
+        if not can_symlink(self.root):
+            self.skipTest("symbolic links need privilege on this platform")
+        target = Path(tempfile.mkdtemp(prefix="o0_st_"))
+        try:
+            (target / "keep.txt").write_bytes(b"outside")
+            work = self.root / "work"
+            work.mkdir()
+            os.symlink(target, work / "L", target_is_directory=True)
+            o0.remove_tree(work)
+            self.assertFalse(work.exists())
+            self.assertTrue((target / "keep.txt").exists())
+        finally:
+            shutil.rmtree(target)
+
+    def test_crlf_probe_bytes_are_kept_exactly(self):
+        f = Fake()
+        try:
+            files = o0.load_fixture(self.root, self.pins)
+            src = files["G0/p00.sm"]
+            self.assertIn(b"\r\n", src)
+            os.environ["FAKE_CONFIG"] = json.dumps({"mode": "srcsha"})
+            try:
+                rec = o0.compile_isolated(f.cmd, files, "G0/p00.sm", "x")
+            finally:
+                del os.environ["FAKE_CONFIG"]
+            self.assertEqual(rec["artifact_sha256"], sha(sha(src).encode()))
+        finally:
+            f.close()
+
+
+@unittest.skipUnless(can_junction(), "needs Windows (_winapi.CreateJunction); JunctionMock covers the logic")
+class RealWindowsJunction(unittest.TestCase):
+    """Real directory junctions, made and removed only inside scratch directories."""
+
+    def setUp(self):
+        import _winapi
+        self.mk = _winapi.CreateJunction
+        self.scratch = Path(tempfile.mkdtemp(prefix="o0_wj_"))
+        self.root = self.scratch / "fx"
+        self.ext = self.scratch / "outside"
+        self.ids = [f"G{i // 10}/p{i:02d}.sm" for i in range(78)]
+        write_fixture(self.root, self.ids)
+        self.pins = pins_of(self.root)
+
+    def tearDown(self):
+        o0.remove_tree(self.root) if self.root.exists() else None
+        shutil.rmtree(self.scratch, ignore_errors=True)
+
+    def code(self):
+        with self.assertRaises(o0.InputError) as cm:
+            o0.verify_fixture(self.root, self.pins)
+        return cm.exception.code
+
+    def test_empty_junction_inside_fixture_is_rejected(self):
+        self.ext.mkdir()
+        self.mk(str(self.ext), str(self.root / "G0" / "J"))
+        self.assertEqual(self.code(), "E_LINK")
+
+    def test_probe_directory_replaced_by_junction_to_identical_copy_is_rejected(self):
+        shutil.copytree(self.root / "G0", self.ext)
+        shutil.rmtree(self.root / "G0")
+        self.mk(str(self.ext), str(self.root / "G0"))
+        self.assertEqual(self.code(), "E_LINK")
+
+    def test_artifact_junction_is_error(self):
+        f = Fake()
+        try:
+            r = f.compile("junction_out", junction_target=str(self.scratch))
+            self.assertEqual(r["status"], "error:reparse_artifact")
+            o0.remove_tree(f.work / "p.out")
+        finally:
+            f.close()
+
+    def test_cleanup_removes_junction_not_target(self):
+        self.ext.mkdir()
+        (self.ext / "keep.txt").write_bytes(b"outside")
+        work = self.scratch / "work"
+        work.mkdir()
+        self.mk(str(self.ext), str(work / "J"))
+        o0.remove_tree(work)
+        self.assertFalse(work.exists())
+        self.assertTrue((self.ext / "keep.txt").exists())
+
+
+GOOD_OK = {"status": "ok", "exit": 0, "artifact_sha256": "a" * 64, "artifact_bytes": 5}
+GOOD_FAIL = {"status": "fail", "exit": 1, "artifact_sha256": None, "artifact_bytes": None}
+
+
+def variant(base, **change):
+    r = dict(base)
+    for k, v in change.items():
+        if v is KeyError:
+            r.pop(k, None)
+        else:
+            r[k] = v
+    return r
+
+
+MALFORMED = [
+    variant(GOOD_OK, artifact_sha256=None), variant(GOOD_OK, artifact_sha256=""),
+    variant(GOOD_OK, artifact_sha256="A" * 64), variant(GOOD_OK, artifact_sha256="a" * 63),
+    variant(GOOD_OK, artifact_sha256="g" * 64), variant(GOOD_OK, artifact_sha256=123),
+    variant(GOOD_OK, artifact_sha256=KeyError),
+    variant(GOOD_OK, artifact_bytes=0), variant(GOOD_OK, artifact_bytes=-1), variant(GOOD_OK, artifact_bytes=None),
+    variant(GOOD_OK, artifact_bytes=True), variant(GOOD_OK, artifact_bytes="5"), variant(GOOD_OK, artifact_bytes=1.5),
+    variant(GOOD_OK, artifact_bytes=KeyError),
+    variant(GOOD_OK, exit=1), variant(GOOD_OK, exit=None), variant(GOOD_OK, exit="0"), variant(GOOD_OK, exit=False),
+    variant(GOOD_OK, exit=KeyError),
+    variant(GOOD_OK, status="bogus_status"), variant(GOOD_OK, status=""), variant(GOOD_OK, status=None),
+    variant(GOOD_OK, status="error:"), variant(GOOD_OK, status=5), variant(GOOD_OK, status="OK"),
+    variant(GOOD_FAIL, artifact_sha256="a" * 64), variant(GOOD_FAIL, artifact_bytes=5),
+    variant(GOOD_FAIL, exit=0), variant(GOOD_FAIL, exit=2), variant(GOOD_FAIL, exit=None),
+    variant(GOOD_FAIL, status="bogus_status"),
+    None, [], "ok", 0, {},
+]
+
+
+class VerdictMatrix(unittest.TestCase):
+    def test_positive_controls(self):
+        other = variant(GOOD_OK, artifact_sha256="b" * 64)
+        err = {"status": "error:timeout", "exit": None, "artifact_sha256": None, "artifact_bytes": None}
+        cases = [((GOOD_OK, GOOD_OK), "identical"), ((GOOD_OK, other), "differs"),
+                 ((GOOD_OK, GOOD_FAIL), "candidate_fails"),
+                 ((GOOD_FAIL, GOOD_OK), "baseline_does_not_compile; candidate_compiles"),
+                 ((GOOD_FAIL, GOOD_FAIL), "baseline_does_not_compile"),
+                 ((err, GOOD_OK), "error"), ((GOOD_OK, err), "error")]
+        for (b, c), want in cases:
+            self.assertEqual(o0.verdict(b, c), want, (b, c))
+
+    def test_every_malformed_record_is_error_on_either_side(self):
+        for bad in MALFORMED:
+            for good in (GOOD_OK, GOOD_FAIL):
+                self.assertEqual(o0.verdict(bad, good), "error", bad)
+                self.assertEqual(o0.verdict(good, bad), "error", bad)
+            self.assertEqual(o0.verdict(bad, bad), "error", bad)
+
+    def test_injected_compile_fn_with_malformed_records_fails_closed(self):
+        repo = Path(tempfile.mkdtemp(prefix="o0_vrepo_"))
+        try:
+            ids = [f"G{i // 10}/p{i:02d}.sm" for i in range(78)]
+            write_fixture(repo / o0.FIXTURE, ids)
+            pins = pins_of(repo / o0.FIXTURE)
+
+            def compile_fn(_smc, _fx, probes, label):
+                res = {p: dict(GOOD_OK) for p in probes}
+                if label == "cand":
+                    for p, bad in zip(probes, MALFORMED):
+                        res[p] = bad
+                return res
+            out = o0.run(repo, [sys.executable], [sys.executable], pins, compile_fn)
+            self.assertEqual(out["counts"], {"error": len(MALFORMED), "identical": 78 - len(MALFORMED)})
+            self.assertFalse(out["ok"])
+            for compile_fn in (lambda *a: None, lambda *a: {}, lambda *a: {"x": GOOD_OK}):
+                out = o0.run(repo, [sys.executable], [sys.executable], pins, compile_fn)
+                self.assertEqual(out["counts"], {"error": 78})
+                self.assertFalse(out["ok"])
+        finally:
+            shutil.rmtree(repo)
 
 
 if __name__ == "__main__":

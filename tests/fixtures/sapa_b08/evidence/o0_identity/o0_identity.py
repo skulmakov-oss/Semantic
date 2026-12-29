@@ -1,24 +1,29 @@
 """Compile the 78 SAPA-DAIX probes at O0 with two smc binaries and compare the artifacts.
 
-Revision R2 (2026-12-29). R1 (at 2e92143b) failed closed on missing and empty artifacts but still
+Revision R3 (2026-12-29). R1 (at 2e92143b) failed closed on missing and empty artifacts but still
 copied every file of the fixture directory, so a stale `*.smc` left next to a probe was taken for
-the compiler's output, and it ran a copy of smc without its file suffix. The revision at 2724c01e
-(git blob b8885130) produced the frozen o0_identity.json; R2 does not rewrite it.
+the compiler's output, and it ran a copy of smc without its file suffix; R2 (659e5e49) fixed that.
+R3 treats every Windows reparse point (junction, mount point) like a symbolic link, deletes its
+temporary directories without following either, and makes `verdict` reject malformed records.
+The revision at 2724c01e (git blob b8885130) produced the frozen o0_identity.json; it is not
+rewritten.
 
 Usage:
     python3 -I o0_identity.py <repo_root> <baseline_smc> <candidate_smc> <out_json>
 
 Inputs. tests/fixtures/sapa_daix must hold exactly the 78 probes listed in
 ORIGINAL_MANIFEST.sha256 and expected.json (both pinned below), plus only the metadata files in
-META_FILES. Any other file, any link and any non-regular file is rejected. Every probe's bytes
-are checked against the manifest before the run and again after it.
+META_FILES. Any other file, any symbolic link or reparse point (in the fixture root, the path from
+the repository to it, or anywhere inside) and any non-regular file is rejected. Every probe's
+bytes are checked against the manifest before the run and again after it.
 
 Compiling. Each probe is compiled once per binary in a fresh temporary directory that holds only
 the pinned files of the probe's own directory (its imports are same-directory files), written
 from the verified bytes. The output name is new for every compile and must not exist before it.
 smc is run from its own path, never copied, and without a shell. A compile counts as successful
 only with exit status 0 and a fresh, regular, non-empty, unlinked artifact inside that directory,
-with the copied inputs unchanged afterwards.
+with the copied inputs unchanged afterwards. The compiler path itself may be a link; it is identified
+by the SHA-256 of the file it resolves to, taken before and after the run.
 
 Exit status: 0 when every probe has a verdict, the verdicts add up to 78 and none is an error;
 1 when the run finished with an error verdict; 2 on bad arguments or inputs (code in brackets).
@@ -30,14 +35,13 @@ import json
 import os
 import re
 import secrets
-import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path, PurePosixPath
 
-SCRIPT_REVISION = "R2"
+SCRIPT_REVISION = "R3"
 PROBES = 78
 PINNED = {
     "ORIGINAL_MANIFEST.sha256": "25aedf6754664545bcd5167444cb2b48e43c4eb69416b7786ca10a38ba4ad0dc",
@@ -48,6 +52,37 @@ META_FILES = frozenset({"ORIGINAL_MANIFEST.sha256", "expected.json", ".gitattrib
 FIXTURE = Path("tests/fixtures/sapa_daix")
 TIMEOUT = 300
 MANIFEST_LINE = re.compile(r"([0-9a-f]{64})  probes/(.+)")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def lstat(path):
+    """os.lstat, looked up at call time (tests replace it to imitate Windows metadata)."""
+    return os.lstat(path)
+
+
+def is_link(st) -> bool:
+    """A symbolic link, or any Windows reparse point such as a directory junction."""
+    return (stat.S_ISLNK(st.st_mode)
+            or bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT)
+            or bool(getattr(st, "st_reparse_tag", 0)))
+
+
+def remove_tree(path):
+    """Delete path. A link or reparse point is removed itself, never followed."""
+    st = lstat(path)
+    if is_link(st):
+        try:
+            os.unlink(path)
+        except OSError:
+            os.rmdir(path)
+        return
+    if stat.S_ISDIR(st.st_mode):
+        for name in os.listdir(path):
+            remove_tree(os.path.join(path, name))
+        os.rmdir(path)
+    else:
+        os.unlink(path)
 
 
 class InputError(Exception):
@@ -92,13 +127,13 @@ def read_regular(root: Path, rel: str) -> bytes:
     for part in PurePosixPath(rel).parts:
         path = path / part
         try:
-            st = os.lstat(path)
+            st = lstat(path)
         except FileNotFoundError:
             raise InputError("E_MISSING", f"{rel}: missing") from None
         except OSError as e:
             raise InputError("E_IO", f"{rel}: {e.strerror}") from None
-        if stat.S_ISLNK(st.st_mode):
-            raise InputError("E_LINK", f"{rel}: link not allowed")
+        if is_link(st):
+            raise InputError("E_LINK", f"{rel}: link not allowed (symbolic link or reparse point)")
     if st is None or not stat.S_ISREG(st.st_mode):
         raise InputError("E_TYPE", f"{rel}: not a regular file")
     try:
@@ -141,9 +176,9 @@ def inventory(root: Path):
         for name in dirnames + filenames:
             p = Path(dirpath) / name
             rel = p.relative_to(root).as_posix()
-            st = os.lstat(p)
-            if stat.S_ISLNK(st.st_mode):
-                raise InputError("E_LINK", f"disk: link not allowed: {rel}")
+            st = lstat(p)
+            if is_link(st):
+                raise InputError("E_LINK", f"disk: link not allowed (symbolic link or reparse point): {rel}")
             if name in filenames:
                 if not stat.S_ISREG(st.st_mode):
                     raise InputError("E_TYPE", f"disk: not a regular file: {rel}")
@@ -155,9 +190,11 @@ def load_fixture(root: Path, pinned=PINNED):
     """Verify the fixture and return {probe ID: bytes} in manifest order."""
     root = Path(root)
     try:
-        os.lstat(root)
+        st = lstat(root)
     except OSError:
         raise InputError("E_ROOT", f"fixture root {root} is missing") from None
+    if is_link(st):
+        raise InputError("E_LINK", f"fixture root {root} is a link or reparse point")
     root = root.resolve()
     if not root.is_dir():
         raise InputError("E_ROOT", f"fixture root {root} is not a directory")
@@ -225,11 +262,13 @@ def check_artifact(workdir: Path, out_name: str):
     """(status, bytes) for an artifact that must be a fresh regular file directly inside workdir."""
     out = workdir / out_name
     try:
-        st = os.lstat(out)
+        st = lstat(out)
     except FileNotFoundError:
         return "error:missing_artifact", None
     if stat.S_ISLNK(st.st_mode):
         return "error:symlink_artifact", None
+    if is_link(st):
+        return "error:reparse_artifact", None
     if not stat.S_ISREG(st.st_mode):
         return "error:not_regular_artifact", None
     if st.st_nlink != 1:
@@ -306,7 +345,7 @@ def compile_isolated(smc, files, pid: str, label: str):
                 break
     finally:
         try:
-            shutil.rmtree(work)
+            remove_tree(work)
         except OSError:
             rec.update(status="error:cleanup_failed", artifact_sha256=None, artifact_bytes=None)
     return rec
@@ -323,11 +362,28 @@ def compile_all(smc, fixture: Path, probes, label: str, pinned=PINNED):
     return {pid: compile_isolated(smc, files, pid, label) for pid in probes}
 
 
+def valid_record(r) -> bool:
+    """A compile record as compile_one makes it: ok with exit 0 and a real hash and size, fail with
+    exit 1 and neither, or error:<reason>. Anything else is malformed."""
+    if not isinstance(r, dict) or not isinstance(r.get("status"), str):
+        return False
+    status, code = r["status"], r.get("exit")
+    digest, size = r.get("artifact_sha256"), r.get("artifact_bytes")
+    if status == "ok":
+        return (type(code) is int and code == 0 and isinstance(digest, str)
+                and HEX64.fullmatch(digest) is not None and type(size) is int and size > 0)
+    if status == "fail":
+        return type(code) is int and code == 1 and digest is None and size is None
+    return status.startswith("error:") and len(status) > len("error:")
+
+
 def verdict(b, c):
+    if not valid_record(b) or not valid_record(c):
+        return "error"
     if b["status"].startswith("error") or c["status"].startswith("error"):
         return "error"
     if b["status"] == "ok" and c["status"] == "ok":
-        if b["artifact_sha256"] and b["artifact_sha256"] == c["artifact_sha256"]:
+        if b["artifact_sha256"] == c["artifact_sha256"]:
             return "identical"
         return "differs"
     if b["status"] == "ok":
@@ -340,19 +396,30 @@ def verdict(b, c):
 def compare(base_res, cand_res, probes):
     rows, counts = [], {}
     for pid in probes:
-        b, c = base_res.get(pid), cand_res.get(pid)
-        if (isinstance(b, dict) and isinstance(b.get("status"), str)
-                and isinstance(c, dict) and isinstance(c.get("status"), str)):
-            v = verdict(b, c)
-        else:
-            v = "error"
+        b = base_res.get(pid) if isinstance(base_res, dict) else None
+        c = cand_res.get(pid) if isinstance(cand_res, dict) else None
+        v = verdict(b, c)
         rows.append({"probe": pid, "baseline": b, "candidate": c, "verdict": v})
         counts[v] = counts.get(v, 0) + 1
     return rows, counts
 
 
+def check_fixture_path(repo: Path):
+    """No link or reparse point on the path from the repository to the fixture root."""
+    path = Path(repo)
+    for part in FIXTURE.parts:
+        path = path / part
+        try:
+            st = lstat(path)
+        except OSError:
+            raise InputError("E_ROOT", f"{path} is missing") from None
+        if is_link(st):
+            raise InputError("E_LINK", f"{path} is a link or reparse point")
+
+
 def run(repo: Path, base_smc, cand_smc, pinned=PINNED, compile_fn=compile_all):
     fixture = Path(repo) / FIXTURE
+    check_fixture_path(repo)
     probes = verify_fixture(fixture, pinned)
     before = (command_sha(base_smc), command_sha(cand_smc))
     b = compile_fn(base_smc, fixture, probes, "base")
