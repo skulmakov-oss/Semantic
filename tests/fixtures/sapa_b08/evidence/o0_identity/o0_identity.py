@@ -1,10 +1,13 @@
 """Compile the 78 SAPA-DAIX probes at O0 with two smc binaries and compare the artifacts.
 
-Revision R3 (2026-12-29). R1 (at 2e92143b) failed closed on missing and empty artifacts but still
+Revision R4 (2026-12-29). R1 (at 2e92143b) failed closed on missing and empty artifacts but still
 copied every file of the fixture directory, so a stale `*.smc` left next to a probe was taken for
 the compiler's output, and it ran a copy of smc without its file suffix; R2 (659e5e49) fixed that.
 R3 treats every Windows reparse point (junction, mount point) like a symbolic link, deletes its
 temporary directories without following either, and makes `verdict` reject malformed records.
+R4 records an operating-system error while a probe is prepared, or while its artifact is read, as
+that probe's error (`error:setup_<type>`, `error:artifact_io_<type>`); R3 (e7bf9167) let it end the
+whole run without a report.
 The revision at 2724c01e (git blob b8885130) produced the frozen o0_identity.json; it is not
 rewritten.
 
@@ -41,7 +44,7 @@ import sys
 import tempfile
 from pathlib import Path, PurePosixPath
 
-SCRIPT_REVISION = "R3"
+SCRIPT_REVISION = "R4"
 PROBES = 78
 PINNED = {
     "ORIGINAL_MANIFEST.sha256": "25aedf6754664545bcd5167444cb2b48e43c4eb69416b7786ca10a38ba4ad0dc",
@@ -312,7 +315,10 @@ def compile_one(smc, workdir: Path, src_name: str, out_name: str):
     elif r.returncode != 0:
         rec["status"] = f"error:exit_{r.returncode}"
     else:
-        status, data = check_artifact(workdir, out_name)
+        try:
+            status, data = check_artifact(workdir, out_name)
+        except OSError as e:
+            status, data = f"error:artifact_io_{type(e).__name__}", None
         rec["status"] = status
         if data is not None:
             rec.update(artifact_sha256=sha(data), artifact_bytes=len(data))
@@ -321,17 +327,25 @@ def compile_one(smc, workdir: Path, src_name: str, out_name: str):
 
 def compile_isolated(smc, files, pid: str, label: str):
     """Compile one probe in a fresh directory holding only the pinned files of its own directory."""
-    work = Path(tempfile.mkdtemp(prefix=f"o0_{label}_"))
     rec = {"status": "error:setup", "exit": None, "artifact_sha256": None, "artifact_bytes": None,
            "stderr_head": ""}
     try:
+        work = Path(tempfile.mkdtemp(prefix=f"o0_{label}_"))
+    except OSError as e:
+        rec["status"] = f"error:setup_{type(e).__name__}"
+        return rec
+    try:
         pdir = PurePosixPath(pid).parent
         inputs = {rel: data for rel, data in files.items() if PurePosixPath(rel).parent == pdir}
-        for rel, data in inputs.items():
-            dest = work.joinpath(*PurePosixPath(rel).parts)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with open(dest, "xb") as f:
-                f.write(data)
+        try:
+            for rel, data in inputs.items():
+                dest = work.joinpath(*PurePosixPath(rel).parts)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with open(dest, "xb") as f:
+                    f.write(data)
+        except OSError as e:
+            rec["status"] = f"error:setup_{type(e).__name__}"
+            return rec
         src = work.joinpath(*PurePosixPath(pid).parts)
         out_name = f"{src.stem}.{label}.{secrets.token_hex(8)}.O0.smc"
         rec = compile_one(smc, src.parent, src.name, out_name)

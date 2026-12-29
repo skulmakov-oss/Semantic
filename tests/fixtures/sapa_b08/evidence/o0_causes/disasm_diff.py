@@ -1,5 +1,8 @@
 """Disassemble the O0 artifacts of chosen probes before and after one commit and diff them.
 
+Revision R4 (2026-12-29). The revision at e33ca51c (git blob 6d6d2179) produced the frozen disasm/
+and is the one listed in SHA256SUMS.txt; see ../tools_r4/ERRATUM.md.
+
 Usage:
     python3 -I disasm_diff.py <repo> <disasm_smc> <out_dir> <label> <parent_smc> <commit_smc> <probes_file>
 
@@ -8,7 +11,11 @@ compiled at O0 in one fresh copy by each binary. Every artifact is disassembled 
 For each probe the unified diff goes to <out_dir>/<label>/<probe with '/' as '__'>.diff, and
 <out_dir>/<label>/summary.json records both artifact hashes, the diff size and the opcode multiset
 removed and added (opcode = first word after the offset in a disassembly line).
-Exit status: 0 when every probe compiled on both sides, 1 otherwise.
+A probe that failed on a side has no diff; its summary entry gives the status of each side, a
+compile status of o0_identity.compile_one or error:disasm_<reason> (exit_<code>, timeout,
+launch_<type>, not_utf8, empty). Every probe has a summary entry.
+Exit status: 0 when every probe compiled and disassembled on both sides, 1 otherwise, 2 on bad
+inputs or when <out_dir>/<label> exists (results are never overwritten).
 """
 import difflib
 import json
@@ -23,12 +30,40 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "o0_identity"))
 import o0_identity as o0  # noqa: E402
 
+TIMEOUT = 60
 OP = re.compile(r"^\s+[0-9a-f]{4}: (\S+)")
 
 
 def disasm(smc: Path, art: Path):
-    r = subprocess.run([str(smc), "disasm", str(art)], capture_output=True, check=True, text=True)
-    return r.stdout.splitlines(keepends=True)
+    """(status, lines); lines is None unless status is ok."""
+    try:
+        r = subprocess.run([str(smc), "disasm", str(art)], capture_output=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return "error:disasm_timeout", None
+    except OSError as e:
+        return f"error:disasm_launch_{type(e).__name__}", None
+    if r.returncode != 0:
+        return f"error:disasm_exit_{r.returncode}", None
+    try:
+        text = r.stdout.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError:
+        return "error:disasm_not_utf8", None
+    if not text.strip():
+        return "error:disasm_empty", None
+    return "ok", text.splitlines(keepends=True)
+
+
+def side(smc, dis: Path, src: Path, label: str):
+    """(status, artifact SHA-256, disassembly) of one probe with one binary."""
+    name = f"{src.stem}.{label}.O0.smc"
+    try:
+        rec = o0.compile_one(smc, src.parent, src.name, name)
+    except o0.InputError as e:
+        return f"error:input_{e.code}", None, None
+    if rec["status"] != "ok":
+        return rec["status"], None, None
+    status, lines = disasm(dis, src.parent / name)
+    return status, rec["artifact_sha256"], lines
 
 
 def ops(lines):
@@ -41,32 +76,35 @@ def main(argv):
         Path(argv[6]).resolve(), Path(argv[7]))
     probes = [line.strip() for line in probes_file.read_text().splitlines() if line.strip()]
     fixture = repo / "tests/fixtures/sapa_daix"
-    o0.verify_fixture(fixture)
     dest = out_dir / label
-    dest.mkdir(parents=True, exist_ok=True)
+    try:
+        unknown = sorted(set(probes) - set(o0.verify_fixture(fixture)))
+        if unknown or not probes or len(set(probes)) != len(probes):
+            raise o0.InputError("E_LIST", f"no probes, a repeated probe or unknown probes: {unknown}")
+        dest.mkdir(parents=True)
+    except (o0.InputError, OSError) as e:
+        print(f"input verification failed: {e}", file=sys.stderr)
+        return 2
     summary, ok = {}, True
     with tempfile.TemporaryDirectory(prefix="dis_") as tmp:
         tmp = Path(tmp)
         shutil.copytree(fixture, tmp / "fx", symlinks=True)
         for probe in probes:
             src = tmp / "fx" / probe
-            rows, text = {}, {}
-            for side, smc in (("parent", parent), ("commit", commit)):
-                name = f"{src.stem}.{side}.O0.smc"
-                rows[side] = o0.compile_one(smc, src.parent, src.name, name)
-                if rows[side]["status"] == "ok":
-                    text[side] = disasm(dis, src.parent / name)
-            if len(text) != 2:
-                summary[probe] = {s: rows[s]["status"] for s in rows}
+            (st_a, sha_a, text_a), (st_b, sha_b, text_b) = (
+                side(smc, dis, src, name) for name, smc in (("parent", parent), ("commit", commit)))
+            if st_a != "ok" or st_b != "ok":
+                summary[probe] = {"parent": st_a, "commit": st_b}
                 ok = False
                 continue
-            diff = list(difflib.unified_diff(text["parent"], text["commit"], "parent", "commit", n=2))
-            (dest / (probe.replace("/", "__") + ".diff")).write_text("".join(diff), encoding="utf-8")
-            a, b = ops(text["parent"]), ops(text["commit"])
-            summary[probe] = {"parent_sha256": rows["parent"]["artifact_sha256"],
-                              "commit_sha256": rows["commit"]["artifact_sha256"], "diff_lines": len(diff),
+            diff = list(difflib.unified_diff(text_a, text_b, "parent", "commit", n=2))
+            (dest / (probe.replace("/", "__") + ".diff")).write_text("".join(diff), encoding="utf-8",
+                                                                          newline="\n")
+            a, b = ops(text_a), ops(text_b)
+            summary[probe] = {"parent_sha256": sha_a, "commit_sha256": sha_b, "diff_lines": len(diff),
                               "removed": dict(sorted((a - b).items())), "added": dict(sorted((b - a).items()))}
-    (dest / "summary.json").write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
+        # Written before the temporary directory is removed: a failed removal must not lose the report.
+        (dest / "summary.json").write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8", newline="\n")
     return 0 if ok else 1
 
 

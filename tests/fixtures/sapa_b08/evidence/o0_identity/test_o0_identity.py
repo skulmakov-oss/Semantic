@@ -582,7 +582,7 @@ class RealFixture(unittest.TestCase):
         self.assertEqual(out["counts"].get("identical"), mains)
         self.assertEqual(out["counts"].get("baseline_does_not_compile"), 78 - mains)
         self.assertTrue(out["ok"])
-        self.assertEqual(out["script_revision"], "R3")
+        self.assertEqual(out["script_revision"], "R4")
         self.assertEqual({p: sha(b) for p, b in o0.load_fixture(self.fx).items()}, before)
 
 
