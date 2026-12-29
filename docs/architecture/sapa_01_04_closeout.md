@@ -4,6 +4,11 @@ Status: closeout record for #2138, #2139, #2140 and #2141 (umbrella #2136). Bran
 `sapa/02-closeout-b08`, base `main` at `ccb73432e71aded48af26a265822ab723fdc7759`. This document
 records what can be checked in this repository; it closes no issue and changes no checkbox.
 
+Fix round R1 (2026-12-29) adds section 7a and the erratum `tests/fixtures/sapa_b08/PROTOCOL_ERRATA.md`
+(dated 2026-12-27). Since then `main` has moved to `79e6c69de6dcad7e02d09026820ed03f983d3104`
+(#2154). This branch is not rebased: every verdict below is measured against `ccb73432`, and the
+compiler of `79e6c69d` is compared separately (section 7a.4).
+
 #2138 asks for the map under `reports/`. The active Harness forbids `reports/**`, so it lives
 here under `docs/architecture/`.
 
@@ -198,7 +203,7 @@ the PR body).
 |---|---|---|
 | Merged with original witnesses as regression tests | met | #2137 merged; GAP-01 probes `A01_counterexample_closure_compose`, `P02a`, `P02b` and GAP-05 probes `P03b`, `P03c`, `P04a` pinned at O0 and O1 by `tests/sapa_daix_witnesses.rs::every_probe_keeps_its_recorded_result_at_o0_and_o1` (#2152). `A01_counterexample_closure_compose` is a `snapshot` row: nothing independent confirms its output |
 | Spec/docs for every newly admitted surface | partly met | `foundation_source_profile_v1.md` (two-parameter generics), `language_w2_closures_contracts_v0.md`, `language_w2_higher_order_v0.md`, `language_w2_traits_dispatch_v0.md`, `language_w3_generic_bodies_v0.md`, `language_w4_generics_v0.md`, all on `main`. `language_w2_traits_dispatch_v0.md` line 17 still listed `x.m()` as "Not yet" although `language_w3_control_v0.md` admits it; corrected in this PR (section 8). Several of these documents are titled "candidate" |
-| O0 artifacts of previously compiling probes byte-identical | not met (against `f9db74b6`) | `evidence/o0_identity/`: `smc` built from `f9db74b6` and from this branch, all 78 probes compiled at O0. 57 compile at `f9db74b6`; 36 identical, **21 differ** (A10 x15, `A01_main`, `A01_neg_false_law`, `A02_main`, `A05_main`, `A08_flat`, `A09_quota_frames`, `B01`); none stops compiling. Two inspected with `smc disasm`: `B01` (range-loop code, consistent with the single-bound loop test of `ca4551a7`) and `A09_quota_frames` (operand order of `1 + recurse(..)`). The witness test pins the outputs of all 21. S8's "63/63 byte-identical" compares S7 with S8, not `f9db74b6` with `main`, and its receipt is not public |
+| O0 artifacts of previously compiling probes byte-identical | not met (against `f9db74b6`) | `evidence/o0_identity/`: `smc` built from `f9db74b6` and from this branch (= `ccb73432`), all 78 probes compiled at O0. 57 compile at `f9db74b6`; 36 identical, **21 differ** (A10 x14, `A01_main`, `A01_neg_false_law`, `A02_main`, `A05_main`, `A08_flat`, `A09_quota_frames`, `B01`); none stops compiling. Causes (section 7a): `ca4551a7` (range-loop lowering, 20 probes) and `76218237` (operand order, 3 probes). The witness test pins the outputs of all 21, which is output equality, not byte identity. S8's "63/63 byte-identical" compares S7 with S8, not `f9db74b6` with `main` |
 | Workspace qualification green on exact merge HEAD | met (hosted CI) | squash `0f5228e4`: all hosted jobs success (see #2138); `main` `ccb73432` likewise |
 
 ### #2140 SAPA-03 (GAP-06, GAP-08)
@@ -215,9 +220,91 @@ the PR body).
 | Done when | Verdict | Evidence |
 |---|---|---|
 | Merged; diagnostic fixtures cover the B08 witnesses | met | #2137 merged; all four B08 probes pinned by the witness test (compile errors with byte offsets 47, 69, 93; bug 3 runtime message with length); bug 1 and bug 2 also in `w1_gap02_diagnostics.rs::b08_condition_and_exhaustiveness_failures_are_located` |
-| Expanded DAIX actionability scoring recorded | partly met | `tests/fixtures/sapa_b08/RESULTS.md` in this draft PR (pre-registered protocol, two blind scorers, old output rescored); not on `main` until merged; four tasks only |
+| Expanded DAIX actionability scoring recorded | partly met | `tests/fixtures/sapa_b08/RESULTS.md` in this draft PR (pre-registered protocol, two blind scorers, old output rescored); not on `main` until merged; four tasks only. One shortened hash in the frozen `PROTOCOL.md` is wrong; `PROTOCOL_ERRATA.md` (2026-12-27) corrects it and changes no input, run or score |
 | Spec documents the new operations and their relation to legacy operators | met | `source_semantics.md`, `diagnostics.md`, `foundation_stdlib_v0.md` (quad families, `qtruth_impl`, W0260) |
 | Workspace qualification green on exact merge HEAD | met (hosted CI) | as #2139 |
+
+## 7a. The 21 O0 differences: causes, A09 and the fixed compiler (fix round R1)
+
+Recorded 2026-12-27 and 2026-12-29 in the Duet cloud task, Rust 1.97.1, `cargo build --locked
+--release --bin smc`. Receipts, build hashes and SHA-256 manifests are under
+`tests/fixtures/sapa_b08/evidence/`; no binary is committed. Observed data and explanation are kept
+apart: each table below is a count from a receipt; the reading follows it.
+
+### 7a.1 Script
+
+`evidence/o0_identity/o0_identity.py` is now revision R1. It verifies the 78 unique probe paths
+against `ORIGINAL_MANIFEST.sha256`, `expected.json` and the disk, pins the SHA-256 of both lists,
+rejects unsafe paths and symlinks, counts a compile as successful only with a regular non-empty
+artifact, reports `identical` only when both sides succeeded with equal hashes, treats a timeout,
+a signal or an exit code other than 0 or 1 as an error, checks that the verdicts add up to 78 and
+exits non-zero on any error. `test_o0_identity.py` (19 tests, standard library, a fake compiler)
+shows that the previous revision reported `identical` when both compiles exited 0 without an
+artifact, and when the baseline wrote no artifact and the candidate failed. The frozen `o0_identity.json` was produced by the revision at `2724c01e` (git blob
+`b8885130`) and is unchanged; revision R1 gives the same counts.
+
+### 7a.2 Old cohort: base `f9db74b6`, S7 `5ea469c1`, S8 `1f47c91b`, old `main` `ccb73432`
+
+Each binary compiled twice gives identical artifacts for every probe it compiles (57, 63, 65, 66).
+
+| Interval | identical | differs | only candidate compiles | neither compiles |
+|---|---:|---:|---:|---:|
+| S7 → S8 | 63 | 0 | 2 | 13 |
+| base → old `main` | 36 | 21 | 9 | 12 |
+| base → S7 | 36 | 21 | 6 | 15 |
+| S8 → old `main` | 65 | 0 | 1 | 12 |
+
+S7 → S8 agrees with the S8 claim "63/63 byte-identical"; the sealed receipt itself
+(`gap04/o0_identity_final.json`) is not public and was not read. All 21 differences arise between
+base and S7. A first-parent change-point search over the 44 commits of `f9db74b6..5ea469c1` found
+two responsible commits and nothing else:
+
+| Commit | Probes | What changed in `smc disasm` | Cause class |
+|---|---|---|---|
+| `ca4551a7` SEP-W3 GAP-04: single-bound test for literal range loops | `A01_main`, `A01_neg_false_law`, `A02_main`, `A05_main`, `A08_flat`, `B01`, 14 A10 probes (20) | per `a..b` loop, the runtime inclusive-flag test is removed (`TUPLE_GET`, `BOOL_AND`, compares and jumps); nothing added | codegen: loop lowering, intended |
+| `76218237` SEP-W4: integer widths and checked `as` (rev32) | `A01_main`, `A01_neg_false_law`, `A09_quota_frames` (3) | same opcodes; an unsuffixed literal on the left of a binary operator is loaded after its peer | operand order |
+
+`A01_main` and `A01_neg_false_law` carry both causes. No difference is unexplained. Per-probe
+table: `evidence/o0_causes/README.md`.
+
+### 7a.3 A09: is the operand-order change observable?
+
+Yes, at a quota boundary. `let x = 1 + div(1, zero);` compiled at O0 and run with
+`--max-steps 10`: base and `9fd8f4cb` stop with `quota exceeded: Steps limit=10 used=11`;
+`76218237` and old `main` stop with `runtime trap: DivisionByZero`. The literal is evaluated after
+the call, which `docs/spec/source_semantics.md` ("binary expressions evaluate the left operand
+before the right operand") does not allow, and no specification found allows. This was reported on
+2026-12-27 as a possible compiler defect and the round stopped. #2154 (`79e6c69d`) changed the
+lowering.
+
+Rerun on 2026-12-29 with ten programs (literal on the left with `+ - * < ==`, negative and nested
+literals, literal on the right, and a trapping operand against a deep call on either side), at O0
+and O1, compiled by base, `9fd8f4cb`, `76218237`, old `main` and `79e6c69d`, all run on one VM,
+under Steps 1..200, Frames 1..8, Calls 1..8 and without a quota (`evidence/a09_order_fixed/`):
+
+- With `79e6c69d` at O0 the Steps thresholds and all outcomes equal base for every program.
+- At O1 every compiler from `3a1e36f4` on (old and fixed `main`) needs 3 Steps fewer than base on
+  these programs, including those without a literal on the left. That comes from O1
+  available-value elimination (`3a1e36f4`, specified in `cost_model_v2.md`); its O1 artifacts are
+  byte-identical to old `main`'s. With a literal on the left, `79e6c69d` still reaches the trap
+  later than with the literal on the right, so the left operand is evaluated first.
+- The Frames and Calls sweeps give the same outcome sequence with every compiler.
+
+No other compiler defect was found.
+
+### 7a.4 New cohort: the compiler on `main` after #2154 (not used for any verdict)
+
+| Comparison (78 probes) | identical | differs | only candidate compiles | neither compiles |
+|---|---:|---:|---:|---:|
+| `79e6c69d` compiled twice | 66 | 0 | 0 | 12 |
+| base → `79e6c69d` | 37 | 20 | 9 | 12 |
+| old `main` → `79e6c69d` | 63 | 3 | 0 | 12 |
+| `9fd8f4cb` → `79e6c69d` | 63 | 0 | 3 | 12 |
+
+The three that differ from old `main` are the three probes of `76218237`; against `9fd8f4cb`
+every probe that compiles on both sides is byte-identical. Against base, `A09_quota_frames` is
+identical again and the 20 probes of `ca4551a7` still differ. The #2139 verdict stays "not met":
+it is measured against old `main`, and even the fixed compiler differs from base in 20 probes.
 
 ## 8. Corrections in this PR and other drift
 
@@ -238,7 +325,11 @@ Noticed, not corrected (no criterion depends on them):
 - `language_w3_control_v0.md` and the W2/W3 capability matrices are still titled "candidate"
   although they are on `main`.
 - The S8 interim report counts 63 previously compiling O0 artifacts; at `f9db74b6` 57 of the 78
-  probes compile (section 7). The two counts have different baselines.
+  probes compile (section 7). The two counts have different baselines; S7 → S8 gives 63/63
+  (section 7a.2).
+- `stdlib/foundation_collections/src/foundation_bytes.sm` lines 3-4 still say "source-level Bytes
+  ==/!= stays deferred", like the `ACCEPTED_API.md` sentence corrected in item 2. It is a comment
+  in source; this round edits no source, so it is left as it is.
 
 ## 9. Deviations from the handoff, by owner decision
 
@@ -248,3 +339,11 @@ Noticed, not corrected (no criterion depends on them):
    loaded by the running session, and the embedding model of mcp-local-rag could not be
    downloaded (network refused `huggingface.co`).
 2. Same decision: the work ran in the isolated Duet cloud task, not the Default environment.
+3. Fix round R1 stopped on 2026-12-27 when the operand-order change of `76218237` proved
+   observable (section 7a.3); the owner held it ("Держать R1 до решения", 2026-12-27 17:36
+   Asia/Almaty) and resumed it on 2026-12-29 09:36 Asia/Almaty after #2154. No compiler change was
+   made here.
+4. Two historical commits, `88cdf998` and `3a1e36f4`, were built with `cargo build --offline`
+   instead of `--locked`: their `Cargo.lock` lacks entries that `75196189` added, and `--locked`
+   fails. Only the O1 attribution in section 7a.3 uses them; the `3a1e36f4` binary is
+   byte-identical to the `--locked` build of `75196189`.

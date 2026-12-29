@@ -5,6 +5,9 @@ Refs #2141. Protocol: `PROTOCOL.md` and `SCORING_RULES.md`, frozen in commit
 that commit, SHA-256 `2e5df9278444b2696863b83ee45b74c5afa5f0a3ee4d0b0046a9def8af2ec3dc`).
 Scoring material: `scoring/` (blinded packet, both sheets unchanged, key, packet builder).
 
+Erratum: `PROTOCOL_ERRATA.md` (2026-12-27) corrects the shortened SHA-256 of
+`original/daix_benchmarks.json` given in `PROTOCOL.md` section 3. It changes no input, run or score.
+
 Four small tasks, one run each. This measures these four diagnostics and nothing else. It makes
 no claim that any language is better, and no claim about anyone's productivity.
 
