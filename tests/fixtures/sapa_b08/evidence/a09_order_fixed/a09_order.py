@@ -1,8 +1,8 @@
 """Operand order under quotas: compile the programs in programs/ with several smc binaries and run
 every artifact on one VM under swept Steps, Frames and Calls quotas.
 
-Revision R4 (2026-12-29). The revision at e33ca51c (git blob 2bef4c7b) produced the frozen a09.json
-and is the one listed in SHA256SUMS.txt; see ../tools_r4/ERRATUM.md.
+Revision R5 (2026-12-29). The revision at e33ca51c (git blob 2bef4c7b) produced the frozen a09.json
+and is the one listed in SHA256SUMS.txt; see ../tools_r4/ERRATUM.md and ../tools_r5/ERRATUM.md.
 
 Usage:
     python3 -I a09_order.py <vm_smc> <out_json> <label>=<compiler_smc> [<label>=<compiler_smc> ...]
@@ -14,13 +14,16 @@ envelope defaults, and once with no quota flag. The first line of stderr is clas
 quota:<kind>, trap:<name>, ok or other. Each sweep is stored as runs [outcome, first N, last N].
 A run that exceeds TIMEOUT or cannot be started is error:timeout or error:launch_<type>, never a
 quota or a trap, and a sweep whose first non-quota outcome is such an error has no threshold. A
-compile that gives no usable artifact is a row with error_kind and no runs. Every row is reported.
+compile that gives no usable artifact is a row with error_kind and no runs: the artifact must be a
+new, non-empty regular file with one name, not a symbolic link, another Windows reparse point or a
+hard link. Every row is reported.
 Exit status: 0 when every compile and every run produced a classified outcome, 1 otherwise.
 """
 import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,6 +32,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SWEEPS = {"--max-steps": range(1, 201), "--max-frames": range(1, 9), "--max-calls": range(1, 9)}
 TIMEOUT = 60
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 
 def sha_file(p: Path) -> str:
@@ -57,6 +61,31 @@ def run_once(argv) -> str:
         return f"error:launch_{type(e).__name__}"
 
 
+def artifact_error(art: Path):
+    """Why art is not a new regular file of its own, or None. A link is never followed."""
+    try:
+        st = os.lstat(art)
+    except FileNotFoundError:
+        return "no_artifact"
+    except OSError as e:
+        return f"artifact_lookup_{type(e).__name__}"
+    if stat.S_ISLNK(st.st_mode):
+        return "symlink_artifact"
+    if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+        return "reparse_artifact"
+    if not stat.S_ISREG(st.st_mode):
+        return "not_regular_artifact"
+    if st.st_nlink != 1:
+        return "linked_artifact"
+    if st.st_size == 0:
+        return "empty_artifact"
+    try:
+        with open(art, "rb"):
+            return None
+    except OSError as e:
+        return f"artifact_open_{type(e).__name__}"
+
+
 def compile_program(smc, src: str, name: str, opt: str, cwd: Path):
     """(exit status, error kind or None, error text). The artifact is usable only when kind is None."""
     art = cwd / name
@@ -72,9 +101,8 @@ def compile_program(smc, src: str, name: str, opt: str, cwd: Path):
     err = c.stderr.decode("utf-8", "replace")[:200]
     if c.returncode != 0:
         return c.returncode, "compile_failed", err
-    if not art.is_file() or art.stat().st_size == 0:
-        return c.returncode, "no_artifact", err
-    return c.returncode, None, ""
+    kind = artifact_error(art)
+    return c.returncode, kind, "" if kind is None else err
 
 
 def runs(vm: Path, art: Path, root: Path):
