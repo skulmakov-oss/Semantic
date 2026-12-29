@@ -1,0 +1,4 @@
+
+thread 'main' (25903) panicked at B08_bug3_oob_index.rs:4:15:
+index out of bounds: the len is 2 but the index is 5
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

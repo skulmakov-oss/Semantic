@@ -1,0 +1,141 @@
+--- parent
++++ commit
+@@ -406,5 +406,5 @@
+   0923: CALL dst?0 r0 fn#71 argc=1
+   092d: RET
+-fn make_dim_edge: code=719 bytes, strings=16, debug=0
++fn make_dim_edge: code=660 bytes, strings=16, debug=0
+   0000: STORE_VAR s0, r0
+   0005: STORE_VAR s1, r1
+@@ -418,72 +418,63 @@
+   0034: TUPLE_GET r8, r7, 0
+   003b: TUPLE_GET r9, r7, 1
+-  0042: TUPLE_GET r10, r7, 2
+-  0049: LOAD_I32 r11, 1
+-  0050: STORE_VAR s4, r8
+-  0055: LOAD_VAR r15, s4
+-  005a: JMP_IF r10, 102
+-  0061: JMP 121
+-  0066: CMP_I32_LE r12, r15, r9
+-  006d: JMP_IF r12, 140
+-  0074: JMP 282
+-  0079: CMP_I32_LT r12, r15, r9
+-  0080: JMP_IF r12, 140
+-  0087: JMP 282
+-  008c: STORE_VAR s5, r15
+-  0091: LOAD_VAR r16, s3
+-  0096: LOAD_TEXT r17, "\"r\""
+-  009b: LOAD_VAR r18, s5
+-  00a0: CALL dst?1 r19 fn#7 argc=1
+-  00aa: CONCAT_TEXT r20, r17, r19
+-  00b1: LOAD_TEXT r21, "\"e\""
+-  00b6: LOAD_VAR r22, s2
+-  00bb: LOAD_VAR r23, s5
+-  00c0: ADD_I32 r24, r22, r23
+-  00c7: CALL dst?1 r25 fn#7 argc=1
+-  00d1: CONCAT_TEXT r26, r21, r25
+-  00d8: MAKE_RECORD r27, RoleVal, [r20, r26]
+-  00e3: SEQUENCE_PUSH r28, r16, r27
+-  00ea: STORE_VAR s3, r28
+-  00ef: LOAD_VAR r29, s4
+-  00f4: CMP_EQ r13, r29, r9
+-  00fb: BOOL_AND r14, r13, r10
+-  0102: JMP_IF r14, 282
+-  0109: ADD_I32 r30, r29, r11
+-  0110: STORE_VAR s4, r30
+-  0115: JMP 85
+-  011a: LOAD_VAR r31, s0
+-  011f: LOAD_TEXT r32, "\"dim\""
+-  0124: LOAD_VAR r33, s1
+-  0129: CALL dst?1 r34 fn#7 argc=1
+-  0133: CONCAT_TEXT r35, r32, r34
+-  013a: LOAD_VAR r36, s1
+-  013f: LOAD_VAR r37, s3
+-  0144: LOAD_Q r38, 2
+-  0148: CALL dst?1 r39 fn#11 argc=5
+-  015a: ADT_TAG r40, r39, Result
+-  0161: LOAD_I32 r41, 0
+-  0168: CMP_EQ r42, r40, r41
+-  016f: JMP_IF r42, 379
+-  0176: JMP 402
+-  017b: ADT_GET r43, r39, Result, 0
+-  0184: STORE_VAR s13, r43
+-  0189: LOAD_VAR r44, s13
+-  018e: RET r44
+-  0192: LOAD_I32 r45, 1
+-  0199: CMP_EQ r46, r40, r45
+-  01a0: JMP_IF r46, 428
+-  01a7: JMP 440
+-  01ac: LOAD_BOOL r47, 0
+-  01b0: ASSERT r47
+-  01b3: JMP 452
+-  01b8: LOAD_BOOL r48, 0
+-  01bc: ASSERT r48
+-  01bf: JMP 452
+-  01c4: LOAD_TEXT r49, "\"\""
+-  01c9: LOAD_TEXT r50, "\"\""
+-  01ce: MAKE_SEQUENCE r51, []
+-  01d3: LOAD_Q r52, 0
+-  01d7: MAKE_RECORD r53, HyperEdge, [r49, r50, r51, r52]
+-  01e6: RET r53
++  0042: LOAD_I32 r11, 1
++  0049: STORE_VAR s4, r8
++  004e: LOAD_VAR r15, s4
++  0053: CMP_I32_LT r12, r15, r9
++  005a: JMP_IF r12, 102
++  0061: JMP 223
++  0066: STORE_VAR s5, r15
++  006b: LOAD_VAR r16, s3
++  0070: LOAD_TEXT r17, "\"r\""
++  0075: LOAD_VAR r18, s5
++  007a: CALL dst?1 r19 fn#7 argc=1
++  0084: CONCAT_TEXT r20, r17, r19
++  008b: LOAD_TEXT r21, "\"e\""
++  0090: LOAD_VAR r22, s2
++  0095: LOAD_VAR r23, s5
++  009a: ADD_I32 r24, r22, r23
++  00a1: CALL dst?1 r25 fn#7 argc=1
++  00ab: CONCAT_TEXT r26, r21, r25
++  00b2: MAKE_RECORD r27, RoleVal, [r20, r26]
++  00bd: SEQUENCE_PUSH r28, r16, r27
++  00c4: STORE_VAR s3, r28
++  00c9: LOAD_VAR r29, s4
++  00ce: ADD_I32 r30, r29, r11
++  00d5: STORE_VAR s4, r30
++  00da: JMP 78
++  00df: LOAD_VAR r31, s0
++  00e4: LOAD_TEXT r32, "\"dim\""
++  00e9: LOAD_VAR r33, s1
++  00ee: CALL dst?1 r34 fn#7 argc=1
++  00f8: CONCAT_TEXT r35, r32, r34
++  00ff: LOAD_VAR r36, s1
++  0104: LOAD_VAR r37, s3
++  0109: LOAD_Q r38, 2
++  010d: CALL dst?1 r39 fn#11 argc=5
++  011f: ADT_TAG r40, r39, Result
++  0126: LOAD_I32 r41, 0
++  012d: CMP_EQ r42, r40, r41
++  0134: JMP_IF r42, 320
++  013b: JMP 343
++  0140: ADT_GET r43, r39, Result, 0
++  0149: STORE_VAR s13, r43
++  014e: LOAD_VAR r44, s13
++  0153: RET r44
++  0157: LOAD_I32 r45, 1
++  015e: CMP_EQ r46, r40, r45
++  0165: JMP_IF r46, 369
++  016c: JMP 381
++  0171: LOAD_BOOL r47, 0
++  0175: ASSERT r47
++  0178: JMP 393
++  017d: LOAD_BOOL r48, 0
++  0181: ASSERT r48
++  0184: JMP 393
++  0189: LOAD_TEXT r49, "\"\""
++  018e: LOAD_TEXT r50, "\"\""
++  0193: MAKE_SEQUENCE r51, []
++  0198: LOAD_Q r52, 0
++  019c: MAKE_RECORD r53, HyperEdge, [r49, r50, r51, r52]
++  01ab: RET r53
+ fn make_hyperedge: code=472 bytes, strings=13, debug=0
+   0000: STORE_VAR s0, r0

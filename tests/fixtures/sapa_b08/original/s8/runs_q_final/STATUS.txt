@@ -1,0 +1,14 @@
+start 2026-12-14T09:30:21.0862382+05:00 branch=evo-w5r/residual head=1f47c91b91fe43cacad7f1f0540e491c00899248 dirty=0
+Q1_targeted exit=0 secs=204 C=242,3 D=110,8 cpu%=10
+Q2_libs exit=0 secs=178 C=242,3 D=110,8 cpu%=11
+Q3_workspace exit=0 secs=939 C=242,3 D=110,8 cpu%=16
+Q4_doctests exit=0 secs=68 C=242,3 D=110,8 cpu%=17
+Q5_clippy exit=0 secs=49 C=242,3 D=110,8 cpu%=9
+Q6_clippy_allfeatures exit=0 secs=56 C=242,3 D=110,8 cpu%=5
+Q7_nostd exit=0 secs=9 C=242,3 D=110,8 cpu%=40
+junction created: C:\Semantic_EVO_W1_target_20261212\debug
+junction removed: True; task target intact: True
+repo target residue (gitignored, kept): cli-smoke
+Q8_fullpreflight exit=0 secs=2 135 C=240,4 D=110,8 cpu%=9
+R1_candidate_release exit=0 secs=145 C=240,4 D=110,8 cpu%=11
+DONE

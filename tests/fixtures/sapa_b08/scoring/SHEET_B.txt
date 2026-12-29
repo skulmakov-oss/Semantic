@@ -1,0 +1,25 @@
+# scorer B; readings F and P per SCORING_RULES.md sections 2-4
+I01 | 2 | 2 | no location (range null); accurate cause (arg I32, expected U32); no valid remedy (statement of fact)
+I02 | 2 | 2 | location line 2, exact (indexing line); accurate cause (list index out of range); no valid remedy
+I03 | 0 | 0 | silent escape (all stages exit 0); no location, no cause, no remedy
+I04 | 2 | 2 | location line 4, exact (indexing line); accurate cause (index out of bounds); no valid remedy (len/index is a fact)
+I05 | 3 | 3 | location line 3, exact (if line); accurate cause (if condition must be bool); valid remedy ("explicit compare is required for quad")
+I06 | 2 | 2 | location line 4, exact (if line); accurate cause (expected bool, found Quad); no valid remedy
+I07 | 0 | 0 | silent escape (all stages exit 0); no location, no cause, no remedy
+I08 | 3 | 3 | location line 4, exact (call line); accurate cause (expected u32, found i32); valid remedy (help: a.try_into().unwrap())
+I09 | 2 | 2 | location line 2, exact (indexing line); accurate cause (list index out of range); no valid remedy
+I10 | 0 | 0 | silent escape (all stages exit 0); no location, no cause, no remedy
+I11 | 3 | 3 | location line 3, exact (match line, taken as inside the match; slight doubt as it is the match header); accurate cause (non-exhaustive, Mode::Fault not covered); valid remedy (help with suggested arm Mode::Fault => todo!())
+I12 | 2 | 2 | no location (no line in output); accurate cause (index out of bounds: 5, length 2) with misleading label "runtime type mismatch"; no valid remedy
+I13 | 3 | 3 | location line 3, exact (match line, taken as inside the match; slight doubt as it is the match header); accurate cause (non-exhaustive, Mode::Fault not covered); valid remedy (help with suggested arm Mode::Fault => todo!())
+I14 | 2 | 2 | location line 4, exact (if line); accurate cause (expected bool, found Quad); no valid remedy
+I15 | 0 | 0 | silent escape (all stages exit 0); no location, no cause, no remedy
+I16 | 2 | 3 | no location (range null); accurate cause (if condition must be bool); valid remedy ("explicit compare is required for quad")
+I17 | 3 | 3 | location line 4, exact (call line); accurate cause (expected u32, found i32); valid remedy (help: a.try_into().unwrap())
+I18 | 2 | 2 | no location (no line in output); accurate cause (index out of bounds: 5) with misleading label "runtime type mismatch"; no valid remedy
+I19 | 2 | 2 | location line 3, exact (match line, taken as inside the match; slight doubt as it is the match header); accurate cause (non-exhaustive match, missing Fault); no valid remedy ("missing variants: Fault" is a fact)
+I20 | 2 | 2 | no location (range null); accurate cause (non-exhaustive match, missing Fault); no valid remedy ("missing variants: Fault" is a fact)
+I21 | 2 | 2 | location line 4, exact (indexing line); accurate cause (index out of bounds); no valid remedy (len/index is a fact)
+I22 | 2 | 2 | location line 4, exact (call line); accurate cause (arg I32, expected U32); no valid remedy (statement of fact)
+I23 | 0 | 0 | silent escape (all stages exit 0); no location, no cause, no remedy
+I24 | 0 | 0 | silent escape (all stages exit 0); no location, no cause, no remedy

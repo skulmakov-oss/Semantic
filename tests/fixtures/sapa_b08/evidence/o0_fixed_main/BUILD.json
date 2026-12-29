@@ -1,0 +1,18 @@
+{
+ "toolchain": {
+  "rustc": "1.97.1 (8bab26f4f 2026-07-14), from rust-toolchain.toml",
+  "cargo": "1.97.1 (c980f4866 2026-06-30)",
+  "host": "Linux x86_64, Duet cloud task"
+ },
+ "builds": [
+  {
+   "label": "fixedmain",
+   "commit": "79e6c69de6dcad7e02d09026820ed03f983d3104",
+   "command": "cargo build --locked --release --bin smc",
+   "smc_sha256": "ec01bde6d6926be128d97263cae73629cf09e2a6f431375e69487d72f7074a04",
+   "note": "tree 48afaa7ab38452ace20ada9aa9552229038fa2a5 (#2154 squash of dd12d966). Built twice: incrementally over a copy of the oldmain target directory, and from an empty CARGO_TARGET_DIR; both give this hash"
+  }
+ ],
+ "baselines": "base, S8, oldmain and pre-76218237 as in ../o0_causes/BUILDS.json",
+ "binaries_committed": false
+}

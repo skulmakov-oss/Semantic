@@ -14,5 +14,6 @@ impl defines it:
 - user functions and builtins keep priority (no previously accepted program changes
   meaning); arguments are positional, receiver first.
 
-Not yet: method-call syntax `x.m()`, default method bodies, trait objects/dynamic
-dispatch, associated types, generic impls. No SemCode change.
+Not yet: default method bodies, trait objects/dynamic dispatch, associated types, generic
+impls. No SemCode change. Method-call syntax `x.m(..)` is admitted since SEP-W3 and reaches
+these impl methods; see "Method calls" in `language_w3_control_v0.md`.

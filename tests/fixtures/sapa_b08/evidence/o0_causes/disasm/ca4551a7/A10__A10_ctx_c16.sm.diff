@@ -1,0 +1,185 @@
+--- parent
++++ commit
+@@ -1,4 +1,4 @@
+ SEMCOD28 epoch=0.29 caps=0xffffffff
+-fn main: code=899 bytes, strings=13, debug=0
++fn main: code=781 bytes, strings=13, debug=0
+   0000: LOAD_I32 r0, 16
+   0007: STORE_VAR s0, r0
+@@ -11,98 +11,80 @@
+   002f: TUPLE_GET r6, r5, 0
+   0036: TUPLE_GET r7, r5, 1
+-  003d: TUPLE_GET r8, r5, 2
+-  0044: LOAD_I32 r9, 1
+-  004b: STORE_VAR s2, r6
+-  0050: LOAD_VAR r13, s2
+-  0055: JMP_IF r8, 97
+-  005c: JMP 116
+-  0061: CMP_I32_LE r10, r13, r7
+-  0068: JMP_IF r10, 135
+-  006f: JMP 306
+-  0074: CMP_I32_LT r10, r13, r7
+-  007b: JMP_IF r10, 135
+-  0082: JMP 306
+-  0087: STORE_VAR s3, r13
+-  008c: LOAD_VAR r14, s1
+-  0091: LOAD_TEXT r15, "\"Pump\""
+-  0096: LOAD_VAR r16, s3
+-  009b: MAKE_RECORD r17, CK, [r15, r16]
+-  00a6: LOAD_VAR r18, s3
+-  00ab: LOAD_I32 r19, 2
+-  00b2: MOD_I32 r20, r18, r19
+-  00b9: LOAD_I32 r21, 0
+-  00c0: CMP_EQ r22, r20, r21
+-  00c7: JMP_IF r22, 211
+-  00ce: JMP 225
+-  00d3: LOAD_Q r24, 2
+-  00d7: STORE_VAR s6, r24
+-  00dc: JMP 239
+-  00e1: LOAD_Q r25, 1
+-  00e5: STORE_VAR s6, r25
+-  00ea: JMP 239
+-  00ef: LOAD_VAR r26, s6
+-  00f4: CALL dst?1 r27 fn#7 argc=3
+-  0102: STORE_VAR s1, r27
+-  0107: LOAD_VAR r28, s2
+-  010c: CMP_EQ r11, r28, r7
+-  0113: BOOL_AND r12, r11, r8
+-  011a: JMP_IF r12, 306
+-  0121: ADD_I32 r29, r28, r9
+-  0128: STORE_VAR s2, r29
+-  012d: JMP 80
+-  0132: LOAD_VAR r30, s1
+-  0137: CALL dst?1 r31 fn#8 argc=1
+-  0141: LOAD_VAR r32, s0
+-  0146: CMP_EQ r33, r31, r32
+-  014d: ASSERT r33
+-  0150: LOAD_I32 r34, 0
+-  0157: STORE_VAR s9, r34
+-  015c: LOAD_I32 r35, 0
+-  0163: LOAD_VAR r36, s0
+-  0168: LOAD_BOOL r37, 0
+-  016c: MAKE_TUPLE r38, [r35, r36, r37]
+-  0177: TUPLE_GET r39, r38, 0
+-  017e: TUPLE_GET r40, r38, 1
+-  0185: TUPLE_GET r41, r38, 2
+-  018c: LOAD_I32 r42, 1
+-  0193: STORE_VAR s10, r39
+-  0198: LOAD_VAR r46, s10
+-  019d: JMP_IF r41, 425
+-  01a4: JMP 444
+-  01a9: CMP_I32_LE r43, r46, r40
+-  01b0: JMP_IF r43, 463
+-  01b7: JMP 612
+-  01bc: CMP_I32_LT r43, r46, r40
+-  01c3: JMP_IF r43, 463
+-  01ca: JMP 612
+-  01cf: STORE_VAR s11, r46
+-  01d4: LOAD_VAR r47, s1
+-  01d9: LOAD_TEXT r48, "\"Pump\""
+-  01de: LOAD_VAR r49, s11
+-  01e3: MAKE_RECORD r50, CK, [r48, r49]
+-  01ee: LOAD_Q r51, 0
+-  01f2: CALL dst?1 r52 fn#12 argc=3
+-  0200: LOAD_Q r53, 2
+-  0204: CMP_EQ r54, r52, r53
+-  020b: JMP_IF r54, 535
+-  0212: JMP 564
+-  0217: LOAD_VAR r55, s9
+-  021c: LOAD_I32 r56, 1
+-  0223: ADD_I32 r57, r55, r56
+-  022a: STORE_VAR s9, r57
+-  022f: JMP 569
+-  0234: JMP 569
+-  0239: LOAD_VAR r58, s10
+-  023e: CMP_EQ r44, r58, r40
+-  0245: BOOL_AND r45, r44, r41
+-  024c: JMP_IF r45, 612
+-  0253: ADD_I32 r59, r58, r42
+-  025a: STORE_VAR s10, r59
+-  025f: JMP 408
+-  0264: LOAD_VAR r60, s9
+-  0269: LOAD_VAR r61, s0
+-  026e: LOAD_I32 r62, 2
+-  0275: DIV_I32 r63, r61, r62
+-  027c: CMP_EQ r64, r60, r63
+-  0283: ASSERT r64
+-  0286: RET
++  003d: LOAD_I32 r9, 1
++  0044: STORE_VAR s2, r6
++  0049: LOAD_VAR r13, s2
++  004e: CMP_I32_LT r10, r13, r7
++  0055: JMP_IF r10, 97
++  005c: JMP 247
++  0061: STORE_VAR s3, r13
++  0066: LOAD_VAR r14, s1
++  006b: LOAD_TEXT r15, "\"Pump\""
++  0070: LOAD_VAR r16, s3
++  0075: MAKE_RECORD r17, CK, [r15, r16]
++  0080: LOAD_VAR r18, s3
++  0085: LOAD_I32 r19, 2
++  008c: MOD_I32 r20, r18, r19
++  0093: LOAD_I32 r21, 0
++  009a: CMP_EQ r22, r20, r21
++  00a1: JMP_IF r22, 173
++  00a8: JMP 187
++  00ad: LOAD_Q r24, 2
++  00b1: STORE_VAR s6, r24
++  00b6: JMP 201
++  00bb: LOAD_Q r25, 1
++  00bf: STORE_VAR s6, r25
++  00c4: JMP 201
++  00c9: LOAD_VAR r26, s6
++  00ce: CALL dst?1 r27 fn#7 argc=3
++  00dc: STORE_VAR s1, r27
++  00e1: LOAD_VAR r28, s2
++  00e6: ADD_I32 r29, r28, r9
++  00ed: STORE_VAR s2, r29
++  00f2: JMP 73
++  00f7: LOAD_VAR r30, s1
++  00fc: CALL dst?1 r31 fn#8 argc=1
++  0106: LOAD_VAR r32, s0
++  010b: CMP_EQ r33, r31, r32
++  0112: ASSERT r33
++  0115: LOAD_I32 r34, 0
++  011c: STORE_VAR s9, r34
++  0121: LOAD_I32 r35, 0
++  0128: LOAD_VAR r36, s0
++  012d: LOAD_BOOL r37, 0
++  0131: MAKE_TUPLE r38, [r35, r36, r37]
++  013c: TUPLE_GET r39, r38, 0
++  0143: TUPLE_GET r40, r38, 1
++  014a: LOAD_I32 r42, 1
++  0151: STORE_VAR s10, r39
++  0156: LOAD_VAR r46, s10
++  015b: CMP_I32_LT r43, r46, r40
++  0162: JMP_IF r43, 366
++  0169: JMP 494
++  016e: STORE_VAR s11, r46
++  0173: LOAD_VAR r47, s1
++  0178: LOAD_TEXT r48, "\"Pump\""
++  017d: LOAD_VAR r49, s11
++  0182: MAKE_RECORD r50, CK, [r48, r49]
++  018d: LOAD_Q r51, 0
++  0191: CALL dst?1 r52 fn#12 argc=3
++  019f: LOAD_Q r53, 2
++  01a3: CMP_EQ r54, r52, r53
++  01aa: JMP_IF r54, 438
++  01b1: JMP 467
++  01b6: LOAD_VAR r55, s9
++  01bb: LOAD_I32 r56, 1
++  01c2: ADD_I32 r57, r55, r56
++  01c9: STORE_VAR s9, r57
++  01ce: JMP 472
++  01d3: JMP 472
++  01d8: LOAD_VAR r58, s10
++  01dd: ADD_I32 r59, r58, r42
++  01e4: STORE_VAR s10, r59
++  01e9: JMP 342
++  01ee: LOAD_VAR r60, s9
++  01f3: LOAD_VAR r61, s0
++  01f8: LOAD_I32 r62, 2
++  01ff: DIV_I32 r63, r61, r62
++  0206: CMP_EQ r64, r60, r63
++  020d: ASSERT r64
++  0210: RET

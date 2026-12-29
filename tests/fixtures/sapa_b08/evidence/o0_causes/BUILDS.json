@@ -1,0 +1,61 @@
+{
+ "toolchain": {
+  "rustc": "1.97.1 (8bab26f4f 2026-07-14), from rust-toolchain.toml",
+  "cargo": "1.97.1 (c980f4866 2026-06-30)",
+  "host": "Linux x86_64, Duet cloud task"
+ },
+ "builds": [
+  {
+   "label": "base",
+   "commit": "f9db74b63825f68233db1b9a9e872d140092ea53",
+   "command": "cargo build --locked --release --bin smc",
+   "smc_sha256": "505858ac10b43f6f6c521b07d964f07f310e2ef613aee9d089ca6924cec18144"
+  },
+  {
+   "label": "S7",
+   "commit": "5ea469c1a25f90b5e24e5349629c41a0c5fffff1",
+   "command": "cargo build --locked --release --bin smc",
+   "smc_sha256": "e6b24aba87bd922b7ce9e9aa08875513198f943405b30654c5941629b4a26257"
+  },
+  {
+   "label": "S8",
+   "commit": "1f47c91b91fe43cacad7f1f0540e491c00899248",
+   "command": "cargo build --locked --release --bin smc",
+   "smc_sha256": "5b844be779b02b58cbdc8079d6caf449b25892290975bb2d192744742dd8d258",
+   "note": "not an ancestor of main; fetched as refs/pull/2137/head"
+  },
+  {
+   "label": "oldmain",
+   "commit": "ccb73432e71aded48af26a265822ab723fdc7759",
+   "command": "cargo build --locked --release --bin smc",
+   "smc_sha256": "2e5df9278444b2696863b83ee45b74c5afa5f0a3ee4d0b0046a9def8af2ec3dc",
+   "note": "equal to the smc built from branch head 2724c01e (run_ee943e8c/TOOLS.json)"
+  },
+  {
+   "label": "pre-ca4551a7",
+   "commit": "1850b6b4e1a56c8018a6e2daab1caf56b6884c1f",
+   "command": "cargo build --locked --release --bin smc",
+   "smc_sha256": "3b699f107bcea9c369c0f0072990334502fcb883fdb28a4ae1b21b5fef9a9a6c"
+  },
+  {
+   "label": "ca4551a7",
+   "commit": "ca4551a7cd94afc52b0429d82b3a9b03f6f5243a",
+   "command": "cargo build --locked --release --bin smc",
+   "smc_sha256": "4da8f683243335702a065e6c04e090d21b31d4b728b0e228f82f3e054654a97b"
+  },
+  {
+   "label": "pre-76218237",
+   "commit": "9fd8f4cb977a6d5b9ffa0a286ee39a9cd81978d5",
+   "command": "cargo build --locked --release --bin smc",
+   "smc_sha256": "78ecacca635ee948c78e6eb6dcd139d8c7e01ac4ffd1d09a99c58f65752a2e59"
+  },
+  {
+   "label": "76218237",
+   "commit": "76218237e1d8d6ec64d9d5eccd30c3ac4c362fa5",
+   "command": "cargo build --locked --release --bin smc",
+   "smc_sha256": "51e4affb1e97f505b87f1c10b594823e31466e7aee2838c0c982872e263c7718"
+  }
+ ],
+ "binaries_committed": false,
+ "intermediate_bisection_builds": "find_changes.py built the other first-parent commits it visited (see find.log, changes_base_s7.json 'built'); their smc hashes are recorded there"
+}

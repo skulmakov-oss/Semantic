@@ -1,0 +1,25 @@
+# scorer A; item | F | P | reason
+I01 | 2 | 2 | no location (range null); accurate cause (arg has type I32, expected U32: signed vs unsigned); no valid remedy (statement of fact only)
+I02 | 2 | 2 | location line 2, exact (indexing line); accurate cause (list index out of range); no valid remedy
+I03 | 0 | 0 | silent escape (all stages exit 0); no location, no cause, no remedy
+I04 | 2 | 2 | location 4:15, exact (indexing line); accurate cause (index out of bounds); no valid remedy ("len is 2 but index is 5" is a fact)
+I05 | 3 | 3 | location line 3, exact (if line); accurate cause (if condition must be bool); valid remedy ("explicit compare is required for quad" is a requirement of what must be written)
+I06 | 2 | 2 | location 4:8, exact (if line); accurate cause (expected bool, found Quad: condition not bool); no valid remedy (fact only; "rustc --explain" does not fix the defect)
+I07 | 0 | 0 | silent escape (all stages exit 0); no location, no cause, no remedy
+I08 | 3 | 3 | location 4:20, exact (call line); accurate cause (expected u32, found i32); valid remedy (help: a.try_into().unwrap() removes the type mismatch)
+I09 | 2 | 2 | location line 2, exact (indexing line); accurate cause (list index out of range); no valid remedy
+I10 | 0 | 0 | silent escape (all stages exit 0); no location, no cause, no remedy
+I11 | 3 | 3 | location 3:11, exact (match line, inside match); accurate cause (non-exhaustive patterns, Mode::Fault not covered); valid remedy (help: add arm Mode::Fault => todo!(); removes the missing variant, doubt only that todo!() panics at runtime)
+I12 | 2 | 2 | no location; accurate cause (index out of bounds: 5, length 2) with misleading label "runtime type mismatch"; no valid remedy
+I13 | 3 | 3 | location 3:11, exact (match line, inside match); accurate cause (non-exhaustive patterns, Mode::Fault not covered); valid remedy (help: add arm Mode::Fault => todo!(); removes the missing variant, doubt only that todo!() panics at runtime)
+I14 | 2 | 2 | location 4:8, exact (if line); accurate cause (expected bool, found Quad: condition not bool); no valid remedy (fact only; "rustc --explain" does not fix the defect)
+I15 | 0 | 0 | silent escape (all stages exit 0); no location, no cause, no remedy
+I16 | 2 | 3 | no location (range null); accurate cause (if condition must be bool); valid remedy ("explicit compare is required for quad"); F capped at 2 by missing location
+I17 | 3 | 3 | location 4:20, exact (call line); accurate cause (expected u32, found i32); valid remedy (help: a.try_into().unwrap() removes the type mismatch)
+I18 | 2 | 2 | no location; accurate cause (index out of bounds: 5) with misleading label "runtime type mismatch"; no valid remedy
+I19 | 2 | 2 | location line 3, exact (match line, inside match); accurate cause (non-exhaustive match, Fault missing); no valid remedy ("missing variants: Fault" is a fact)
+I20 | 2 | 2 | no location (range null); accurate cause (non-exhaustive match, Fault missing); no valid remedy ("missing variants: Fault" is a fact)
+I21 | 2 | 2 | location 4:15, exact (indexing line); accurate cause (index out of bounds); no valid remedy ("len is 2 but index is 5" is a fact)
+I22 | 2 | 2 | location line 4, exact (call line); accurate cause (arg has type I32, expected U32: signed vs unsigned); no valid remedy (statement of fact only)
+I23 | 0 | 0 | silent escape (all stages exit 0); no location, no cause, no remedy
+I24 | 0 | 0 | silent escape (all stages exit 0); no location, no cause, no remedy

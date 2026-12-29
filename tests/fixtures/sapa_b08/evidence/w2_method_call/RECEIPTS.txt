@@ -1,0 +1,7 @@
+01 | exit=0 | ./smc check trait_dot.sm
+02 | exit=0 | ./smc compile trait_dot.sm -o trait_dot_O0.smc --opt-level O0
+03 | exit=0 | ./smc verify trait_dot_O0.smc
+04 | exit=0 | ./smc run-smc trait_dot_O0.smc
+05 | exit=0 | ./smc compile trait_dot.sm -o trait_dot_O1.smc --opt-level O1
+06 | exit=0 | ./smc verify trait_dot_O1.smc
+07 | exit=0 | ./smc run-smc trait_dot_O1.smc

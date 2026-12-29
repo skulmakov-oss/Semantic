@@ -1,0 +1,38 @@
+{
+ "toolchain": {
+  "rustc": "1.97.1 (8bab26f4f 2026-07-14), from rust-toolchain.toml",
+  "cargo": "1.97.1 (c980f4866 2026-06-30)",
+  "host": "Linux x86_64, Duet cloud task"
+ },
+ "vm": "fixedmain (ec01bde6); crates/sm-vm, sm-runtime-core, smc-cli, sm-emit and sm-verify are unchanged between ccb73432 and 79e6c69d (git diff --stat empty)",
+ "compilers": {
+  "base": "505858ac10b43f6f6c521b07d964f07f310e2ef613aee9d089ca6924cec18144",
+  "pre76218237": "78ecacca635ee948c78e6eb6dcd139d8c7e01ac4ffd1d09a99c58f65752a2e59",
+  "at76218237": "51e4affb1e97f505b87f1c10b594823e31466e7aee2838c0c982872e263c7718",
+  "oldmain": "2e5df9278444b2696863b83ee45b74c5afa5f0a3ee4d0b0046a9def8af2ec3dc",
+  "fixedmain": "ec01bde6d6926be128d97263cae73629cf09e2a6f431375e69487d72f7074a04"
+ },
+ "o1_attribution_builds": [
+  {
+   "label": "pre3a1e36f4",
+   "commit": "88cdf9983a8bfb0ff4f6406c19f0ef2fac629a4c",
+   "command": "cargo build --offline --release --bin smc",
+   "smc_sha256": "65e9d52a8eb4df01ccd3fd06744727b8617bcb55e3fa608ccc8d90fff6a50bd6",
+   "note": "--locked fails: this commit's Cargo.lock lacks the sm-ir dependencies recorded later by 75196189; the offline build adds 2 lines to Cargo.lock in the worktree only"
+  },
+  {
+   "label": "at3a1e36f4",
+   "commit": "3a1e36f43772e23927d8b2dbd28f8aacaf45c99a",
+   "command": "cargo build --offline --release --bin smc",
+   "smc_sha256": "6dbac7af753c8621ec05d12f04b329a299c7198c1fd112e75e88740a726a81a9",
+   "note": "same Cargo.lock gap; byte-identical to the --locked build of the next commit 75196189 (Cargo.lock only)"
+  },
+  {
+   "label": "75196189",
+   "commit": "7519618917b5ed125a50b04a29376c94ed77214e",
+   "command": "cargo build --locked --release --bin smc",
+   "smc_sha256": "6dbac7af753c8621ec05d12f04b329a299c7198c1fd112e75e88740a726a81a9"
+  }
+ ],
+ "binaries_committed": false
+}

@@ -1,0 +1,333 @@
+{
+  "protocol": "tests/fixtures/sapa_b08/PROTOCOL.md",
+  "commit_under_test": "ee943e8c5db2f8f20ca7f03faa2a8d6302f44f98",
+  "smc_sha256": "2e5df9278444b2696863b83ee45b74c5afa5f0a3ee4d0b0046a9def8af2ec3dc",
+  "versions": {
+    "smc": "unknown command '--version'\n\nSemantic Language toolchain v0\n  smc version [--json]\n  smc artifact hash <path.smc> [--json]\n  smc artifact inspect <path.smc> [--json] [--expect-source <path>]\n  smc migrate <check|preview> <path> [--json] [--dry-run]\n  smc compile <input.sm|project-root> -o <out.smc> [--profile auto|rust] [--opt-level O0|O1] [--debug-symbols] [--metrics]\n  smc check <input.sm|project-root> [--no-cache] [--trace-cache] [--metrics] [--deny warnings|<CODE>] [--color auto|always|never]\n  smc check <input.sm|project-root> --format human|json\n  smc contracts <input.sm|project-root> [--json] [--cert <out.proof>] [--deny refuted]\n  smc contracts-verify <input.sm|project-root> <cert.proof>\n  smc contracts-run <input.sm|project-root> <cert.proof> [--check-equivalence]\n  smc expand <input.sm> [--debug]\n  smc lint <input.sm> [--no-cache] [--trace-cache] [--deny warnings|<CODE>] [--color auto|always|never] [--quad-families]\n  smc watch <input.sm> [--metrics] [--color auto|always|never]\n  smc fmt [--check] <path>\n  smc lsp [--stdio]\n  smc dump-ast <input.sm>\n  smc dump-ir <input.sm> [--profile auto|rust|logos] [--opt-level O0|O1|--opt]\n  smc dump-bytecode <input.sm> [--profile auto|rust] [--opt-level O0|O1|--opt] [--debug-symbols]\n  smc hash-ast <input.sm|project-root>\n  smc hash-ir <input.sm|project-root> [--profile auto|rust|logos] [--opt-level O0|O1|--opt]\n  smc hash-smc <input.sm|project-root> [--profile auto|rust] [--opt-level O0|O1|--opt] [--debug-symbols]\n  smc snapshots [--update]\n  smc features\n  smc language describe --format json\n  smc explain <error-code|--list>\n  smc repl\n  smc work <subject> <intent> [to <target>] [with <profile>]\n  smc verify <input.smc|project-root>\n  smc test <project-root>\n  smc package inspect <project-root>\n  smc run <input.sm|project-root>\n  smc run <input.sm|project-root> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2|calibrated-v3|calibrated-v4-effects>] [--metrics json] [-- <application-args...>]\n  smc run-smc <input.smc>\n  smc run-smc <input.smc> --expect-sha256 <sha256:hex> --profile <pure|cli-read-only|cli-file-transform> --root <directory> [--duration-ms <u32>] [--envelope <verified-local|trusted-compiler>] [--max-steps <N>] [--max-frames <N>] [--max-calls <N>] [--cost-model <legacy-v1|calibrated-v2|calibrated-v3|calibrated-v4-effects>] [--metrics json] [-- <application-args...>]\n  smc disasm <input.smc>\n  smc 7hell <input.sm> [--json]\n  smc look ui frame --from <snapshot> [--frame <n>] [--format text|draw-json] [--out <path>]\n  smc look ui frame <source-file> [--events <script>] [--frame <n>] [--format text|draw-json] [--out <path>]\n  smc hub tools\n  smc hub describe <tool-id>\n  smc hub invoke <tool-id> <operation-id> --input <file> [--out <file>]\n  smc hub session --requests <file> [--out <file>] [--max-requests <n>] [--session-id <id>]\n  smc hub audit --request <request-id>",
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)\nbinary: rustc\ncommit-hash: 8bab26f4f68e0e26f0bb7960be334d5b520ea452\ncommit-date: 2026-07-14\nhost: x86_64-unknown-linux-gnu\nrelease: 1.97.1\nLLVM version: 22.1.6",
+    "python3": "Python 3.13.18",
+    "platform": "Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39",
+    "machine": "x86_64"
+  },
+  "inputs_sha256": {
+    "B08_bug1_quad_bool_coercion.sm": "76a1848826e1d6c74b6c96ea6fe80efab212717ac686e6389977a08e3871ec7e",
+    "B08_bug1_quad_bool_coercion.rs": "2df6f40b7e13fe5be57472b94ff22b7c18428f434c92b97c248dd4f91e9f8c9d",
+    "B08_bug1_quad_bool_coercion.py": "d10527f8c9f5592bb3c9c30d2a5ef6dff454c7412ff6c15b50679b45520003ef",
+    "B08_bug2_missing_enum_arm.sm": "0c957a5843956c5b50edf2f73f8766e08b5c6ce0599072848e84589a6e837411",
+    "B08_bug2_missing_enum_arm.rs": "b4aaebe63d92bd843804282b9ca4476f2151be715a24d4086b49b9e235648d3a",
+    "B08_bug2_missing_enum_arm.py": "19e4d3a57a26259688c0199f71fbb088f1efaf704b4fda68b5fb144cd4e4e08c",
+    "B08_bug3_oob_index.sm": "d88094a900517dfe194df7f6f5fa1ee988967060ed1f3d6131716355e16955c5",
+    "B08_bug3_oob_index.rs": "c5c1cac577ccf1f29ec80e187cdc8a7a44ae4ab9d0701902eb5bc3acb59e6a1c",
+    "B08_bug3_oob_index.py": "f6c2236a73930afb31a4d07c9481a63db27742d40d52411f65ffd776bfd390bf",
+    "B08_bug4_type_mismatch_call.sm": "ed915982670b663e0459312ac16d2e3f52db52f56800a2ad17af3159e43a78c3",
+    "B08_bug4_type_mismatch_call.rs": "d09a74c3c89b6f06cf27d65552d42429f8c7061eeedc9daeecf43eb4978ae38a",
+    "B08_bug4_type_mismatch_call.py": "673d1a06d8475e4e60c8b3169b57d9f3d0255e7911d61dfefc9b968d3f13727f"
+  },
+  "runs": [
+    {
+      "id": "01_B08_bug1_quad_bool_coercion_semantic_check",
+      "bug": "B08_bug1_quad_bool_coercion",
+      "language": "semantic",
+      "stage": "check",
+      "argv": [
+        "./smc",
+        "check",
+        "B08_bug1_quad_bool_coercion.sm",
+        "--format",
+        "json"
+      ],
+      "cwd": "<run dir>",
+      "exit": 1,
+      "timed_out": false,
+      "stdout_file": "01_B08_bug1_quad_bool_coercion_semantic_check.stdout",
+      "stdout_sha256": "02ce23a8976c0166c715d2f96984ecbd0a0b923fc2047e3b372b9538dc016726",
+      "stderr_file": "01_B08_bug1_quad_bool_coercion_semantic_check.stderr",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "outputs": {}
+    },
+    {
+      "id": "02_B08_bug1_quad_bool_coercion_rust_compile",
+      "bug": "B08_bug1_quad_bool_coercion",
+      "language": "rust",
+      "stage": "compile",
+      "argv": [
+        "rustc",
+        "B08_bug1_quad_bool_coercion.rs",
+        "-o",
+        "B08_bug1_quad_bool_coercion_rs"
+      ],
+      "cwd": "<run dir>",
+      "exit": 1,
+      "timed_out": false,
+      "stdout_file": "02_B08_bug1_quad_bool_coercion_rust_compile.stdout",
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_file": "02_B08_bug1_quad_bool_coercion_rust_compile.stderr",
+      "stderr_sha256": "2cfbd3d66f6fd14af8b4675d13997ac47b96bffd4f4702cb6f0673292121ad08",
+      "outputs": {
+        "B08_bug1_quad_bool_coercion_rs": null
+      }
+    },
+    {
+      "id": "03_B08_bug1_quad_bool_coercion_python_run",
+      "bug": "B08_bug1_quad_bool_coercion",
+      "language": "python",
+      "stage": "run",
+      "argv": [
+        "python3",
+        "B08_bug1_quad_bool_coercion.py"
+      ],
+      "cwd": "<run dir>",
+      "exit": 0,
+      "timed_out": false,
+      "stdout_file": "03_B08_bug1_quad_bool_coercion_python_run.stdout",
+      "stdout_sha256": "1441d32cb582d94871eb799d5ed53ed00097aa2337149854e8848ba59095cded",
+      "stderr_file": "03_B08_bug1_quad_bool_coercion_python_run.stderr",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "outputs": {}
+    },
+    {
+      "id": "04_B08_bug2_missing_enum_arm_semantic_check",
+      "bug": "B08_bug2_missing_enum_arm",
+      "language": "semantic",
+      "stage": "check",
+      "argv": [
+        "./smc",
+        "check",
+        "B08_bug2_missing_enum_arm.sm",
+        "--format",
+        "json"
+      ],
+      "cwd": "<run dir>",
+      "exit": 1,
+      "timed_out": false,
+      "stdout_file": "04_B08_bug2_missing_enum_arm_semantic_check.stdout",
+      "stdout_sha256": "832c8f90305c6d7ed7b105382598b8f4624ab70ea03a3d882c9c0616341154a3",
+      "stderr_file": "04_B08_bug2_missing_enum_arm_semantic_check.stderr",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "outputs": {}
+    },
+    {
+      "id": "05_B08_bug2_missing_enum_arm_rust_compile",
+      "bug": "B08_bug2_missing_enum_arm",
+      "language": "rust",
+      "stage": "compile",
+      "argv": [
+        "rustc",
+        "B08_bug2_missing_enum_arm.rs",
+        "-o",
+        "B08_bug2_missing_enum_arm_rs"
+      ],
+      "cwd": "<run dir>",
+      "exit": 1,
+      "timed_out": false,
+      "stdout_file": "05_B08_bug2_missing_enum_arm_rust_compile.stdout",
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_file": "05_B08_bug2_missing_enum_arm_rust_compile.stderr",
+      "stderr_sha256": "bb4208e28a43e11af212cb66c86dae4522b19e88aa0451fe417a498318d03a92",
+      "outputs": {
+        "B08_bug2_missing_enum_arm_rs": null
+      }
+    },
+    {
+      "id": "06_B08_bug2_missing_enum_arm_python_run",
+      "bug": "B08_bug2_missing_enum_arm",
+      "language": "python",
+      "stage": "run",
+      "argv": [
+        "python3",
+        "B08_bug2_missing_enum_arm.py"
+      ],
+      "cwd": "<run dir>",
+      "exit": 0,
+      "timed_out": false,
+      "stdout_file": "06_B08_bug2_missing_enum_arm_python_run.stdout",
+      "stdout_sha256": "af5d8a21858f42808c9bcc17012b77bcc2fd6ab3b071dbd4a05f13f410470541",
+      "stderr_file": "06_B08_bug2_missing_enum_arm_python_run.stderr",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "outputs": {}
+    },
+    {
+      "id": "07_B08_bug3_oob_index_semantic_check",
+      "bug": "B08_bug3_oob_index",
+      "language": "semantic",
+      "stage": "check",
+      "argv": [
+        "./smc",
+        "check",
+        "B08_bug3_oob_index.sm",
+        "--format",
+        "json"
+      ],
+      "cwd": "<run dir>",
+      "exit": 0,
+      "timed_out": false,
+      "stdout_file": "07_B08_bug3_oob_index_semantic_check.stdout",
+      "stdout_sha256": "2142a8e2541c02110242bbcf313d3fbf90bb6256c9714e0da7abf23fcf2de814",
+      "stderr_file": "07_B08_bug3_oob_index_semantic_check.stderr",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "outputs": {}
+    },
+    {
+      "id": "08_B08_bug3_oob_index_semantic_compile",
+      "bug": "B08_bug3_oob_index",
+      "language": "semantic",
+      "stage": "compile",
+      "argv": [
+        "./smc",
+        "compile",
+        "B08_bug3_oob_index.sm",
+        "-o",
+        "B08_bug3_oob_index.smc",
+        "--opt-level",
+        "O1"
+      ],
+      "cwd": "<run dir>",
+      "exit": 0,
+      "timed_out": false,
+      "stdout_file": "08_B08_bug3_oob_index_semantic_compile.stdout",
+      "stdout_sha256": "beea6e8af82d4747dddcbb511119b0e8e3d39011b8a976d2362926d27646439e",
+      "stderr_file": "08_B08_bug3_oob_index_semantic_compile.stderr",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "outputs": {
+        "B08_bug3_oob_index.smc": "23dfcf6ac421c9ea902a1135cb7f3a8246171210798b9d97a8ee3afb18efddef"
+      }
+    },
+    {
+      "id": "09_B08_bug3_oob_index_semantic_run",
+      "bug": "B08_bug3_oob_index",
+      "language": "semantic",
+      "stage": "run",
+      "argv": [
+        "./smc",
+        "run-smc",
+        "B08_bug3_oob_index.smc"
+      ],
+      "cwd": "<run dir>",
+      "exit": 1,
+      "timed_out": false,
+      "stdout_file": "09_B08_bug3_oob_index_semantic_run.stdout",
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_file": "09_B08_bug3_oob_index_semantic_run.stderr",
+      "stderr_sha256": "00a0eb6a7a8b367b782bb3009027ef60db660ba04ab8bc8069f19c5c89e7d62b",
+      "outputs": {}
+    },
+    {
+      "id": "10_B08_bug3_oob_index_rust_compile",
+      "bug": "B08_bug3_oob_index",
+      "language": "rust",
+      "stage": "compile",
+      "argv": [
+        "rustc",
+        "B08_bug3_oob_index.rs",
+        "-o",
+        "B08_bug3_oob_index_rs"
+      ],
+      "cwd": "<run dir>",
+      "exit": 0,
+      "timed_out": false,
+      "stdout_file": "10_B08_bug3_oob_index_rust_compile.stdout",
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_file": "10_B08_bug3_oob_index_rust_compile.stderr",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "outputs": {
+        "B08_bug3_oob_index_rs": "d0186d83fd1c5e9b9e0c10acfc82c1dd6ff8a80b788d2c2e7c940f0554cde912"
+      }
+    },
+    {
+      "id": "11_B08_bug3_oob_index_rust_run",
+      "bug": "B08_bug3_oob_index",
+      "language": "rust",
+      "stage": "run",
+      "argv": [
+        "./B08_bug3_oob_index_rs"
+      ],
+      "cwd": "<run dir>",
+      "exit": 101,
+      "timed_out": false,
+      "stdout_file": "11_B08_bug3_oob_index_rust_run.stdout",
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_file": "11_B08_bug3_oob_index_rust_run.stderr",
+      "stderr_sha256": "518259b6bcd6132556ce76a44f022b74bdbb444b9a68dca46b0fbdb73da55aef",
+      "outputs": {}
+    },
+    {
+      "id": "12_B08_bug3_oob_index_python_run",
+      "bug": "B08_bug3_oob_index",
+      "language": "python",
+      "stage": "run",
+      "argv": [
+        "python3",
+        "B08_bug3_oob_index.py"
+      ],
+      "cwd": "<run dir>",
+      "exit": 1,
+      "timed_out": false,
+      "stdout_file": "12_B08_bug3_oob_index_python_run.stdout",
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_file": "12_B08_bug3_oob_index_python_run.stderr",
+      "stderr_sha256": "919273f404e2b51090aaaa8f6e6df33ab290e580aee123da05067c9a784de4fe",
+      "outputs": {}
+    },
+    {
+      "id": "13_B08_bug4_type_mismatch_call_semantic_check",
+      "bug": "B08_bug4_type_mismatch_call",
+      "language": "semantic",
+      "stage": "check",
+      "argv": [
+        "./smc",
+        "check",
+        "B08_bug4_type_mismatch_call.sm",
+        "--format",
+        "json"
+      ],
+      "cwd": "<run dir>",
+      "exit": 1,
+      "timed_out": false,
+      "stdout_file": "13_B08_bug4_type_mismatch_call_semantic_check.stdout",
+      "stdout_sha256": "546e183fd03556b8688ebafc2913e2d8161639d4104cda77ea4c40000138e983",
+      "stderr_file": "13_B08_bug4_type_mismatch_call_semantic_check.stderr",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "outputs": {}
+    },
+    {
+      "id": "14_B08_bug4_type_mismatch_call_rust_compile",
+      "bug": "B08_bug4_type_mismatch_call",
+      "language": "rust",
+      "stage": "compile",
+      "argv": [
+        "rustc",
+        "B08_bug4_type_mismatch_call.rs",
+        "-o",
+        "B08_bug4_type_mismatch_call_rs"
+      ],
+      "cwd": "<run dir>",
+      "exit": 1,
+      "timed_out": false,
+      "stdout_file": "14_B08_bug4_type_mismatch_call_rust_compile.stdout",
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_file": "14_B08_bug4_type_mismatch_call_rust_compile.stderr",
+      "stderr_sha256": "de522937332302e0cf71ee055cb11ba3777e61d1e988a427acb36de370bb9b9d",
+      "outputs": {
+        "B08_bug4_type_mismatch_call_rs": null
+      }
+    },
+    {
+      "id": "15_B08_bug4_type_mismatch_call_python_run",
+      "bug": "B08_bug4_type_mismatch_call",
+      "language": "python",
+      "stage": "run",
+      "argv": [
+        "python3",
+        "B08_bug4_type_mismatch_call.py"
+      ],
+      "cwd": "<run dir>",
+      "exit": 0,
+      "timed_out": false,
+      "stdout_file": "15_B08_bug4_type_mismatch_call_python_run.stdout",
+      "stdout_sha256": "8fbfec21acf8f74313698199401f9eb352920bd889b4865b272e657167808aa0",
+      "stderr_file": "15_B08_bug4_type_mismatch_call_python_run.stderr",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "outputs": {}
+    }
+  ]
+}

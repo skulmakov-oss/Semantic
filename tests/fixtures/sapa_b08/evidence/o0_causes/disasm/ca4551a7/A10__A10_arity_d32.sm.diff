@@ -1,0 +1,136 @@
+--- parent
++++ commit
+@@ -1,4 +1,4 @@
+ SEMCOD27 epoch=0.28 caps=0x7fffffff
+-fn main: code=671 bytes, strings=12, debug=0
++fn main: code=612 bytes, strings=12, debug=0
+   0000: LOAD_I32 r0, 32
+   0007: STORE_VAR s0, r0
+@@ -11,69 +11,60 @@
+   0031: TUPLE_GET r6, r5, 0
+   0038: TUPLE_GET r7, r5, 1
+-  003f: TUPLE_GET r8, r5, 2
+-  0046: LOAD_I32 r9, 1
+-  004d: STORE_VAR s2, r6
+-  0052: LOAD_VAR r13, s2
+-  0057: JMP_IF r8, 99
+-  005e: JMP 118
+-  0063: CMP_I32_LE r10, r13, r7
+-  006a: JMP_IF r10, 137
+-  0071: JMP 267
+-  0076: CMP_I32_LT r10, r13, r7
+-  007d: JMP_IF r10, 137
+-  0084: JMP 267
+-  0089: STORE_VAR s3, r13
+-  008e: LOAD_VAR r14, s1
+-  0093: LOAD_TEXT r15, "\"r\""
+-  0098: LOAD_VAR r16, s3
+-  009d: CALL dst?1 r17 fn#5 argc=1
+-  00a7: CONCAT_TEXT r18, r15, r17
+-  00ae: LOAD_TEXT r19, "\"e\""
+-  00b3: LOAD_VAR r20, s3
+-  00b8: CALL dst?1 r21 fn#5 argc=1
+-  00c2: CONCAT_TEXT r22, r19, r21
+-  00c9: MAKE_RECORD r23, RoleVal, [r18, r22]
+-  00d4: SEQUENCE_PUSH r24, r14, r23
+-  00db: STORE_VAR s1, r24
+-  00e0: LOAD_VAR r25, s2
+-  00e5: CMP_EQ r11, r25, r7
+-  00ec: BOOL_AND r12, r11, r8
+-  00f3: JMP_IF r12, 267
+-  00fa: ADD_I32 r26, r25, r9
+-  0101: STORE_VAR s2, r26
+-  0106: JMP 82
+-  010b: MAP_EMPTY r27
+-  010e: STORE_VAR s8, r27
+-  0113: LOAD_VAR r28, s1
+-  0118: LOAD_I32 r29, 0
+-  011f: LOAD_I32 r30, 1
+-  0126: STORE_VAR s9, r29
+-  012b: SEQUENCE_LEN r31, r28
+-  0130: LOAD_VAR r32, s9
+-  0135: CMP_I32_LT r33, r32, r31
+-  013c: JMP_IF r33, 328
+-  0143: JMP 433
+-  0148: SEQUENCE_GET r34, r28, r32
+-  014f: STORE_VAR s10, r34
+-  0154: LOAD_VAR r36, s8
+-  0159: LOAD_VAR r37, s10
+-  015e: RECORD_GET r38, r37, RoleVal, 0
+-  0167: MAP_CONTAINS r39, r36, r38
+-  016e: BOOL_NOT r40, r39
+-  0173: ASSERT r40
+-  0176: LOAD_VAR r41, s8
+-  017b: LOAD_VAR r42, s10
+-  0180: RECORD_GET r43, r42, RoleVal, 0
+-  0189: LOAD_BOOL r44, 1
+-  018d: MAP_SET r45, r41, r43, r44
+-  0196: STORE_VAR s8, r45
+-  019b: LOAD_VAR r32, s9
+-  01a0: ADD_I32 r35, r32, r30
+-  01a7: STORE_VAR s9, r35
+-  01ac: JMP 304
+-  01b1: LOAD_VAR r46, s8
+-  01b6: CALL dst?1 r47 fn#11 argc=1
+-  01c0: LOAD_VAR r48, s0
+-  01c5: CMP_EQ r49, r47, r48
+-  01cc: ASSERT r49
+-  01cf: RET
++  003f: LOAD_I32 r9, 1
++  0046: STORE_VAR s2, r6
++  004b: LOAD_VAR r13, s2
++  0050: CMP_I32_LT r10, r13, r7
++  0057: JMP_IF r10, 99
++  005e: JMP 208
++  0063: STORE_VAR s3, r13
++  0068: LOAD_VAR r14, s1
++  006d: LOAD_TEXT r15, "\"r\""
++  0072: LOAD_VAR r16, s3
++  0077: CALL dst?1 r17 fn#5 argc=1
++  0081: CONCAT_TEXT r18, r15, r17
++  0088: LOAD_TEXT r19, "\"e\""
++  008d: LOAD_VAR r20, s3
++  0092: CALL dst?1 r21 fn#5 argc=1
++  009c: CONCAT_TEXT r22, r19, r21
++  00a3: MAKE_RECORD r23, RoleVal, [r18, r22]
++  00ae: SEQUENCE_PUSH r24, r14, r23
++  00b5: STORE_VAR s1, r24
++  00ba: LOAD_VAR r25, s2
++  00bf: ADD_I32 r26, r25, r9
++  00c6: STORE_VAR s2, r26
++  00cb: JMP 75
++  00d0: MAP_EMPTY r27
++  00d3: STORE_VAR s8, r27
++  00d8: LOAD_VAR r28, s1
++  00dd: LOAD_I32 r29, 0
++  00e4: LOAD_I32 r30, 1
++  00eb: STORE_VAR s9, r29
++  00f0: SEQUENCE_LEN r31, r28
++  00f5: LOAD_VAR r32, s9
++  00fa: CMP_I32_LT r33, r32, r31
++  0101: JMP_IF r33, 269
++  0108: JMP 374
++  010d: SEQUENCE_GET r34, r28, r32
++  0114: STORE_VAR s10, r34
++  0119: LOAD_VAR r36, s8
++  011e: LOAD_VAR r37, s10
++  0123: RECORD_GET r38, r37, RoleVal, 0
++  012c: MAP_CONTAINS r39, r36, r38
++  0133: BOOL_NOT r40, r39
++  0138: ASSERT r40
++  013b: LOAD_VAR r41, s8
++  0140: LOAD_VAR r42, s10
++  0145: RECORD_GET r43, r42, RoleVal, 0
++  014e: LOAD_BOOL r44, 1
++  0152: MAP_SET r45, r41, r43, r44
++  015b: STORE_VAR s8, r45
++  0160: LOAD_VAR r32, s9
++  0165: ADD_I32 r35, r32, r30
++  016c: STORE_VAR s9, r35
++  0171: JMP 245
++  0176: LOAD_VAR r46, s8
++  017b: CALL dst?1 r47 fn#11 argc=1
++  0185: LOAD_VAR r48, s0
++  018a: CMP_EQ r49, r47, r48
++  0191: ASSERT r49
++  0194: RET

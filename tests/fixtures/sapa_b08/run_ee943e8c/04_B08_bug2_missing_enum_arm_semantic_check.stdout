@@ -1,0 +1,42 @@
+{
+  "schema": "semantic.diagnostics",
+  "schema_version": 1,
+  "status": "failed",
+  "sources": [
+    {
+      "index": 0,
+      "path": "B08_bug2_missing_enum_arm.sm",
+      "identity": null
+    }
+  ],
+  "diagnostics": [
+    {
+      "code": "E0201",
+      "severity": "error",
+      "family": "frontend",
+      "message": "non-exhaustive match for enum 'Mode'; missing variants: Fault",
+      "source": 0,
+      "range": {
+        "start": {
+          "offset": 69,
+          "line": 3,
+          "column": 11
+        },
+        "end": {
+          "offset": 70,
+          "line": 3,
+          "column": 12
+        }
+      },
+      "related": [],
+      "notes": [],
+      "fix": null,
+      "cause": null
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0
+  },
+  "failure": null
+}

@@ -1,0 +1,11 @@
+built   0 f9db74b6 distinct=21
+built  44 5ea469c1 distinct=21
+built  22 ec1bca2c distinct=21
+built  33 1ee08dd1 distinct=21
+built  27 1850b6b4 distinct=21
+built  30 375ed028 distinct=21
+built  28 ca4551a7 distinct=21
+built  31 9fd8f4cb distinct=21
+built  32 76218237 distinct=21
+ca4551a7 20 ['A01/A01_main.sm', 'A01/A01_neg_false_law.sm', 'A02/A02_main.sm', 'A05/A05_main.sm', 'A08/A08_flat.sm', 'A10/A10_alg_n10.sm', 'A10/A10_alg_n2.sm', 'A10/A10_alg_n4.sm', 'A10/A10_alg_n6.sm', 'A10/A10_alg_n8.sm', 'A10/A10_arity_d16.sm', 'A10/A10_arity_d2.sm', 'A10/A10_arity_d32.sm', 'A10/A10_arity_d4.sm', 'A10/A10_arity_d8.sm', 'A10/A10_ctx_c16.sm', 'A10/A10_ctx_c256.sm', 'A10/A10_ctx_c4.sm', 'A10/A10_ctx_c64.sm', 'daix/B01/B01.sm']
+76218237 3 ['A01/A01_main.sm', 'A01/A01_neg_false_law.sm', 'A09/A09_quota_frames.sm']
