@@ -1,0 +1,18 @@
+--- parent
++++ commit
+@@ -19,9 +19,9 @@
+   002b: RET r4
+   002f: JMP 52
+-  0034: LOAD_I32 r5, 1
+-  003b: LOAD_VAR r6, s0
+-  0040: LOAD_I32 r7, 1
+-  0047: SUB_I32 r8, r6, r7
+-  004e: CALL dst?1 r9 fn#1 argc=1
+-  0058: ADD_I32 r10, r5, r9
++  0034: LOAD_VAR r5, s0
++  0039: LOAD_I32 r6, 1
++  0040: SUB_I32 r7, r5, r6
++  0047: CALL dst?1 r8 fn#1 argc=1
++  0051: LOAD_I32 r9, 1
++  0058: ADD_I32 r10, r9, r8
+   005f: RET r10

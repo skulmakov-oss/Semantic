@@ -1,0 +1,23 @@
+{
+ "A01/A01_main.sm": {
+  "parent_sha256": "8d1058f36e2f53d189682e812504c75f15c44822979188dbec8e9b1074585e93",
+  "commit_sha256": "915e96c242b9b019049f8e933ccd8c952765caade93e16f5c07b0965159a198c",
+  "diff_lines": 46,
+  "removed": {},
+  "added": {}
+ },
+ "A01/A01_neg_false_law.sm": {
+  "parent_sha256": "c129a77264b1f3288d12fa7a49e1bd983c1e530953dd94638a474e33fe06b9be",
+  "commit_sha256": "f435b106a5aef7d18888b07a1bf8032493d1c975b605ed4fddda5b5900c40440",
+  "diff_lines": 24,
+  "removed": {},
+  "added": {}
+ },
+ "A09/A09_quota_frames.sm": {
+  "parent_sha256": "5081d3f7560911276f57cb26afc8444da385b41a56aeba95633c691d0731cbfa",
+  "commit_sha256": "0efa7226bd5932c4ed200c6504fbcc3801fe5621b90e1cdb7a1ead1ec7cbcb59",
+  "diff_lines": 18,
+  "removed": {},
+  "added": {}
+ }
+}

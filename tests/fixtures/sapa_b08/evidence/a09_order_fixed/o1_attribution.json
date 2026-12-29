@@ -1,0 +1,2322 @@
+{
+ "vm_smc_sha256": "ec01bde6d6926be128d97263cae73629cf09e2a6f431375e69487d72f7074a04",
+ "compilers": {
+  "pre3a1e36f4": "65e9d52a8eb4df01ccd3fd06744727b8617bcb55e3fa608ccc8d90fff6a50bd6",
+  "at3a1e36f4": "6dbac7af753c8621ec05d12f04b329a299c7198c1fd112e75e88740a726a81a9"
+ },
+ "programs": {
+  "deep_left_trap_right.sm": "9370a2e4478bed16f44ff7635c2f778c5c82d99df174b63ce314c9514426c043",
+  "lit_left_add.sm": "a62cf15de6eec5ebe6c05dc968025f2f21f8700ff558dba6da0c74fa0fa1186a",
+  "lit_left_eq.sm": "0f197b90a26505dd2b135391b6dd0ed66964f85a851e28c19056f8810b6efa43",
+  "lit_left_lt.sm": "92b7c3492fa47655580919ab1387c5331797a92ac930d55b7167552eefac21f8",
+  "lit_left_mul.sm": "774c297d8a4b4cb66c1a517be6515677ba316b8da73ba863d1f7db83e23c4033",
+  "lit_left_sub.sm": "bff16bebd19755f13d654cd735653827d3a7a8a2f684b175d16d576396552312",
+  "lit_right_add.sm": "3f765537a9117cdc68370aa14044855a5b912ef25bef4421d2597cfb5f218f55",
+  "neg_lit_left_add.sm": "f71f81d119e193181981b159940a503df7e31bc6379df2224b3a4723e360da34",
+  "nested_lit_left.sm": "7085fbecfba298503f61cb449dbe01c94c146a6bb305a515abd12ffdbfd006a7",
+  "trap_left_deep_right.sm": "1c064f76df1b3ffe1760a16665826c505948a678c274e314f89f31009db3fd05"
+ },
+ "rows": [
+  {
+   "program": "deep_left_trap_right.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "e7d0d9a7b0dd649f20e1b5fc566564896b3328e8a0350f2f39eff00d41330d89",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      102
+     ],
+     [
+      "trap:DivisionByZero",
+      103,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      7
+     ],
+     [
+      "trap:DivisionByZero",
+      8,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "quota:Calls",
+      1,
+      7
+     ],
+     [
+      "trap:DivisionByZero",
+      8,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 103,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 8,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 8,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "deep_left_trap_right.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "9205e676abbf7bf18f2a6c0e56fc2718e3f1538d586c227c29cef55addf94313",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      96
+     ],
+     [
+      "trap:DivisionByZero",
+      97,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      7
+     ],
+     [
+      "trap:DivisionByZero",
+      8,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "quota:Calls",
+      1,
+      7
+     ],
+     [
+      "trap:DivisionByZero",
+      8,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 97,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 8,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 8,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "deep_left_trap_right.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "e7d0d9a7b0dd649f20e1b5fc566564896b3328e8a0350f2f39eff00d41330d89",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      102
+     ],
+     [
+      "trap:DivisionByZero",
+      103,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      7
+     ],
+     [
+      "trap:DivisionByZero",
+      8,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "quota:Calls",
+      1,
+      7
+     ],
+     [
+      "trap:DivisionByZero",
+      8,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 103,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 8,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 8,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "deep_left_trap_right.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "c79f3813b29616b5c08d5ec3974c0eb24861cb14a9ca393d0ea25e2e2ee9fbd0",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      80
+     ],
+     [
+      "trap:DivisionByZero",
+      81,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      7
+     ],
+     [
+      "trap:DivisionByZero",
+      8,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "quota:Calls",
+      1,
+      7
+     ],
+     [
+      "trap:DivisionByZero",
+      8,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 81,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 8,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 8,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_add.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "4f2190beba9f80ba0aec7d07c52d41bb928b8be1d300770a8f38c403d960af68",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_add.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "e3a4900c545406bfab95f239e824417b6a61b1a4641a44fd6ab89c063c31216d",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_add.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "4f2190beba9f80ba0aec7d07c52d41bb928b8be1d300770a8f38c403d960af68",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_add.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "58edec105a840a798ec4d2652e135da4b9fb7b59a63f7e48544302bec262e744",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      6
+     ],
+     [
+      "trap:DivisionByZero",
+      7,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 7,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_eq.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "4e76d149468ce0a110529ff4c1374adff01cee5fb754ee3d6cf741ddb56aa4c7",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_eq.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "efd6966e0612cc69b7717724e0c6ddcaee86d4448e107202ebecd661f42ef929",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_eq.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "4e76d149468ce0a110529ff4c1374adff01cee5fb754ee3d6cf741ddb56aa4c7",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_eq.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "9c3647eebb02058caabf0b30fe741b7339afce691c71dfc25d73268b9f1be5a9",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      6
+     ],
+     [
+      "trap:DivisionByZero",
+      7,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 7,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_lt.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "57ddb9dbda67a26c1cef3eebf62ecdc2c98d3850d3b4d58a6161f6ca955fe941",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_lt.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "b2571143707601d21971d9da063028f717023547ee4f7b13442aba8f8aa6d5d9",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_lt.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "57ddb9dbda67a26c1cef3eebf62ecdc2c98d3850d3b4d58a6161f6ca955fe941",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_lt.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "2177093fb4c96864ed63209eef623e5f4776c8133b9e1a27a087d12cb4ddd3ee",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      6
+     ],
+     [
+      "trap:DivisionByZero",
+      7,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 7,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_mul.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "b262525f59322149954e4a731bd2481ba0166a6ff46948261d1df5c4cc3c79c9",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_mul.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "22c1d26ef77cbe3edd71777f43229375fd32a894c058aa82e9986262c5807b1d",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_mul.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "b262525f59322149954e4a731bd2481ba0166a6ff46948261d1df5c4cc3c79c9",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_mul.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "3899217751e42f09360bfaade99ee4f2aaf4c5f77c2f727dc75d01624879d5b1",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      6
+     ],
+     [
+      "trap:DivisionByZero",
+      7,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 7,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_sub.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "9fd79f284933fae08ca31aacff90ed117103d4b49d76262c96cdd5d35a566f8b",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_sub.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "f7eac6f5f690dd97c3bc56dd38304f275030af9c5d374113de59c50857e83176",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_sub.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "9fd79f284933fae08ca31aacff90ed117103d4b49d76262c96cdd5d35a566f8b",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_left_sub.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "7992f7e38df23144cdf1f8ea5c05c777bcbdefb8ed39953fe489b9d47e0c24ec",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      6
+     ],
+     [
+      "trap:DivisionByZero",
+      7,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 7,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_right_add.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "46b04d8dc27e646c7bfeff0f2c4f7322984ad5ec21bba16f77e582ad505b7813",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_right_add.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "866569acde3c0324201339c5ebdc46269ee74296a35781858372bdd69864a5fa",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_right_add.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "46b04d8dc27e646c7bfeff0f2c4f7322984ad5ec21bba16f77e582ad505b7813",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "lit_right_add.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "69fb8c7c7ba26b9c40553b22c0e3f10ef5bae62b3437e46f5314f132c7056869",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      6
+     ],
+     [
+      "trap:DivisionByZero",
+      7,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 7,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "neg_lit_left_add.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "aa1067ec6f42b94b74824723b86064d92b9fb94ab365278fbe0a900b45cfe006",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "neg_lit_left_add.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "6ef96fd15c727bde518c6d39c9abadc1f9ea53f24d865f7828533ad8965b4bda",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "neg_lit_left_add.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "aa1067ec6f42b94b74824723b86064d92b9fb94ab365278fbe0a900b45cfe006",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "neg_lit_left_add.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "f631c94aa50ec1fa8d8bd3d84d67155b1046215cfd2696c836330fda4b88fe11",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      6
+     ],
+     [
+      "trap:DivisionByZero",
+      7,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 7,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "nested_lit_left.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "9b77326029cfaf16674866b94034e311bc811381fe2218a0bed9fb84d053e663",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "nested_lit_left.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "c6c1736a3309d47807f3ba3197be1ad507f66a8c96ab96b85aaa6d4bac57a371",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "nested_lit_left.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "9b77326029cfaf16674866b94034e311bc811381fe2218a0bed9fb84d053e663",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "nested_lit_left.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "eaab2b0194279cda0b23517e5ddadcea423c403e5742436c72dbe111ada76691",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      6
+     ],
+     [
+      "trap:DivisionByZero",
+      7,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 7,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "trap_left_deep_right.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "8a28557c338f3c524c8fa9fa220977dc3742f01d6bdc56dbdd63a137801512ff",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "trap_left_deep_right.sm",
+   "compiler": "pre3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "ff04a863569c40ed8ffdb876da043c869431124df8559bca00aae07e5789fab8",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "trap_left_deep_right.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O0",
+   "compile_exit": 0,
+   "artifact_sha256": "8a28557c338f3c524c8fa9fa220977dc3742f01d6bdc56dbdd63a137801512ff",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      9
+     ],
+     [
+      "trap:DivisionByZero",
+      10,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 10,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  },
+  {
+   "program": "trap_left_deep_right.sm",
+   "compiler": "at3a1e36f4",
+   "opt": "O1",
+   "compile_exit": 0,
+   "artifact_sha256": "bc73e0757ed2bf3e33f041ef0a7048a74bde284bc14af6692ad675e1e38a1359",
+   "runs": {
+    "default": [
+     "trap:DivisionByZero"
+    ],
+    "--max-steps": [
+     [
+      "quota:Steps",
+      1,
+      6
+     ],
+     [
+      "trap:DivisionByZero",
+      7,
+      200
+     ]
+    ],
+    "--max-frames": [
+     [
+      "quota:Frames",
+      1,
+      1
+     ],
+     [
+      "trap:DivisionByZero",
+      2,
+      8
+     ]
+    ],
+    "--max-calls": [
+     [
+      "trap:DivisionByZero",
+      1,
+      8
+     ]
+    ]
+   },
+   "threshold": {
+    "--max-steps": {
+     "from": 7,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-frames": {
+     "from": 2,
+     "outcome": "trap:DivisionByZero"
+    },
+    "--max-calls": {
+     "from": 1,
+     "outcome": "trap:DivisionByZero"
+    }
+   }
+  }
+ ],
+ "ok": true
+}

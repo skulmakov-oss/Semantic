@@ -1,0 +1,15 @@
+fn div(a: i32, b: i32) -> i32 {
+    return a / b;
+}
+fn deep(n: i32) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    return deep(n - 1) + 1;
+}
+fn main() {
+    let zero = 0;
+    let x = 1 + (2 + div(1, zero));
+    let _ = x;
+    return;
+}

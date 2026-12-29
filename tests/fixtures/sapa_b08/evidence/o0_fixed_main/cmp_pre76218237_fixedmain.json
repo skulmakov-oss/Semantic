@@ -1,0 +1,1418 @@
+{
+  "script_revision": "R1",
+  "baseline_smc_sha256": "78ecacca635ee948c78e6eb6dcd139d8c7e01ac4ffd1d09a99c58f65752a2e59",
+  "candidate_smc_sha256": "ec01bde6d6926be128d97263cae73629cf09e2a6f431375e69487d72f7074a04",
+  "probes": 78,
+  "counts": {
+    "baseline_does_not_compile": 12,
+    "identical": 63,
+    "baseline_does_not_compile; candidate_compiles": 3
+  },
+  "ok": true,
+  "rows": [
+    {
+      "probe": "A01/A01_core.sm",
+      "baseline": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A01_core.sm': at 0: program must define fn main()\nno artifact was written to 'A01_core.base.O0.smc'\n",
+        "status": "fail"
+      },
+      "candidate": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A01_core.sm': at 0: program must define fn main()\nno artifact was written to 'A01_core.cand.O0.smc'\n",
+        "status": "fail"
+      },
+      "verdict": "baseline_does_not_compile"
+    },
+    {
+      "probe": "A01/A01_counterexample_closure_compose.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "3ea49e0bb6ea529e43bce078429d8743b149aa261e8a6f0fdacc2ad39ad3ef44",
+        "artifact_bytes": 731,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "3ea49e0bb6ea529e43bce078429d8743b149aa261e8a6f0fdacc2ad39ad3ef44",
+        "artifact_bytes": 731,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A01/A01_main.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "8d1058f36e2f53d189682e812504c75f15c44822979188dbec8e9b1074585e93",
+        "artifact_bytes": 14751,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "8d1058f36e2f53d189682e812504c75f15c44822979188dbec8e9b1074585e93",
+        "artifact_bytes": 14751,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A01/A01_neg_false_law.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "c129a77264b1f3288d12fa7a49e1bd983c1e530953dd94638a474e33fe06b9be",
+        "artifact_bytes": 8768,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "c129a77264b1f3288d12fa7a49e1bd983c1e530953dd94638a474e33fe06b9be",
+        "artifact_bytes": 8768,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A02/A02_hyperrel.sm",
+      "baseline": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A02_hyperrel.sm': at 0: program must define fn main()\nno artifact was written to 'A02_hyperrel.base.O0.smc'\n",
+        "status": "fail"
+      },
+      "candidate": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A02_hyperrel.sm': at 0: program must define fn main()\nno artifact was written to 'A02_hyperrel.cand.O0.smc'\n",
+        "status": "fail"
+      },
+      "verdict": "baseline_does_not_compile"
+    },
+    {
+      "probe": "A02/A02_main.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "1afedb4c2216df0d6ce3496be6b5e5c8969573326d148c79c07d34a763e5a7a5",
+        "artifact_bytes": 7360,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "1afedb4c2216df0d6ce3496be6b5e5c8969573326d148c79c07d34a763e5a7a5",
+        "artifact_bytes": 7360,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A03/A03_main.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "dc7e2c982caa19b000fc770aa6af984fbbaa16ff66caae16fe970256041ea122",
+        "artifact_bytes": 4266,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "dc7e2c982caa19b000fc770aa6af984fbbaa16ff66caae16fe970256041ea122",
+        "artifact_bytes": 4266,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A04/A04_main.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "8bd97753fbc995005cec38f902da5827cd9243b8b88add7697fb852e98a4ad90",
+        "artifact_bytes": 5584,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "8bd97753fbc995005cec38f902da5827cd9243b8b88add7697fb852e98a4ad90",
+        "artifact_bytes": 5584,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A05/A05_engine.sm",
+      "baseline": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A05_engine.sm': at 0: program must define fn main()\nno artifact was written to 'A05_engine.base.O0.smc'\n",
+        "status": "fail"
+      },
+      "candidate": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A05_engine.sm': at 0: program must define fn main()\nno artifact was written to 'A05_engine.cand.O0.smc'\n",
+        "status": "fail"
+      },
+      "verdict": "baseline_does_not_compile"
+    },
+    {
+      "probe": "A05/A05_main.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "7d397e216aaf1be049dfe0741d099982b297eca0a7e7c7ab10f2cb99ea8e7216",
+        "artifact_bytes": 7162,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "7d397e216aaf1be049dfe0741d099982b297eca0a7e7c7ab10f2cb99ea8e7216",
+        "artifact_bytes": 7162,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A05/A05_rules_user.sm",
+      "baseline": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A05_rules_user.sm': at 0: program must define fn main()\nno artifact was written to 'A05_rules_user.base.O0.smc'\n",
+        "status": "fail"
+      },
+      "candidate": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A05_rules_user.sm': at 0: program must define fn main()\nno artifact was written to 'A05_rules_user.cand.O0.smc'\n",
+        "status": "fail"
+      },
+      "verdict": "baseline_does_not_compile"
+    },
+    {
+      "probe": "A06/A06_main.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "5864f331edaedaee55444743e2a16e06bc0fe567f2006ed53b5a5cb69688b66e",
+        "artifact_bytes": 6812,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "5864f331edaedaee55444743e2a16e06bc0fe567f2006ed53b5a5cb69688b66e",
+        "artifact_bytes": 6812,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A07/A07_dsl_main.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "2d89e228e3089a74da9de19f8a5256e3c12ef151a80b046f61ef5fdeedc9ddd9",
+        "artifact_bytes": 4818,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "2d89e228e3089a74da9de19f8a5256e3c12ef151a80b046f61ef5fdeedc9ddd9",
+        "artifact_bytes": 4818,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A07/A07_neg_compound_unit.sm",
+      "baseline": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A07_neg_compound_unit.sm': at 39: expected ']' after unit annotation\nno artifact was written to 'A07_neg_compound_unit.base.O0.smc'\n",
+        "status": "fail"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "5b8885f450f28c4354baddc6ff1e3514a5d38f11f7a9fa2aad7ddef5cb9786e3",
+        "artifact_bytes": 179,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "baseline_does_not_compile; candidate_compiles"
+    },
+    {
+      "probe": "A07/A07_neg_macro.sm",
+      "baseline": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A07_neg_macro.sm': at 0: NO SURFACE CLAIM: this input establishes no top-level evidence for either the Logos or RustLike grammar\nno artifact was written to 'A07_neg_macro.base.O0.smc'\n",
+        "status": "fail"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "73a23b307f08154c9f3ef35fda96bad341466bbf15df43e79253d012e7ff4024",
+        "artifact_bytes": 89,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "baseline_does_not_compile; candidate_compiles"
+    },
+    {
+      "probe": "A07/A07_neg_priv_escalation.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "7671f6f2b609c49a3f5b44b3a5f6d799fc82a3c86b939b00cb6d1113f9ce64f6",
+        "artifact_bytes": 180,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "7671f6f2b609c49a3f5b44b3a5f6d799fc82a3c86b939b00cb6d1113f9ce64f6",
+        "artifact_bytes": 180,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A07/A07_neg_schema_as_type.sm",
+      "baseline": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A07_neg_schema_as_type.sm': at 0: unknown nominal type 'WireMsg'\nno artifact was written to 'A07_neg_schema_as_type.base.O0.smc'\n",
+        "status": "fail"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "065f6e750323759ce7f8d8b3d84aa12cadf66fe818811a3b0baaa03321f380ff",
+        "artifact_bytes": 164,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "baseline_does_not_compile; candidate_compiles"
+    },
+    {
+      "probe": "A08/A08_flat.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "9408f78fdb2e24fa79db53d800ed846e218cf04904fd5ed5a85aa2ca8ac03df2",
+        "artifact_bytes": 1269,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "9408f78fdb2e24fa79db53d800ed846e218cf04904fd5ed5a85aa2ca8ac03df2",
+        "artifact_bytes": 1269,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A08/A08_main.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "43dfca60ae90a76f502644ff81ef15038ceda77d21cee87520976f6feaadb079",
+        "artifact_bytes": 8481,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "43dfca60ae90a76f502644ff81ef15038ceda77d21cee87520976f6feaadb079",
+        "artifact_bytes": 8481,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A08/A08_meaning.sm",
+      "baseline": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A08_meaning.sm': at 0: program must define fn main()\nno artifact was written to 'A08_meaning.base.O0.smc'\n",
+        "status": "fail"
+      },
+      "candidate": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A08_meaning.sm': at 0: program must define fn main()\nno artifact was written to 'A08_meaning.cand.O0.smc'\n",
+        "status": "fail"
+      },
+      "verdict": "baseline_does_not_compile"
+    },
+    {
+      "probe": "A08/A08_model.sm",
+      "baseline": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A08_model.sm': at 0: program must define fn main()\nno artifact was written to 'A08_model.base.O0.smc'\n",
+        "status": "fail"
+      },
+      "candidate": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A08_model.sm': at 0: program must define fn main()\nno artifact was written to 'A08_model.cand.O0.smc'\n",
+        "status": "fail"
+      },
+      "verdict": "baseline_does_not_compile"
+    },
+    {
+      "probe": "A09/A09_div_zero.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "719462bcb44ca1ce88da5470ef52aaba7461cd2e999829a3cba4c5beccdb3583",
+        "artifact_bytes": 162,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "719462bcb44ca1ce88da5470ef52aaba7461cd2e999829a3cba4c5beccdb3583",
+        "artifact_bytes": 162,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A09/A09_empty_pop.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "18bbf4aec9907dc752441c7e8d936a7e583a632a77302921be7fe125529866ab",
+        "artifact_bytes": 125,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "18bbf4aec9907dc752441c7e8d936a7e583a632a77302921be7fe125529866ab",
+        "artifact_bytes": 125,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A09/A09_i32_wrap.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "1cf121dcdc7bc86a245279981a9a9a7888e8c6f3c196eee98c8b8421f2b53e4a",
+        "artifact_bytes": 276,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "1cf121dcdc7bc86a245279981a9a9a7888e8c6f3c196eee98c8b8421f2b53e4a",
+        "artifact_bytes": 276,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A09/A09_oob_seq.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "23454510842985a0cb28f7aedd502f4dca8704b74b837e0d5b9d5b3e019efa59",
+        "artifact_bytes": 152,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "23454510842985a0cb28f7aedd502f4dca8704b74b837e0d5b9d5b3e019efa59",
+        "artifact_bytes": 152,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A09/A09_quad_if_neg.sm",
+      "baseline": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A09_quad_if_neg.sm': at 32: if condition must be bool; explicit compare is required for quad\nno artifact was written to 'A09_quad_if_neg.base.O0.smc'\n",
+        "status": "fail"
+      },
+      "candidate": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'A09_quad_if_neg.sm': at 32: if condition must be bool; explicit compare is required for quad\nno artifact was written to 'A09_quad_if_neg.cand.O0.smc'\n",
+        "status": "fail"
+      },
+      "verdict": "baseline_does_not_compile"
+    },
+    {
+      "probe": "A09/A09_quota_frames.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "5081d3f7560911276f57cb26afc8444da385b41a56aeba95633c691d0731cbfa",
+        "artifact_bytes": 310,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "5081d3f7560911276f57cb26afc8444da385b41a56aeba95633c691d0731cbfa",
+        "artifact_bytes": 310,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A09/A09_quota_steps.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "0d3173b610cc1a702589a5f7c6fce515e0d5c51c738ec1960cdffe10036e48d4",
+        "artifact_bytes": 189,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "0d3173b610cc1a702589a5f7c6fce515e0d5c51c738ec1960cdffe10036e48d4",
+        "artifact_bytes": 189,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A09/A09_u32_overflow.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "f3d977d9a284ef20a35339db588d08ec54541f8ce8612f5610a887f0e6518414",
+        "artifact_bytes": 136,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "f3d977d9a284ef20a35339db588d08ec54541f8ce8612f5610a887f0e6518414",
+        "artifact_bytes": 136,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A09/A09_u32_underflow.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "14f075944a029bf817109d6899855ca1e00eed491a41f849944b19a8a81518a0",
+        "artifact_bytes": 136,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "14f075944a029bf817109d6899855ca1e00eed491a41f849944b19a8a81518a0",
+        "artifact_bytes": 136,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_alg_n10.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "613a2bac813398454aea0a9026fc2b5fc9e5a1ff30ab22fbf8be222af1c61eb8",
+        "artifact_bytes": 1242,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "613a2bac813398454aea0a9026fc2b5fc9e5a1ff30ab22fbf8be222af1c61eb8",
+        "artifact_bytes": 1242,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_alg_n2.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "d95cc82f72d649b56579da01fe26915c3c9d8c0d8203c288aced105ad1414e7f",
+        "artifact_bytes": 1242,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "d95cc82f72d649b56579da01fe26915c3c9d8c0d8203c288aced105ad1414e7f",
+        "artifact_bytes": 1242,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_alg_n4.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "29d9abc3a4e33e13a2681811f833d94b8438cf2a26bd0431067d6191094d6c69",
+        "artifact_bytes": 1242,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "29d9abc3a4e33e13a2681811f833d94b8438cf2a26bd0431067d6191094d6c69",
+        "artifact_bytes": 1242,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_alg_n6.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "4a3038108f9ac0828821579b0480431aa472f4a594b921ceccb12cba238b5b84",
+        "artifact_bytes": 1242,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "4a3038108f9ac0828821579b0480431aa472f4a594b921ceccb12cba238b5b84",
+        "artifact_bytes": 1242,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_alg_n8.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "11a675aaef001fb409e875c0d69628b67ce1bd1b844ec01041ea949782a1cdf1",
+        "artifact_bytes": 1242,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "11a675aaef001fb409e875c0d69628b67ce1bd1b844ec01041ea949782a1cdf1",
+        "artifact_bytes": 1242,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_arity_d16.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "e095f278619ee77ce440b84cc684374b8806951b8b838cefad153bcb733d62c0",
+        "artifact_bytes": 685,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "e095f278619ee77ce440b84cc684374b8806951b8b838cefad153bcb733d62c0",
+        "artifact_bytes": 685,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_arity_d2.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "1a216c4b58ecb21446b7a0e5bfb261da98d7fc6f5a60084dff54376fee8c09a2",
+        "artifact_bytes": 685,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "1a216c4b58ecb21446b7a0e5bfb261da98d7fc6f5a60084dff54376fee8c09a2",
+        "artifact_bytes": 685,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_arity_d32.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "f99da05559d6d5c12b050e47becbb41230864e71c26aeb38a0ee8e0662fc651a",
+        "artifact_bytes": 685,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "f99da05559d6d5c12b050e47becbb41230864e71c26aeb38a0ee8e0662fc651a",
+        "artifact_bytes": 685,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_arity_d4.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "01a01375784c2d8bfbab1ea554c84ac5dc81599cb9f1a9d8d5c8604a9159a9a3",
+        "artifact_bytes": 685,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "01a01375784c2d8bfbab1ea554c84ac5dc81599cb9f1a9d8d5c8604a9159a9a3",
+        "artifact_bytes": 685,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_arity_d8.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "e5a6f9c90425f4953bb4b22146a7ad7fd00015c5fed96b23e7c548b6be246141",
+        "artifact_bytes": 685,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "e5a6f9c90425f4953bb4b22146a7ad7fd00015c5fed96b23e7c548b6be246141",
+        "artifact_bytes": 685,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_ctx_c16.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "66284eb34de7e0ee859a69d0fb60347174b835a2c0e243823748541fb7416071",
+        "artifact_bytes": 854,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "66284eb34de7e0ee859a69d0fb60347174b835a2c0e243823748541fb7416071",
+        "artifact_bytes": 854,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_ctx_c256.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "374cc45bca59987fbfa46efdb51ab4d865d54005e6d76f230b9c7490e70ff3a7",
+        "artifact_bytes": 854,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "374cc45bca59987fbfa46efdb51ab4d865d54005e6d76f230b9c7490e70ff3a7",
+        "artifact_bytes": 854,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_ctx_c4.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "ed4a03ceff76d208aa325638f630b6af909337ca382e0f5d59fab7942fbbef23",
+        "artifact_bytes": 854,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "ed4a03ceff76d208aa325638f630b6af909337ca382e0f5d59fab7942fbbef23",
+        "artifact_bytes": 854,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_ctx_c64.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "c60a11959eabf6a46b2702e5d0f8de87aa6e7e263069c349c6e62780c62492c3",
+        "artifact_bytes": 854,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "c60a11959eabf6a46b2702e5d0f8de87aa6e7e263069c349c6e62780c62492c3",
+        "artifact_bytes": 854,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_depth_d10.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "4ef95fd3b50840e4252fe75fe826fb6b20915f4973b40b261a9d020dda16c896",
+        "artifact_bytes": 469,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "4ef95fd3b50840e4252fe75fe826fb6b20915f4973b40b261a9d020dda16c896",
+        "artifact_bytes": 469,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_depth_d120.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "74c7fa786511d11a1f3b5476b168cbf8aed7aff051e66da8f71bd19a3d453944",
+        "artifact_bytes": 469,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "74c7fa786511d11a1f3b5476b168cbf8aed7aff051e66da8f71bd19a3d453944",
+        "artifact_bytes": 469,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_depth_d126.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "3256e3f74b41c0c5e0e37e5ab75c6496eea11ad48131bb9312c4770247e59961",
+        "artifact_bytes": 469,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "3256e3f74b41c0c5e0e37e5ab75c6496eea11ad48131bb9312c4770247e59961",
+        "artifact_bytes": 469,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_depth_d128.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "9db3327fbca1bd06e8c68cf8e0993e9f94a7ed6dd014896a49900107bd5b3825",
+        "artifact_bytes": 469,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "9db3327fbca1bd06e8c68cf8e0993e9f94a7ed6dd014896a49900107bd5b3825",
+        "artifact_bytes": 469,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "A10/A10_depth_d50.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "93975fde1ab8e62cda9f83bdba4d81149a629c5bc5be8a5f17c480d47a90ceba",
+        "artifact_bytes": 469,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "93975fde1ab8e62cda9f83bdba4d81149a629c5bc5be8a5f17c480d47a90ceba",
+        "artifact_bytes": 469,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "daix/B01/B01.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "f55d732e3676cc7e7f2cc8c83a5017b57a69c73e078068a8a2fd2e4e9a14cf38",
+        "artifact_bytes": 1034,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "f55d732e3676cc7e7f2cc8c83a5017b57a69c73e078068a8a2fd2e4e9a14cf38",
+        "artifact_bytes": 1034,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "daix/B02/B02.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "afb20998628d8c1f9b93a69b057836f64449a4d63a3521e48d038448816e6627",
+        "artifact_bytes": 3561,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "afb20998628d8c1f9b93a69b057836f64449a4d63a3521e48d038448816e6627",
+        "artifact_bytes": 3561,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "daix/B03/B03.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "18561c5f80c63227238c2310b7b317144a76e8988409a7a3311dc552ba46c587",
+        "artifact_bytes": 2745,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "18561c5f80c63227238c2310b7b317144a76e8988409a7a3311dc552ba46c587",
+        "artifact_bytes": 2745,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "daix/B04/B04.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "2490871034fbb7945881b277c17e284ed80da7da9bcfee745dda39b348cb078f",
+        "artifact_bytes": 3977,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "2490871034fbb7945881b277c17e284ed80da7da9bcfee745dda39b348cb078f",
+        "artifact_bytes": 3977,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "daix/B05/B05.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "77042ac09eb3cf2d1c3a810052126d50fcecf66e3c206a87fb1bbbb5e7d1b3ea",
+        "artifact_bytes": 1014,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "77042ac09eb3cf2d1c3a810052126d50fcecf66e3c206a87fb1bbbb5e7d1b3ea",
+        "artifact_bytes": 1014,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "daix/B06/B06.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "b7255791cc65919b77c61d9549335154a5042ad9613af17f94b2c277d2bd0349",
+        "artifact_bytes": 2395,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "b7255791cc65919b77c61d9549335154a5042ad9613af17f94b2c277d2bd0349",
+        "artifact_bytes": 2395,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "daix/B07/B07.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "3e4b3c1cb48acb231c03c9fb1b15c9a66e0c2fa7cc94fed2eff391fa6bb51c54",
+        "artifact_bytes": 3294,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "3e4b3c1cb48acb231c03c9fb1b15c9a66e0c2fa7cc94fed2eff391fa6bb51c54",
+        "artifact_bytes": 3294,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "daix/B08/B08_bug1_quad_bool_coercion.sm",
+      "baseline": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'B08_bug1_quad_bool_coercion.sm': at 47: if condition must be bool; explicit compare is required for quad\nno artifact was written to 'B08_bug1_quad_bool_coercion.base.O0.smc'\n",
+        "status": "fail"
+      },
+      "candidate": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'B08_bug1_quad_bool_coercion.sm': at 47: if condition must be bool; explicit compare is required for quad\nno artifact was written to 'B08_bug1_quad_bool_coercion.cand.O0.smc'\n",
+        "status": "fail"
+      },
+      "verdict": "baseline_does_not_compile"
+    },
+    {
+      "probe": "daix/B08/B08_bug2_missing_enum_arm.sm",
+      "baseline": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'B08_bug2_missing_enum_arm.sm': at 69: non-exhaustive match for enum 'Mode'; missing variants: Fault\nno artifact was written to 'B08_bug2_missing_enum_arm.base.O0.smc'\n",
+        "status": "fail"
+      },
+      "candidate": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'B08_bug2_missing_enum_arm.sm': at 69: non-exhaustive match for enum 'Mode'; missing variants: Fault\nno artifact was written to 'B08_bug2_missing_enum_arm.cand.O0.smc'\n",
+        "status": "fail"
+      },
+      "verdict": "baseline_does_not_compile"
+    },
+    {
+      "probe": "daix/B08/B08_bug3_oob_index.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "ec8b4d041f255004df0178c8bbe86cac6d72c113026869cbe506bf5ad1b21086",
+        "artifact_bytes": 215,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "ec8b4d041f255004df0178c8bbe86cac6d72c113026869cbe506bf5ad1b21086",
+        "artifact_bytes": 215,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "daix/B08/B08_bug4_type_mismatch_call.sm",
+      "baseline": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'B08_bug4_type_mismatch_call.sm': at 93: arg 0 for 'take_u' has type I32, expected U32\nno artifact was written to 'B08_bug4_type_mismatch_call.base.O0.smc'\n",
+        "status": "fail"
+      },
+      "candidate": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'B08_bug4_type_mismatch_call.sm': at 93: arg 0 for 'take_u' has type I32, expected U32\nno artifact was written to 'B08_bug4_type_mismatch_call.cand.O0.smc'\n",
+        "status": "fail"
+      },
+      "verdict": "baseline_does_not_compile"
+    },
+    {
+      "probe": "inventory/P01a_indirect_recursive_record_seq.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "ece6327161125841c464808430d420e5a14f7d8530865b6d7c17de3d8560d64d",
+        "artifact_bytes": 683,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "ece6327161125841c464808430d420e5a14f7d8530865b6d7c17de3d8560d64d",
+        "artifact_bytes": 683,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "inventory/P01b_indirect_recursive_adt_seq.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "a1989d932a5c36fbaffad7ff1175653e9c26b635c82a54d927a0dec6c567c957",
+        "artifact_bytes": 810,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "a1989d932a5c36fbaffad7ff1175653e9c26b635c82a54d927a0dec6c567c957",
+        "artifact_bytes": 810,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "inventory/P01b_indirect_recursive_adt_seq_fixed.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "d7882c5476fae2c45612f235d443e489e5e061b48defb6bf2821721ae3dfa418",
+        "artifact_bytes": 815,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "d7882c5476fae2c45612f235d443e489e5e061b48defb6bf2821721ae3dfa418",
+        "artifact_bytes": 815,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "inventory/P01c_direct_recursive_adt_negative.sm",
+      "baseline": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'P01c_direct_recursive_adt_negative.sm': at 0: enum declarations currently do not allow recursive payload graph involving 'BadExpr'\nno artifact was written to 'P01c_direct_recursive_adt_n",
+        "status": "fail"
+      },
+      "candidate": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'P01c_direct_recursive_adt_negative.sm': at 0: enum declarations currently do not allow recursive payload graph involving 'BadExpr'\nno artifact was written to 'P01c_direct_recursive_adt_n",
+        "status": "fail"
+      },
+      "verdict": "baseline_does_not_compile"
+    },
+    {
+      "probe": "inventory/P02a_closure_capture_record_storage.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "1d4f3493e4d648f199f02f7e82cde1aae7f1955ec8a792141446af5831185717",
+        "artifact_bytes": 1145,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "1d4f3493e4d648f199f02f7e82cde1aae7f1955ec8a792141446af5831185717",
+        "artifact_bytes": 1145,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "inventory/P02b_closure_sequence_dispatch.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "a3102dc073cdacbc17c1b0d23f5182a357705ba5b0a5c94e0d37755b86ae4844",
+        "artifact_bytes": 673,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "a3102dc073cdacbc17c1b0d23f5182a357705ba5b0a5c94e0d37755b86ae4844",
+        "artifact_bytes": 673,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "inventory/P03a_generic_1param_ok.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "f08168c25d868787e65e90bd3bbe78546e23194e476db47112ab461f1d61bf90",
+        "artifact_bytes": 424,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "f08168c25d868787e65e90bd3bbe78546e23194e476db47112ab461f1d61bf90",
+        "artifact_bytes": 424,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "inventory/P03b_generic_2param_negative.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "87cda3f61f92d17b9e6f0935b7175d69f88ad902ec572fc758fb80904745d11c",
+        "artifact_bytes": 438,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "87cda3f61f92d17b9e6f0935b7175d69f88ad902ec572fc758fb80904745d11c",
+        "artifact_bytes": 438,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "inventory/P03c_generic_record_negative.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "73a23b307f08154c9f3ef35fda96bad341466bbf15df43e79253d012e7ff4024",
+        "artifact_bytes": 89,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "73a23b307f08154c9f3ef35fda96bad341466bbf15df43e79253d012e7ff4024",
+        "artifact_bytes": 89,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "inventory/P04a_trait_custom_impl_no_call.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "0c983c39cf90bb3efc5ad31f6f1973a7041488a09cf4b3697903ee956e4e24bf",
+        "artifact_bytes": 321,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "0c983c39cf90bb3efc5ad31f6f1973a7041488a09cf4b3697903ee956e4e24bf",
+        "artifact_bytes": 321,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "inventory/P04b_iterable_record_dispatch.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "451fca14f045c02348fc8c2d082d4365675e43c36c880278baee136ca859189b",
+        "artifact_bytes": 692,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "451fca14f045c02348fc8c2d082d4365675e43c36c880278baee136ca859189b",
+        "artifact_bytes": 692,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "inventory/P05_quad_all_tables.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "710d38673487d747298fb50682ff5ff232759d5ebc51381f32263fb471dad632",
+        "artifact_bytes": 1452,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "710d38673487d747298fb50682ff5ff232759d5ebc51381f32263fb471dad632",
+        "artifact_bytes": 1452,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "inventory/P06a_contracts_ok.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "436a7b2caeb02912293d26072f38c88795e1404af0901a537c880b574d3df0c4",
+        "artifact_bytes": 437,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "436a7b2caeb02912293d26072f38c88795e1404af0901a537c880b574d3df0c4",
+        "artifact_bytes": 437,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "inventory/P06b_contracts_violation_trap.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "aa95a48c3892837ef652df798edd46c5861587739d8950ab6ae8602dc066c833",
+        "artifact_bytes": 348,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "aa95a48c3892837ef652df798edd46c5861587739d8950ab6ae8602dc066c833",
+        "artifact_bytes": 348,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "inventory/P06c_contracts_call_in_requires_negative.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "2920f0962fc2830fff2468a0e4b8f8be4cf0e358d3563a791a4ef6dba782f2b3",
+        "artifact_bytes": 258,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "2920f0962fc2830fff2468a0e4b8f8be4cf0e358d3563a791a4ef6dba782f2b3",
+        "artifact_bytes": 258,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "inventory/P07a_structural_map_keys_and_obs.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "e611a0b33ed63a21bb5b792a91b8aedd9c678daf9a726a7d6ee6571b5b4695df",
+        "artifact_bytes": 736,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "e611a0b33ed63a21bb5b792a91b8aedd9c678daf9a726a7d6ee6571b5b4695df",
+        "artifact_bytes": 736,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    },
+    {
+      "probe": "inventory/P07b_map_nested_record_key_negative.sm",
+      "baseline": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'P07b_map_nested_record_key_negative.sm': at 0: builtin 'map_empty' does not support key record 'Outer'; a Map key record must declare one to eight scalar fields (i32, u32, bool, text, qu",
+        "status": "fail"
+      },
+      "candidate": {
+        "exit": 1,
+        "artifact_sha256": null,
+        "artifact_bytes": null,
+        "stderr_head": "source entry 'P07b_map_nested_record_key_negative.sm': at 79: builtin 'map_empty' does not support key record 'Outer'; a Map key record must declare one to eight scalar fields (i32, u32, bool, text, q",
+        "status": "fail"
+      },
+      "verdict": "baseline_does_not_compile"
+    },
+    {
+      "probe": "inventory/P08_schema_compile_only.sm",
+      "baseline": {
+        "exit": 0,
+        "artifact_sha256": "2004cad3faaa9894899dace996e4b3d9f0f05baa52c98ba392e9331456ade11b",
+        "artifact_bytes": 121,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "candidate": {
+        "exit": 0,
+        "artifact_sha256": "2004cad3faaa9894899dace996e4b3d9f0f05baa52c98ba392e9331456ade11b",
+        "artifact_bytes": 121,
+        "stderr_head": "",
+        "status": "ok"
+      },
+      "verdict": "identical"
+    }
+  ]
+}

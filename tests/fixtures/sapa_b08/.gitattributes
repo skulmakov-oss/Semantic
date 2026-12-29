@@ -1,3 +1,4 @@
 # Raw run receipts keep every byte.
 run_*/** -text
 scoring/** -text
+evidence/** -text

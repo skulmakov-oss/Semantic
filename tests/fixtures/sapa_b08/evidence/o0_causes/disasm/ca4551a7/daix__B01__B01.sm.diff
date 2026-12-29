@@ -1,0 +1,208 @@
+--- parent
++++ commit
+@@ -1,4 +1,4 @@
+ SEMCOD22 epoch=0.23 caps=0x0fffffff
+-fn main: code=1020 bytes, strings=15, debug=0
++fn main: code=961 bytes, strings=15, debug=0
+   0000: LOAD_I32 r0, 200
+   0007: STORE_VAR s0, r0
+@@ -19,105 +19,96 @@
+   0065: TUPLE_GET r11, r10, 0
+   006c: TUPLE_GET r12, r10, 1
+-  0073: TUPLE_GET r13, r10, 2
+-  007a: LOAD_I32 r14, 1
+-  0081: STORE_VAR s5, r11
+-  0086: LOAD_VAR r18, s5
+-  008b: JMP_IF r13, 151
+-  0092: JMP 170
+-  0097: CMP_I32_LE r15, r18, r12
+-  009e: JMP_IF r15, 189
+-  00a5: JMP 474
+-  00aa: CMP_I32_LT r15, r18, r12
+-  00b1: JMP_IF r15, 189
+-  00b8: JMP 474
+-  00bd: STORE_VAR s6, r18
+-  00c2: LOAD_VAR r19, s6
+-  00c7: LOAD_I32 r20, 37
+-  00ce: MUL_I32 r21, r19, r20
+-  00d5: LOAD_I32 r22, 13
+-  00dc: ADD_I32 r23, r21, r22
+-  00e3: LOAD_I32 r24, 100
+-  00ea: MOD_I32 r25, r23, r24
+-  00f1: STORE_VAR s7, r25
+-  00f6: LOAD_VAR r26, s1
+-  00fb: LOAD_VAR r27, s7
+-  0100: ADD_I32 r28, r26, r27
+-  0107: STORE_VAR s1, r28
+-  010c: LOAD_VAR r29, s7
+-  0111: LOAD_VAR r30, s2
+-  0116: CMP_I32_LT r31, r29, r30
+-  011d: JMP_IF r31, 297
+-  0124: JMP 312
+-  0129: LOAD_VAR r32, s7
+-  012e: STORE_VAR s2, r32
+-  0133: JMP 317
+-  0138: JMP 317
+-  013d: LOAD_VAR r33, s7
+-  0142: LOAD_VAR r34, s3
+-  0147: CMP_I32_LT r35, r34, r33
+-  014e: JMP_IF r35, 346
+-  0155: JMP 361
+-  015a: LOAD_VAR r36, s7
+-  015f: STORE_VAR s3, r36
+-  0164: JMP 366
+-  0169: JMP 366
+-  016e: LOAD_VAR r37, s7
+-  0173: LOAD_I32 r38, 80
+-  017a: CMP_I32_LE r39, r38, r37
+-  0181: JMP_IF r39, 397
+-  0188: JMP 426
+-  018d: LOAD_VAR r40, s4
+-  0192: LOAD_I32 r41, 1
+-  0199: ADD_I32 r42, r40, r41
+-  01a0: STORE_VAR s4, r42
+-  01a5: JMP 431
+-  01aa: JMP 431
+-  01af: LOAD_VAR r43, s5
+-  01b4: CMP_EQ r16, r43, r12
+-  01bb: BOOL_AND r17, r16, r13
+-  01c2: JMP_IF r17, 474
+-  01c9: ADD_I32 r44, r43, r14
+-  01d0: STORE_VAR s5, r44
+-  01d5: JMP 134
+-  01da: LOAD_VAR r45, s1
+-  01df: LOAD_I32 r46, 9900
+-  01e6: CMP_EQ r47, r45, r46
+-  01ed: LOAD_VAR r48, s2
+-  01f2: LOAD_I32 r49, 0
+-  01f9: CMP_EQ r50, r48, r49
+-  0200: BOOL_AND r51, r47, r50
+-  0207: LOAD_VAR r52, s3
+-  020c: LOAD_I32 r53, 99
+-  0213: CMP_EQ r54, r52, r53
+-  021a: BOOL_AND r55, r51, r54
+-  0221: LOAD_VAR r56, s4
+-  0226: LOAD_I32 r57, 40
+-  022d: CMP_EQ r58, r56, r57
+-  0234: BOOL_AND r59, r55, r58
+-  023b: ASSERT r59
+-  023e: LOAD_TEXT r60, "\"B01:n=\""
+-  0243: LOAD_VAR r61, s0
+-  0248: CALL dst?1 r62 fn#9 argc=1
+-  0252: CONCAT_TEXT r63, r60, r62
+-  0259: LOAD_TEXT r64, "\",sum=\""
+-  025e: CONCAT_TEXT r65, r63, r64
+-  0265: LOAD_VAR r66, s1
+-  026a: CALL dst?1 r67 fn#9 argc=1
+-  0274: CONCAT_TEXT r68, r65, r67
+-  027b: LOAD_TEXT r69, "\",min=\""
+-  0280: CONCAT_TEXT r70, r68, r69
+-  0287: LOAD_VAR r71, s2
+-  028c: CALL dst?1 r72 fn#9 argc=1
+-  0296: CONCAT_TEXT r73, r70, r72
+-  029d: LOAD_TEXT r74, "\",max=\""
+-  02a2: CONCAT_TEXT r75, r73, r74
+-  02a9: LOAD_VAR r76, s3
+-  02ae: CALL dst?1 r77 fn#9 argc=1
+-  02b8: CONCAT_TEXT r78, r75, r77
+-  02bf: LOAD_TEXT r79, "\",over80=\""
+-  02c4: CONCAT_TEXT r80, r78, r79
+-  02cb: LOAD_VAR r81, s4
+-  02d0: CALL dst?1 r82 fn#9 argc=1
+-  02da: CONCAT_TEXT r83, r80, r82
+-  02e1: CALL dst?0 r0 fn#14 argc=1
+-  02eb: RET
++  0073: LOAD_I32 r14, 1
++  007a: STORE_VAR s5, r11
++  007f: LOAD_VAR r18, s5
++  0084: CMP_I32_LT r15, r18, r12
++  008b: JMP_IF r15, 151
++  0092: JMP 415
++  0097: STORE_VAR s6, r18
++  009c: LOAD_VAR r19, s6
++  00a1: LOAD_I32 r20, 37
++  00a8: MUL_I32 r21, r19, r20
++  00af: LOAD_I32 r22, 13
++  00b6: ADD_I32 r23, r21, r22
++  00bd: LOAD_I32 r24, 100
++  00c4: MOD_I32 r25, r23, r24
++  00cb: STORE_VAR s7, r25
++  00d0: LOAD_VAR r26, s1
++  00d5: LOAD_VAR r27, s7
++  00da: ADD_I32 r28, r26, r27
++  00e1: STORE_VAR s1, r28
++  00e6: LOAD_VAR r29, s7
++  00eb: LOAD_VAR r30, s2
++  00f0: CMP_I32_LT r31, r29, r30
++  00f7: JMP_IF r31, 259
++  00fe: JMP 274
++  0103: LOAD_VAR r32, s7
++  0108: STORE_VAR s2, r32
++  010d: JMP 279
++  0112: JMP 279
++  0117: LOAD_VAR r33, s7
++  011c: LOAD_VAR r34, s3
++  0121: CMP_I32_LT r35, r34, r33
++  0128: JMP_IF r35, 308
++  012f: JMP 323
++  0134: LOAD_VAR r36, s7
++  0139: STORE_VAR s3, r36
++  013e: JMP 328
++  0143: JMP 328
++  0148: LOAD_VAR r37, s7
++  014d: LOAD_I32 r38, 80
++  0154: CMP_I32_LE r39, r38, r37
++  015b: JMP_IF r39, 359
++  0162: JMP 388
++  0167: LOAD_VAR r40, s4
++  016c: LOAD_I32 r41, 1
++  0173: ADD_I32 r42, r40, r41
++  017a: STORE_VAR s4, r42
++  017f: JMP 393
++  0184: JMP 393
++  0189: LOAD_VAR r43, s5
++  018e: ADD_I32 r44, r43, r14
++  0195: STORE_VAR s5, r44
++  019a: JMP 127
++  019f: LOAD_VAR r45, s1
++  01a4: LOAD_I32 r46, 9900
++  01ab: CMP_EQ r47, r45, r46
++  01b2: LOAD_VAR r48, s2
++  01b7: LOAD_I32 r49, 0
++  01be: CMP_EQ r50, r48, r49
++  01c5: BOOL_AND r51, r47, r50
++  01cc: LOAD_VAR r52, s3
++  01d1: LOAD_I32 r53, 99
++  01d8: CMP_EQ r54, r52, r53
++  01df: BOOL_AND r55, r51, r54
++  01e6: LOAD_VAR r56, s4
++  01eb: LOAD_I32 r57, 40
++  01f2: CMP_EQ r58, r56, r57
++  01f9: BOOL_AND r59, r55, r58
++  0200: ASSERT r59
++  0203: LOAD_TEXT r60, "\"B01:n=\""
++  0208: LOAD_VAR r61, s0
++  020d: CALL dst?1 r62 fn#9 argc=1
++  0217: CONCAT_TEXT r63, r60, r62
++  021e: LOAD_TEXT r64, "\",sum=\""
++  0223: CONCAT_TEXT r65, r63, r64
++  022a: LOAD_VAR r66, s1
++  022f: CALL dst?1 r67 fn#9 argc=1
++  0239: CONCAT_TEXT r68, r65, r67
++  0240: LOAD_TEXT r69, "\",min=\""
++  0245: CONCAT_TEXT r70, r68, r69
++  024c: LOAD_VAR r71, s2
++  0251: CALL dst?1 r72 fn#9 argc=1
++  025b: CONCAT_TEXT r73, r70, r72
++  0262: LOAD_TEXT r74, "\",max=\""
++  0267: CONCAT_TEXT r75, r73, r74
++  026e: LOAD_VAR r76, s3
++  0273: CALL dst?1 r77 fn#9 argc=1
++  027d: CONCAT_TEXT r78, r75, r77
++  0284: LOAD_TEXT r79, "\",over80=\""
++  0289: CONCAT_TEXT r80, r78, r79
++  0290: LOAD_VAR r81, s4
++  0295: CALL dst?1 r82 fn#9 argc=1
++  029f: CONCAT_TEXT r83, r80, r82
++  02a6: CALL dst?0 r0 fn#14 argc=1
++  02b0: RET
