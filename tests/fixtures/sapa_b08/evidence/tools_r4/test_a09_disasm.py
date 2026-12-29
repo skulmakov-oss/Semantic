@@ -4,6 +4,7 @@ SAPA_TOOLS_DIR as in test_presence.py. The compiler, the VM and the disassembler
 script, started as a real process: subprocess.run is wrapped only to put the interpreter in front of
 a path that ends in .py, so time limits and exit codes are real.
 """
+import hashlib
 import importlib.util
 import json
 import os
@@ -37,13 +38,13 @@ if cmd == "compile":
         open(out, "wb").write(b"HALF"); hang()
     if mode == "noop": sys.exit(0)
     if mode == "fail": sys.stderr.write("error: no"); sys.exit(1)
-    open(out, "wb").write(f"{me} {src}".encode())
+    open(out, "wb").write(f"{me} {src} {args[-1]}".encode())
 elif cmd == "run-smc":
     art = os.path.basename(args[0])
     flags = dict(zip(args[-2::2], args[-1::2])) if args[-2].startswith("--max") else {"default": "0"}
     (flag, n), = flags.items()
     if f"{art}:{flag}:{n}" in cfg.get("run_hang", []): hang()
-    if flag != "default" and int(n) < 3:
+    if flag != "default" and int(n) < cfg.get("need", {}).get(f"{art}:{flag}", 3):
         sys.stderr.write(f"quota exceeded: {flag[6:].title()} limit={n} used=9\n"); sys.exit(1)
     sys.stderr.write("runtime trap: DivisionByZero\n"); sys.exit(1)
 elif cmd == "disasm":
@@ -117,10 +118,25 @@ class A09(ToolCase):
             "--max-steps": [["quota:Steps", 1, 2], ["trap:DivisionByZero", 3, 5]],
             "--max-frames": [["quota:Frames", 1, 2], ["trap:DivisionByZero", 3, 3]]}
 
+    @staticmethod
+    def expected_row(key, steps=3, frames=3):
+        """The whole row that FAKE must give, from its rules and not from the tool: the artifact is
+        b"<compiler script> <source> <level>", and a quota below steps or frames is exceeded."""
+        program, compiler, opt = key
+        trap = "trap:DivisionByZero"
+        return {"program": program, "compiler": compiler, "opt": opt, "compile_exit": 0,
+                "artifact_sha256": hashlib.sha256(f"{compiler}.py {program} {opt}".encode()).hexdigest(),
+                "runs": {"default": [trap],
+                         "--max-steps": [["quota:Steps", 1, steps - 1], [trap, steps, 5]],
+                         "--max-frames": [["quota:Frames", 1, frames - 1], [trap, frames, 3]]},
+                "threshold": {"--max-steps": {"from": steps, "outcome": trap},
+                              "--max-frames": {"from": frames, "outcome": trap}}}
+
     def assert_others_good(self, rows, *bad):
         for key, row in rows.items():
             if key not in bad:
                 self.assertEqual((row["compile_exit"], row["runs"]), (0, self.GOOD), key)
+                self.assertEqual(row, self.expected_row(key), key)
 
     def test_clean_run_keeps_the_frozen_row_shape(self):
         code, rows = self.sweep()
@@ -130,6 +146,15 @@ class A09(ToolCase):
         self.assertEqual({tuple(r) for r in rows.values()}, {tuple(r) for r in frozen["rows"]})
         self.assertEqual(rows["p1.sm", "one", "O0"]["threshold"]["--max-steps"],
                          {"from": 3, "outcome": "trap:DivisionByZero"})
+
+    def test_rows_with_different_quotas_are_not_mixed_up(self):
+        keys = [(p, c, o) for p in ("p1.sm", "p2.sm") for c in ("one", "two") for o in ("O0", "O1")]
+        need = dict(zip(keys, ((s, f) for s in (2, 3, 4, 5) for f in (2, 3)), strict=True))
+        code, rows = self.sweep(need={f"{p[:-3]}.{c}.{o}.smc:{flag}": n for (p, c, o), pair in need.items()
+                                      for flag, n in zip(("--max-steps", "--max-frames"), pair)})
+        self.assertEqual(code, 0)
+        for key in keys:
+            self.assertEqual(rows[key], self.expected_row(key, *need[key]), key)
 
     def test_hanging_run_is_a_typed_error_and_keeps_every_row(self):
         code, rows = self.sweep(run_hang=["p1.one.O0.smc:--max-steps:2"])

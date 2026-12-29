@@ -1,7 +1,7 @@
 """Disassemble the O0 artifacts of chosen probes before and after one commit and diff them.
 
-Revision R4 (2026-12-29). The revision at e33ca51c (git blob 6d6d2179) produced the frozen disasm/
-and is the one listed in SHA256SUMS.txt; see ../tools_r4/ERRATUM.md.
+Revision R6 (2026-12-29). The revision at e33ca51c (git blob 6d6d2179) produced the frozen disasm/
+and is the one listed in SHA256SUMS.txt; see ../tools_r4/ERRATUM.md and ../tools_r6/ERRATUM.md.
 
 Usage:
     python3 -I disasm_diff.py <repo> <disasm_smc> <out_dir> <label> <parent_smc> <commit_smc> <probes_file>
@@ -70,14 +70,25 @@ def ops(lines):
     return Counter(m.group(1) for line in lines if (m := OP.match(line)))
 
 
+def read_probes(path: Path):
+    """The non-blank lines of a UTF-8 file, stripped."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as e:
+        raise o0.InputError("E_PROBES_READ", f"{path}: {type(e).__name__}") from e
+    except UnicodeDecodeError as e:
+        raise o0.InputError("E_PROBES_UTF8", f"{path}: not UTF-8 at byte {e.start}") from e
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
 def main(argv):
     repo, dis, out_dir, label, parent, commit, probes_file = (
         Path(argv[1]), Path(argv[2]).resolve(), Path(argv[3]), argv[4], Path(argv[5]).resolve(),
         Path(argv[6]).resolve(), Path(argv[7]))
-    probes = [line.strip() for line in probes_file.read_text().splitlines() if line.strip()]
     fixture = repo / "tests/fixtures/sapa_daix"
     dest = out_dir / label
     try:
+        probes = read_probes(probes_file)
         unknown = sorted(set(probes) - set(o0.verify_fixture(fixture)))
         if unknown or not probes or len(set(probes)) != len(probes):
             raise o0.InputError("E_LIST", f"no probes, a repeated probe or unknown probes: {unknown}")
