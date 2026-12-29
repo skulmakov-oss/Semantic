@@ -902,6 +902,17 @@ pub fn lower_expr_to_ir(
         lifted_funcs: Vec::new(),
         reclaim_literal_aggregate_registers: false,
         reclaim_lifted: BTreeSet::new(),
+        held_left_literals: Vec::new(),
+        register_peak: 0,
+        share_aggregate_constants: false,
+        base_order_oracle: false,
+        share_budget: 0,
+        spill_left_literals: BTreeSet::new(),
+        spill_requests: BTreeSet::new(),
+        unspillable_left_literals: BTreeSet::new(),
+        spill_used_names: Vec::new(),
+        spill_slot_candidates: BTreeMap::new(),
+        spill_slot_names: Vec::new(),
         impls: Vec::new(),
     };
     let empty_records = RecordTable::new();
@@ -1032,32 +1043,354 @@ fn lower_function_to_ir_with_tables(
     impl_list: &[sm_front::ImplDecl],
     generics: GenericContext<'_>,
 ) -> Result<LoweredFunctionBundle, CompilePipelineError> {
-    let (bundle, allocated, lifted_over_budget) = lower_function_to_ir_with_tables_mode(
-        func,
-        arena,
-        fn_table,
-        record_table,
-        adt_table,
-        impl_list,
+    let mode = |reclaim: bool,
+                reclaim_lifted: BTreeSet<String>,
+                share: bool,
+                oracle: bool,
+                spill: BTreeSet<ExprId>,
+                slots: BTreeMap<String, Vec<String>>| {
+        lower_function_to_ir_with_tables_mode(
+            func,
+            arena,
+            fn_table,
+            record_table,
+            adt_table,
+            impl_list,
+            reclaim,
+            reclaim_lifted,
+            share,
+            oracle,
+            spill,
+            slots,
+            generics,
+        )
+    };
+    let (bundle, allocated, lifted_over_budget, _, _, _) = mode(
         false,
         BTreeSet::new(),
-        generics,
+        false,
+        false,
+        BTreeSet::new(),
+        BTreeMap::new(),
     )?;
     if allocated <= VERIFIED_LOCAL_REGISTER_BUDGET && lifted_over_budget.is_empty() {
         return Ok(bundle);
     }
-    lower_function_to_ir_with_tables_mode(
-        func,
-        arena,
-        fn_table,
-        record_table,
-        adt_table,
-        impl_list,
-        allocated > VERIFIED_LOCAL_REGISTER_BUDGET,
-        lifted_over_budget,
-        generics,
-    )
-    .map(|(bundle, _, _)| bundle)
+    let reclaim_primary = allocated > VERIFIED_LOCAL_REGISTER_BUDGET;
+    let (bundle, _, _, spill_requests, _, _) = mode(
+        reclaim_primary,
+        lifted_over_budget.clone(),
+        false,
+        false,
+        BTreeSet::new(),
+        BTreeMap::new(),
+    )?;
+    if spill_requests.is_empty() {
+        return Ok(bundle);
+    }
+    // #2136: the re-lowered function still exceeded the budget at a point
+    // where unsuffixed left literals were held. A function the order
+    // `ccb73432` used (left literal after its right operand) did not fit
+    // stays rejected; that lowering is only measured, never emitted.
+    let (_, _, _, _, base_order_fits, _) = mode(
+        reclaim_primary,
+        lifted_over_budget.clone(),
+        false,
+        true,
+        BTreeSet::new(),
+        BTreeMap::new(),
+    )?;
+    // First, equal constant operands of literal-only aggregates share
+    // registers: the same instructions in the same order, so Steps and
+    // strings do not change.
+    let (shared, _, _, still_over, shared_fits, _) = mode(
+        reclaim_primary,
+        lifted_over_budget.clone(),
+        true,
+        false,
+        BTreeSet::new(),
+        BTreeMap::new(),
+    )?;
+    if still_over.is_empty() {
+        // Rejected by the base too: keep the rejection; the shared lowering
+        // reports the base's register count where it reaches it.
+        return Ok(if shared_fits && !base_order_fits {
+            bundle
+        } else {
+            shared
+        });
+    }
+    // Only where that is not enough does a held literal give up its register
+    // across the right operand: a constant is loaded again after it (one more
+    // instruction), any other literal goes to a local slot (one store, one
+    // load) named after a string the function already holds where one is free.
+    let mut slot_candidates = BTreeMap::new();
+    for function in std::iter::once(&shared.primary).chain(shared.lifted.iter()) {
+        slot_candidates.insert(function.name.clone(), spill_slot_candidates(function));
+    }
+    // A literal that can give up its register in none of these ways (no
+    // reload, no free name, not a wide literal) is lowered held instead: the
+    // whole function is lowered again, from scratch, without that literal in
+    // the spill set. A lowering that reports such a literal is never emitted.
+    // Each retry removes at least one literal from a finite set, so there are
+    // at most `still_over.len()` retries; with an empty set nothing is
+    // spilled and nothing can be reported.
+    let mut spill_set = still_over;
+    let (spilled, spilled_fits) = loop {
+        let (spilled, _, _, _, spilled_fits, unspillable) = mode(
+            reclaim_primary,
+            lifted_over_budget.clone(),
+            true,
+            false,
+            spill_set.clone(),
+            slot_candidates.clone(),
+        )?;
+        if unspillable.is_empty() {
+            break (spilled, spilled_fits);
+        }
+        let before = spill_set.len();
+        spill_set.retain(|id| !unspillable.contains(id));
+        if spill_set.len() == before {
+            // Only a spilled literal can be reported, so this cannot happen;
+            // refuse rather than loop or emit the reporting lowering.
+            return Err(CompilePipelineError::from(FrontendError {
+                detail: None,
+                pos: 0,
+                message: "internal: unspillable left literal outside the spill set".to_string(),
+            }));
+        }
+    };
+    Ok(if spilled_fits && !base_order_fits {
+        bundle
+    } else {
+        spilled
+    })
+}
+
+/// #2136: the one constant load that recreates the value `instrs` leave in
+/// `result`, when they are constant loads and `SubI32` of constants only (an
+/// unsuffixed literal, its sign folded). The load runs again after the right
+/// operand in place of keeping `result` live across it.
+fn rematerialized_constant(instrs: &[IrInstr], result: u16) -> Option<IrInstr> {
+    if let [only] = instrs {
+        return constant_load(only)
+            .map(|_| only.clone())
+            .filter(|_| matches!(constant_load(only), Some((_, _, dst)) if dst == result));
+    }
+    let mut values: BTreeMap<u16, i32> = BTreeMap::new();
+    for instr in instrs {
+        match instr {
+            IrInstr::LoadI32 { dst, val } => {
+                values.insert(*dst, *val);
+            }
+            IrInstr::SubI32 { dst, lhs, rhs } => {
+                let value = values.get(lhs)?.checked_sub(*values.get(rhs)?)?;
+                values.insert(*dst, value);
+            }
+            _ => return None,
+        }
+    }
+    let val = *values.get(&result)?;
+    Some(IrInstr::LoadI32 { dst: result, val })
+}
+
+fn set_constant_load_dst(instr: &mut IrInstr, to: u16) {
+    match instr {
+        IrInstr::LoadQ { dst, .. }
+        | IrInstr::LoadBool { dst, .. }
+        | IrInstr::LoadI32 { dst, .. }
+        | IrInstr::LoadF64 { dst, .. }
+        | IrInstr::LoadFx { dst, .. }
+        | IrInstr::LoadU32 { dst, .. } => *dst = to,
+        _ => {}
+    }
+}
+
+/// #2136: a single constant load, as `(kind, payload, dst)`.
+fn constant_load(instr: &IrInstr) -> Option<(u8, u64, u16)> {
+    match instr {
+        IrInstr::LoadQ { dst, val } => Some((1, *val as u64, *dst)),
+        IrInstr::LoadBool { dst, val } => Some((2, u64::from(*val), *dst)),
+        IrInstr::LoadI32 { dst, val } => Some((3, *val as i64 as u64, *dst)),
+        IrInstr::LoadF64 { dst, val } => Some((4, val.to_bits(), *dst)),
+        IrInstr::LoadFx { dst, val } => Some((6, *val as i64 as u64, *dst)),
+        IrInstr::LoadU32 { dst, val } => Some((7, u64::from(*val), *dst)),
+        _ => None,
+    }
+}
+
+/// #2136: lets an operand of a literal-only aggregate that lowered to one
+/// constant load write a register that already holds the same constant for
+/// this aggregate, and gives its own register back. Every operand register is
+/// read only by the aggregate instruction, after all operands are loaded, and
+/// a shared register is only ever written that same value, so the aggregate
+/// reads the same values; the load itself stays, so Steps do not change. A
+/// register is never shared with the load just before it, because O1's
+/// `StructuralCleanup` drops the first of two consecutive loads to one
+/// register, which would remove an executed instruction.
+fn share_constant_operand(
+    out: &mut [IrInstr],
+    start: usize,
+    reg: u16,
+    next: &mut u16,
+    shared: &mut BTreeMap<(u8, u64), Vec<u16>>,
+    share_left: &mut usize,
+) -> u16 {
+    if *share_left == 0 || out.len() != start + 1 || reg.checked_add(1) != Some(*next) {
+        return reg;
+    }
+    let Some((kind, payload, dst)) = constant_load(&out[start]) else {
+        return reg;
+    };
+    if dst != reg {
+        return reg;
+    }
+    let previous_dst = start
+        .checked_sub(1)
+        .and_then(|i| constant_load(&out[i]))
+        .map(|(_, _, d)| d);
+    let holders = shared.entry((kind, payload)).or_default();
+    match holders.iter().copied().find(|r| Some(*r) != previous_dst) {
+        Some(holder) => {
+            match &mut out[start] {
+                IrInstr::LoadQ { dst, .. }
+                | IrInstr::LoadBool { dst, .. }
+                | IrInstr::LoadI32 { dst, .. }
+                | IrInstr::LoadF64 { dst, .. }
+                | IrInstr::LoadFx { dst, .. }
+                | IrInstr::LoadU32 { dst, .. } => *dst = holder,
+                _ => return reg,
+            }
+            *next = reg;
+            *share_left -= 1;
+            holder
+        }
+        None => {
+            holders.push(reg);
+            reg
+        }
+    }
+}
+
+/// #2136: where an aggregate's result register may be one of its operands.
+/// Only an aggregate formed in place (the outermost literal-only aggregate
+/// under held left literals) writes its result into an operand register, and
+/// then only into the lowest one, `reclaim_from`, wherever that operand sits
+/// in declaration order (a record literal may list its fields in another
+/// order) and however often it repeats (shared constants). The VM reads every
+/// operand before it writes the result. Any other aggregate's result is never
+/// one of its operands.
+fn debug_assert_aggregate_dst(dst: u16, items: &[u16], in_place: bool) {
+    if in_place {
+        debug_assert!(
+            items.iter().all(|r| *r >= dst),
+            "in-place aggregate result r{dst} must be its lowest operand register: {items:?}"
+        );
+    } else {
+        debug_assert!(
+            !items.contains(&dst),
+            "aggregate result r{dst} must not be one of its operands: {items:?}"
+        );
+    }
+}
+
+/// #2136: gives back the share budget a literal-only aggregate spent once its
+/// operand registers are reclaimed. Called only right after `*next` is reset
+/// to `reclaim_from`, never on an early exit: from here on no register at or
+/// above `reclaim_from` is live, and every register a share inside this
+/// aggregate wrote (`share_constant_operand` shares only within one
+/// aggregate's own operands, which are all allocated at or above
+/// `reclaim_from`) is one of them. The aggregate's result `dst` was reserved
+/// below `reclaim_from`, so it is never one of the reclaimed operands.
+///
+/// Invariant (with `B = held - 1`, set by the innermost in-place aggregate):
+/// at every point, `share_budget` plus the number of live shared operand
+/// registers equals `B`. A share decrements the budget while its register is
+/// live; this call adds back exactly the shares whose registers just died
+/// (those made in this aggregate and in its already finished inner ones, which
+/// were given back when those inner ones were reclaimed). So at every register
+/// peak at most `B` operand registers are shared, as in the in-place aggregate
+/// itself, and an earlier sibling's reclaimed shares no longer reduce what a
+/// later, peak-setting sibling may share.
+fn release_reclaimed_shares(
+    closure_state: &mut ClosureLoweringState<'_>,
+    budget_at_entry: usize,
+    dst: u16,
+    reclaim_from: u16,
+) {
+    debug_assert!(
+        dst < reclaim_from,
+        "aggregate result must not be a reclaimed operand"
+    );
+    closure_state.share_budget = budget_at_entry;
+}
+
+/// #2136 E: a wide integer literal as lowered: constant loads of its
+/// arguments into registers at or above `floor`, then one `$int_const` call
+/// into `result`. Evaluating it again yields the same value, writes only those
+/// registers and touches no local, ownership event or effect.
+fn replayable_wide_literal(instrs: &[IrInstr], result: u16, floor: u16) -> bool {
+    // Exactly what `emit_int_const` produces: three `LoadU32` into `floor`,
+    // `floor + 1`, `floor + 2`, then the `$int_const` call on those three
+    // registers in that order, writing `floor + 3`, which is `result`.
+    let (Some(second), Some(third), Some(call_dst)) = (
+        floor.checked_add(1),
+        floor.checked_add(2),
+        floor.checked_add(3),
+    ) else {
+        return false;
+    };
+    let [IrInstr::LoadU32 { dst: a, .. }, IrInstr::LoadU32 { dst: b, .. }, IrInstr::LoadU32 { dst: c, .. }, IrInstr::Call {
+        dst: Some(dst),
+        name,
+        args,
+    }] = instrs
+    else {
+        return false;
+    };
+    *a == floor
+        && *b == second
+        && *c == third
+        && *dst == call_dst
+        && *dst == result
+        && name == "$int_const"
+        && args.as_slice() == [floor, second, third]
+}
+
+/// #2136 route C: callee names this function already interns that no local
+/// of it uses. A local slot named after one adds no string to the function's
+/// table; calls resolve callees by name, never through the frame's locals.
+///
+/// Only calls that the O1 passes keep count: a name whose only calls O1
+/// deletes (unreachable code) leaves the table at O1, so a slot named after
+/// it would add a string there. The calls are read from a copy of the
+/// function after the existing O1 pipeline (`passes::run_default_opt_passes`);
+/// O0 keeps every call, so the same names are interned at O0 too. If the
+/// pipeline refuses the copy, no name is offered.
+fn spill_slot_candidates(function: &IrFunction) -> Vec<String> {
+    let mut locals = BTreeSet::new();
+    for instr in &function.instrs {
+        if let IrInstr::StoreVar { name, .. } | IrInstr::LoadVar { name, .. } = instr {
+            locals.insert(name.clone());
+        }
+    }
+    let mut optimized = vec![function.clone()];
+    if crate::passes::run_default_opt_passes(&mut optimized).is_err() {
+        return Vec::new();
+    }
+    let mut callees = BTreeSet::new();
+    for instr in optimized.iter().flat_map(|f| f.instrs.iter()) {
+        match instr {
+            IrInstr::StoreVar { name, .. } | IrInstr::LoadVar { name, .. } => {
+                locals.insert(name.clone());
+            }
+            IrInstr::Call { name, .. } => {
+                callees.insert(name.clone());
+            }
+            _ => {}
+        }
+    }
+    callees.difference(&locals).cloned().collect()
 }
 
 /// Returns the lowered bundle, the primary allocation count, and the lifted
@@ -1071,8 +1404,22 @@ fn lower_function_to_ir_with_tables_mode(
     impl_list: &[sm_front::ImplDecl],
     reclaim_literal_aggregate_registers: bool,
     reclaim_lifted: BTreeSet<String>,
+    share_aggregate_constants: bool,
+    base_order_oracle: bool,
+    spill_left_literals: BTreeSet<ExprId>,
+    spill_slot_candidates: BTreeMap<String, Vec<String>>,
     generics: GenericContext<'_>,
-) -> Result<(LoweredFunctionBundle, u16, BTreeSet<String>), CompilePipelineError> {
+) -> Result<
+    (
+        LoweredFunctionBundle,
+        u16,
+        BTreeSet<String>,
+        BTreeSet<ExprId>,
+        bool,
+        BTreeSet<ExprId>,
+    ),
+    CompilePipelineError,
+> {
     ensure_function_is_ir_concrete(func, arena)?;
     let parent_fn_name = resolve_symbol_name(arena, func.name)?.to_string();
     let ensures_result_symbol = find_contract_result_symbol(&func.ensures, arena)?;
@@ -1088,6 +1435,14 @@ fn lower_function_to_ir_with_tables_mode(
     ctx.closure_state.generics = generics;
     ctx.closure_state.reclaim_literal_aggregate_registers = reclaim_literal_aggregate_registers;
     ctx.closure_state.reclaim_lifted = reclaim_lifted;
+    ctx.closure_state.share_aggregate_constants = share_aggregate_constants;
+    ctx.closure_state.base_order_oracle = base_order_oracle;
+    ctx.closure_state.spill_left_literals = spill_left_literals;
+    ctx.closure_state.spill_slot_names = spill_slot_candidates
+        .get(&parent_fn_name)
+        .cloned()
+        .unwrap_or_default();
+    ctx.closure_state.spill_slot_candidates = spill_slot_candidates;
     let canonical_params = func
         .params
         .iter()
@@ -1231,7 +1586,10 @@ fn lower_function_to_ir_with_tables_mode(
 
     let mut lifted = Vec::with_capacity(ctx.closure_state.lifted_funcs.len());
     let mut lifted_over_budget = BTreeSet::new();
+    let mut peaks_fit =
+        ctx.closure_state.register_peak.max(ctx.next_reg) <= VERIFIED_LOCAL_REGISTER_BUDGET;
     for pending in ctx.closure_state.lifted_funcs {
+        peaks_fit &= pending.peak <= VERIFIED_LOCAL_REGISTER_BUDGET;
         if pending.allocated > VERIFIED_LOCAL_REGISTER_BUDGET {
             lifted_over_budget.insert(pending.name.clone());
         }
@@ -1249,6 +1607,8 @@ fn lower_function_to_ir_with_tables_mode(
     }
 
     let allocated = ctx.next_reg;
+    let spill_requests = std::mem::take(&mut ctx.closure_state.spill_requests);
+    let unspillable = std::mem::take(&mut ctx.closure_state.unspillable_left_literals);
     Ok((
         LoweredFunctionBundle {
             primary: IrFunction {
@@ -1261,6 +1621,9 @@ fn lower_function_to_ir_with_tables_mode(
         },
         allocated,
         lifted_over_budget,
+        spill_requests,
+        peaks_fit,
+        unspillable,
     ))
 }
 
@@ -4247,6 +4610,17 @@ fn lower_closure_literal_expr(
         &mut closure_state.reclaim_literal_aggregate_registers,
         reclaim_helper,
     );
+    // A left literal held by the parent is not live in the lifted body.
+    let held_parent = std::mem::take(&mut closure_state.held_left_literals);
+    let peak_parent = std::mem::replace(&mut closure_state.register_peak, 0);
+    let spill_names_parent = std::mem::take(&mut closure_state.spill_used_names);
+    let helper_slot_names = closure_state
+        .spill_slot_candidates
+        .get(&helper_name)
+        .cloned()
+        .unwrap_or_default();
+    let slot_names_parent =
+        std::mem::replace(&mut closure_state.spill_slot_names, helper_slot_names);
     let body = lower_expr_with_expected(
         closure.body,
         arena,
@@ -4264,6 +4638,11 @@ fn lower_closure_literal_expr(
         &mut lifted_lowered_locals,
     );
     closure_state.reclaim_literal_aggregate_registers = reclaim_parent;
+    closure_state.held_left_literals = held_parent;
+    let lifted_peak = closure_state.register_peak.max(local_next);
+    closure_state.register_peak = peak_parent;
+    closure_state.spill_used_names = spill_names_parent;
+    closure_state.spill_slot_names = slot_names_parent;
     let (body_reg, body_ty) = body?;
     if body_ty != expected_closure.ret.as_ref().clone() {
         return Err(FrontendError {
@@ -4281,6 +4660,7 @@ fn lower_closure_literal_expr(
     closure_state.lifted_funcs.push(PendingLiftedFunc {
         name: helper_name.clone(),
         allocated: local_next,
+        peak: lifted_peak,
         instrs: lifted_instrs,
         ownership_events: lifted_ownership_events,
         param_types: lifted_signature_param_types,
@@ -4849,20 +5229,38 @@ fn lower_expr_with_expected(
             // it is reclaimed once `MakeSequence` has consumed the items (see
             // `is_literal_only_aggregate_operand`). The emitted instructions and
             // their order are unchanged; only register identities differ.
-            let reserved_dst = if closure_state.reclaim_literal_aggregate_registers
+            let literal_only = closure_state.reclaim_literal_aggregate_registers
                 && sequence
                     .items
                     .iter()
-                    .all(|item| is_literal_only_aggregate_operand(*item, arena))
-            {
+                    .all(|item| is_literal_only_aggregate_operand(*item, arena));
+            // #2136: see `ClosureLoweringState::held_left_literals`.
+            let in_place = literal_only
+                && !closure_state.held_left_literals.is_empty()
+                && !sequence.items.is_empty();
+            let reserved_dst = if literal_only && !in_place {
                 Some(alloc(next)?)
             } else {
                 None
             };
             let reclaim_from = *next;
+            let held_outer = if in_place {
+                std::mem::take(&mut closure_state.held_left_literals)
+            } else {
+                Vec::new()
+            };
             let mut item_regs = Vec::with_capacity(sequence.items.len());
             let mut item_ty = expected_item_ty;
+            // Share only as many registers as the literals held here beyond
+            // the one the in-place destination absorbs, so every other operand
+            // keeps its own register as before.
+            let budget_outer = closure_state.share_budget;
+            if in_place && closure_state.share_aggregate_constants {
+                closure_state.share_budget = held_outer.len().saturating_sub(1);
+            }
+            let mut shared_constants = BTreeMap::new();
             for item in &sequence.items {
+                let item_start = out.len();
                 let (reg, actual_ty) = lower_expr_with_expected(
                     *item,
                     arena,
@@ -4893,7 +5291,25 @@ fn lower_expr_with_expected(
                 } else {
                     item_ty = Some(actual_ty.clone());
                 }
+                let reg = if literal_only {
+                    share_constant_operand(
+                        out,
+                        item_start,
+                        reg,
+                        next,
+                        &mut shared_constants,
+                        &mut closure_state.share_budget,
+                    )
+                } else {
+                    reg
+                };
                 item_regs.push(reg);
+            }
+            if in_place {
+                closure_state.share_budget = budget_outer;
+            }
+            if in_place {
+                closure_state.held_left_literals = held_outer;
             }
             let item_ty = item_ty.ok_or(FrontendError {
                 detail: None,
@@ -4902,14 +5318,20 @@ fn lower_expr_with_expected(
             })?;
             let dst = match reserved_dst {
                 Some(dst) => dst,
+                None if in_place => reclaim_from,
                 None => alloc(next)?,
             };
+            debug_assert_aggregate_dst(dst, &item_regs, in_place);
             out.push(IrInstr::MakeSequence {
                 dst,
                 items: item_regs,
             });
+            closure_state.register_peak = closure_state.register_peak.max(*next);
             if reserved_dst.is_some() {
                 *next = reclaim_from;
+                release_reclaimed_shares(closure_state, budget_outer, dst, reclaim_from);
+            } else if in_place {
+                *next = reclaim_from + 1;
             }
             Ok((
                 dst,
@@ -5059,19 +5481,34 @@ fn lower_expr_with_expected(
             })?;
             // #2120: same reservation and reclamation as the literal-only
             // `SequenceLiteral` arm above.
-            let reserved_dst = if closure_state.reclaim_literal_aggregate_registers
+            let literal_only = closure_state.reclaim_literal_aggregate_registers
                 && record_literal
                     .fields
                     .iter()
-                    .all(|field| is_literal_only_aggregate_operand(field.value, arena))
-            {
+                    .all(|field| is_literal_only_aggregate_operand(field.value, arena));
+            // #2136: see `ClosureLoweringState::held_left_literals`.
+            let in_place = literal_only
+                && !closure_state.held_left_literals.is_empty()
+                && !record_literal.fields.is_empty();
+            let reserved_dst = if literal_only && !in_place {
                 Some(alloc(next)?)
             } else {
                 None
             };
             let reclaim_from = *next;
+            let held_outer = if in_place {
+                std::mem::take(&mut closure_state.held_left_literals)
+            } else {
+                Vec::new()
+            };
             let mut lowered_fields = HashMap::new();
+            let budget_outer = closure_state.share_budget;
+            if in_place && closure_state.share_aggregate_constants {
+                closure_state.share_budget = held_outer.len().saturating_sub(1);
+            }
+            let mut shared_constants = BTreeMap::new();
             for field in &record_literal.fields {
+                let field_start = out.len();
                 let expected_field_ty = record
                     .fields
                     .iter()
@@ -5102,7 +5539,25 @@ fn lower_expr_with_expected(
                     ownership_events,
                     lowered_locals,
                 )?;
+                let reg = if literal_only {
+                    share_constant_operand(
+                        out,
+                        field_start,
+                        reg,
+                        next,
+                        &mut shared_constants,
+                        &mut closure_state.share_budget,
+                    )
+                } else {
+                    reg
+                };
                 lowered_fields.insert(field.name, reg);
+            }
+            if in_place {
+                closure_state.share_budget = budget_outer;
+            }
+            if in_place {
+                closure_state.held_left_literals = held_outer;
             }
             let mut ordered_regs = Vec::with_capacity(record.fields.len());
             for decl_field in &record.fields {
@@ -5122,16 +5577,22 @@ fn lower_expr_with_expected(
             }
             let dst = match reserved_dst {
                 Some(dst) => dst,
+                None if in_place => reclaim_from,
                 None => alloc(next)?,
             };
+            debug_assert_aggregate_dst(dst, &ordered_regs, in_place);
             out.push(IrInstr::MakeRecord {
                 dst,
                 name: resolve_symbol_name(arena, literal_name)?.to_string(),
                 items: ordered_regs,
                 write_site: None,
             });
+            closure_state.register_peak = closure_state.register_peak.max(*next);
             if reserved_dst.is_some() {
                 *next = reclaim_from;
+                release_reclaimed_shares(closure_state, budget_outer, dst, reclaim_from);
+            } else if in_place {
+                *next = reclaim_from + 1;
             }
             Ok((dst, Type::Record(literal_name)))
         }
@@ -7008,11 +7469,34 @@ fn lower_expr_with_expected(
                 expected
             };
             // SEP-W4: mirrors the checker - an unsuffixed integer literal
-            // operand adopts the other operand's wide integer family. A literal
-            // left operand is loaded after its peer (literal loads are pure).
+            // operand adopts the other operand's wide integer family.
+            //
+            // The left operand is still evaluated first (source_semantics.md,
+            // "Deterministic Evaluation Order"). A literal load has no side
+            // effect of its own, but it costs Steps, so emitting it after its
+            // peer is observable at a quota boundary. The literal's width is
+            // known only once the right operand has been lowered, so:
+            // - the literal's result register is allocated before the right
+            //   operand, so a function relowered with reclaimed aggregate
+            //   registers (#2120) cannot hand it to the right operand;
+            // - the right operand is lowered once;
+            // - the literal is then lowered into its own buffer against the
+            //   right operand's wide family (or the outer expectation), its
+            //   last instruction is redirected to the reserved register and
+            //   the register it allocated for that is given back, and the
+            //   buffer is inserted before the right operand's instructions.
+            // The literal's temporaries are allocated after the right operand
+            // but are written and consumed inside the literal's own
+            // instructions, before any instruction of the right operand runs,
+            // and the literal uses exactly as many registers as it would have
+            // without this reordering.
             let left_untyped = matches!(int_literal_value(*left, arena), Some((None, _)));
             let right_untyped = matches!(int_literal_value(*right, arena), Some((None, _)));
-            let (lr, lt, rr, rt) = if left_untyped && !right_untyped {
+            let (lr, lt, rr, rt) = if left_untyped
+                && !right_untyped
+                && closure_state.base_order_oracle
+            {
+                // The `ccb73432` order, measured only (see `base_order_oracle`).
                 let (rr, rt) = lower_expr_with_expected(
                     *right,
                     arena,
@@ -7050,6 +7534,228 @@ fn lower_expr_with_expected(
                     ownership_events,
                     lowered_locals,
                 )?;
+                (lr, lt, rr, rt)
+            } else if left_untyped && !right_untyped {
+                let left_start = out.len();
+                let lr = alloc(next)?;
+                // Route C: a spilled literal keeps no register across the
+                // right operand; its value waits in a named local slot.
+                let spill = closure_state.spill_left_literals.contains(left);
+                if spill {
+                    *next = lr;
+                    closure_state.spill_used_names.push(BTreeSet::new());
+                } else {
+                    closure_state.held_left_literals.push(*left);
+                }
+                let held_len = closure_state.held_left_literals.len();
+                let outer_peak = std::mem::replace(&mut closure_state.register_peak, *next);
+                let right_lowered = lower_expr_with_expected(
+                    *right,
+                    arena,
+                    next,
+                    out,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    expected.clone(),
+                    ret_ty.clone(),
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                );
+                let right_peak = closure_state.register_peak.max(*next);
+                closure_state.register_peak = outer_peak.max(right_peak);
+                // Slot names taken inside the right operand: its slots are
+                // written and read while this literal's slot would be live.
+                let inner_names = if spill {
+                    closure_state.spill_used_names.pop().unwrap_or_default()
+                } else {
+                    BTreeSet::new()
+                };
+                if !spill {
+                    closure_state.held_left_literals.truncate(held_len - 1);
+                }
+                if !spill
+                    && closure_state.reclaim_literal_aggregate_registers
+                    && right_peak > VERIFIED_LOCAL_REGISTER_BUDGET
+                {
+                    // Every held literal is live at that peak, so each spilled
+                    // one frees a register there; the outermost first, since
+                    // they are held across the most code.
+                    let overflow = usize::from(right_peak - VERIFIED_LOCAL_REGISTER_BUDGET);
+                    let held = closure_state
+                        .held_left_literals
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(*left));
+                    for id in held.take(overflow) {
+                        closure_state.spill_requests.insert(id);
+                    }
+                }
+                let (rr, rt) = right_lowered?;
+                let left_expected = if matches!(rt, Type::Int(_)) {
+                    Some(rt.clone())
+                } else {
+                    expected
+                };
+                let mut literal = Vec::new();
+                let result_floor = *next;
+                let (result, lt) = lower_expr_with_expected(
+                    *left,
+                    arena,
+                    next,
+                    &mut literal,
+                    env,
+                    loop_stack,
+                    fn_table,
+                    record_table,
+                    adt_table,
+                    left_expected,
+                    ret_ty,
+                    closure_state,
+                    ownership_events,
+                    lowered_locals,
+                )?;
+                let literal_unredirected = literal.clone();
+                if result.checked_add(1) != Some(*next)
+                    || !redirect_last_dst(&mut literal, result, lr)
+                {
+                    return Err(FrontendError {
+                        detail: None,
+                        pos: 0,
+                        message: "internal: unsuffixed left literal did not end in its own result register"
+                            .to_string(),
+                    });
+                }
+                *next = result;
+                // A constant is loaded again after the right operand. Its first
+                // load still runs first, into the right operand's result
+                // register: free before the right operand and first written
+                // inside it. Not when the right operand starts with a constant
+                // load to that register, which O1's `StructuralCleanup` would
+                // merge with this one.
+                let reload_target = rr;
+                let right_first_load = out
+                    .get(left_start)
+                    .and_then(constant_load)
+                    .map(|(_, _, dst)| dst);
+                let starts_with_load_to_target = right_first_load == Some(reload_target);
+                let mut reload = if spill && !starts_with_load_to_target {
+                    rematerialized_constant(&literal, lr)
+                } else {
+                    None
+                };
+                if reload.is_some() && !redirect_last_dst(&mut literal, lr, reload_target) {
+                    reload = None;
+                }
+                // Any other spilled literal waits in a local slot named after
+                // a callee name this function already interns and that no slot
+                // inside the right operand uses (those slots are live while
+                // this one is). E: with no such name left, a wide literal's
+                // own instructions run again after the right operand instead,
+                // so no string is added.
+                let mut spill_slot = None;
+                let mut replay = None;
+                if spill && reload.is_none() {
+                    spill_slot = closure_state
+                        .spill_slot_names
+                        .iter()
+                        .find(|name| !inner_names.contains(*name))
+                        .cloned();
+                    if spill_slot.is_none() {
+                        if replayable_wide_literal(&literal_unredirected, result, result_floor) {
+                            replay = Some(literal_unredirected);
+                        } else if rematerialized_constant(&literal, lr).is_some() {
+                            // A constant whose first load could not go to the
+                            // right operand's result register (the right
+                            // operand starts with a load to it, which O1
+                            // would merge). Its first load goes to another
+                            // register that is free before the right operand
+                            // and not the target of its first load: `lr`, or
+                            // the one after it. Both are below the right
+                            // operand's peak, so no register is added.
+                            let target = if right_first_load != Some(lr) {
+                                Some(lr)
+                            } else {
+                                lr.checked_add(1)
+                            }
+                            .filter(|t| *t < right_peak);
+                            if let Some(target) = target {
+                                if target == lr || redirect_last_dst(&mut literal, lr, target) {
+                                    reload = rematerialized_constant(&literal, target);
+                                }
+                            }
+                        }
+                        if reload.is_none() && replay.is_none() {
+                            // No way to give up the register (for example a
+                            // one-register right operand that starts with a
+                            // load to `lr`, and no callee name). Report the
+                            // literal: this lowering is discarded and the
+                            // function is lowered again with the literal held,
+                            // from a clean state. The instructions below only
+                            // let this pass finish; they are never emitted.
+                            closure_state.unspillable_left_literals.insert(*left);
+                        }
+                    }
+                }
+                let mut taken = inner_names;
+                if let Some(name) = &spill_slot {
+                    taken.insert(name.clone());
+                }
+                if let Some(parent) = closure_state.spill_used_names.last_mut() {
+                    parent.extend(taken);
+                }
+                // Each arm splices the literal in front of the right
+                // operand's instructions; that moves them (`Vec::splice`), so
+                // nested held literals cost time proportional to depth times
+                // size. The emitted instruction count stays linear.
+                let lr = match (reload, spill_slot, replay) {
+                    (Some(mut reload), _, _) => {
+                        out.splice(left_start..left_start, literal);
+                        let reloaded = alloc(next)?;
+                        set_constant_load_dst(&mut reload, reloaded);
+                        out.push(reload);
+                        reloaded
+                    }
+                    (None, Some(name), _) => {
+                        literal.push(IrInstr::StoreVar {
+                            name: name.clone(),
+                            src: lr,
+                            activation_site: None,
+                            write_site: None,
+                        });
+                        out.splice(left_start..left_start, literal);
+                        let reloaded = alloc(next)?;
+                        out.push(IrInstr::LoadVar {
+                            dst: reloaded,
+                            name,
+                        });
+                        reloaded
+                    }
+                    (None, None, Some(replay)) => {
+                        // The first evaluation runs before the right operand
+                        // (its result register given to it as before); the
+                        // same instructions run again after it, on the
+                        // registers they used the first time. Those were
+                        // allocated after the right operand, so the right
+                        // operand's result and every held value sit below them.
+                        out.splice(left_start..left_start, literal);
+                        out.extend(replay);
+                        *next = result.checked_add(1).ok_or_else(|| FrontendError {
+                            detail: None,
+                            pos: 0,
+                            message: "internal: register overflow replaying a wide literal"
+                                .to_string(),
+                        })?;
+                        result
+                    }
+                    (None, None, None) => {
+                        out.splice(left_start..left_start, literal);
+                        lr
+                    }
+                };
                 (lr, lt, rr, rt)
             } else {
                 let (lr, lt) = lower_expr_with_expected(
@@ -15353,6 +16059,8 @@ impl LoweredLocalEnv {
 struct PendingLiftedFunc {
     name: String,
     allocated: u16,
+    /// #2136: the highest register count the lifted body reached.
+    peak: u16,
     instrs: Vec<IrInstr>,
     ownership_events: Vec<OwnershipPathEvent>,
     param_types: Vec<Type>,
@@ -15371,6 +16079,49 @@ struct ClosureLoweringState<'a> {
     /// call (and moved, never recreated, by the nested statement path).
     reclaim_literal_aggregate_registers: bool,
     reclaim_lifted: BTreeSet<String>,
+    /// #2136: number of unsuffixed left literals whose result register is
+    /// held while their right operand is lowered. While it is non-zero, the
+    /// outermost literal-only aggregate of a re-lowered function (#2120)
+    /// forms its result in its first operand register instead of reserving
+    /// one before its operands, which gives back the register the held
+    /// literal costs at exactly the point where the base reached its peak.
+    held_left_literals: Vec<ExprId>,
+    /// #2136 route C: high-water mark of the register counter in the
+    /// function being lowered (the counter itself falls back at #2120
+    /// reclamation points, so its final value is not the emitted peak).
+    register_peak: u16,
+    /// #2136 route C: left literals whose value is spilled to a named local
+    /// slot while their right operand runs (third lowering pass only).
+    spill_left_literals: BTreeSet<ExprId>,
+    /// #2136: equal constant operands of a literal-only aggregate share a
+    /// register (third and fourth lowering passes only).
+    share_aggregate_constants: bool,
+    /// #2136: lowers an unsuffixed left literal after its right operand, as
+    /// `ccb73432` did. Used only to measure whether that order fit the
+    /// register budget; the lowering it produces is never emitted.
+    base_order_oracle: bool,
+    /// #2136: how many more operand registers literal-only aggregates under
+    /// held left literals may still share (see `share_constant_operand`).
+    share_budget: usize,
+    /// #2136 route C: left literals a re-lowering pass found held at a point
+    /// whose register peak exceeded the budget, outermost first.
+    spill_requests: BTreeSet<ExprId>,
+    /// #2136: spilled left literals that could give up their register in no
+    /// way (no reload, no free slot name, not a wide literal). A lowering that
+    /// reports one is discarded and the function is lowered again without
+    /// them in the spill set (see `lower_function_to_ir_with_tables`).
+    unspillable_left_literals: BTreeSet<ExprId>,
+    /// #2136 route C: number of spilled left literals live at this point;
+    /// names the slot so nested spills never share one.
+    /// #2136 E: one set per spilled left literal whose right operand is
+    /// being lowered: the slot names taken inside that right operand.
+    spill_used_names: Vec<BTreeSet<String>>,
+    /// #2136 route C: per function, strings the function already holds that
+    /// name no local (callee names), reused as spill slot names so a spill
+    /// adds no entry to the function's string table where one is available.
+    spill_slot_candidates: BTreeMap<String, Vec<String>>,
+    /// The candidates of the function being lowered.
+    spill_slot_names: Vec<String>,
     /// SEP-W2: impls for static trait-method dispatch at call sites.
     impls: Vec<sm_front::ImplDecl>,
 }
@@ -15431,6 +16182,17 @@ impl<'a> LoweringCtx<'a> {
                 lifted_funcs: Vec::new(),
                 reclaim_literal_aggregate_registers: false,
                 reclaim_lifted: BTreeSet::new(),
+                held_left_literals: Vec::new(),
+                register_peak: 0,
+                share_aggregate_constants: false,
+                base_order_oracle: false,
+                share_budget: 0,
+                spill_left_literals: BTreeSet::new(),
+                spill_requests: BTreeSet::new(),
+                unspillable_left_literals: BTreeSet::new(),
+                spill_used_names: Vec::new(),
+                spill_slot_candidates: BTreeMap::new(),
+                spill_slot_names: Vec::new(),
                 impls: impl_list.to_vec(),
             },
             ensures,
@@ -23797,6 +24559,17 @@ mod pb05_ir_safety_tests {
                 lifted_funcs: Vec::new(),
                 reclaim_literal_aggregate_registers: false,
                 reclaim_lifted: BTreeSet::new(),
+                held_left_literals: Vec::new(),
+                register_peak: 0,
+                share_aggregate_constants: false,
+                base_order_oracle: false,
+                share_budget: 0,
+                spill_left_literals: BTreeSet::new(),
+                spill_requests: BTreeSet::new(),
+                unspillable_left_literals: BTreeSet::new(),
+                spill_used_names: Vec::new(),
+                spill_slot_candidates: BTreeMap::new(),
+                spill_slot_names: Vec::new(),
                 impls: Vec::new(),
             };
             next_closure_function_name(&mut state)
@@ -24090,4 +24863,406 @@ fn emit_int_const(
         args,
     });
     Ok((dst, Type::Int(kind)))
+}
+
+/// #2136: makes the last instruction of a lowered literal write `to` instead
+/// of `from`. A literal's result is always written by its last instruction;
+/// `false` (nothing changed) for any other shape.
+fn redirect_last_dst(instrs: &mut [IrInstr], from: u16, to: u16) -> bool {
+    let dst = match instrs.last_mut() {
+        Some(
+            IrInstr::LoadI32 { dst, .. }
+            | IrInstr::LoadU32 { dst, .. }
+            | IrInstr::LoadF64 { dst, .. }
+            | IrInstr::LoadFx { dst, .. }
+            | IrInstr::SubI32 { dst, .. }
+            | IrInstr::SubFx { dst, .. }
+            | IrInstr::SubF64 { dst, .. }
+            | IrInstr::Call { dst: Some(dst), .. },
+        ) => dst,
+        _ => return false,
+    };
+    if *dst != from {
+        return false;
+    }
+    *dst = to;
+    true
+}
+
+#[cfg(test)]
+mod issue_2136_eval_order_tests {
+    use super::*;
+    use sm_front::parse_program;
+
+    /// Lowers `main` without the front-end checker, whose time is exponential
+    /// in the depth of a right-nested literal chain on this base.
+    fn lower_main(src: &str) -> Vec<IrInstr> {
+        let program = parse_program(src).expect("parse");
+        let fn_table = build_fn_table(&program).expect("fn table");
+        let records = build_record_table(&program).expect("records");
+        let adts = build_adt_table(&program).expect("adts");
+        let main = program
+            .functions
+            .iter()
+            .find(|func| program.arena.symbol_name(func.name) == "main")
+            .expect("main");
+        lower_function_to_ir_with_tables(
+            main,
+            &program.arena,
+            &fn_table,
+            &records,
+            &adts,
+            &program.impls,
+            GenericContext::default(),
+        )
+        .expect("lower main")
+        .primary
+        .instrs
+    }
+
+    fn calls(instrs: &[IrInstr]) -> Vec<&str> {
+        instrs
+            .iter()
+            .filter_map(|instr| match instr {
+                IrInstr::Call { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `1 + (1 + (... + f()))`, 300 levels deep with an i64 peer: lowering
+    /// visits each operand once (a second lowering of the right side per
+    /// level would be exponential and never finish), the instruction count is
+    /// exactly linear, and every literal's `$int_const` precedes the call.
+    /// Only the instruction count is linear: each held literal is spliced in
+    /// front of its right operand's instructions, which moves them, so the
+    /// lowering time grows with depth times size (quadratic in depth here).
+    #[test]
+    fn deep_left_literal_chain_lowers_once() {
+        const DEPTH: usize = 300;
+        let mut expr = "f()".to_string();
+        for _ in 0..DEPTH {
+            expr = format!("1 + ({expr})");
+        }
+        let src = format!(
+            "fn f() -> i64 {{ return 1i64; }}\nfn main() {{ let x = {expr}; let _ = x; return; }}\n"
+        );
+        let handle = std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(move || lower_main(&src))
+            .expect("spawn");
+        let instrs = handle.join().expect("lowering thread");
+        let calls = calls(&instrs);
+        let mut expected = vec!["$int_const"; DEPTH];
+        expected.push("f");
+        expected.extend(vec!["$int_add"; DEPTH]);
+        assert_eq!(calls, expected);
+        // Per level: three `LOAD_U32` and the `$int_const` call, then the add.
+        let loads = instrs
+            .iter()
+            .filter(|instr| matches!(instr, IrInstr::LoadU32 { .. }))
+            .count();
+        assert_eq!(loads, 3 * DEPTH);
+    }
+
+    /// The literal keeps the register it was given before the right operand
+    /// was lowered, and its `$int_const` arguments are fresh registers.
+    #[test]
+    fn left_literal_register_precedes_the_right_operand() {
+        let instrs = lower_main(
+            "fn f() -> i64 { return 1i64; }\nfn main() { let x = 7 + f(); let _ = x; return; }\n",
+        );
+        let pos = |want: &str| {
+            instrs
+                .iter()
+                .position(|instr| matches!(instr, IrInstr::Call { name, .. } if name == want))
+                .expect(want)
+        };
+        let (konst, call, add) = (pos("$int_const"), pos("f"), pos("$int_add"));
+        assert!(konst < call && call < add, "{instrs:?}");
+        let (IrInstr::Call { dst: Some(lit), .. }, IrInstr::Call { dst: Some(rhs), .. }) =
+            (&instrs[konst], &instrs[call])
+        else {
+            panic!("{instrs:?}");
+        };
+        assert!(lit < rhs, "literal r{lit} must be allocated before r{rhs}");
+        let IrInstr::Call { args, .. } = &instrs[add] else {
+            panic!("{instrs:?}");
+        };
+        assert_eq!(args, &vec![*lit, *rhs]);
+    }
+}
+
+/// #2136 route E: the shapes a spilled left literal may take, and the slot
+/// names that may be reused. Anything else must be refused, never given a
+/// new string.
+#[cfg(test)]
+mod issue_2136_spill_shape_tests {
+    use super::*;
+
+    fn wide(floor: u16) -> Vec<IrInstr> {
+        let mut instrs: Vec<IrInstr> = (0..3)
+            .map(|i| IrInstr::LoadU32 {
+                dst: floor + i,
+                val: u32::from(i) + 4,
+            })
+            .collect();
+        instrs.push(IrInstr::Call {
+            dst: Some(floor + 3),
+            name: "$int_const".to_string(),
+            args: vec![floor, floor + 1, floor + 2],
+        });
+        instrs
+    }
+
+    #[test]
+    fn only_the_lowered_wide_literal_shape_is_replayed() {
+        assert!(replayable_wide_literal(&wide(10), 13, 10));
+        // Loads below the floor would rewrite a register live across the
+        // right operand.
+        assert!(!replayable_wide_literal(&wide(10), 13, 11));
+        // Any other callee, result register or extra instruction is refused.
+        let mut other = wide(10);
+        if let Some(IrInstr::Call { name, .. }) = other.last_mut() {
+            *name = "$int_neg".to_string();
+        }
+        assert!(!replayable_wide_literal(&other, 13, 10));
+        assert!(!replayable_wide_literal(&wide(10), 12, 10));
+        let mut no_dst = wide(10);
+        if let Some(IrInstr::Call { dst, .. }) = no_dst.last_mut() {
+            *dst = None;
+        }
+        assert!(!replayable_wide_literal(&no_dst, 13, 10));
+        let mut extra = wide(10);
+        extra.insert(
+            1,
+            IrInstr::SubI32 {
+                dst: 11,
+                lhs: 10,
+                rhs: 10,
+            },
+        );
+        assert!(!replayable_wide_literal(&extra, 13, 10));
+        let mut far_arg = wide(10);
+        if let Some(IrInstr::Call { args, .. }) = far_arg.last_mut() {
+            args[0] = 2;
+        }
+        assert!(!replayable_wide_literal(&far_arg, 13, 10));
+        assert!(!replayable_wide_literal(&wide(10)[3..], 13, 10));
+        assert!(!replayable_wide_literal(&[], 13, 10));
+    }
+
+    fn load(dst: u16, val: u32) -> IrInstr {
+        IrInstr::LoadU32 { dst, val }
+    }
+
+    fn int_const(dst: u16, args: Vec<u16>) -> IrInstr {
+        IrInstr::Call {
+            dst: Some(dst),
+            name: "$int_const".to_string(),
+            args,
+        }
+    }
+
+    /// Replay is allowed for exactly what `emit_int_const` writes: three
+    /// `LoadU32` into `floor`, `floor + 1`, `floor + 2`, then the call on those
+    /// registers in that order into `floor + 3 == result`. Each shape below
+    /// was accepted by the looser guard of `5f315b5` (review probe); none of
+    /// them is produced by the lowering, and none may be replayed.
+    #[test]
+    fn replay_requires_the_exact_producer_shape() {
+        // The producer's own output, for every wide kind, is accepted.
+        for kind in IntKind::ALL {
+            let mut next = 10;
+            let mut out = Vec::new();
+            let (result, _) = emit_int_const(kind, 1, &mut next, &mut out).expect("in range");
+            assert_eq!(result, 13);
+            assert!(replayable_wide_literal(&out, result, 10), "{kind:?}");
+        }
+        let canonical = vec![
+            load(10, 4),
+            load(11, 0),
+            load(12, 7),
+            int_const(13, vec![10, 11, 12]),
+        ];
+        assert!(replayable_wide_literal(&canonical, 13, 10));
+        let malformed: [(&str, Vec<IrInstr>); 7] = [
+            (
+                "a load removed: the call reads a register nothing wrote",
+                vec![load(10, 4), load(12, 7), int_const(13, vec![10, 11, 12])],
+            ),
+            (
+                "one register loaded twice",
+                vec![
+                    load(10, 4),
+                    load(10, 4),
+                    load(11, 0),
+                    load(12, 7),
+                    int_const(13, vec![10, 11, 12]),
+                ],
+            ),
+            (
+                "a fourth load",
+                vec![
+                    load(10, 4),
+                    load(11, 0),
+                    load(12, 7),
+                    load(12, 9),
+                    int_const(13, vec![10, 11, 12]),
+                ],
+            ),
+            (
+                "another load family",
+                vec![
+                    IrInstr::LoadI32 { dst: 10, val: 4 },
+                    load(11, 0),
+                    load(12, 7),
+                    int_const(13, vec![10, 11, 12]),
+                ],
+            ),
+            (
+                "arguments permuted",
+                vec![
+                    load(10, 4),
+                    load(11, 0),
+                    load(12, 7),
+                    int_const(13, vec![12, 10, 11]),
+                ],
+            ),
+            (
+                "one load and a one-argument call",
+                vec![load(12, 7), int_const(13, vec![12])],
+            ),
+            (
+                "the call reads a register no load wrote",
+                vec![load(10, 4), load(11, 0), int_const(13, vec![10, 11, 12])],
+            ),
+        ];
+        for (name, instrs) in &malformed {
+            assert!(!replayable_wide_literal(instrs, 13, 10), "{name}");
+        }
+        // Loads out of order, or not starting at the floor.
+        let swapped = vec![
+            load(11, 0),
+            load(10, 4),
+            load(12, 7),
+            int_const(13, vec![10, 11, 12]),
+        ];
+        assert!(!replayable_wide_literal(&swapped, 13, 10));
+        assert!(!replayable_wide_literal(&canonical, 13, 9));
+        // Register arithmetic is checked: no wrap at the top of the range.
+        let top = u16::MAX - 2;
+        let wrapped = vec![
+            load(top, 4),
+            load(top + 1, 0),
+            load(top + 2, 7),
+            int_const(0, vec![top, top + 1, top + 2]),
+        ];
+        assert!(!replayable_wide_literal(&wrapped, 0, top));
+    }
+
+    #[test]
+    fn only_i32_constants_are_reloaded() {
+        let one = [IrInstr::LoadI32 { dst: 7, val: 5 }];
+        assert!(matches!(
+            rematerialized_constant(&one, 7),
+            Some(IrInstr::LoadI32 { dst: 7, val: 5 })
+        ));
+        assert!(rematerialized_constant(&one, 8).is_none());
+        // `- -5`, folded.
+        let negated = [
+            IrInstr::LoadI32 { dst: 20, val: 5 },
+            IrInstr::LoadI32 { dst: 21, val: 0 },
+            IrInstr::SubI32 {
+                dst: 22,
+                lhs: 21,
+                rhs: 20,
+            },
+            IrInstr::LoadI32 { dst: 23, val: 0 },
+            IrInstr::SubI32 {
+                dst: 7,
+                lhs: 23,
+                rhs: 22,
+            },
+        ];
+        assert!(matches!(
+            rematerialized_constant(&negated, 7),
+            Some(IrInstr::LoadI32 { dst: 7, val: 5 })
+        ));
+        // An fx negation, a call or a wide literal is not an i32 constant.
+        let fx = [
+            IrInstr::LoadFx { dst: 20, val: 5 },
+            IrInstr::LoadFx { dst: 21, val: 0 },
+            IrInstr::SubFx {
+                dst: 7,
+                lhs: 21,
+                rhs: 20,
+            },
+        ];
+        assert!(rematerialized_constant(&fx, 7).is_none());
+        assert!(rematerialized_constant(&wide(4), 7).is_none());
+        let call = [IrInstr::Call {
+            dst: Some(7),
+            name: "f".to_string(),
+            args: vec![],
+        }];
+        assert!(rematerialized_constant(&call, 7).is_none());
+    }
+
+    fn call(name: &str) -> IrInstr {
+        IrInstr::Call {
+            dst: Some(0),
+            name: name.to_string(),
+            args: vec![],
+        }
+    }
+
+    fn label(name: &str) -> IrInstr {
+        IrInstr::Label {
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn slot_names_come_only_from_calls_o1_keeps() {
+        let jmp = IrInstr::Jmp {
+            label: "B".to_string(),
+        };
+        let instrs = vec![
+            call("live"),
+            IrInstr::Ret { src: None },
+            call("dead_after_ret"),
+            call("both"),
+            label("A"),
+            call("both"),
+            jmp,
+            call("dead_after_jmp"),
+            label("B"),
+            IrInstr::StoreVar {
+                name: "local".to_string(),
+                src: 0,
+                activation_site: None,
+                write_site: None,
+            },
+            call("local"),
+            label("C"),
+            IrInstr::Ret { src: None },
+            label("D"),
+            call("after_label"),
+        ];
+        let function = IrFunction {
+            name: "main".to_string(),
+            instrs,
+            ownership_events: Vec::new(),
+            params: Vec::new(),
+        };
+        assert_eq!(
+            spill_slot_candidates(&function),
+            vec![
+                "after_label".to_string(),
+                "both".to_string(),
+                "live".to_string()
+            ]
+        );
+    }
 }
