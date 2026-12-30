@@ -100,10 +100,12 @@ Examples: typos, comments, non-normative documentation.
 Minimum checks:
 
 ```powershell
-pwsh -File scripts/workspace_fmt_check.ps1
+pwsh -Command ". ./scripts/workspace_fmt_check.ps1; Invoke-WorkspaceFmtCheck"
 pwsh -File scripts/harness-check.ps1
 git diff --check origin/main
 ```
+
+The formatting check passes only if it exits with code 0 **and** prints `cargo fmt --check passed for all N workspace packages`, where `N` is greater than zero. Otherwise, treat it as failed or not run.
 
 ### R1 — private/internal
 
@@ -160,8 +162,10 @@ Rust changes should remain warning-clean and formatted according to the reposito
 Use the repository's Windows-safe formatting helper when working locally on Windows:
 
 ```powershell
-pwsh -File scripts/workspace_fmt_check.ps1
+pwsh -Command ". ./scripts/workspace_fmt_check.ps1; Invoke-WorkspaceFmtCheck"
 ```
+
+The success conditions are the same as for the R0 check in section 6.
 
 For normal PR-ready validation:
 
