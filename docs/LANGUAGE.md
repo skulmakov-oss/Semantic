@@ -11,7 +11,8 @@ Its purpose is to express meaning-oriented logic with the same rigor that ordina
 > `docs/getting_started.md`. For worked examples with expected results, see
 > `docs/examples_index.md` and the SSF-11 corpus
 > (`examples/qualification/ssf11/corpus.json`). Current `main` is not a
-> published stable release.
+> published stable release; release lines and their commits are in
+> `docs/version_map.md`.
 
 Semantic is built as a minimal compiler stack that ends in a deterministic virtual machine.
 
@@ -106,15 +107,20 @@ After IR is finalized, the program is emitted into SemCode bytecode.
 
 In the current repository this is represented by:
 
-- `crates/sm-emit`
-- `src/semcode_format.rs`
+- `crates/sm-emit` (producer-facing emission)
+- `crates/sm-format` (the SemCode format and its decoder)
 
-SemCode is the binary contract between compiler and VM. The current format family uses versioned headers such as:
+SemCode is the versioned binary contract between compiler, verifier and VM;
+`docs/spec/semcode.md` is its authority. Every artifact starts with an 8-byte
+header magic that names its revision. The current compiler emits at least
+`SEMCOD22` (revision 23) and promotes a program to a newer header only when
+it uses a feature that needs one. Older families, back to `SEMCODE0`, stay
+defined for decoding and compatibility checks.
 
-- `SEMCODE0`
-- `SEMCODE1`
-
-Before execution, the VM validates the header and layout so that malformed or incompatible bytecode is rejected before it can run.
+The compiler constructs an artifact; it does not admit it. Admission belongs
+to `crates/sm-verify` (`docs/spec/verifier.md`): it checks the header,
+structure, instructions and capabilities, and it rejects an unsupported
+header before anything runs.
 
 ### 5. Semantic VM
 
@@ -125,10 +131,23 @@ In the current repository this layer is represented by:
 - `crates/sm-vm`
 - `src/bin/svm.rs`
 
+The trusted route is compiler, then versioned artifact, then verifier
+admission, then VM (`docs/spec/vm.md`). On this route the VM executes a
+verified token, not raw bytes, under explicit quotas and deterministic traps.
+`smc verify` admits an artifact and reports its header without executing it.
+`smc run-smc`, `smc run` and `svm run` admit first and then execute through the
+verified VM entrypoints.
+
+The `sm-vm` library also exposes lower-level entrypoints that skip the
+verifier, such as `run_semcode_with_entry_and_config`. `docs/spec/vm.md`
+describes them as helpers for tests and narrow integration points; they are
+Rust library functions, not `smc` or `svm` commands, and they are not the
+canonical trusted route.
+
 The VM is designed to isolate execution failures:
 
-- malformed bytecode is rejected;
-- invalid runtime states are surfaced as VM errors;
+- on the trusted route, an inadmissible artifact never reaches the VM;
+- invalid runtime states are surfaced as deterministic traps or VM errors;
 - execution failure should stay inside the VM boundary instead of taking down the surrounding system.
 
 ## Design DNA
@@ -173,6 +192,11 @@ The central model is:
 - `T` - true
 - `N` - unknown
 - `S` - conflict
+
+On quad values, `&&`, `||` and `!` are the meet, join and inverse of the
+two-bit encoding (`docs/core/quad_algebra.md`), not Boolean operators. `if`
+takes only `bool`; a quad must be compared or matched explicitly
+(`docs/spec/branch_condition_quad_rule.md`).
 
 ### eBPF
 
